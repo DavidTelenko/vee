@@ -881,6 +881,165 @@ impl SyntaxRegistry {
     pub fn supported_languages(&self) -> Vec<String> {
         self.configured_languages.clone()
     }
+
+    /// Fast, zero-Rope snippet highlighter reusing a thread-local Tree-sitter `Parser` and
+    /// `QueryCursor` (ideal for LSP hover fenced code blocks and small previews).
+    pub fn highlight_str(&self, lang: &str, text: &str) -> Vec<HighlightSpan> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let Some(grammar) = self.get(lang) else {
+            return Vec::new();
+        };
+
+        struct SnippetHighlighter {
+            parser: Parser,
+            cursor: QueryCursor,
+            last_lang: String,
+        }
+
+        thread_local! {
+            static SNIPPET_HIGHLIGHTER: std::cell::RefCell<SnippetHighlighter> =
+                std::cell::RefCell::new(SnippetHighlighter {
+                    parser: Parser::new(),
+                    cursor: QueryCursor::new(),
+                    last_lang: String::new(),
+                });
+        }
+
+        let bytes = text.as_bytes();
+        SNIPPET_HIGHLIGHTER.with(|cell| {
+            let mut hl = cell.borrow_mut();
+            if hl.last_lang != lang {
+                if hl.parser.set_language(&grammar.language).is_err() {
+                    return Vec::new();
+                }
+                hl.last_lang.clear();
+                hl.last_lang.push_str(lang);
+            }
+            let Some(tree) = hl.parser.parse(bytes, None) else {
+                return Vec::new();
+            };
+
+            hl.cursor.set_byte_range(0..bytes.len());
+            let mut raw: Vec<(usize, usize, usize, &'static str)> = Vec::new();
+            let mut order = 0usize;
+            let mut captures =
+                hl.cursor
+                    .captures(&grammar.highlights_query, tree.root_node(), bytes);
+            while let Some((mat, cap_idx)) = captures.next() {
+                if !eval_general_predicates_bytes(&grammar.highlights_query, mat, bytes) {
+                    continue;
+                }
+                let cap = mat.captures[*cap_idx];
+                let name = grammar.capture_names_static[cap.index as usize];
+                if name.is_empty() {
+                    continue;
+                }
+                let node = cap.node;
+                let s = node.start_byte();
+                let e = node.end_byte();
+                if s < e {
+                    raw.push((s, e, order, name));
+                    order += 1;
+                }
+            }
+            resolve_overlapping_spans(raw)
+        })
+    }
+}
+
+/// Zero-Rope predicate evaluator for contiguous `&[u8]` snippets (used by `SyntaxRegistry::highlight_str`).
+fn eval_general_predicates_bytes(query: &Query, mat: &QueryMatch<'_, '_>, bytes: &[u8]) -> bool {
+    let preds = query.general_predicates(mat.pattern_index);
+    if preds.is_empty() {
+        return true;
+    }
+    for pred in preds {
+        let op = pred.operator.as_ref();
+        let args = pred.args.as_ref();
+        let Some(QueryPredicateArg::Capture(cap_id)) = args.first() else {
+            continue;
+        };
+        let Some(node) = mat
+            .captures
+            .iter()
+            .find(|c| c.index == *cap_id)
+            .map(|c| c.node)
+        else {
+            continue;
+        };
+
+        match op {
+            "any-of?" | "not-any-of?" => {
+                let s = node.start_byte().min(bytes.len());
+                let e = node.end_byte().min(bytes.len());
+                let text = std::str::from_utf8(&bytes[s..e]).unwrap_or("");
+                let found = args[1..].iter().any(|a| match a {
+                    QueryPredicateArg::String(val) => val.as_ref() == text,
+                    _ => false,
+                });
+                if (op == "any-of?" && !found) || (op == "not-any-of?" && found) {
+                    return false;
+                }
+            }
+            "lua-match?" | "not-lua-match?" => {
+                if let Some(QueryPredicateArg::String(pat)) = args.get(1) {
+                    let s = node.start_byte().min(bytes.len());
+                    let e = node.end_byte().min(bytes.len());
+                    let text = std::str::from_utf8(&bytes[s..e]).unwrap_or("");
+                    let matched = lua_pattern_match(text, pat.as_ref());
+                    if (op == "lua-match?" && !matched) || (op == "not-lua-match?" && matched) {
+                        return false;
+                    }
+                }
+            }
+            "contains?" | "not-contains?" => {
+                let s = node.start_byte().min(bytes.len());
+                let e = node.end_byte().min(bytes.len());
+                let text = std::str::from_utf8(&bytes[s..e]).unwrap_or("");
+                let all_found = args[1..].iter().all(|a| match a {
+                    QueryPredicateArg::String(sub) => text.contains(sub.as_ref()),
+                    _ => true,
+                });
+                if (op == "contains?" && !all_found) || (op == "not-contains?" && all_found) {
+                    return false;
+                }
+            }
+            "has-ancestor?" | "not-has-ancestor?" => {
+                let mut cur = node.parent();
+                let mut found = false;
+                while let Some(p) = cur {
+                    let k = p.kind();
+                    if args[1..].iter().any(|a| match a {
+                        QueryPredicateArg::String(kind) => kind.as_ref() == k,
+                        _ => false,
+                    }) {
+                        found = true;
+                        break;
+                    }
+                    cur = p.parent();
+                }
+                if (op == "has-ancestor?" && !found) || (op == "not-has-ancestor?" && found) {
+                    return false;
+                }
+            }
+            "has-parent?" | "not-has-parent?" => {
+                let parent_kind = node.parent().map(|p| p.kind());
+                let found = parent_kind.is_some_and(|pk| {
+                    args[1..].iter().any(|a| match a {
+                        QueryPredicateArg::String(kind) => kind.as_ref() == pk,
+                        _ => false,
+                    })
+                });
+                if (op == "has-parent?" && !found) || (op == "not-has-parent?" && found) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Zero-copy Rope parsing helper feeding chunks directly to Tree-sitter without `rope.to_string()`.

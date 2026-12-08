@@ -83,7 +83,12 @@ async fn main() -> Result<()> {
             break;
         }
 
-        if event::poll(Duration::from_millis(16))? {
+        let poll_ms = if editor.has_pending_async_work() {
+            2
+        } else {
+            16
+        };
+        if event::poll(Duration::from_millis(poll_ms))? {
             match event::read()? {
                 Event::Key(key) => {
                     editor.handle_key(key).await;

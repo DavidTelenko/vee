@@ -64,8 +64,13 @@ fn bench_e2e_keystroke_to_frame(c: &mut Criterion) {
     group.finish();
 }
 
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use vee_editor::editor::highlight_lsp_hover;
 use vee_finder::PickerKind;
+use vee_lsp::{LspClient, LspEvent};
+use vee_syntax::SyntaxRegistry;
 
 fn bench_finder_cursor_move(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -130,5 +135,176 @@ fn bench_finder_cursor_move(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_e2e_keystroke_to_frame, bench_finder_cursor_move);
+const SAMPLE_RUST_HOVER: &str = "\
+```rust
+alloc::vec
+```
+```rust
+pub struct Vec<T, A = Global>
+where
+    A: Allocator,
+```
+---
+# `Vec<T>`
+
+A contiguous growable array type, written as `Vec<T>`, short for **'vector'**.
+
+```rust
+let mut vec = Vec::new();
+vec.push(1);
+vec.push(2);
+assert_eq!(vec.len(), 2);
+assert_eq!(vec[0], 1);
+```
+
+Vectors have `O(1)` indexing, amortized `O(1)` push (to the end) and `O(1)` pop (from the end).
+";
+
+fn spawn_bench_mock_lsp(
+    rt: &tokio::runtime::Runtime,
+) -> (Arc<LspClient>, tokio::sync::mpsc::UnboundedReceiver<LspEvent>) {
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (c_read, c_write) = tokio::io::split(client_io);
+    let (s_read, mut s_write) = tokio::io::split(server_io);
+
+    rt.spawn(async move {
+        let mut reader = BufReader::new(s_read);
+        let mut header = String::new();
+        let mut body = Vec::new();
+        loop {
+            let mut content_len = None;
+            loop {
+                header.clear();
+                let Ok(n) = reader.read_line(&mut header).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let trimmed = header.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                    content_len = rest.trim().parse::<usize>().ok();
+                }
+            }
+            let Some(len) = content_len else { return };
+            body.resize(len, 0);
+            if reader.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                return;
+            };
+            if msg.get("method").and_then(|v| v.as_str()) == Some("textDocument/hover") {
+                let id = msg["id"].as_i64().unwrap_or(0);
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": { "kind": "markdown", "value": SAMPLE_RUST_HOVER },
+                        "range": {
+                            "start": { "line": 0, "character": 7 },
+                            "end": { "line": 0, "character": 16 }
+                        }
+                    }
+                })
+                .to_string();
+                let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                if s_write.write_all(framed.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = s_write.flush().await;
+            }
+        }
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = rt.block_on(async { Arc::new(LspClient::from_streams("rust", c_write, c_read, tx)) });
+    (client, rx)
+}
+
+fn bench_lsp_hover(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "pub fn compute_0(x: usize) -> usize { x + 1 }\n").unwrap();
+
+    let registry = SyntaxRegistry::new();
+    // Warm the Rust grammar once (editor already has it loaded for the active Rust buffer)
+    let _ = registry.get("rust");
+
+    let mut group = c.benchmark_group("vee_editor/lsp_hover");
+    group.sample_size(50);
+
+    // 1. Hover Markdown + Tree-sitter fenced code highlighting only
+    group.bench_function("highlight_lsp_hover_rust_markdown", |b| {
+        b.iter(|| black_box(highlight_lsp_hover(SAMPLE_RUST_HOVER, Some("rust"), &registry)));
+    });
+
+    // 2. Raw LspClient::hover JSON-RPC roundtrip over duplex stream
+    let (client, _rx) = spawn_bench_mock_lsp(&rt);
+    group.bench_function("lsp_client_hover_roundtrip", |b| {
+        b.iter(|| {
+            let res = rt.block_on(client.hover(&file, 0, 10)).unwrap();
+            black_box(res)
+        });
+    });
+
+    // 3. Full E2E K -> open hover popup -> render -> Esc
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    rt.block_on(ed.open_path(&file)).unwrap();
+    ed.lsp_clients.insert("rust".into(), client.clone());
+    // Place cursor on `compute_0` (col 7..16)
+    rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)));
+    rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)));
+    let mut surface = Surface::new(120, 40);
+    let _ = ed.render(&mut surface);
+
+    // Warm the hover cache once via async K + poll_lsp_events
+    rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT)));
+    for _ in 0..50 {
+        ed.poll_lsp_events();
+        if ed.cursor_popup.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert!(ed.cursor_popup.is_some(), "expected hover popup to open");
+    rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    // 3. Pure nanosecond range-aware hover cache lookup (different col inside same symbol range)
+    let buf_id = ed.active_buffer;
+    let buf_ver = ed.active().version;
+    group.bench_function("hover_cache_hit_lookup", |b| {
+        b.iter(|| black_box(ed.hover_cache_lookup(buf_id, buf_ver, 0, 12)));
+    });
+
+    // 4. Full E2E K -> open hover popup (cached) -> render -> Esc
+    group.bench_function("e2e_k_hover_and_render", |b| {
+        b.iter(|| {
+            rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT)));
+            let pos = ed.render(&mut surface);
+            rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+            black_box(pos)
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_e2e_keystroke_to_frame,
+    bench_finder_cursor_move,
+    bench_lsp_hover
+);
 criterion_main!(benches);

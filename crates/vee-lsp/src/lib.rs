@@ -1,16 +1,43 @@
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use anyhow::{Context, Result, anyhow};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 use vee_core::{Diagnostic, DiagnosticSeverity};
+
+/// Optional LSP hover range (`start` inclusive, `end` exclusive) returned by `textDocument/hover`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoverRange {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+impl HoverRange {
+    /// Returns `true` if `(line, col)` falls within this hover range.
+    #[inline]
+    pub fn contains(&self, line: usize, col: usize) -> bool {
+        let pos = (line, col);
+        pos >= (self.start_line, self.start_col) && pos < (self.end_line, self.end_col)
+    }
+}
+
+/// Structured LSP hover response containing Markdown/plaintext content and optional symbol range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverResponse {
+    pub text: String,
+    pub range: Option<HoverRange>,
+}
 
 /// Server-initiated events delivered to the editor's async event loop.
 pub enum LspEvent {
@@ -30,7 +57,7 @@ pub enum LspEvent {
     LogMessage(String),
 }
 
-type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
+type PendingMap = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
 
 /// Async JSON-RPC 2.0 Language Server Protocol client over stdio.
 pub struct LspClient {
@@ -40,6 +67,7 @@ pub struct LspClient {
     document_formatting_provider: AtomicBool,
     outbound_tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
+    uri_cache: StdRwLock<HashMap<PathBuf, Arc<str>>>,
 }
 
 impl LspClient {
@@ -89,33 +117,44 @@ impl LspClient {
         R: AsyncRead + Unpin + Send + 'static,
     {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
 
-        // Writer task
+        // Writer task (reuses a single framing buffer to avoid per-message format! allocations)
         tokio::spawn(async move {
+            let mut frame_buf: Vec<u8> = Vec::with_capacity(512);
             while let Some(body) = outbound_rx.recv().await {
-                let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
-                if writer.write_all(framed.as_bytes()).await.is_err() {
+                frame_buf.clear();
+                let _ = write!(frame_buf, "Content-Length: {}\r\n\r\n", body.len());
+                frame_buf.extend_from_slice(body.as_bytes());
+                if writer.write_all(&frame_buf).await.is_err() {
                     break;
                 }
                 let _ = writer.flush().await;
             }
         });
 
-        // Reader task
+        // Reader task (reuses header and body buffers across messages)
         let pending_reader = pending.clone();
         let outbound_reply = outbound_tx.clone();
         tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
+            let mut header_buf = String::with_capacity(64);
+            let mut body_buf = Vec::with_capacity(4096);
             loop {
-                let Ok(Some(msg)) = read_lsp_message(&mut buf_reader).await else {
+                let Ok(Some(msg)) =
+                    read_lsp_message_buf(&mut buf_reader, &mut header_buf, &mut body_buf).await
+                else {
                     break;
                 };
                 let has_method = msg.get("method").and_then(|v| v.as_str());
                 let raw_id = msg.get("id");
                 if let (Some(id_val), None) = (raw_id, has_method) {
                     if let Some(id) = id_val.as_i64() {
-                        if let Some(tx) = pending_reader.lock().await.remove(&id) {
+                        let tx = pending_reader
+                            .lock()
+                            .ok()
+                            .and_then(|mut map| map.remove(&id));
+                        if let Some(tx) = tx {
                             if let Some(err) = msg.get("error") {
                                 let _ = tx.send(Err(anyhow!("LSP error: {err}")));
                             } else {
@@ -160,22 +199,49 @@ impl LspClient {
             document_formatting_provider: AtomicBool::new(false),
             outbound_tx,
             pending,
+            uri_cache: StdRwLock::new(HashMap::new()),
         }
     }
 
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+    fn cached_uri(&self, path: &Path) -> Result<Arc<str>> {
+        if let Ok(guard) = self.uri_cache.read()
+            && let Some(uri) = guard.get(path)
+        {
+            return Ok(uri.clone());
+        }
+        let uri: Arc<str> = Arc::from(path_to_uri(path)?);
+        if let Ok(mut guard) = self.uri_cache.write() {
+            guard.insert(path.to_path_buf(), uri.clone());
+        }
+        Ok(uri)
+    }
 
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_typed(method, &params).await
+    }
+
+    async fn request_typed<P: Serialize>(&self, method: &str, params: &P) -> Result<Value> {
+        #[derive(Serialize)]
+        struct RpcRequest<'a, P: Serialize> {
+            jsonrpc: &'static str,
+            id: i64,
+            method: &'a str,
+            params: &'a P,
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, tx);
+        }
+
+        let body = serde_json::to_string(&RpcRequest {
+            jsonrpc: "2.0",
+            id,
+            method,
+            params,
+        })?;
         self.outbound_tx
-            .send(payload.to_string())
+            .send(body)
             .map_err(|_| anyhow!("LSP writer channel closed"))?;
 
         rx.await.map_err(|_| anyhow!("LSP response dropped"))?
@@ -302,14 +368,44 @@ impl LspClient {
     }
 
     pub async fn hover(&self, path: &Path, line: usize, col: usize) -> Result<Option<String>> {
-        let uri = path_to_uri(path)?;
+        Ok(self.hover_detailed(path, line, col).await?.map(|h| h.text))
+    }
+
+    /// Sends `textDocument/hover` using cached URI + zero-Value typed JSON serialization,
+    /// returning both the hover text and the optional symbol `range` for range-aware caching.
+    pub async fn hover_detailed(
+        &self,
+        path: &Path,
+        line: usize,
+        col: usize,
+    ) -> Result<Option<HoverResponse>> {
+        #[derive(Serialize)]
+        struct TextDocId<'a> {
+            uri: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Pos {
+            line: usize,
+            character: usize,
+        }
+        #[derive(Serialize)]
+        struct HoverParams<'a> {
+            #[serde(rename = "textDocument")]
+            text_document: TextDocId<'a>,
+            position: Pos,
+        }
+
+        let uri = self.cached_uri(path)?;
         let res = self
-            .request(
+            .request_typed(
                 "textDocument/hover",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": { "line": line, "character": col }
-                }),
+                &HoverParams {
+                    text_document: TextDocId { uri: &uri },
+                    position: Pos {
+                        line,
+                        character: col,
+                    },
+                },
             )
             .await?;
         if res.is_null() {
@@ -334,10 +430,19 @@ impl LspClient {
             _ => String::new(),
         };
         if text.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(text))
+            return Ok(None);
         }
+        let range = res.get("range").and_then(|r| {
+            let start = r.get("start")?;
+            let end = r.get("end")?;
+            Some(HoverRange {
+                start_line: start.get("line")?.as_u64()? as usize,
+                start_col: start.get("character")?.as_u64()? as usize,
+                end_line: end.get("line")?.as_u64()? as usize,
+                end_col: end.get("character")?.as_u64()? as usize,
+            })
+        });
+        Ok(Some(HoverResponse { text, range }))
     }
 
     pub async fn goto_definition(
@@ -568,14 +673,24 @@ fn handle_notification(
     }
 }
 
+#[cfg(test)]
 async fn read_lsp_message<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<Option<Value>> {
-    let mut content_length: Option<usize> = None;
     let mut header = String::new();
+    let mut body = Vec::new();
+    read_lsp_message_buf(reader, &mut header, &mut body).await
+}
+
+async fn read_lsp_message_buf<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    header: &mut String,
+    body: &mut Vec<u8>,
+) -> Result<Option<Value>> {
+    let mut content_length: Option<usize> = None;
     loop {
         header.clear();
-        let n = reader.read_line(&mut header).await?;
+        let n = reader.read_line(header).await?;
         if n == 0 {
             return Ok(None);
         }
@@ -588,9 +703,9 @@ async fn read_lsp_message<R: AsyncRead + Unpin>(
         }
     }
     let len = content_length.ok_or_else(|| anyhow!("missing Content-Length header"))?;
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await?;
-    let val: Value = serde_json::from_slice(&body)?;
+    body.resize(len, 0);
+    reader.read_exact(body).await?;
+    let val: Value = serde_json::from_slice(body)?;
     Ok(Some(val))
 }
 

@@ -218,6 +218,30 @@ pub(crate) struct GitPushResult {
     pub outcome: std::result::Result<String, String>,
 }
 
+/// Cached LSP hover result keyed by `(buffer_id, buffer_version)` and `(range | (line, col))`.
+struct HoverCacheEntry {
+    buffer_id: BufferId,
+    buffer_version: u64,
+    line: usize,
+    col: usize,
+    range: Option<vee_lsp::HoverRange>,
+    text: Arc<str>,
+    highlights: Arc<Vec<HighlightSpan>>,
+}
+
+/// Async result delivered from a background `textDocument/hover` + highlight task.
+struct HoverReady {
+    seq: u64,
+    buffer_id: BufferId,
+    buffer_version: u64,
+    cursor_head: usize,
+    line: usize,
+    col: usize,
+    result: Option<(Option<vee_lsp::HoverRange>, Arc<str>, Arc<Vec<HighlightSpan>>)>,
+}
+
+const HOVER_CACHE_CAPACITY: usize = 64;
+
 pub struct Editor {
     pub config: EditorConfig,
     pub languages: LanguagesConfig,
@@ -316,6 +340,11 @@ pub struct Editor {
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
     pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,
     pub completion_items: Option<(Vec<(String, String)>, usize)>,
+    hover_cache: Vec<HoverCacheEntry>,
+    hover_request_seq: u64,
+    hover_in_flight: Option<u64>,
+    hover_ready_tx: mpsc::UnboundedSender<HoverReady>,
+    hover_ready_rx: mpsc::UnboundedReceiver<HoverReady>,
 
     // Dot-repeat buffer
     recording_edit: bool,
@@ -331,6 +360,7 @@ impl Editor {
         init_fff: bool,
     ) -> Self {
         let (lsp_events_tx, lsp_events_rx) = mpsc::unbounded_channel();
+        let (hover_ready_tx, hover_ready_rx) = mpsc::unbounded_channel();
         let (syntax_ready_tx, syntax_ready_rx) = mpsc::unbounded_channel();
         let (git_push_tx, git_push_rx) = mpsc::unbounded_channel();
         let git_root = vee_git::find_repo_root(&workspace_root);
@@ -434,6 +464,11 @@ impl Editor {
             lsp_events_tx,
             lsp_events_rx,
             completion_items: None,
+            hover_cache: Vec::with_capacity(HOVER_CACHE_CAPACITY),
+            hover_request_seq: 0,
+            hover_in_flight: None,
+            hover_ready_tx,
+            hover_ready_rx,
             recording_edit: false,
             current_edit_keys: Vec::new(),
             last_edit_keys: Vec::new(),
@@ -1466,11 +1501,80 @@ impl Editor {
         }
     }
 
+    /// Returns `true` when any background async task (hover, git push, etc.) is in flight
+    /// so the main event loop can use a tighter poll interval for near-instant display.
+    pub fn has_pending_async_work(&self) -> bool {
+        self.hover_in_flight.is_some() || self.git_push_in_flight.is_some()
+    }
+
+    /// Looks up a cached LSP hover response for `(buffer_id, buffer_version, line, col)`.
+    /// Matches either an exact `(line, col)` or any position inside the LSP-reported `HoverRange`.
+    #[inline]
+    pub fn hover_cache_lookup(
+        &self,
+        buffer_id: BufferId,
+        buffer_version: u64,
+        line: usize,
+        col: usize,
+    ) -> Option<(&Arc<str>, &Arc<Vec<HighlightSpan>>)> {
+        self.hover_cache.iter().rev().find_map(|entry| {
+            if entry.buffer_id == buffer_id
+                && entry.buffer_version == buffer_version
+                && (entry.range.is_some_and(|r| r.contains(line, col))
+                    || (entry.line == line && entry.col == col))
+            {
+                Some((&entry.text, &entry.highlights))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn hover_cache_insert(&mut self, entry: HoverCacheEntry) {
+        if self.hover_cache.len() >= HOVER_CACHE_CAPACITY {
+            self.hover_cache.remove(0);
+        }
+        self.hover_cache.push(entry);
+    }
+
     /// Drains any pending async LSP and background Tree-sitter / Git events.
     pub fn poll_lsp_events(&mut self) {
         self.check_external_modifications(false);
         while let Ok(res) = self.git_push_rx.try_recv() {
             self.handle_git_push_result(res);
+        }
+        while let Ok(ready) = self.hover_ready_rx.try_recv() {
+            if self.hover_in_flight == Some(ready.seq) {
+                self.hover_in_flight = None;
+            }
+            if let Some((range, text, highlights)) = ready.result {
+                let text_for_popup = text.clone();
+                let hl_for_popup = highlights.clone();
+                self.hover_cache_insert(HoverCacheEntry {
+                    buffer_id: ready.buffer_id,
+                    buffer_version: ready.buffer_version,
+                    line: ready.line,
+                    col: ready.col,
+                    range,
+                    text,
+                    highlights,
+                });
+                let still_valid = ready.seq == self.hover_request_seq
+                    && self.active_buffer == ready.buffer_id
+                    && self.mode == Mode::Normal
+                    && self.buffers.get(&ready.buffer_id).is_some_and(|b| {
+                        b.version == ready.buffer_version
+                            && b.cursors.primary().head == ready.cursor_head
+                    });
+                if still_valid {
+                    self.open_cursor_popup(
+                        CursorPopupKind::LspHover,
+                        "LSP Hover".into(),
+                        text_for_popup.to_string(),
+                        (*hl_for_popup).clone(),
+                    );
+                }
+            }
         }
         while let Ok((id, state)) = self.syntax_ready_rx.try_recv() {
             self.syntax_states.insert(id, state);
@@ -7418,21 +7522,58 @@ impl Editor {
                 return;
             }
         }
-        let (Some(lang), Some(path)) = (
-            self.active().language.clone(),
-            self.active().kind.file_path().map(PathBuf::from),
-        ) else {
-            return;
+        let buf_id = self.active_buffer;
+        let (buf_version, cursor_head, line, col, lang, path) = {
+            let b = self.active();
+            let head = b.cursors.primary().head;
+            let (line, col) = b.cursor_line_col(head);
+            let (Some(lang), Some(path)) =
+                (b.language.clone(), b.kind.file_path().map(PathBuf::from))
+            else {
+                return;
+            };
+            (b.version, head, line, col, lang, path)
         };
+
+        // Nanosecond fast path: range-aware cache hit for this `(buffer_id, version)`
+        if let Some((text, highlights)) = self.hover_cache_lookup(buf_id, buf_version, line, col) {
+            let text = text.to_string();
+            let highlights = (**highlights).clone();
+            self.open_cursor_popup(CursorPopupKind::LspHover, "LSP Hover".into(), text, highlights);
+            return;
+        }
+
         let Some(client) = self.lsp_clients.get(&lang).cloned() else {
             return;
         };
-        let (line, col) = self
-            .active()
-            .cursor_line_col(self.active().cursors.primary().head);
-        if let Ok(Some(text)) = client.hover(&path, line, col).await {
-            self.open_lsp_hover_popup(text, Some(&lang));
-        }
+
+        // Non-blocking async hover: offload both LSP roundtrip and Tree-sitter highlighting
+        // so the editor remains 100% responsive while waiting for the language server.
+        self.hover_request_seq = self.hover_request_seq.wrapping_add(1);
+        let seq = self.hover_request_seq;
+        self.hover_in_flight = Some(seq);
+        let tx = self.hover_ready_tx.clone();
+        let registry = self.syntax_registry.clone();
+        tokio::spawn(async move {
+            let result = match client.hover_detailed(&path, line, col).await {
+                Ok(Some(resp)) => {
+                    let highlights =
+                        Arc::new(highlight_lsp_hover(&resp.text, Some(&lang), &registry));
+                    let text: Arc<str> = Arc::from(resp.text);
+                    Some((resp.range, text, highlights))
+                }
+                _ => None,
+            };
+            let _ = tx.send(HoverReady {
+                seq,
+                buffer_id: buf_id,
+                buffer_version: buf_version,
+                cursor_head,
+                line,
+                col,
+                result,
+            });
+        });
     }
 
     async fn lsp_goto_definition(&mut self) {
@@ -9283,17 +9424,17 @@ fn normalize_fence_language(tag: &str) -> &str {
 }
 
 /// Highlights an LSP hover Markdown string using Tree-sitter for fenced code blocks
+/// (via zero-Rope `SyntaxRegistry::highlight_str` with reused thread-local parser/cursor)
 /// and lightweight Markdown prose highlighting for headings, rules, bold, and inline code.
 pub fn highlight_lsp_hover(
     text: &str,
     default_lang: Option<&str>,
     registry: &SyntaxRegistry,
 ) -> Vec<HighlightSpan> {
-    let mut spans: Vec<HighlightSpan> = Vec::new();
+    let mut spans: Vec<HighlightSpan> = Vec::with_capacity(text.len() / 16);
     let mut in_fence = false;
-    let mut fence_lang: Option<String> = None;
+    let mut fence_lang: Option<&str> = None;
     let mut block_start_byte: usize = 0;
-    let mut block_buf = String::new();
     let mut offset: usize = 0;
 
     let flush_code_block = |block_text: &str,
@@ -9306,14 +9447,10 @@ pub fn highlight_lsp_hover(
         let Some(lang_name) = lang.or(default_lang) else {
             return;
         };
-        if let Ok(mut state) = SyntaxState::new(lang_name, registry) {
-            let rope = ropey::Rope::from_str(block_text);
-            state.parse_full(&rope);
-            for mut s in state.highlights(&rope, registry) {
-                s.start_byte += block_offset;
-                s.end_byte += block_offset;
-                spans.push(s);
-            }
+        for mut s in registry.highlight_str(lang_name, block_text) {
+            s.start_byte += block_offset;
+            s.end_byte += block_offset;
+            spans.push(s);
         }
     };
 
@@ -9323,33 +9460,35 @@ pub fn highlight_lsp_hover(
         let trimmed = line.trim_start();
 
         if let Some(after_ticks) = trimmed.strip_prefix("```") {
-            spans.push(HighlightSpan {
-                start_byte: offset,
-                end_byte: offset + line.len(),
-                capture: "comment".into(),
-            });
-            if !in_fence {
+            if in_fence {
+                flush_code_block(
+                    &text[block_start_byte..offset],
+                    block_start_byte,
+                    fence_lang,
+                    &mut spans,
+                );
+                in_fence = false;
+                fence_lang = None;
+            } else {
                 in_fence = true;
                 let tag = after_ticks.split_whitespace().next().unwrap_or("");
                 fence_lang = if tag.is_empty() {
                     None
                 } else {
-                    Some(normalize_fence_language(tag).to_string())
+                    Some(normalize_fence_language(tag))
                 };
                 block_start_byte = offset + line_len;
-                block_buf.clear();
-            } else {
-                flush_code_block(&block_buf, block_start_byte, fence_lang.as_deref(), &mut spans);
-                in_fence = false;
-                fence_lang = None;
-                block_buf.clear();
             }
+            spans.push(HighlightSpan {
+                start_byte: offset,
+                end_byte: offset + line.len(),
+                capture: std::borrow::Cow::Borrowed("comment"),
+            });
             offset += line_len;
             continue;
         }
 
         if in_fence {
-            block_buf.push_str(raw_line);
             offset += line_len;
             continue;
         }
@@ -9359,13 +9498,13 @@ pub fn highlight_lsp_hover(
             spans.push(HighlightSpan {
                 start_byte: offset,
                 end_byte: offset + line.len(),
-                capture: "keyword".into(),
+                capture: std::borrow::Cow::Borrowed("keyword"),
             });
         } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             spans.push(HighlightSpan {
                 start_byte: offset,
                 end_byte: offset + line.len(),
-                capture: "comment".into(),
+                capture: std::borrow::Cow::Borrowed("comment"),
             });
         } else {
             // Inline code (`...`) and bold (**...**)
@@ -9378,7 +9517,7 @@ pub fn highlight_lsp_hover(
                         spans.push(HighlightSpan {
                             start_byte: offset + i,
                             end_byte: offset + end,
-                            capture: "string".into(),
+                            capture: std::borrow::Cow::Borrowed("string"),
                         });
                         i = end;
                         continue;
@@ -9389,7 +9528,7 @@ pub fn highlight_lsp_hover(
                         spans.push(HighlightSpan {
                             start_byte: offset + i,
                             end_byte: offset + end,
-                            capture: "type".into(),
+                            capture: std::borrow::Cow::Borrowed("type"),
                         });
                         i = end;
                         continue;
@@ -9403,8 +9542,13 @@ pub fn highlight_lsp_hover(
     }
 
     // Flush unclosed fence if server omitted closing ticks
-    if in_fence && !block_buf.is_empty() {
-        flush_code_block(&block_buf, block_start_byte, fence_lang.as_deref(), &mut spans);
+    if in_fence && block_start_byte < text.len() {
+        flush_code_block(
+            &text[block_start_byte..],
+            block_start_byte,
+            fence_lang,
+            &mut spans,
+        );
     }
 
     spans.sort_by_key(|s| (s.start_byte, s.end_byte));
@@ -13162,6 +13306,156 @@ on_save = false
                 .cursor_line_col(ed.active().cursors.primary().head)
                 .1,
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_lsp_hover_async_and_range_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(&file, "pub fn compute_0(x: usize) -> usize { x + 1 }\n").unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+        let hover_calls = Arc::new(AtomicUsize::new(0));
+        let hover_calls_srv = hover_calls.clone();
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            let mut header = String::new();
+            let mut body = Vec::new();
+            loop {
+                let mut content_len = None;
+                loop {
+                    header.clear();
+                    let Ok(n) = reader.read_line(&mut header).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let trimmed = header.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                        content_len = rest.trim().parse::<usize>().ok();
+                    }
+                }
+                let Some(len) = content_len else { return };
+                body.resize(len, 0);
+                if reader.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                    return;
+                };
+                if msg.get("method").and_then(|v| v.as_str()) == Some("textDocument/hover") {
+                    hover_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    let id = msg["id"].as_i64().unwrap_or(0);
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": {
+                                "kind": "markdown",
+                                "value": "```rust\npub fn compute_0(x: usize) -> usize\n```"
+                            },
+                            "range": {
+                                "start": { "line": 0, "character": 7 },
+                                "end": { "line": 0, "character": 16 }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    if s_write.write_all(framed.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = s_write.flush().await;
+                }
+            }
+        });
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        let client = Arc::new(LspClient::from_streams(
+            "rust",
+            c_write,
+            c_read,
+            ed.lsp_events_tx.clone(),
+        ));
+        ed.lsp_clients.insert("rust".into(), client);
+
+        // Move cursor onto `compute_0` (col 7)
+        send_keys(&mut ed, &[key('w'), key('w')]).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 7)
+        );
+
+        // 1. First `K` dispatches asynchronously without blocking handle_key
+        ed.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT))
+            .await;
+        assert!(ed.has_pending_async_work());
+
+        for _ in 0..100 {
+            ed.poll_lsp_events();
+            if ed.cursor_popup.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(ed.cursor_popup.is_some(), "expected async hover popup to open");
+        assert_eq!(hover_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Move right 3 chars (still inside HoverRange 7..16 -> col 10), dismisses popup
+        send_keys(&mut ed, &[key('l'), key('l'), key('l')]).await;
+        assert!(ed.cursor_popup.is_none());
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 10)
+        );
+
+        // 3. Pressing `K` at col 10 hits the range-aware cache synchronously (ZERO new LSP calls!)
+        ed.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT))
+            .await;
+        assert!(
+            ed.cursor_popup.is_some(),
+            "expected instant synchronous cache hit within HoverRange"
+        );
+        assert!(!ed.has_pending_async_work());
+        assert_eq!(hover_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Editing the buffer increments version and invalidates the cached hover
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                key('a'),
+                key(' '),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                key('h'),
+            ],
+        )
+        .await;
+        assert!(
+            ed.hover_cache_lookup(ed.active_buffer, ed.active().version, 0, 10)
+                .is_none(),
+            "editing buffer must invalidate hover cache for old version"
         );
     }
 }

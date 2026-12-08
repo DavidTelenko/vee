@@ -12,6 +12,6 @@
 ## Tasks
 
 - [x] Assign git icon to fugitive buffer
-- [ ] Measure performance of LSP hover, optimize to tens of millisecond / nanosecond response times.
+- [x] Measure performance of LSP hover, optimize to tens of millisecond / nanosecond response times.
 - [ ] Optimize formatting logic, let buffer be response while formatting is happening.
 - [ ] Implement case insensitive search.
