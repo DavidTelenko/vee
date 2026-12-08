@@ -392,6 +392,18 @@ impl Editor {
                         item("v", "Revert"),
                     ],
                 ),
+                FugitivePrefix::P => (
+                    " p · +Fugitive Push ".into(),
+                    vec![
+                        item("p", "Push"),
+                        item("u", "Push & set upstream"),
+                        item("f", "Force push (with lease)"),
+                        item("F", "Force push"),
+                        item("t", "Push tags"),
+                        item("<Space>", "Git push ..."),
+                        item("?", "Push help"),
+                    ],
+                ),
                 FugitivePrefix::R => (
                     " r · +Fugitive Rebase ".into(),
                     vec![

@@ -4,11 +4,11 @@ use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vee_core::{Assoc, BufferId, BufferKind, Cursor, CursorSet, RegisterContent};
 use vee_git::{
-    CommitOptions, GitStatusView, ResolvedFugitiveObject, StatusLineInfo, StatusSection,
-    append_to_exclude, build_browse_url, build_commit_template, extract_blame_hash,
+    CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, StatusLineInfo,
+    StatusSection, append_to_exclude, build_browse_url, build_commit_template, extract_blame_hash,
     git_blame_at, git_checkout, git_commit_amend_no_edit, git_commit_fixup,
     git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_against, git_diff_staged,
-    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_read,
+    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_push, git_read,
     git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
     git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
     git_stash_show, git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
@@ -23,6 +23,9 @@ use crate::window::{FocusDir, SplitDirection, SplitPlacement};
 
 use crate::editor::{CmdKind, Editor, Mode, Pending};
 
+/// Default height ratio for the top Git Fugitive status split (48% of screen).
+const FUGITIVE_SPLIT_RATIO: f32 = 0.48;
+
 /// Multi-key prefix states for `vim-fugitive` buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FugitivePrefix {
@@ -34,6 +37,7 @@ pub enum FugitivePrefix {
     Cb,
     Co,
     Cz,
+    P,
     R,
     D,
     G,
@@ -85,8 +89,12 @@ impl Editor {
                 self.windows.active = existing_win;
                 self.sync_active_buffer_from_window();
             } else {
-                self.windows
-                    .split_root(SplitDirection::Horizontal, SplitPlacement::Before, id, 0.35);
+                self.windows.split_root(
+                    SplitDirection::Horizontal,
+                    SplitPlacement::Before,
+                    id,
+                    FUGITIVE_SPLIT_RATIO,
+                );
                 self.record_buffer_switch(id);
             }
             return Ok(id);
@@ -106,8 +114,12 @@ impl Editor {
             }
         }
         self.git_status_views.insert(id, (view, line_info));
-        self.windows
-            .split_root(SplitDirection::Horizontal, SplitPlacement::Before, id, 0.35);
+        self.windows.split_root(
+            SplitDirection::Horizontal,
+            SplitPlacement::Before,
+            id,
+            FUGITIVE_SPLIT_RATIO,
+        );
         self.record_buffer_switch(id);
         Ok(id)
     }
@@ -471,9 +483,13 @@ impl Editor {
                 true
             }
 
-            // Prefixes (`c`, `r`, `d`, `g`, `[`, `]`)
+            // Prefixes (`c`, `p`, `r`, `d`, `g`, `[`, `]`)
             KeyCode::Char('c') => {
                 self.pending = Pending::FugitivePrefix(FugitivePrefix::C);
+                true
+            }
+            KeyCode::Char('p') => {
+                self.pending = Pending::FugitivePrefix(FugitivePrefix::P);
                 true
             }
             KeyCode::Char('r') => {
@@ -1052,6 +1068,52 @@ impl Editor {
                     _ => {}
                 }
             }
+
+            // ---------------- Push maps (`p*`) ----------------
+            FugitivePrefix::P => match key.code {
+                KeyCode::Char('p') | KeyCode::Enter => {
+                    self.fugitive_push(id, PushOptions::default());
+                }
+                KeyCode::Char('u') => {
+                    self.fugitive_push(
+                        id,
+                        PushOptions {
+                            set_upstream: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                KeyCode::Char('f') => {
+                    self.fugitive_push(
+                        id,
+                        PushOptions {
+                            force_with_lease: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                KeyCode::Char('F') => {
+                    self.fugitive_push(
+                        id,
+                        PushOptions {
+                            force: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                KeyCode::Char('t') => {
+                    self.fugitive_push(
+                        id,
+                        PushOptions {
+                            tags: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                KeyCode::Char(' ') => self.populate_ex_cmdline("Git push "),
+                KeyCode::Char('?') => self.show_fugitive_help_section("Push"),
+                _ => {}
+            },
 
             // ---------------- Rebase maps (`r*`) ----------------
             FugitivePrefix::R => match key.code {
@@ -1919,6 +1981,32 @@ impl Editor {
     // Internal helpers for status actions & help overlay
     // =========================================================================
 
+    fn fugitive_push(&mut self, id: BufferId, opts: PushOptions) {
+        let Ok(root) = self.resolve_git_root() else {
+            self.status_message = "Not inside a git repository".into();
+            return;
+        };
+        match git_push(&root, &opts) {
+            Ok(out) => {
+                let summary = out
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("Pushed");
+                if summary.eq_ignore_ascii_case("Everything up-to-date") {
+                    self.status_message = summary.to_string();
+                } else {
+                    self.status_message = format!("Pushed: {summary}");
+                }
+                if matches!(self.buffers.get(&id).map(|b| &b.kind), Some(BufferKind::GitStatus(_))) {
+                    self.refresh_fugitive_status_buffer(id);
+                }
+            }
+            Err(e) => self.status_message = format!("Push failed: {e}"),
+        }
+    }
+
     fn fugitive_stage_at_line(&mut self, id: BufferId, line_info: Option<StatusLineInfo>) {
         let Some(li) = line_info else { return };
         match li {
@@ -2225,6 +2313,14 @@ impl Editor {
                 "czv        Show stash diff".into(),
                 "cz<Space>  Populate :Git stash ".into(),
             ],
+            "Push" => vec![
+                "pp / p<CR> Push current branch (git push)".into(),
+                "pu         Push & set upstream (git push -u <remote> <branch>)".into(),
+                "pf         Force push safely (--force-with-lease)".into(),
+                "pF         Force push (--force)".into(),
+                "pt         Push tags (--tags)".into(),
+                "p<Space>   Populate :Git push ".into(),
+            ],
             "Rebase" => vec![
                 "ri / ru/rp Interactive rebase (cursor / @{upstream} / @{push})".into(),
                 "rf         Autosquash rebase".into(),
@@ -2255,6 +2351,7 @@ impl Editor {
                 "Open/Nav:  <CR>/o=open  (/)=prev/next item  [c/]c=prev/next hunk  [[/]]=sections".into(),
                 "Jumps:     gu=untracked  gU=unstaged  gs=staged  gp=unpushed  gP=unpulled  gr=rebasing".into(),
                 "Commit:    cc=commit  cvc=verbose  ca=amend  ce=no-edit  cw=reword  cf/cs/cF/cS/cn".into(),
+                "Push:      pp=push  pu=set-upstream  pf=force-with-lease  pF=force  pt=tags  p<Space>=:Git push".into(),
                 "Ops:       crc/crn=revert  coo=checkout  czz/czp/cza/czv=stash  rr/rs/ra/rf/rd=rebase".into(),
                 "Misc:      gi/gI=exclude(.gitignore with count)  .=cmdline  R=refresh  gq/q=close".into(),
                 "Commands:  :Git :G :Gedit :Gread :Gwrite :Gwq :Gdiffsplit :Gblame :Gclog :Ggrep :GMove :GRename :GDelete :GBrowse :Gcd".into(),

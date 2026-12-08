@@ -101,3 +101,5 @@ Keep roadmap in this file. Edit underneath as needed. If necessary create smalle
   - [x] Configurable theme selection & hot-reload (`:reload` / `:config-reload`) in `config.toml`
   - [x] Configurable finder popup size, layout (`[finder]`: width/height, prompt_position, preview_position, preview_size, flex_size, border), and theme scopes (`ui.finder.*`) replicating Neovim `fff.lua` / `telescope.lua` with pure black background
   - [x] Reference `runtime/config.toml` & end-to-end TOML config tests
+
+- [x] Display hidden directories and hidden files in grey. (Similar to oil)

@@ -263,6 +263,58 @@ pub fn git_checkout(repo_root: &Path, target: &str) -> Result<String> {
     run_git(repo_root, &["checkout", target])
 }
 
+/// Options for `git push` from Fugitive (`pp`, `pu`, `pf`, `pF`, `pt`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushOptions {
+    pub force_with_lease: bool,
+    pub force: bool,
+    pub set_upstream: bool,
+    pub tags: bool,
+    pub remote: Option<String>,
+    pub refspec: Option<String>,
+}
+
+/// Pushes commits to a remote (`pp`, `pu`, `pf`, `pF`, `pt`).
+pub fn git_push(repo_root: &Path, opts: &PushOptions) -> Result<String> {
+    let mut args: Vec<String> = vec!["push".into()];
+    if opts.force_with_lease {
+        args.push("--force-with-lease".into());
+    } else if opts.force {
+        args.push("--force".into());
+    }
+    if opts.tags {
+        args.push("--tags".into());
+    }
+    if opts.set_upstream {
+        args.push("--set-upstream".into());
+        let remote = opts.remote.clone().unwrap_or_else(|| {
+            let remotes = run_git(repo_root, &["remote"]).unwrap_or_default();
+            let list: Vec<&str> = remotes.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if list.contains(&"origin") {
+                "origin".into()
+            } else {
+                list.first().copied().unwrap_or("origin").into()
+            }
+        });
+        let refspec = opts
+            .refspec
+            .clone()
+            .or_else(|| crate::current_branch(repo_root))
+            .unwrap_or_else(|| "HEAD".into());
+        args.push(remote);
+        args.push(refspec);
+    } else {
+        if let Some(remote) = &opts.remote {
+            args.push(remote.clone());
+        }
+        if let Some(refspec) = &opts.refspec {
+            args.push(refspec.clone());
+        }
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git_with_env(repo_root, &arg_refs, &[("GIT_TERMINAL_PROMPT", "0")])
+}
+
 /// Stash operations (`czz`, `czw`, `czs`, `cza`, `czA`, `czp`, `czP`, `czv`).
 pub fn git_stash_push(
     repo_root: &Path,

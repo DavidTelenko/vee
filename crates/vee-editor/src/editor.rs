@@ -8755,6 +8755,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_fugitive_push_and_which_key() {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote = remote_dir.path();
+        let root = local_dir.path();
+
+        vee_git::run_git(remote, &["init", "--bare"]).unwrap();
+        vee_git::run_git(root, &["init"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+        vee_git::run_git(
+            root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        )
+        .unwrap();
+
+        let file = root.join("hello.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        vee_git::run_git(root, &["add", "hello.txt"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "first commit"]).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("Git").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+        assert!(ed.active().text().contains("Unpushed"));
+
+        // 1. Pressing `p` opens `+Fugitive Push` which-key guide
+        send_keys(&mut ed, &[key('p')]).await;
+        let wk = ed.active_which_key().expect("p should show which-key");
+        assert!(wk.title.contains("+Fugitive Push"));
+        assert!(wk.items.iter().any(|i| i.key == "p" && i.desc == "Push"));
+        assert!(wk.items.iter().any(|i| i.key == "u"));
+
+        // 2. Completing with `u` (`pu`) pushes & sets upstream, clearing Unpushed
+        send_keys(&mut ed, &[key('u')]).await;
+        assert!(
+            ed.status_message.starts_with("Pushed:"),
+            "unexpected status after pu: {}",
+            ed.status_message
+        );
+        assert!(
+            !ed.active().text().contains("Unpushed"),
+            "status buffer should refresh after push:\n{}",
+            ed.active().text()
+        );
+
+        // 3. Make a second commit, refresh, then `pp` pushes to configured upstream
+        std::fs::write(&file, "v2\n").unwrap();
+        vee_git::run_git(root, &["add", "hello.txt"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "second commit"]).unwrap();
+        send_keys(&mut ed, &[key('R')]).await;
+        assert!(ed.active().text().contains("Unpushed"));
+
+        send_keys(&mut ed, &[key('p'), key('p')]).await;
+        assert!(
+            ed.status_message.starts_with("Pushed:"),
+            "unexpected status after pp: {}",
+            ed.status_message
+        );
+        assert!(!ed.active().text().contains("Unpushed"));
+
+        // 4. `p?` opens Push help popup, Esc closes it
+        send_keys(&mut ed, &[key('p'), key('?')]).await;
+        assert!(matches!(ed.overlay, Some(Overlay::Popup { .. })));
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.overlay.is_none());
+
+        // 5. `p<Space>` populates `:Git push ` on command line
+        send_keys(&mut ed, &[key('p'), key(' ')]).await;
+        assert!(matches!(ed.mode, Mode::Command(CmdKind::Ex)));
+        assert_eq!(ed.cmd_input, "Git push ");
+    }
+
+    #[tokio::test]
     async fn e2e_fugitive_full_workflow_and_highlighting() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -9711,15 +9788,20 @@ mod tests {
         assert_eq!(ed.windows.window_count(), 1);
         assert_eq!(ed.active_buffer, id_a);
 
-        // 3. `<leader>gg` opens Git Fugitive in a horizontal split on top
+        // 3. `<leader>gg` opens Git Fugitive in a horizontal split on top (45-50% height)
         send_keys(&mut ed, &[key(' '), key('g'), key('g')]).await;
         assert_eq!(ed.windows.window_count(), 2);
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
-        let (rects, seps) = ed.windows.layout(Rect::new(0, 0, 100, 29));
+        let (rects, seps) = ed.windows.layout(Rect::new(0, 0, 100, 40));
         assert_eq!(seps.len(), 1);
         assert!(!seps[0].vertical, "Fugitive split must be horizontal");
         let git_rect = rects.iter().find(|&&(id, _)| id == ed.windows.active).unwrap().1;
         assert_eq!(git_rect.y, 0, "Fugitive must open on top");
+        assert!(
+            (18..=20).contains(&git_rect.height),
+            "Fugitive split should be ~45-50% of screen height (got {} of 40)",
+            git_rect.height
+        );
 
         // `gj` moves focus down to the file buffer; `<leader><CR>` (`:only`) closes other splits
         ed.render(&mut surf);
