@@ -75,6 +75,8 @@ pub struct ZenConfig {
     pub show_line_numbers: bool,
     /// Keep left virtual text / signcolumn (git status signs & diagnostic icons) visible in zen mode.
     pub show_signcolumn: bool,
+    /// Show invisible whitespace symbols (`listchars`) while in zen mode (`false` hides them).
+    pub show_listchars: bool,
 }
 
 impl Default for ZenConfig {
@@ -83,6 +85,7 @@ impl Default for ZenConfig {
             start_enabled: true,
             show_line_numbers: false,
             show_signcolumn: true,
+            show_listchars: false,
         }
     }
 }

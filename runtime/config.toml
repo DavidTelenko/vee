@@ -41,6 +41,7 @@ nbsp = "+"
 start_enabled = true
 show_line_numbers = false
 show_signcolumn = true       # keeps left git status & diagnostic signs visible in zen mode
+show_listchars = false       # hide invisible whitespace symbols in zen mode; show only when off
 
 # Built-in `nvim-spider` subword motions (inferred from lua/plugins/motions/spider.lua)
 [spider]

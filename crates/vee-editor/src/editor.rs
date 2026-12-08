@@ -172,6 +172,7 @@ pub struct Editor {
     pub zen_mode: bool,
     saved_line_numbers: bool,
     saved_signcolumn: bool,
+    saved_listchars_enabled: bool,
     last_viewport_height: usize,
     last_viewport_text_width: usize,
     /// Temporary highlight-on-yank overlay: `(buffer_id, char_ranges, expires_at)`.
@@ -240,6 +241,7 @@ impl Editor {
         let keymaps = config.keys.compile(config.leader);
         let saved_line_numbers = config.show_line_numbers;
         let saved_signcolumn = config.show_signcolumn;
+        let saved_listchars_enabled = config.listchars.enabled;
 
         let mut ed = Self {
             config,
@@ -276,6 +278,7 @@ impl Editor {
             zen_mode: false,
             saved_line_numbers,
             saved_signcolumn,
+            saved_listchars_enabled,
             last_viewport_height: 30,
             last_viewport_text_width: 80,
             yank_highlight: None,
@@ -5634,12 +5637,15 @@ impl Editor {
         if self.zen_mode {
             self.saved_line_numbers = self.config.show_line_numbers;
             self.saved_signcolumn = self.config.show_signcolumn;
+            self.saved_listchars_enabled = self.config.listchars.enabled;
             self.config.show_line_numbers = self.config.zen.show_line_numbers;
             self.config.show_signcolumn = self.config.zen.show_signcolumn;
+            self.config.listchars.enabled = self.config.zen.show_listchars;
             self.status_message = "Zen mode: ON".into();
         } else {
             self.config.show_line_numbers = self.saved_line_numbers;
             self.config.show_signcolumn = self.saved_signcolumn;
+            self.config.listchars.enabled = self.saved_listchars_enabled;
             self.status_message = "Zen mode: OFF".into();
         }
     }
@@ -7967,6 +7973,44 @@ mod tests {
         assert!(
             cursor_pos2.is_some(),
             "cursor must remain visible after dap empties buffer"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_zen_mode_hides_invisible_symbols() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("spaces.txt");
+        std::fs::write(&file, "a b  \n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.listchars.enabled = true;
+        cfg.zen.start_enabled = true;
+
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+        assert!(ed.zen_mode);
+        assert!(!ed.config.listchars.enabled);
+
+        // In zen mode, spaces are rendered as plain ' ', not '·'
+        let mut zen_surface = Surface::new(40, 10);
+        ed.render(&mut zen_surface);
+        let row0: String = (0..20)
+            .map(|x| zen_surface.cell_at(x, 0).map(|c| c.ch).unwrap_or(' '))
+            .collect();
+        assert!(!row0.contains('·'), "zen mode should hide listchars: {row0:?}");
+
+        // Toggle zen mode OFF -> listchars are restored and '·' is rendered
+        ed.toggle_zen_mode();
+        assert!(!ed.zen_mode);
+        assert!(ed.config.listchars.enabled);
+        let mut non_zen_surface = Surface::new(40, 10);
+        ed.render(&mut non_zen_surface);
+        let row0_off: String = (0..20)
+            .map(|x| non_zen_surface.cell_at(x, 0).map(|c| c.ch).unwrap_or(' '))
+            .collect();
+        assert!(
+            row0_off.contains('·'),
+            "non-zen mode should show listchars: {row0_off:?}"
         );
     }
 }
