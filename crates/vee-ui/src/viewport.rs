@@ -404,7 +404,7 @@ pub fn render_buffer(
             };
             surface.set(linenr_end, y, dev_icon.glyph, icon_style);
             if linenr_end + 1 < w {
-                surface.set(linenr_end + 1, y, ' ', theme.normal);
+                surface.set(linenr_end + 1, y, ' ', icon_style);
             }
             if linenr_end + 2 < w {
                 surface.set(linenr_end + 2, y, ' ', theme.normal);
@@ -962,18 +962,20 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     } else {
                         icons::file_icon(path)
                     };
+                    let icon_style = Style {
+                        fg: devicon.color,
+                        bg: st.bg,
+                        bold: false,
+                        ..Style::default()
+                    };
                     if cx < max_x {
-                        let icon_style = Style {
-                            fg: devicon.color,
-                            bg: st.bg,
-                            bold: st.bold,
-                            ..Style::default()
-                        };
                         surface.set(cx, row_y, devicon.glyph, icon_style);
                         cx += 1;
                     }
                     if cx < max_x {
-                        surface.set(cx, row_y, ' ', st);
+                        // Use identical `icon_style` on the trailing space so `Surface::flush`
+                        // emits no ANSI Reset between the Nerd Font glyph and its padding cell.
+                        surface.set(cx, row_y, ' ', icon_style);
                         cx += 1;
                     }
                 }
@@ -1194,8 +1196,12 @@ mod tests {
         let rs_icon = icons::file_icon("src/main.rs");
         assert_eq!(surface.cell_at(1, 25).unwrap().ch, '●');
         let icon_cell = surface.cell_at(3, 25).unwrap();
+        let icon_pad = surface.cell_at(4, 25).unwrap();
         assert_eq!(icon_cell.ch, rs_icon.glyph);
         assert_eq!(icon_cell.style.fg, rs_icon.color);
+        assert_eq!(icon_cell.style.bg, theme.finder_selected.bg);
+        assert_eq!(icon_pad.ch, ' ');
+        assert_eq!(icon_pad.style, icon_cell.style);
         assert_eq!(surface.cell_at(5, 25).unwrap().ch, 's');
         let toml_icon = icons::file_icon("Cargo.toml");
         assert_eq!(surface.cell_at(3, 24).unwrap().ch, toml_icon.glyph);

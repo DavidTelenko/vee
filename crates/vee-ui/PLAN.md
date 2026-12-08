@@ -1,13 +1,7 @@
-# Plan: Hide Command Line & Replace Lualine on `:` (`hide_cmdline`)
+# Plan: Soften Finder Selected Background & Fix Icon Background Rendering
 
-1. In `crates/vee-ui/src/viewport.rs` and `crates/vee-ui/src/lualine.rs`:
-   - Add `pub hide_cmdline: bool` (default `false`) to `ViewportOptions`.
-   - When `opts.hide_cmdline` is `true`:
-     - Reclaim the bottom row for the buffer (`text_height = h - 1`).
-     - Render lualine/statusline on row `h - 1` when `opts.cmdline.is_none()`.
-     - When `opts.cmdline` is `Some(cmd)` (e.g. `:`, `/`, `?`), replace lualine on row `h - 1` with the command line.
-2. In `crates/vee-editor/src/config.rs`, `crates/vee-editor/src/editor.rs`, and `runtime/config.toml`:
-   - Add `pub hide_cmdline: bool` to `EditorConfig` & `[editor]` (enabled in `runtime/config.toml`).
-   - Support `:set cmdheight=0` / `:set cmdheight=1` and `:set hide_cmdline` / `:set nohide_cmdline`.
-   - Adjust `text_h` in `Editor::render` to match `hide_cmdline`.
-3. Add unit & E2E tests verifying lualine sits on row `h - 1` and is replaced by `:...` when `:` is pressed.
+1. In `runtime/themes/gruvbox.toml` and `runtime/themes/default.toml`:
+   - Soften `ui.finder.selected` background from `dark1` (`#3c3836`) to `dark0_hard` (`#1d2021`) so selected finder entries have a subtle, less intense highlight on pure black.
+2. In `crates/vee-ui/src/viewport.rs`:
+   - Render both the Nerd Font devicon cell and its immediately following padding space with the same `icon_style` (matching `st.bg`, `bold: false`) in Finder results (and matching `theme.normal.bg` in Oil) so `Surface::flush` never emits `Attribute::Reset` between an icon glyph and its space, fixing icon background seams in terminals like Kitty.
+3. Update unit tests in `vee-ui` to assert the icon and its adjacent space share the exact same style and selected row background.

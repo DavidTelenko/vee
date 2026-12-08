@@ -20,6 +20,7 @@
 "ui.popup" = { fg = "fg", bg = "float_bg" }
 "ui.window" = { fg = "blue", bg = "float_bg" }
 "ui.menu.selected" = { fg = "fg", bg = "float_sel", modifiers = ["bold"] }
+"ui.finder.selected" = { fg = "fg", bg = "#252938", modifiers = ["bold"] }
 
 "diff.plus" = { fg = "green" }
 "diff.delta" = { fg = "orange" }
