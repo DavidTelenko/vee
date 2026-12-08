@@ -957,7 +957,7 @@ impl Default for EditorConfig {
             highlight_yank: true,
             highlight_yank_timeout_ms: 200,
             hide_cmdline: true,
-            cmdline_completion_delay_ms: 200,
+            cmdline_completion_delay_ms: 500,
             clipboard: "unnamedplus".to_string(),
             undofile: true,
             undodir: None,

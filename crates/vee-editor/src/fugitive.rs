@@ -687,14 +687,28 @@ impl Editor {
         }
         match self.cmd_suggestions_ready_at {
             Some(ready_at) => std::time::Instant::now() >= ready_at,
-            None => true,
+            None => false,
         }
     }
 
     fn schedule_cmdline_suggestions_visibility(&mut self, was_visible: bool, immediate: bool) {
         if self.cmd_suggestions.is_empty() {
             self.cmd_suggestions_ready_at = None;
-        } else if immediate || was_visible || self.config.cmdline_completion_delay_ms == 0 {
+            return;
+        }
+        if immediate || was_visible {
+            self.cmd_suggestions_ready_at = Some(std::time::Instant::now());
+            return;
+        }
+        // Never auto-popup on a single-character Ex command (e.g. `:w`, `:q`, `:x`, `:e`)
+        // unless explicitly requested via `<Tab>` / `<C-n>` / `<C-p>` / `<C-y>`.
+        let trimmed = self.cmd_input.trim_start();
+        let has_space = trimmed.contains(char::is_whitespace);
+        if !has_space && trimmed.chars().count() < 2 {
+            self.cmd_suggestions_ready_at = None;
+            return;
+        }
+        if self.config.cmdline_completion_delay_ms == 0 {
             self.cmd_suggestions_ready_at = Some(std::time::Instant::now());
         } else {
             self.cmd_suggestions_ready_at = Some(

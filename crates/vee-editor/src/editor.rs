@@ -12026,7 +12026,7 @@ show_line_numbers = false
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        assert_eq!(cfg.cmdline_completion_delay_ms, 200);
+        assert_eq!(cfg.cmdline_completion_delay_ms, 500);
 
         let mut ed = Editor::new(
             dir.path().to_path_buf(),
@@ -12038,6 +12038,16 @@ show_line_numbers = false
 
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+
+        // 0. Single-char commands like `:w` never schedule an auto-popup (no flicker on save)
+        send_keys(&mut ed, &[key(':'), key('w')]).await;
+        assert!(!ed.cmd_suggestions.is_empty());
+        assert!(ed.cmd_suggestions_ready_at.is_none());
+        assert!(!ed.cmdline_suggestions_visible());
+        // Pressing `<Tab>` on `:w` still reveals completions immediately
+        send_keys(&mut ed, &[tab]).await;
+        assert!(ed.cmdline_suggestions_visible());
+        send_keys(&mut ed, &[esc]).await;
 
         // 1. Typing `:res` computes suggestions, but popup stays hidden until delay elapses
         send_keys(&mut ed, &[key(':'), key('r'), key('e'), key('s')]).await;
