@@ -221,6 +221,7 @@ pub struct Editor {
     pub hop: Option<HopSession>,
 
     pub lsp_clients: HashMap<String, Arc<LspClient>>,
+    lsp_spawning: std::collections::HashSet<String>,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
     pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,
     pub completion_items: Option<(Vec<(String, String)>, usize)>,
@@ -316,6 +317,7 @@ impl Editor {
             finder: None,
             hop: None,
             lsp_clients: HashMap::new(),
+            lsp_spawning: std::collections::HashSet::new(),
             lsp_events_tx,
             lsp_events_rx,
             completion_items: None,
@@ -1089,6 +1091,9 @@ impl Editor {
 
     /// Spawns the language server in a non-blocking background task so file open never stalls.
     pub fn ensure_lsp_for_buffer(&mut self, id: BufferId) {
+        if !self.config.enable_lsp || !self.config.lsp.enabled {
+            return;
+        }
         let Some(buf) = self.buffers.get(&id) else {
             return;
         };
@@ -1104,17 +1109,21 @@ impl Editor {
             return;
         }
 
-        if let Some(entry) = self.languages.languages.get(&lang) {
-            if let Some(cmd) = entry.lsp_command.clone() {
-                let args = entry.lsp_args.clone();
-                let root = self.workspace_root.clone();
-                let tx = self.lsp_events_tx.clone();
-                let text = buf.text();
-                let version = buf.version as i32;
-                tokio::spawn(async move {
-                    if let Ok(client) =
-                        LspClient::spawn(lang.clone(), &cmd, &args, &root, tx.clone()).await
-                    {
+        if self.lsp_spawning.contains(&lang) {
+            return;
+        }
+
+        if let Some(resolved) = self.config.lsp.resolve_server(&lang, &self.languages) {
+            self.lsp_spawning.insert(lang.clone());
+            let cmd = resolved.command.to_string_lossy().into_owned();
+            let args = resolved.args;
+            let root = self.workspace_root.clone();
+            let tx = self.lsp_events_tx.clone();
+            let text = buf.text();
+            let version = buf.version as i32;
+            tokio::spawn(async move {
+                match LspClient::spawn(lang.clone(), &cmd, &args, &root, tx.clone()).await {
+                    Ok(client) => {
                         let client = Arc::new(client);
                         let _ = client.did_open(&path, &lang, version, &text);
                         let _ = tx.send(LspEvent::ClientReady {
@@ -1122,8 +1131,14 @@ impl Editor {
                             client,
                         });
                     }
-                });
-            }
+                    Err(err) => {
+                        let _ = tx.send(LspEvent::SpawnFailed {
+                            language: lang,
+                            error: err.to_string(),
+                        });
+                    }
+                }
+            });
         }
     }
 
@@ -1144,7 +1159,19 @@ impl Editor {
                     }
                 }
                 LspEvent::ClientReady { language, client } => {
+                    self.lsp_spawning.remove(&language);
+                    // Send didOpen for any open buffers of this language.
+                    for b in self.buffers.values() {
+                        if b.language.as_deref() == Some(language.as_str()) {
+                            if let Some(path) = b.kind.file_path() {
+                                let _ = client.did_open(path, &language, b.version as i32, &b.text());
+                            }
+                        }
+                    }
                     self.lsp_clients.insert(language, client);
+                }
+                LspEvent::SpawnFailed { language, .. } => {
+                    self.lsp_spawning.remove(&language);
                 }
                 LspEvent::LogMessage(msg) => {
                     self.status_message = msg;
@@ -5750,11 +5777,42 @@ impl Editor {
             "Buffers" => self.open_finder(PickerKind::Buffers),
             "LspInfo" => {
                 let active_lsps: Vec<String> = self.lsp_clients.keys().cloned().collect();
-                self.status_message = if active_lsps.is_empty() {
-                    "LSP: no active servers".into()
-                } else {
-                    format!("LSP active: {}", active_lsps.join(", "))
+                let buf_info = self.active().language.as_deref().map(|lang| {
+                    match self.config.lsp.resolve_server(lang, &self.languages) {
+                        Some(s) => format!("{lang} -> {}", s.command.display()),
+                        None => format!("{lang} -> (none)"),
+                    }
+                });
+                self.status_message = match (active_lsps.is_empty(), buf_info) {
+                    (true, Some(info)) => format!("LSP inactive ({info})"),
+                    (true, None) => "LSP: no active servers".into(),
+                    (false, Some(info)) => {
+                        format!("LSP active: {} | {info}", active_lsps.join(", "))
+                    }
+                    (false, None) => format!("LSP active: {}", active_lsps.join(", ")),
                 };
+            }
+            "LspRestart" => {
+                if let Some(lang) = self.active().language.clone() {
+                    self.lsp_clients.remove(&lang);
+                    self.lsp_spawning.remove(&lang);
+                    let id = self.active_buffer;
+                    self.ensure_lsp_for_buffer(id);
+                    self.status_message = format!("LSP restarting for {lang}");
+                } else {
+                    self.status_message = "LSP: no language detected for current buffer".into();
+                }
+            }
+            "lsp" if arg == "restart" => {
+                if let Some(lang) = self.active().language.clone() {
+                    self.lsp_clients.remove(&lang);
+                    self.lsp_spawning.remove(&lang);
+                    let id = self.active_buffer;
+                    self.ensure_lsp_for_buffer(id);
+                    self.status_message = format!("LSP restarting for {lang}");
+                } else {
+                    self.status_message = "LSP: no language detected for current buffer".into();
+                }
             }
             "set" => match arg {
                 "nu" | "number" => self.config.show_line_numbers = true,
@@ -7250,10 +7308,10 @@ impl Editor {
             .as_deref()
             .and_then(|lang| {
                 self.lsp_clients.get(lang).map(|_| {
-                    self.languages
-                        .languages
-                        .get(lang)
-                        .and_then(|entry| entry.lsp_command.clone())
+                    self.config
+                        .lsp
+                        .resolve_server(lang, &self.languages)
+                        .map(|s| s.display_name)
                         .unwrap_or_else(|| lang.to_string())
                 })
             })

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use vee_format::FormatterSpec;
@@ -437,6 +437,182 @@ impl TreeSitterConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Expands a leading `~` or `~/` to `$HOME`.
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if s == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Single language server entry under `[lsp.servers.<lang>]` in `config.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LspServerConfig {
+    /// Binary name (resolved via `lsp.bin_dirs` then `PATH`) or explicit path (supports `~/...`).
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub root_markers: Vec<String>,
+}
+
+/// Resolved LSP server ready to spawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLspServer {
+    /// Resolved executable path (from explicit path, `bin_dirs` such as Mason, or bare command for `PATH`).
+    pub command: PathBuf,
+    /// Display name (basename of the binary, e.g. `rust-analyzer`).
+    pub display_name: String,
+    pub args: Vec<String>,
+    pub root_markers: Vec<String>,
+}
+
+/// LSP configuration (`[lsp]` in `config.toml`), piggybacking off Neovim's Mason binaries by default
+/// (`~/.local/share/nvim/mason/bin`) while letting users override binary paths per language.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    /// Master switch for LSP (combined with `editor.enable_lsp`).
+    pub enabled: bool,
+    /// Directories searched for LSP binaries before falling back to `PATH` (supports `~/...`).
+    /// Defaults to `["~/.local/share/nvim/mason/bin"]`.
+    pub bin_dirs: Vec<PathBuf>,
+    /// Per-language overrides under `[lsp.servers.<lang>]`. Merged on top of built-in defaults.
+    pub servers: HashMap<String, LspServerConfig>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bin_dirs: vec![PathBuf::from("~/.local/share/nvim/mason/bin")],
+            servers: HashMap::new(),
+        }
+    }
+}
+
+impl LspConfig {
+    /// Built-in default server definitions matching `~/.configs/configs/nvim/lua/plugins/core/lsp.lua`.
+    pub fn default_servers() -> HashMap<String, LspServerConfig> {
+        let mut s = HashMap::new();
+        let mut add = |lang: &str, cmd: &str, args: &[&str]| {
+            s.insert(
+                lang.to_string(),
+                LspServerConfig {
+                    command: cmd.to_string(),
+                    args: args.iter().map(|a| (*a).to_string()).collect(),
+                    enabled: true,
+                    root_markers: Vec::new(),
+                },
+            );
+        };
+        add("rust", "rust-analyzer", &[]);
+        add("python", "pyright-langserver", &["--stdio"]);
+        add("lua", "lua-language-server", &[]);
+        add("go", "gopls", &[]);
+        add("bash", "bash-language-server", &["start"]);
+        add("css", "vscode-css-language-server", &["--stdio"]);
+        add("html", "vscode-html-language-server", &["--stdio"]);
+        add("json", "vscode-json-language-server", &["--stdio"]);
+        add("yaml", "yaml-language-server", &["--stdio"]);
+        add("toml", "taplo", &["lsp", "stdio"]);
+        add("typst", "tinymist", &[]);
+        add("typescript", "tsgo", &["--lsp", "--stdio"]);
+        add("tsx", "tsgo", &["--lsp", "--stdio"]);
+        add("javascript", "tsgo", &["--lsp", "--stdio"]);
+        add("svelte", "svelteserver", &["--stdio"]);
+        add("odin", "ols", &[]);
+        add("elixir", "expert", &[]);
+        add("c", "clangd", &[]);
+        add("cpp", "clangd", &[]);
+        add("zig", "zls", &[]);
+        add("c3", "c3-lsp", &[]);
+        add("nu", "nu", &["--lsp"]);
+        add("gleam", "gleam", &["lsp"]);
+        s
+    }
+
+    /// Resolves a binary name or explicit path against `bin_dirs` (with `~` expansion) and `PATH`.
+    pub fn resolve_binary(&self, command: &str) -> PathBuf {
+        let expanded = expand_tilde(Path::new(command));
+        // If user provided an explicit path (absolute or relative with separator), honor it directly.
+        if expanded.is_absolute() || command.contains('/') || command.contains('\\') {
+            return expanded;
+        }
+        // Search configured bin_dirs (e.g. ~/.local/share/nvim/mason/bin) in order.
+        for dir in &self.bin_dirs {
+            let candidate = expand_tilde(dir).join(command);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        // Fall back to PATH lookup by returning the bare command name.
+        PathBuf::from(command)
+    }
+
+    /// Resolves the LSP server configuration and executable path for `lang`.
+    /// Priority: `[lsp.servers.<lang>]` in `config.toml` -> built-in Mason defaults -> `languages.toml`.
+    pub fn resolve_server(
+        &self,
+        lang: &str,
+        fallback_langs: &LanguagesConfig,
+    ) -> Option<ResolvedLspServer> {
+        if !self.enabled {
+            return None;
+        }
+        let spec = if let Some(user_spec) = self.servers.get(lang) {
+            if !user_spec.enabled || user_spec.command.trim().is_empty() {
+                return None;
+            }
+            user_spec.clone()
+        } else if let Some(default_spec) = Self::default_servers().remove(lang) {
+            default_spec
+        } else if let Some(entry) = fallback_langs.languages.get(lang) {
+            let cmd = entry.lsp_command.as_ref()?;
+            if cmd.trim().is_empty() {
+                return None;
+            }
+            LspServerConfig {
+                command: cmd.clone(),
+                args: entry.lsp_args.clone(),
+                enabled: true,
+                root_markers: Vec::new(),
+            }
+        } else {
+            return None;
+        };
+
+        let resolved_cmd = self.resolve_binary(&spec.command);
+        let display_name = resolved_cmd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&spec.command)
+            .to_string();
+
+        Some(ResolvedLspServer {
+            command: resolved_cmd,
+            display_name,
+            args: spec.args,
+            root_markers: spec.root_markers,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorConfig {
@@ -488,6 +664,9 @@ pub struct EditorConfig {
     /// `nvim-surround` settings & aliases (`[surround]`).
     #[serde(default)]
     pub surround: SurroundConfig,
+    /// LSP server binary paths & Mason piggyback settings (`[lsp]`).
+    #[serde(default)]
+    pub lsp: LspConfig,
 }
 
 impl Default for EditorConfig {
@@ -519,6 +698,7 @@ impl Default for EditorConfig {
             listchars: ListCharsConfig::default(),
             treesitter: TreeSitterConfig::default(),
             surround: SurroundConfig::default(),
+            lsp: LspConfig::default(),
         }
     }
 }
@@ -705,4 +885,67 @@ pub fn load_config() -> (EditorConfig, LanguagesConfig) {
         }
     }
     (editor_cfg, langs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_config_resolves_from_bin_dirs_and_explicit_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("rust-analyzer");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+
+        let toml_str = format!(
+            r#"
+[lsp]
+bin_dirs = ["{}"]
+
+[lsp.servers.python]
+command = "/opt/custom/bin/pyright-langserver"
+args = ["--stdio"]
+
+[lsp.servers.bash]
+command = "bash-language-server"
+enabled = false
+"#,
+            dir.path().display()
+        );
+
+        let cfg = EditorConfig::from_toml_str(&toml_str).unwrap();
+        let langs = LanguagesConfig::default();
+
+        // Default server (rust) is preserved and resolved from bin_dirs (Mason piggyback)
+        let rust = cfg.lsp.resolve_server("rust", &langs).unwrap();
+        assert_eq!(rust.command, fake_bin);
+        assert_eq!(rust.display_name, "rust-analyzer");
+
+        // User-provided explicit path is honored directly
+        let py = cfg.lsp.resolve_server("python", &langs).unwrap();
+        assert_eq!(py.command, PathBuf::from("/opt/custom/bin/pyright-langserver"));
+        assert_eq!(py.display_name, "pyright-langserver");
+        assert_eq!(py.args, vec!["--stdio"]);
+
+        // Disabled server returns None
+        assert!(cfg.lsp.resolve_server("bash", &langs).is_none());
+
+        // Unconfigured binary not in bin_dirs falls back to bare command for PATH
+        let go = cfg.lsp.resolve_server("go", &langs).unwrap();
+        assert_eq!(go.command, PathBuf::from("gopls"));
+        assert_eq!(go.display_name, "gopls");
+    }
+
+    #[test]
+    fn runtime_config_toml_parses_cleanly() {
+        let raw = include_str!("../../../runtime/config.toml");
+        let cfg = EditorConfig::from_toml_str(raw).expect("runtime/config.toml must parse");
+        assert!(cfg.lsp.enabled);
+        assert_eq!(
+            cfg.lsp.bin_dirs,
+            vec![PathBuf::from("~/.local/share/nvim/mason/bin")]
+        );
+        assert!(cfg.lsp.servers.contains_key("rust"));
+        assert!(cfg.lsp.servers.contains_key("lua"));
+    }
 }

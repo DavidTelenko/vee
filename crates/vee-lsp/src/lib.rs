@@ -22,6 +22,10 @@ pub enum LspEvent {
         language: String,
         client: Arc<LspClient>,
     },
+    SpawnFailed {
+        language: String,
+        error: String,
+    },
     LogMessage(String),
 }
 
