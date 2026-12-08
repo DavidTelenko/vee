@@ -161,6 +161,7 @@ pub struct Theme {
     pub finder_selected: Style,
     pub finder_preview: Style,
     pub directory: Style,
+    pub hidden: Style,
     pub git_add: Style,
     pub git_change: Style,
     pub git_delete: Style,
@@ -503,10 +504,7 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         &["ui.cursor", "ui.cursor.primary"],
         Style::default().fg(normal.bg).bg(normal.fg).bold(),
     );
-    let cursor_secondary = resolve(
-        &["ui.cursor", "ui.cursor.secondary"],
-        cursor_primary,
-    );
+    let cursor_secondary = resolve(&["ui.cursor", "ui.cursor.secondary"], cursor_primary);
     let selection = if let Some(ps) = entries.get("ui.selection") {
         ps.apply_over(normal)
     } else {
@@ -535,18 +533,40 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         &["ui.window", "ui.finder.border", "ui.finder.title"],
         finder_border.bold(),
     );
-    let finder_prompt = resolve_on_normal(&["ui.popup", "ui.finder.bg", "ui.finder.prompt"], finder_bg.bold());
+    let finder_prompt = resolve_on_normal(
+        &["ui.popup", "ui.finder.bg", "ui.finder.prompt"],
+        finder_bg.bold(),
+    );
     let finder_selected = if let Some(ps) = entries.get("ui.finder.selected") {
         ps.apply_over(normal)
     } else {
         float_selected
     };
-    let finder_preview = resolve_on_normal(&["ui.popup", "ui.finder.bg", "ui.finder.preview"], finder_bg);
+    let finder_preview = resolve_on_normal(
+        &["ui.popup", "ui.finder.bg", "ui.finder.preview"],
+        finder_bg,
+    );
 
     let git_add = resolve_on_normal(&["diff.plus"], normal);
     let git_change = resolve_on_normal(&["diff.delta"], normal);
     let git_delete = resolve_on_normal(&["diff.minus"], normal);
     let directory = resolve_on_normal(&["directory", "ui.directory"], git_add.bold());
+    let hidden = if entries.contains_key("ui.hidden") {
+        resolve_on_normal(&["ui.hidden"], normal)
+    } else {
+        resolve_on_normal(
+            &["comment"],
+            Style {
+                fg: Color::Rgb {
+                    r: 0x92,
+                    g: 0x83,
+                    b: 0x74,
+                },
+                bg: normal.bg,
+                ..Style::default()
+            },
+        )
+    };
 
     let diag_error = resolve_on_normal(&["error", "diagnostic.error"], normal.bold());
     let diag_warn = resolve_on_normal(&["warning", "diagnostic.warning"], normal.bold());
@@ -557,7 +577,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let hop_next_key = resolve_on_normal(
         &["ui.hop.next_key"],
         Style {
-            fg: Color::Rgb { r: 0xfb, g: 0x49, b: 0x34 },
+            fg: Color::Rgb {
+                r: 0xfb,
+                g: 0x49,
+                b: 0x34,
+            },
             bg: normal.bg,
             bold: true,
             ..Style::default()
@@ -566,7 +590,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let hop_next_key1 = resolve_on_normal(
         &["ui.hop.next_key1"],
         Style {
-            fg: Color::Rgb { r: 0xfe, g: 0x80, b: 0x19 },
+            fg: Color::Rgb {
+                r: 0xfe,
+                g: 0x80,
+                b: 0x19,
+            },
             bg: normal.bg,
             bold: true,
             ..Style::default()
@@ -575,7 +603,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let hop_next_key2 = resolve_on_normal(
         &["ui.hop.next_key2"],
         Style {
-            fg: Color::Rgb { r: 0xfa, g: 0xbd, b: 0x2f },
+            fg: Color::Rgb {
+                r: 0xfa,
+                g: 0xbd,
+                b: 0x2f,
+            },
             bg: normal.bg,
             bold: true,
             ..Style::default()
@@ -584,7 +616,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let hop_unmatched = resolve_on_normal(
         &["ui.hop.unmatched", "comment"],
         Style {
-            fg: Color::Rgb { r: 0x92, g: 0x83, b: 0x74 },
+            fg: Color::Rgb {
+                r: 0x92,
+                g: 0x83,
+                b: 0x74,
+            },
             bg: normal.bg,
             ..Style::default()
         },
@@ -627,6 +663,7 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         finder_selected,
         finder_preview,
         directory,
+        hidden,
         git_add,
         git_change,
         git_delete,
@@ -709,6 +746,15 @@ mod tests {
             }
         );
         assert_eq!(theme.style_for_capture("keyword").bg, Color::Reset);
+        assert_eq!(
+            theme.hidden.fg,
+            Color::Rgb {
+                r: 0x92,
+                g: 0x83,
+                b: 0x74
+            }
+        );
+        assert_eq!(theme.hidden.bg, Color::Reset);
     }
 
     #[test]

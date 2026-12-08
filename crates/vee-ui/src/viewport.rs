@@ -230,6 +230,7 @@ struct OilLineInfo<'a> {
     id_prefix_bytes: usize,
     name: &'a str,
     is_dir: bool,
+    is_hidden: bool,
     is_empty: bool,
 }
 
@@ -240,6 +241,7 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
             id_prefix_bytes: 0,
             name: "",
             is_dir: false,
+            is_hidden: false,
             is_empty: true,
         };
     }
@@ -251,18 +253,22 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
         let id_prefix_bytes = 1 + id_str.len() + 1;
         let name = name_part.trim();
         let is_dir = name == ".." || name.ends_with('/');
+        let is_hidden = name.starts_with('.');
         return OilLineInfo {
             id_prefix_bytes,
             name,
             is_dir,
+            is_hidden,
             is_empty: name.is_empty(),
         };
     }
     let is_dir = trimmed == ".." || trimmed.ends_with('/');
+    let is_hidden = trimmed.starts_with('.');
     OilLineInfo {
         id_prefix_bytes: 0,
         name: trimmed,
         is_dir,
+        is_hidden,
         is_empty: false,
     }
 }
@@ -497,7 +503,9 @@ pub fn render_buffer(
                 {
                     theme.style_for_capture(&highlights[span_idx].capture)
                 } else if let Some(info) = &oil_info {
-                    if info.is_dir {
+                    if info.is_hidden {
+                        theme.hidden
+                    } else if info.is_dir {
                         theme.directory
                     } else {
                         theme.normal
@@ -1436,6 +1444,63 @@ mod tests {
         let cursor_plain = render_buffer(&mut surface_plain, &buf, &theme, &opts_plain);
         assert_eq!(cursor_plain, Some((6, 0)));
         assert_eq!(surface_plain.cell_at(6, 0).unwrap().ch, '.');
+    }
+
+    #[test]
+    fn oil_buffer_renders_hidden_files_and_dirs_in_grey() {
+        use std::path::PathBuf;
+        use vee_core::BufferId;
+
+        let mut surface = Surface::new(80, 12);
+        let theme = Theme::gruvbox();
+        let text = "../\n/001 .git/\n/002 src/\n/003 .gitignore\n/004 main.rs";
+        let mut buf = Buffer::new(BufferId(1), BufferKind::Oil(PathBuf::from("/tmp")), text);
+        // Move cursor off row 0 so row 0's first char isn't covered by the block cursor
+        buf.cursors.primary_mut().head = buf.rope.line_to_char(4);
+
+        let opts = ViewportOptions::default();
+        render_buffer(&mut surface, &buf, &theme, &opts);
+
+        let expected_grey = crossterm::style::Color::Rgb {
+            r: 0x92,
+            g: 0x83,
+            b: 0x74,
+        };
+        assert_eq!(theme.hidden.fg, expected_grey);
+        assert!(!theme.hidden.bold);
+
+        // Row 0: ../ -> folder icon stays directory color, name is grey (OilDirHidden)
+        assert_eq!(surface.cell_at(6, 0).unwrap().style.fg, theme.directory.fg);
+        let dotdot = surface.cell_at(9, 0).unwrap();
+        assert_eq!(dotdot.ch, '.');
+        assert_eq!(dotdot.style.fg, expected_grey);
+        assert!(!dotdot.style.bold);
+
+        // Row 1: /001 .git/ -> folder icon stays directory color, name is grey (OilDirHidden)
+        assert_eq!(surface.cell_at(6, 1).unwrap().style.fg, theme.directory.fg);
+        let hidden_dir = surface.cell_at(9, 1).unwrap();
+        assert_eq!(hidden_dir.ch, '.');
+        assert_eq!(hidden_dir.style.fg, expected_grey);
+        assert!(!hidden_dir.style.bold);
+
+        // Row 2: /002 src/ -> normal directory stays bold directory color
+        let normal_dir = surface.cell_at(9, 2).unwrap();
+        assert_eq!(normal_dir.ch, 's');
+        assert_eq!(normal_dir.style.fg, theme.directory.fg);
+        assert!(normal_dir.style.bold);
+
+        // Row 3: /003 .gitignore -> file icon keeps devicon color, name is grey (OilFileHidden)
+        let gitignore_icon = icons::file_icon(".gitignore");
+        assert_eq!(surface.cell_at(6, 3).unwrap().style.fg, gitignore_icon.color);
+        let hidden_file = surface.cell_at(9, 3).unwrap();
+        assert_eq!(hidden_file.ch, '.');
+        assert_eq!(hidden_file.style.fg, expected_grey);
+        assert!(!hidden_file.style.bold);
+
+        // Row 4: /004 main.rs -> normal file stays normal fg
+        let normal_file = surface.cell_at(10, 4).unwrap();
+        assert_eq!(normal_file.ch, 'a');
+        assert_eq!(normal_file.style.fg, theme.normal.fg);
     }
 
     #[test]

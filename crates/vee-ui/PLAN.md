@@ -1,12 +1,11 @@
-# Plan: Display Folders Using Theme Directory Color (Gruvbox Green)
+# Plan: Display Hidden Files and Directories in Grey (oil.nvim parity)
 
 1. In `runtime/themes/gruvbox.toml` and `runtime/themes/default.toml`:
-   - Add `"ui.directory" = { fg = "bright_green", modifiers = ["bold"] }` (`#b8bb26`) in `gruvbox.toml` (matching `gruvbox.nvim`'s `Directory = { link = "GruvboxGreenBold" }`; `gruvbox-transparent` inherits it automatically).
-   - Add `"ui.directory" = { fg = "blue", modifiers = ["bold"] }` in `default.toml`.
+   - Add `"ui.hidden" = { fg = "gray" }` (`#928374`) in `gruvbox.toml` (matching `oil.nvim`'s `OilHidden -> Comment` -> Gruvbox gray; `gruvbox-transparent` inherits it automatically).
+   - Add `"ui.hidden" = { fg = "comment" }` (`#565f89`) in `default.toml`.
 2. In `crates/vee-ui/src/theme.rs`:
-   - Add `pub directory: Style` to `Theme`, resolved from `"ui.directory"` (fallback `"directory"`, then `git_add.bold()`).
-3. In `crates/vee-ui/src/icons.rs`:
-   - Update `DIR_COLOR` default constant to Gruvbox bright green (`#b8bb26`).
-4. In `crates/vee-ui/src/viewport.rs`:
-   - Render Oil directory names using `theme.directory` and Oil/Finder folder icons using `theme.directory.fg` instead of hardcoded `icons::DIR_COLOR`.
-5. Update/add unit tests in `vee-ui` verifying Gruvbox folders use `#b8bb26` bold and respect theme overrides.
+   - Add `pub hidden: Style` to `Theme`, resolved from `"ui.hidden"` (falling back to `"comment"`, then `#928374`).
+3. In `crates/vee-ui/src/viewport.rs`:
+   - Track `is_hidden: bool` (`name.starts_with('.')`) in `OilLineInfo` / `parse_oil_display_line`.
+   - Render hidden Oil files and directories (including `../`, `.git/`, `.gitignore`, etc.) using `theme.hidden`, while keeping directory/file devicons colored identically to `oil.nvim` (`OilDirIcon` -> `theme.directory.fg`, file devicons -> `dev_icon.color`).
+4. Add unit tests in `crates/vee-ui/src/viewport.rs` and `crates/vee-ui/src/theme.rs` verifying hidden files, hidden directories, `../`, and theme overrides.
