@@ -399,6 +399,19 @@ impl Editor {
         Ok(id)
     }
 
+    /// Updates the editor's workspace root directory (and refreshes git/fff context).
+    pub fn set_workspace_root(&mut self, dir: PathBuf) {
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        self.workspace_root = canonical.clone();
+        self.git_root = vee_git::find_repo_root(&self.workspace_root);
+        self.git_branch = self.git_root.as_deref().and_then(vee_git::current_branch);
+        if self.fff.is_some() {
+            let db_dir = crate::config::config_dir().map(|d| d.join("fff-db"));
+            self.fff = FffEngine::new(&self.workspace_root, db_dir.as_deref()).ok();
+        }
+        self.status_message = format!("root: {}", self.workspace_root.display());
+    }
+
     /// Opens an `oil.nvim`-style directory buffer.
     pub fn open_oil(&mut self, dir: impl AsRef<Path>, show_hidden: bool) -> Result<BufferId> {
         self.open_oil_selecting(dir, show_hidden, None)
@@ -434,7 +447,7 @@ impl Editor {
         }
         self.clamp_oil_cursors();
         self.status_message = format!(
-            "oil: {} (l/<CR>=open, h/-=parent, _=cwd, g.=hidden, :w=apply)",
+            "oil: {} (l/<CR>=open, h/-=parent, _=cwd, ~=root, g.=hidden, :w=apply)",
             self.active().kind.display_name()
         );
         Ok(id)
@@ -1244,6 +1257,11 @@ impl Editor {
                         .unwrap_or(true);
                     let root = self.workspace_root.clone();
                     let _ = self.open_oil(&root, show);
+                }
+                KeyAction::OilCd => {
+                    if let BufferKind::Oil(dir) = self.active().kind.clone() {
+                        self.set_workspace_root(dir);
+                    }
                 }
                 KeyAction::OilRefresh => {
                     if let BufferKind::Oil(dir) = self.active().kind.clone() {
@@ -2443,7 +2461,7 @@ impl Editor {
                 _ => return false,
             }
         }
-        if !key.modifiers.is_empty() {
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return false;
         }
         match key.code {
@@ -2493,6 +2511,13 @@ impl Editor {
                 let _ = self.open_oil(&root, show);
                 true
             }
+            // `~` sets current oil directory as workspace root (oil.lua actions.tcd)
+            KeyCode::Char('~') => {
+                if let BufferKind::Oil(dir) = self.active().kind.clone() {
+                    self.set_workspace_root(dir);
+                }
+                true
+            }
             KeyCode::Char('?') => {
                 self.show_oil_help();
                 true
@@ -2508,6 +2533,7 @@ impl Editor {
                 "<CR> / l  Open file or directory (including ../)".into(),
                 "h / -     Open parent directory".into(),
                 "_         Open workspace cwd".into(),
+                "~         Set current directory as root".into(),
                 "g.        Toggle hidden files".into(),
                 "<C-l>     Refresh directory".into(),
                 "<C-c>     Close oil".into(),
@@ -5633,6 +5659,29 @@ mod tests {
         )
         .await;
         assert!(ed.active().text().contains("/001 my_alpha.rs"));
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_tilde_sets_workspace_root() {
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("inside.rs"), "fn hi() {}").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&sub).await.unwrap();
+
+        // Press `~` (with SHIFT modifier as terminals emit) in oil buffer to set cwd/root
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('~'), KeyModifiers::SHIFT)],
+        )
+        .await;
+        assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
+        assert!(!ed.active().dirty);
+        assert!(ed.status_message.starts_with("root: "));
     }
 
     #[tokio::test]
