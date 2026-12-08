@@ -12,13 +12,14 @@ use vee_core::{
 };
 use vee_finder::{FffEngine, PickerItem, PickerKind, filter_items, load_preview};
 use vee_format::{diff_to_transaction, run_external_formatter};
-use vee_git::{GitHunk, GitStatusView, StatusEntry};
+use vee_git::{CommitOptions, GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{HopHint, Overlay, Surface, Theme, ViewportOptions, render_buffer, render_overlay};
 
 use crate::config::{EditorConfig, LanguagesConfig};
+use crate::fugitive::FugitivePrefix;
 use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +85,7 @@ pub enum Pending {
     LeaderFile,
     BracketNext,
     BracketPrev,
-    FugitiveC,
+    FugitivePrefix(FugitivePrefix),
     HopPrefix,
     HopChar1 { for_visual: bool },
 }
@@ -158,7 +159,8 @@ pub struct Editor {
 
     pub git_root: Option<PathBuf>,
     pub git_branch: Option<String>,
-    pub git_status_views: HashMap<BufferId, (GitStatusView, Vec<Option<StatusEntry>>)>,
+    pub git_status_views: HashMap<BufferId, (GitStatusView, Vec<StatusLineInfo>)>,
+    pub git_commit_opts: HashMap<BufferId, CommitOptions>,
     pub git_hunks: HashMap<BufferId, Vec<GitHunk>>,
     /// Cached git index (`:0:<path>`) text per buffer so typing never spawns a git subprocess.
     git_base_cache: HashMap<BufferId, Option<String>>,
@@ -246,6 +248,7 @@ impl Editor {
             git_root,
             git_branch,
             git_status_views: HashMap::new(),
+            git_commit_opts: HashMap::new(),
             git_hunks: HashMap::new(),
             git_base_cache: HashMap::new(),
             undotree_maps: HashMap::new(),
@@ -434,27 +437,6 @@ impl Editor {
             "oil: {} (l/<CR>=open, h/-=parent, _=cwd, g.=hidden, :w=apply)",
             self.active().kind.display_name()
         );
-        Ok(id)
-    }
-
-    /// Opens the interactive `vim-fugitive` `:Git` status buffer.
-    pub fn open_git_status(&mut self) -> Result<BufferId> {
-        let root = self
-            .git_root
-            .clone()
-            .or_else(|| vee_git::find_repo_root(&self.workspace_root))
-            .ok_or_else(|| anyhow::anyhow!("Not inside a git repository"))?;
-        self.git_root = Some(root.clone());
-        self.git_branch = vee_git::current_branch(&root);
-
-        let view = GitStatusView::load(&root)?;
-        let (text, line_map) = view.render();
-        let id = self.create_buffer(BufferKind::GitStatus(root), &text);
-        if let Some(b) = self.buffers.get_mut(&id) {
-            b.readonly = true;
-        }
-        self.git_status_views.insert(id, (view, line_map));
-        self.switch_buffer(id);
         Ok(id)
     }
 
@@ -800,7 +782,7 @@ impl Editor {
 
     /// Applies a `Transaction` to the active buffer and syncs Tree-sitter (zero-copy),
     /// cached Git signs (zero subprocess), and LSP.
-    fn apply_tx(&mut self, tx: Transaction, label: &str, assoc: Assoc) {
+    pub(crate) fn apply_tx(&mut self, tx: Transaction, label: &str, assoc: Assoc) {
         let id = self.active_buffer;
         let edits = {
             let buf = self.buffers.get_mut(&id).unwrap();
@@ -1462,7 +1444,7 @@ impl Editor {
     async fn handle_normal_key(&mut self, key: KeyEvent) {
         let kind = self.active().kind.clone();
 
-        // Buffer-local keymaps for Oil, GitStatus, UndoTree
+        // Buffer-local keymaps for Oil, GitStatus, Fugitive aux buffers, UndoTree
         if matches!(self.pending, Pending::None) {
             if let BufferKind::Oil(_) = &kind {
                 if self.handle_oil_normal_key(key).await {
@@ -1470,6 +1452,17 @@ impl Editor {
                 }
             } else if let BufferKind::GitStatus(_) = &kind {
                 if self.handle_fugitive_normal_key(key).await {
+                    return;
+                }
+            } else if matches!(
+                &kind,
+                BufferKind::GitBlame { .. }
+                    | BufferKind::GitLog { .. }
+                    | BufferKind::GitObject { .. }
+                    | BufferKind::GitDiff { .. }
+                    | BufferKind::GitGrep { .. }
+            ) {
+                if self.handle_fugitive_aux_normal_key(key).await {
                     return;
                 }
             } else if let BufferKind::UndoTree { .. } = &kind {
@@ -1804,15 +1797,8 @@ impl Editor {
                 }
                 return;
             }
-            Pending::FugitiveC => {
-                self.pending = Pending::None;
-                if let BufferKind::GitStatus(root) = self.active().kind.clone() {
-                    match key.code {
-                        KeyCode::Char('c') => self.open_git_commit_buffer(root, false),
-                        KeyCode::Char('a') => self.open_git_commit_buffer(root, true),
-                        _ => {}
-                    }
-                }
+            Pending::FugitivePrefix(prefix) => {
+                self.handle_fugitive_prefix(prefix, key).await;
                 return;
             }
         }
@@ -2530,110 +2516,6 @@ impl Editor {
         });
     }
 
-    async fn handle_fugitive_normal_key(&mut self, key: KeyEvent) -> bool {
-        let id = self.active_buffer;
-        let line = self.active().cursor_line_col(self.active().cursors.primary().head).0;
-        let entry = self
-            .git_status_views
-            .get(&id)
-            .and_then(|(_, map)| map.get(line).cloned().flatten());
-
-        match key.code {
-            KeyCode::Char('s') => {
-                if let Some(e) = entry {
-                    if let Some((view, map)) = self.git_status_views.get_mut(&id) {
-                        if let Ok(()) = view.stage_entry(&e) {
-                            let (txt, new_map) = view.render();
-                            *map = new_map;
-                            self.buffers.get_mut(&id).unwrap().set_virtual_content(&txt);
-                            self.status_message = format!("Staged {}", e.path);
-                        }
-                    }
-                }
-                true
-            }
-            KeyCode::Char('u') => {
-                if let Some(e) = entry {
-                    if let Some((view, map)) = self.git_status_views.get_mut(&id) {
-                        if let Ok(()) = view.unstage_entry(&e) {
-                            let (txt, new_map) = view.render();
-                            *map = new_map;
-                            self.buffers.get_mut(&id).unwrap().set_virtual_content(&txt);
-                            self.status_message = format!("Unstaged {}", e.path);
-                        }
-                    }
-                }
-                true
-            }
-            KeyCode::Char('-') => {
-                if let Some(e) = entry {
-                    if let Some((view, map)) = self.git_status_views.get_mut(&id) {
-                        if let Ok(()) = view.toggle_stage(&e) {
-                            let (txt, new_map) = view.render();
-                            *map = new_map;
-                            self.buffers.get_mut(&id).unwrap().set_virtual_content(&txt);
-                        }
-                    }
-                }
-                true
-            }
-            KeyCode::Char('=') => {
-                if let Some(e) = entry {
-                    if let Some((view, map)) = self.git_status_views.get_mut(&id) {
-                        view.toggle_inline_diff(&e);
-                        let (txt, new_map) = view.render();
-                        *map = new_map;
-                        self.buffers.get_mut(&id).unwrap().set_virtual_content(&txt);
-                    }
-                }
-                true
-            }
-            KeyCode::Char('X') => {
-                if let Some(e) = entry {
-                    if let Some((view, map)) = self.git_status_views.get_mut(&id) {
-                        if let Ok(()) = view.discard_entry(&e) {
-                            let (txt, new_map) = view.render();
-                            *map = new_map;
-                            self.buffers.get_mut(&id).unwrap().set_virtual_content(&txt);
-                            self.status_message = format!("Discarded {}", e.path);
-                        }
-                    }
-                }
-                true
-            }
-            KeyCode::Char('c') => {
-                self.pending = Pending::FugitiveC;
-                true
-            }
-            KeyCode::Char('r') => {
-                if let Some((view, map)) = self.git_status_views.get_mut(&id) {
-                    if view.refresh().is_ok() {
-                        let (txt, new_map) = view.render();
-                        *map = new_map;
-                        self.buffers.get_mut(&id).unwrap().set_virtual_content(&txt);
-                        self.status_message = "Refreshed git status".into();
-                    }
-                }
-                true
-            }
-            KeyCode::Enter => {
-                if let Some(e) = entry {
-                    if let Some(root) = self.git_root.clone() {
-                        let _ = self.open_path(root.join(&e.path)).await;
-                    }
-                }
-                true
-            }
-            KeyCode::Char('q') => {
-                if let Some(prev) = self.previous_buffer {
-                    self.switch_buffer(prev);
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
     fn handle_undotree_normal_key(&mut self, key: KeyEvent) -> bool {
         let id = self.active_buffer;
         match key.code {
@@ -2669,13 +2551,6 @@ impl Editor {
             }
             _ => false,
         }
-    }
-
-    fn open_git_commit_buffer(&mut self, repo_root: PathBuf, amend: bool) {
-        let template = "\n# Please enter the commit message for your changes.\n# Lines starting with '#' will be ignored. Save (:w) to commit.\n";
-        let id = self.create_buffer(BufferKind::GitCommit { repo_root, amend }, template);
-        self.switch_buffer(id);
-        self.mode = Mode::Insert;
     }
 
     async fn handle_insert_key(&mut self, key: KeyEvent) {
@@ -2857,7 +2732,13 @@ impl Editor {
 
         // Pending multi-key visual sequences (`]s`, `[s`, `]n`, `[n`, `gA`, `<leader>s`, `<leader>rr`, `i`/`a` textobjs)
         match self.pending.clone() {
-            Pending::None => {}
+            Pending::None => {
+                if matches!(self.active().kind, BufferKind::GitStatus(_)) {
+                    if self.handle_fugitive_visual_key(key) {
+                        return;
+                    }
+                }
+            }
             Pending::VisualTextObj(inner) => {
                 self.pending = Pending::None;
                 if let KeyCode::Char(obj) = key.code {
@@ -4379,130 +4260,6 @@ impl Editor {
             "FindFiles" => self.open_finder(PickerKind::FindFiles),
             "LiveGrep" => self.open_finder(PickerKind::LiveGrep),
             "Buffers" => self.open_finder(PickerKind::Buffers),
-            "Git" | "G" => {
-                if arg.is_empty() {
-                    if let Err(e) = self.open_git_status() {
-                        self.status_message = format!("Git error: {e}");
-                    }
-                } else if let Some(root) = self.git_root.clone() {
-                    let args: Vec<&str> = arg.split_whitespace().collect();
-                    match vee_git::run_git(&root, &args) {
-                        Ok(out) => {
-                            let id = self.create_buffer(
-                                BufferKind::Scratch(format!("git {arg}")),
-                                &out,
-                            );
-                            self.switch_buffer(id);
-                        }
-                        Err(e) => self.status_message = format!("{e}"),
-                    }
-                }
-            }
-            "Gwrite" | "Gw" => {
-                self.save_active_buffer(None).await;
-                if let (Some(root), Some(path)) =
-                    (self.git_root.clone(), self.active().kind.file_path().map(PathBuf::from))
-                {
-                    match vee_git::git_write(&root, &path) {
-                        Ok(_) => {
-                            self.reload_git_base_and_signs(self.active_buffer);
-                            self.status_message = format!("Gwrite: staged {}", path.display());
-                        }
-                        Err(e) => self.status_message = format!("Gwrite error: {e}"),
-                    }
-                }
-            }
-            "Gread" | "Gr" => {
-                if let (Some(root), Some(path)) =
-                    (self.git_root.clone(), self.active().kind.file_path().map(PathBuf::from))
-                {
-                    match vee_git::git_read(&root, &path) {
-                        Ok(orig) => {
-                            let tx = diff_to_transaction(&self.active().text(), &orig);
-                            self.apply_tx(tx, "Gread", Assoc::Before);
-                            self.status_message = "Gread: restored from git index".into();
-                        }
-                        Err(e) => self.status_message = format!("Gread error: {e}"),
-                    }
-                }
-            }
-            "GMove" => {
-                if !arg.is_empty() {
-                    if let (Some(root), Some(path)) =
-                        (self.git_root.clone(), self.active().kind.file_path().map(PathBuf::from))
-                    {
-                        let dst = root.join(arg);
-                        match vee_git::git_move(&root, &path, &dst) {
-                            Ok(_) => {
-                                self.active_mut().kind = BufferKind::File(dst);
-                                self.status_message = format!("GMove -> {arg}");
-                            }
-                            Err(e) => self.status_message = format!("GMove error: {e}"),
-                        }
-                    }
-                }
-            }
-            "GDelete" => {
-                if let (Some(root), Some(path)) =
-                    (self.git_root.clone(), self.active().kind.file_path().map(PathBuf::from))
-                {
-                    match vee_git::git_delete(&root, &path) {
-                        Ok(_) => self.status_message = format!("GDelete: removed {}", path.display()),
-                        Err(e) => self.status_message = format!("GDelete error: {e}"),
-                    }
-                }
-            }
-            "Gblame" => {
-                if let (Some(root), Some(path)) =
-                    (self.git_root.clone(), self.active().kind.file_path().map(PathBuf::from))
-                {
-                    match vee_git::git_blame(&root, &path) {
-                        Ok(out) => {
-                            let id = self.create_buffer(
-                                BufferKind::GitBlame {
-                                    path,
-                                    repo_root: root,
-                                },
-                                &out,
-                            );
-                            self.switch_buffer(id);
-                        }
-                        Err(e) => self.status_message = format!("Gblame error: {e}"),
-                    }
-                }
-            }
-            "Gclog" => {
-                if let Some(root) = self.git_root.clone() {
-                    match vee_git::git_log(&root) {
-                        Ok(out) => {
-                            let id = self.create_buffer(BufferKind::GitLog { repo_root: root }, &out);
-                            self.switch_buffer(id);
-                        }
-                        Err(e) => self.status_message = format!("Gclog error: {e}"),
-                    }
-                }
-            }
-            "Gdiff" | "Gdiffsplit" => {
-                if let Some(root) = self.git_root.clone() {
-                    let path = self.active().kind.file_path().map(PathBuf::from);
-                    match vee_git::git_diff(&root, path.as_deref()) {
-                        Ok(out) => {
-                            let title = path
-                                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                                .unwrap_or_else(|| "repo".into());
-                            let id = self.create_buffer(
-                                BufferKind::GitDiff {
-                                    title,
-                                    repo_root: root,
-                                },
-                                &out,
-                            );
-                            self.switch_buffer(id);
-                        }
-                        Err(e) => self.status_message = format!("Gdiff error: {e}"),
-                    }
-                }
-            }
             "LspInfo" => {
                 let active_lsps: Vec<String> = self.lsp_clients.keys().cloned().collect();
                 self.status_message = if active_lsps.is_empty() {
@@ -4518,11 +4275,15 @@ impl Editor {
                 "nornu" | "norelativenumber" => self.config.relative_line_numbers = false,
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
-            _ => self.status_message = format!("Not an editor command: {cmd}"),
+            _ => {
+                if !self.execute_fugitive_ex_command(cmd, arg).await {
+                    self.status_message = format!("Not an editor command: {cmd}");
+                }
+            }
         }
     }
 
-    async fn save_active_buffer(&mut self, path_override: Option<&str>) {
+    pub(crate) async fn save_active_buffer(&mut self, path_override: Option<&str>) {
         let id = self.active_buffer;
         let kind = self.active().kind.clone();
 
@@ -4547,7 +4308,11 @@ impl Editor {
             }
             BufferKind::GitCommit { repo_root, amend } => {
                 let msg = self.active().text();
-                match vee_git::git_commit(&repo_root, &msg, amend) {
+                let opts = self.git_commit_opts.remove(&id).unwrap_or(CommitOptions {
+                    amend,
+                    ..Default::default()
+                });
+                match vee_git::git_commit_with_options(&repo_root, &msg, &opts) {
                     Ok(out) => {
                         self.active_mut().mark_saved();
                         self.status_message = out.lines().next().unwrap_or("Committed").into();
@@ -5284,6 +5049,7 @@ impl Editor {
         self.buffer_order.clear();
         self.oil_views.clear();
         self.git_status_views.clear();
+        self.git_commit_opts.clear();
         self.undotree_maps.clear();
         self.syntax_states.clear();
         self.highlight_cache.clear();
@@ -5511,7 +5277,7 @@ impl Editor {
         self.status_message = format!("Replaced '{pat}' -> '{rep}'");
     }
 
-    fn take_count(&mut self) -> usize {
+    pub(crate) fn take_count(&mut self) -> usize {
         self.count.take().unwrap_or(1).max(1)
     }
 
@@ -5663,6 +5429,8 @@ impl Editor {
                         &self.syntax_registry,
                         start_byte..end_byte,
                     );
+                } else {
+                    self.refresh_git_buffer_highlights(id);
                 }
                 self.highlight_cache.insert(id, key);
             }
@@ -6164,5 +5932,124 @@ mod tests {
         let mut zen_surface = Surface::new(80, 10);
         ed.render(&mut zen_surface);
         assert_eq!(zen_surface.cell_at(0, 0).unwrap().ch, '│');
+    }
+
+    #[tokio::test]
+    async fn e2e_fugitive_full_workflow_and_highlighting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        vee_git::run_git(root, &["init"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+        vee_git::run_git(
+            root,
+            &["remote", "add", "origin", "git@github.com:example/repo.git"],
+        )
+        .unwrap();
+
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 1. `:Git` opens highlighted status buffer positioned on untracked file
+        ed.execute_ex_command("Git").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+        assert!(ed.active().text().contains("Head:"));
+        assert!(ed.active().text().contains("Help: g?"));
+        assert!(ed.active().text().contains("Untracked (1)"));
+        assert!(!ed.active().highlights.is_empty());
+        assert!(
+            ed.active()
+                .highlights
+                .iter()
+                .any(|h| h.capture == "fugitive.heading.untracked")
+        );
+
+        // 2. `g?` opens Fugitive help popup, Esc closes it
+        send_keys(&mut ed, &[key('g'), key('?')]).await;
+        assert!(matches!(ed.overlay, Some(Overlay::Popup { .. })));
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.overlay.is_none());
+
+        // 3. `s` stages untracked file -> moves to Staged (1)
+        send_keys(&mut ed, &[key('s')]).await;
+        assert!(ed.active().text().contains("Staged (1)"));
+        assert!(
+            ed.active()
+                .highlights
+                .iter()
+                .any(|h| h.capture == "fugitive.heading.staged")
+        );
+
+        // 4. `cvc` opens verbose commit buffer with diff & highlights; `:w` commits
+        send_keys(&mut ed, &[key('c'), key('v'), key('c')]).await;
+        assert!(matches!(ed.active().kind, BufferKind::GitCommit { .. }));
+        assert!(ed.active().text().contains("# ------------------------ >8 ------------------------"));
+        assert!(!ed.active().highlights.is_empty());
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        // Type commit subject and save
+        send_keys(&mut ed, &[key('i')]).await;
+        for ch in "initial commit".chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        ed.execute_ex_command("w").await;
+        // Returns to status buffer with commit in Recent/Unpushed
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+
+        // 5. Modify file, refresh (`R`), expand inline diff (`=`), verify diff highlights, stash (`czz`) & pop (`czp`)
+        std::fs::write(&file, "fn main() {\n    println!(\"world\");\n}\n").unwrap();
+        send_keys(&mut ed, &[key('R')]).await;
+        assert!(ed.active().text().contains("Unstaged (1)"));
+        send_keys(&mut ed, &[key('g'), key('U')]).await;
+        send_keys(&mut ed, &[key('=')]).await;
+        assert!(ed.active().text().contains("+    println!(\"world\");"));
+        assert!(ed.active().highlights.iter().any(|h| h.capture == "diff.plus"));
+        assert!(ed.active().highlights.iter().any(|h| h.capture == "diff.minus"));
+
+        // Stash push (`czz`) and verify Stashes (1) appears
+        send_keys(&mut ed, &[key('c'), key('z'), key('z')]).await;
+        assert!(ed.active().text().contains("Stashes (1)"));
+
+        // Stash pop (`czp`) restores Unstaged (1)
+        send_keys(&mut ed, &[key('c'), key('z'), key('p')]).await;
+        assert!(ed.active().text().contains("Unstaged (1)"));
+
+        // 6. Test `:Gdiffsplit`, `:Gblame`, `:Gclog`, `:Ggrep`, `:Gedit`, `:GBrowse!`
+        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("Gdiffsplit").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
+        assert!(ed.active().highlights.iter().any(|h| h.capture == "diff.plus"));
+
+        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("Gblame").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitBlame { .. }));
+        assert!(!ed.active().highlights.is_empty());
+
+        ed.execute_ex_command("Gclog").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitLog { .. }));
+        assert!(ed.active().highlights.iter().any(|h| h.capture == "fugitive.hash"));
+
+        ed.execute_ex_command("Ggrep println").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitGrep { .. }));
+        assert!(ed.active().text().contains("main.rs:"));
+        assert!(!ed.active().highlights.is_empty());
+
+        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("Gedit HEAD:%").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitObject { .. }));
+        assert!(ed.active().text().contains("println!(\"hello\")"));
+
+        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("GBrowse!").await;
+        assert!(ed.status_message.contains("https://github.com/example/repo/blob/"));
     }
 }

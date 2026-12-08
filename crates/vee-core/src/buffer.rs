@@ -20,8 +20,10 @@ pub enum BufferKind {
     GitStatus(PathBuf),
     GitDiff { title: String, repo_root: PathBuf },
     GitCommit { repo_root: PathBuf, amend: bool },
-    GitBlame { path: PathBuf, repo_root: PathBuf },
+    GitBlame { path: PathBuf, repo_root: PathBuf, rev: Option<String> },
     GitLog { repo_root: PathBuf },
+    GitObject { spec: String, repo_root: PathBuf },
+    GitGrep { query: String, repo_root: PathBuf },
     UndoTree { target: BufferId },
     FinderPrompt,
     FinderResults,
@@ -46,8 +48,13 @@ impl BufferKind {
                     "fugitive://commit".to_string()
                 }
             }
-            BufferKind::GitBlame { path, .. } => format!("fugitive://blame/{}", path.display()),
+            BufferKind::GitBlame { path, rev, .. } => match rev {
+                Some(r) => format!("fugitive://blame/{r}:{}", path.display()),
+                None => format!("fugitive://blame/{}", path.display()),
+            },
             BufferKind::GitLog { .. } => "fugitive://log".to_string(),
+            BufferKind::GitObject { spec, .. } => format!("fugitive://{spec}"),
+            BufferKind::GitGrep { query, .. } => format!("fugitive://grep/{query}"),
             BufferKind::UndoTree { target } => format!("undotree://buf-{}", target.0),
             BufferKind::FinderPrompt => "finder://prompt".to_string(),
             BufferKind::FinderResults => "finder://results".to_string(),

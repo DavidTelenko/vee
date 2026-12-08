@@ -1,0 +1,673 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, anyhow};
+
+use crate::run_git;
+
+/// Runs git with extra environment variables (e.g. `GIT_SEQUENCE_EDITOR=true`).
+pub fn run_git_with_env(
+    repo_root: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_root).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .with_context(|| format!("running git {:?}", args))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if err.trim().is_empty() {
+            stdout.trim()
+        } else {
+            err.trim()
+        };
+        return Err(anyhow!("git {:?} failed: {}", args, detail));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stdout.trim().is_empty() && !stderr.trim().is_empty() {
+        Ok(stderr.into_owned())
+    } else {
+        Ok(stdout.into_owned())
+    }
+}
+
+/// Applies a unified diff patch via `git apply`.
+pub fn apply_patch(repo_root: &Path, patch: &str, cached: bool, reverse: bool) -> Result<()> {
+    let mut args = vec!["apply", "--unidiff-zero"];
+    if cached {
+        args.push("--cached");
+    }
+    if reverse {
+        args.push("--reverse");
+    }
+    args.push("-");
+
+    let mut child = Command::new("git")
+        .current_dir(repo_root)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning git {:?}", args))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(patch.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the `.git` directory (handles worktrees and submodules where `.git` is a file).
+pub fn git_dir(repo_root: &Path) -> Option<PathBuf> {
+    let out = run_git(repo_root, &["rev-parse", "--git-dir"]).ok()?;
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(repo_root.join(p))
+    }
+}
+
+/// Options for creating a commit buffer (`cc`, `cvc`, `ca`, `cva`, `cw`, `cn`, `cW`, etc.).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    pub amend: bool,
+    pub verbose: bool,
+    pub only: bool,
+    pub reset_author: bool,
+    pub no_edit: bool,
+    pub fixup: Option<String>,
+    pub squash: Option<String>,
+    pub reword_target: Option<String>,
+}
+
+/// Builds the commit template shown in the interactive commit buffer (matching `git commit`).
+pub fn build_commit_template(repo_root: &Path, opts: &CommitOptions) -> String {
+    let mut out = String::new();
+
+    if opts.amend {
+        if let Ok(prev) = run_git(repo_root, &["log", "-1", "--pretty=format:%B"]) {
+            out.push_str(prev.trim_end());
+            out.push('\n');
+        }
+    } else if let Some(target) = &opts.squash {
+        if let Ok(subj) = run_git(repo_root, &["log", "-1", "--pretty=format:%s", target]) {
+            out.push_str(&format!("squash! {}\n\n", subj.trim()));
+        }
+    } else if let Some(target) = &opts.reword_target {
+        if let Ok(subj) = run_git(repo_root, &["log", "-1", "--pretty=format:%s", target]) {
+            out.push_str(&format!("amend! {}\n\n", subj.trim()));
+        }
+    } else {
+        out.push('\n');
+    }
+
+    out.push_str("# Please enter the commit message for your changes. Lines starting\n");
+    out.push_str("# with '#' will be ignored, and an empty message aborts the commit.\n");
+    out.push_str("# Save (:w) to commit.\n#\n");
+
+    if let Ok(branch) = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        out.push_str(&format!("# On branch {}\n", branch.trim()));
+    }
+
+    if let Ok(status) = run_git(repo_root, &["status", "--short"]) {
+        if !status.trim().is_empty() {
+            out.push_str("#\n# Changes:\n");
+            for line in status.lines() {
+                out.push_str(&format!("#   {line}\n"));
+            }
+        }
+    }
+
+    if opts.verbose {
+        let diff_args: &[&str] = if opts.amend {
+            &["diff", "--cached", "HEAD~1"]
+        } else {
+            &["diff", "--cached"]
+        };
+        let diff = run_git(repo_root, diff_args)
+            .or_else(|_| run_git(repo_root, &["diff", "--cached"]))
+            .unwrap_or_default();
+        if !diff.trim().is_empty() {
+            out.push_str("# ------------------------ >8 ------------------------\n");
+            out.push_str("# Do not modify or remove the line above.\n");
+            out.push_str("# Everything below it will be ignored.\n");
+            out.push_str(&diff);
+        }
+    }
+
+    out
+}
+
+/// Cleans a commit buffer message (stripping `#` comments and everything after the scissor line).
+pub fn clean_commit_message(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        if line.starts_with("# ------------------------ >8 ------------------------") {
+            break;
+        }
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        lines.push(line);
+    }
+    lines.join("\n").trim().to_string()
+}
+
+pub fn git_commit(repo_root: &Path, message: &str, amend: bool) -> Result<String> {
+    git_commit_with_options(
+        repo_root,
+        message,
+        &CommitOptions {
+            amend,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn git_commit_with_options(
+    repo_root: &Path,
+    message: &str,
+    opts: &CommitOptions,
+) -> Result<String> {
+    let mut args: Vec<String> = vec!["commit".into()];
+    if opts.amend {
+        args.push("--amend".into());
+    }
+    if opts.only {
+        args.push("--only".into());
+    }
+    if opts.reset_author {
+        args.push("--reset-author".into());
+    }
+    if let Some(fixup) = &opts.fixup {
+        args.push(format!("--fixup={fixup}"));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        return run_git(repo_root, &refs);
+    }
+    if opts.no_edit {
+        args.push("--no-edit".into());
+        if let Some(sq) = &opts.squash {
+            args.push(format!("--squash={sq}"));
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        return run_git(repo_root, &refs);
+    }
+
+    let cleaned = clean_commit_message(message);
+    if cleaned.is_empty() {
+        return Err(anyhow!("Aborting commit due to empty commit message."));
+    }
+    args.push("-m".into());
+    args.push(cleaned);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git(repo_root, &refs)
+}
+
+/// `ce` — Amend HEAD without editing commit message.
+pub fn git_commit_amend_no_edit(repo_root: &Path, reset_author: bool) -> Result<String> {
+    if reset_author {
+        run_git(repo_root, &["commit", "--amend", "--no-edit", "--reset-author"])
+    } else {
+        run_git(repo_root, &["commit", "--amend", "--no-edit"])
+    }
+}
+
+/// `cf` — Create a `fixup!` commit for `target`.
+pub fn git_commit_fixup(repo_root: &Path, target: &str) -> Result<String> {
+    run_git(repo_root, &["commit", &format!("--fixup={target}")])
+}
+
+/// `cs` — Create a `squash!` commit for `target` without editing message.
+pub fn git_commit_squash_no_edit(repo_root: &Path, target: &str) -> Result<String> {
+    run_git(
+        repo_root,
+        &["commit", "--no-edit", &format!("--squash={target}")],
+    )
+}
+
+/// `U` — Unstage everything (`git reset -q`).
+pub fn git_unstage_all(repo_root: &Path) -> Result<String> {
+    run_git(repo_root, &["reset", "-q"])
+}
+
+/// `crc` / `crn` — Revert commit.
+pub fn git_revert(repo_root: &Path, commit: &str, no_commit: bool) -> Result<String> {
+    if no_commit {
+        run_git(repo_root, &["revert", "--no-commit", commit])
+    } else {
+        run_git(repo_root, &["revert", "--no-edit", commit])
+    }
+}
+
+/// `coo` — Checkout a commit or branch.
+pub fn git_checkout(repo_root: &Path, target: &str) -> Result<String> {
+    run_git(repo_root, &["checkout", target])
+}
+
+/// Stash operations (`czz`, `czw`, `czs`, `cza`, `czA`, `czp`, `czP`, `czv`).
+pub fn git_stash_push(
+    repo_root: &Path,
+    keep_index: bool,
+    staged: bool,
+    include_untracked: bool,
+    all: bool,
+) -> Result<String> {
+    let mut args = vec!["stash", "push"];
+    if staged {
+        args.push("--staged");
+    } else {
+        if keep_index {
+            args.push("--keep-index");
+        }
+        if all {
+            args.push("--all");
+        } else if include_untracked {
+            args.push("--include-untracked");
+        }
+    }
+    run_git(repo_root, &args)
+}
+
+pub fn git_stash_apply(repo_root: &Path, index: usize, preserve_index: bool) -> Result<String> {
+    let stash_ref = format!("stash@{{{index}}}");
+    if preserve_index {
+        run_git(repo_root, &["stash", "apply", "--index", &stash_ref])
+    } else {
+        run_git(repo_root, &["stash", "apply", &stash_ref])
+    }
+}
+
+pub fn git_stash_pop(repo_root: &Path, index: usize, preserve_index: bool) -> Result<String> {
+    let stash_ref = format!("stash@{{{index}}}");
+    if preserve_index {
+        run_git(repo_root, &["stash", "pop", "--index", &stash_ref])
+    } else {
+        run_git(repo_root, &["stash", "pop", &stash_ref])
+    }
+}
+
+pub fn git_stash_show(repo_root: &Path, index: usize) -> Result<String> {
+    let stash_ref = format!("stash@{{{index}}}");
+    run_git(repo_root, &["stash", "show", "-p", &stash_ref])
+}
+
+/// Rebase operations (`rr`, `rs`, `ra`, `rf`, `cF`, `cS`, `rd`).
+pub fn git_rebase_continue(repo_root: &Path) -> Result<String> {
+    run_git_with_env(repo_root, &["rebase", "--continue"], &[("GIT_EDITOR", "true")])
+}
+
+pub fn git_rebase_skip(repo_root: &Path) -> Result<String> {
+    run_git(repo_root, &["rebase", "--skip"])
+}
+
+pub fn git_rebase_abort(repo_root: &Path) -> Result<String> {
+    run_git(repo_root, &["rebase", "--abort"])
+}
+
+/// Computes the rebase upstream argument for a commit (`<commit>^` or `--root` if root commit).
+pub fn rebase_upstream_for_commit(repo_root: &Path, commit: &str) -> String {
+    let parent = format!("{commit}^");
+    if run_git(repo_root, &["rev-parse", "--verify", &parent]).is_ok() {
+        parent
+    } else {
+        "--root".to_string()
+    }
+}
+
+/// `rf` / `cF` / `cS` — Non-interactive autosquash rebase using `GIT_SEQUENCE_EDITOR=true`.
+pub fn git_rebase_autosquash(repo_root: &Path, upstream: &str) -> Result<String> {
+    run_git_with_env(
+        repo_root,
+        &["rebase", "--interactive", "--autosquash", upstream],
+        &[("GIT_SEQUENCE_EDITOR", "true"), ("GIT_EDITOR", "true")],
+    )
+}
+
+/// `rd` — Drop a specific commit via non-interactive rebase sequence editor.
+pub fn git_rebase_drop_commit(repo_root: &Path, commit: &str) -> Result<String> {
+    let short = run_git(repo_root, &["rev-parse", "--short", commit])?
+        .trim()
+        .to_string();
+    let upstream = rebase_upstream_for_commit(repo_root, commit);
+    let sed_cmd = format!("sed -i 's/^pick {short}/drop {short}/'");
+    run_git_with_env(
+        repo_root,
+        &["rebase", "--interactive", &upstream],
+        &[("GIT_SEQUENCE_EDITOR", &sed_cmd), ("GIT_EDITOR", "true")],
+    )
+}
+
+/// `gI` / `gi` — Path to `.git/info/exclude` (default) or `.gitignore` (when `use_gitignore` is true).
+pub fn git_exclude_path(repo_root: &Path, use_gitignore: bool) -> PathBuf {
+    if use_gitignore {
+        repo_root.join(".gitignore")
+    } else {
+        git_dir(repo_root)
+            .unwrap_or_else(|| repo_root.join(".git"))
+            .join("info/exclude")
+    }
+}
+
+/// Appends `rel_path` to `.git/info/exclude` or `.gitignore` if not already present.
+pub fn append_to_exclude(repo_root: &Path, rel_path: &str, use_gitignore: bool) -> Result<PathBuf> {
+    let target = git_exclude_path(repo_root, use_gitignore);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut existing = std::fs::read_to_string(&target).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == rel_path) {
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            existing.push('\n');
+        }
+        existing.push_str(rel_path);
+        existing.push('\n');
+        std::fs::write(&target, existing)?;
+    }
+    Ok(target)
+}
+
+/// `:Gwrite` — stage a file.
+pub fn git_write(repo_root: &Path, file_path: &Path) -> Result<String> {
+    let rel = file_path.strip_prefix(repo_root)?;
+    run_git(repo_root, &["add", "--", &rel.to_string_lossy()])
+}
+
+/// `:Gread` — read file from index (`:0:<rel>`) or a given fugitive object.
+pub fn git_read(repo_root: &Path, file_path: &Path) -> Result<String> {
+    let rel = file_path.strip_prefix(repo_root)?;
+    run_git(repo_root, &["show", &format!(":0:{}", rel.to_string_lossy())])
+}
+
+/// `:GMove` / `:GRename` — `git mv` with optional `-f`.
+pub fn git_move(repo_root: &Path, from: &Path, to: &Path) -> Result<String> {
+    git_move_force(repo_root, from, to, false)
+}
+
+pub fn git_move_force(repo_root: &Path, from: &Path, to: &Path, force: bool) -> Result<String> {
+    let f = from.strip_prefix(repo_root).unwrap_or(from);
+    let t = to.strip_prefix(repo_root).unwrap_or(to);
+    if force {
+        run_git(
+            repo_root,
+            &["mv", "-f", &f.to_string_lossy(), &t.to_string_lossy()],
+        )
+    } else {
+        run_git(
+            repo_root,
+            &["mv", &f.to_string_lossy(), &t.to_string_lossy()],
+        )
+    }
+}
+
+/// `:GDelete` / `:GRemove` / `:GUnlink` — `git rm` with optional `-f` / `--cached`.
+pub fn git_delete(repo_root: &Path, file_path: &Path) -> Result<String> {
+    git_delete_opts(repo_root, file_path, true, false)
+}
+
+pub fn git_delete_opts(
+    repo_root: &Path,
+    file_path: &Path,
+    force: bool,
+    cached: bool,
+) -> Result<String> {
+    let rel = file_path.strip_prefix(repo_root)?;
+    let rel_s = rel.to_string_lossy().into_owned();
+    let mut args = vec!["rm"];
+    if force {
+        args.push("-f");
+    }
+    if cached {
+        args.push("--cached");
+    }
+    args.push("--");
+    args.push(&rel_s);
+    run_git(repo_root, &args)
+}
+
+/// `:Git blame` / `:Gblame` — supports optional revision and extra flags.
+pub fn git_blame(repo_root: &Path, file_path: &Path) -> Result<String> {
+    git_blame_at(repo_root, file_path, None, &[])
+}
+
+pub fn git_blame_at(
+    repo_root: &Path,
+    file_path: &Path,
+    rev: Option<&str>,
+    extra_flags: &[&str],
+) -> Result<String> {
+    let rel = file_path.strip_prefix(repo_root).unwrap_or(file_path);
+    let rel_s = rel.to_string_lossy().into_owned();
+    let mut args: Vec<&str> = vec!["blame"];
+    args.extend_from_slice(extra_flags);
+    if let Some(r) = rev {
+        if !r.is_empty() {
+            args.push(r);
+        }
+    }
+    args.push("--");
+    args.push(&rel_s);
+    run_git(repo_root, &args)
+}
+
+/// Extracts the commit hash from a `git blame` output line.
+pub fn extract_blame_hash(line: &str) -> Option<String> {
+    let trimmed = line.trim_start().trim_start_matches('^');
+    let tok = trimmed.split_whitespace().next()?;
+    if tok.len() >= 6 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if tok.bytes().all(|b| b == b'0') {
+            return None;
+        }
+        Some(tok.to_string())
+    } else {
+        None
+    }
+}
+
+/// `:Gclog` / `:Git log` — supports custom args or default `--stat -n 50`.
+pub fn git_log(repo_root: &Path) -> Result<String> {
+    run_git(repo_root, &["log", "--stat", "-n", "50"])
+}
+
+pub fn git_log_args(repo_root: &Path, args: &[&str]) -> Result<String> {
+    if args.is_empty() {
+        return git_log(repo_root);
+    }
+    let mut full = vec!["log"];
+    full.extend_from_slice(args);
+    run_git(repo_root, &full)
+}
+
+/// `:Gdiffsplit` / `:Git diff` — supports file, staged, or arbitrary rev comparison.
+pub fn git_diff(repo_root: &Path, file_path: Option<&Path>) -> Result<String> {
+    match file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
+        Some(rel) => run_git(repo_root, &["diff", "--", &rel.to_string_lossy()]),
+        None => run_git(repo_root, &["diff"]),
+    }
+}
+
+pub fn git_diff_staged(repo_root: &Path, file_path: Option<&Path>) -> Result<String> {
+    match file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
+        Some(rel) => run_git(repo_root, &["diff", "--cached", "--", &rel.to_string_lossy()]),
+        None => run_git(repo_root, &["diff", "--cached"]),
+    }
+}
+
+pub fn git_diff_against(
+    repo_root: &Path,
+    rev: &str,
+    file_path: Option<&Path>,
+) -> Result<String> {
+    match file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
+        Some(rel) => run_git(repo_root, &["diff", rev, "--", &rel.to_string_lossy()]),
+        None => run_git(repo_root, &["diff", rev]),
+    }
+}
+
+/// `:Ggrep` — `git grep -n <args>`.
+pub fn git_grep(repo_root: &Path, args: &[&str]) -> Result<String> {
+    let mut full = vec!["grep", "-n"];
+    full.extend_from_slice(args);
+    run_git(repo_root, &full)
+}
+
+/// `:Git show <rev>`
+pub fn git_show(repo_root: &Path, spec: &str) -> Result<String> {
+    run_git(repo_root, &["show", spec])
+}
+
+/// Resolves a Fugitive object specification (`:Gedit [object]`, `:Gread [object]`, etc.).
+/// Supports `@`, `HEAD`, `:%`, `:0:%`, `:1:%`, `:2:%`, `:3:%`, `HEAD~1:%`, `<rev>:<path>`,
+/// `<commit>`, `:` (status), etc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedFugitiveObject {
+    Status,
+    WorktreeFile(PathBuf),
+    GitObject {
+        spec: String,
+        title: String,
+        content: String,
+        is_diff_or_commit: bool,
+    },
+}
+
+pub fn resolve_fugitive_object(
+    repo_root: &Path,
+    spec: &str,
+    current_file: Option<&Path>,
+) -> Result<ResolvedFugitiveObject> {
+    let spec = spec.trim();
+    if spec == ":" {
+        return Ok(ResolvedFugitiveObject::Status);
+    }
+
+    let rel_current = current_file
+        .and_then(|p| p.strip_prefix(repo_root).ok())
+        .map(|p| p.to_string_lossy().into_owned());
+
+    // Default when omitted: index version of current file (`:0:%`)
+    let expanded = if spec.is_empty() {
+        match &rel_current {
+            Some(rel) => format!(":0:{rel}"),
+            None => return Ok(ResolvedFugitiveObject::Status),
+        }
+    } else if spec.contains('%') {
+        match &rel_current {
+            Some(rel) => spec.replace('%', rel),
+            None => return Err(anyhow!("No current file in repository for '%' expansion")),
+        }
+    } else {
+        spec.to_string()
+    };
+
+    // Normalize `:path` -> `:0:path`
+    let git_spec = if expanded.starts_with(':')
+        && !expanded.starts_with(":0:")
+        && !expanded.starts_with(":1:")
+        && !expanded.starts_with(":2:")
+        && !expanded.starts_with(":3:")
+    {
+        format!(":0:{}", &expanded[1..])
+    } else {
+        expanded.clone()
+    };
+
+    // If it doesn't contain `:` and is an existing worktree file, open worktree file
+    if !git_spec.contains(':') {
+        let candidate = repo_root.join(&git_spec);
+        if candidate.is_file() {
+            return Ok(ResolvedFugitiveObject::WorktreeFile(candidate));
+        }
+    }
+
+    // Determine object type via `git cat-file -t` (fallback to `git show`)
+    let obj_type = run_git(repo_root, &["cat-file", "-t", &git_spec])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let is_diff_or_commit = matches!(obj_type.as_str(), "commit" | "tag");
+    let content = run_git(repo_root, &["show", &git_spec])?;
+
+    Ok(ResolvedFugitiveObject::GitObject {
+        spec: git_spec.clone(),
+        title: git_spec,
+        content,
+        is_diff_or_commit,
+    })
+}
+
+/// `:GBrowse` — Builds an upstream browser URL for GitHub / GitLab / Bitbucket / Codeberg.
+pub fn build_browse_url(
+    repo_root: &Path,
+    file_path: Option<&Path>,
+    line_1based: Option<usize>,
+    remote_override: Option<&str>,
+) -> Result<String> {
+    let remote = remote_override.unwrap_or("origin");
+    let raw_url = run_git(repo_root, &["remote", "get-url", remote])?
+        .trim()
+        .to_string();
+
+    let base_url = normalize_remote_to_https(&raw_url)
+        .ok_or_else(|| anyhow!("Unsupported remote URL format: {raw_url}"))?;
+
+    let rev = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD")
+        .or_else(|| {
+            run_git(repo_root, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| "main".to_string());
+
+    if let Some(rel) = file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
+        let rel_s = rel.to_string_lossy();
+        let is_gitlab = base_url.contains("gitlab.");
+        let blob_seg = if is_gitlab { "-/blob" } else { "blob" };
+        let mut url = format!("{base_url}/{blob_seg}/{rev}/{rel_s}");
+        if let Some(l) = line_1based {
+            url.push_str(&format!("#L{l}"));
+        }
+        Ok(url)
+    } else {
+        Ok(base_url)
+    }
+}
+
+fn normalize_remote_to_https(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_end_matches(".git");
+    if s.starts_with("https://") || s.starts_with("http://") {
+        return Some(s.to_string());
+    }
+    // git@github.com:user/repo
+    if let Some(rest) = s.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':')?;
+        return Some(format!("https://{host}/{path}"));
+    }
+    // ssh://git@github.com/user/repo
+    if let Some(rest) = s.strip_prefix("ssh://") {
+        let after_user = rest.split_once('@').map(|(_, r)| r).unwrap_or(rest);
+        return Some(format!("https://{after_user}"));
+    }
+    None
+}

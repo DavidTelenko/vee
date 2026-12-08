@@ -234,7 +234,40 @@ impl Theme {
             }
         }
 
-        // 2. Map nvim-treesitter capture names to Helix equivalents
+        // 2. Map vim-fugitive, diff, and nvim-treesitter capture names to Helix equivalents
+        let exact_fallback: &[&str] = match capture {
+            "fugitive.header" | "fugitive.help_header" => &["label", "keyword"],
+            "fugitive.help_tag" => &["tag", "attribute"],
+            "fugitive.heading" => &["keyword.directive", "attribute", "function"],
+            "fugitive.heading.untracked" => &["keyword.control", "keyword", "diff.minus"],
+            "fugitive.heading.unstaged" => &["function.macro", "diff.delta", "constant"],
+            "fugitive.heading.staged" => &["keyword.control.import", "diff.plus", "function"],
+            "fugitive.modifier" => &["type"],
+            "fugitive.modifier.untracked" => &["keyword.storage", "diff.minus", "keyword"],
+            "fugitive.modifier.unstaged" => &["type", "diff.delta"],
+            "fugitive.modifier.staged" => &["diff.plus", "string", "type"],
+            "fugitive.instruction" => &["type", "keyword"],
+            "fugitive.done" => &["comment"],
+            "fugitive.stop" => &["function", "diagnostic.warning"],
+            "fugitive.hash" => &["constant", "variable.parameter", "attribute"],
+            "fugitive.symbolic_ref" => &["function", "namespace"],
+            "fugitive.count" => &["constant.numeric", "constant"],
+            "fugitive.blame.hash.0" => &["constant", "attribute"],
+            "fugitive.blame.hash.1" => &["function", "string"],
+            "fugitive.blame.hash.2" => &["type", "constant.numeric"],
+            "fugitive.blame.hash.3" => &["keyword", "label"],
+            "fugitive.blame.hash.4" => &["variable.parameter", "property"],
+            "fugitive.blame.hash.5" => &["tag", "operator"],
+            "diff.hunk" => &["function.macro", "diff.delta", "attribute"],
+            "diff.header" => &["keyword.directive", "label", "comment"],
+            _ => &[],
+        };
+        for scope in exact_fallback {
+            if let Some(style) = self.scopes.get(*scope) {
+                return *style;
+            }
+        }
+
         let root = capture.split('.').next().unwrap_or(capture);
         let fallback_scopes: &[&str] = match root {
             "repeat" | "conditional" | "exception" => &["keyword.control", "keyword"],

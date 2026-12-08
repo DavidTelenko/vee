@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+pub mod highlight;
+pub mod ops;
+pub mod status;
+
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +11,28 @@ use anyhow::{Context, Result, anyhow};
 use similar::{DiffOp, TextDiff};
 use vee_core::GitSignKind;
 
-/// Runs a git command in `repo_root` and returns stdout.
+pub use highlight::{
+    highlight_fugitive_status, highlight_git_blame, highlight_git_commit, highlight_git_diff,
+    highlight_git_grep, highlight_git_log, highlight_git_rebase_todo,
+};
+pub use ops::{
+    CommitOptions, ResolvedFugitiveObject, append_to_exclude, apply_patch, build_browse_url,
+    build_commit_template, clean_commit_message, extract_blame_hash, git_blame, git_blame_at,
+    git_checkout, git_commit, git_commit_amend_no_edit, git_commit_fixup,
+    git_commit_squash_no_edit, git_commit_with_options, git_delete, git_delete_opts, git_diff,
+    git_diff_against, git_diff_staged, git_dir, git_exclude_path, git_grep, git_log,
+    git_log_args, git_move, git_move_force, git_read, git_rebase_abort, git_rebase_autosquash,
+    git_rebase_continue, git_rebase_drop_commit, git_rebase_skip, git_revert, git_show,
+    git_stash_apply, git_stash_pop, git_stash_push, git_stash_show, git_unstage_all, git_write,
+    rebase_upstream_for_commit, resolve_fugitive_object, run_git_with_env,
+};
+pub use status::{
+    CommitEntry, GitStatusView, InlineDiffHunk, StashEntry, StatusEntry, StatusLineInfo,
+    StatusSection, next_file_line, next_item_line, next_section_line, prev_file_line,
+    prev_item_line, prev_section_line, section_first_item_line,
+};
+
+/// Runs a git command in `repo_root` and returns stdout (or stderr if stdout is empty).
 pub fn run_git(repo_root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .current_dir(repo_root)
@@ -16,9 +41,21 @@ pub fn run_git(repo_root: &Path, args: &[&str]) -> Result<String> {
         .with_context(|| format!("running git {:?}", args))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!("git {:?} failed: {}", args, err.trim()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let msg = if err.trim().is_empty() {
+            stdout.trim()
+        } else {
+            err.trim()
+        };
+        return Err(anyhow!("git {:?} failed: {}", args, msg));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stdout.trim().is_empty() && !stderr.trim().is_empty() {
+        Ok(stderr.into_owned())
+    } else {
+        Ok(stdout.into_owned())
+    }
 }
 
 /// Discovers the nearest enclosing git repository root for `path`.
@@ -279,282 +316,6 @@ pub fn blame_line(repo_root: &Path, file_path: &Path, line_1based: usize) -> Res
     )
 }
 
-// ============================================================================
-// vim-fugitive: Interactive status buffer & Git commands
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StatusSection {
-    Untracked,
-    Unstaged,
-    Staged,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusEntry {
-    pub path: String,
-    pub code: char,
-    pub section: StatusSection,
-}
-
-#[derive(Debug, Clone)]
-pub struct GitStatusView {
-    pub repo_root: PathBuf,
-    pub head: String,
-    pub untracked: Vec<StatusEntry>,
-    pub unstaged: Vec<StatusEntry>,
-    pub staged: Vec<StatusEntry>,
-    pub recent_commits: Vec<String>,
-    /// Tracks which `(section, path)` entries have inline diff expanded (`=` key).
-    pub expanded_diffs: HashSet<(StatusSection, String)>,
-}
-
-impl GitStatusView {
-    pub fn load(repo_root: impl AsRef<Path>) -> Result<Self> {
-        let repo_root = repo_root.as_ref().to_path_buf();
-        let head = current_branch(&repo_root).unwrap_or_else(|| "(detached)".to_string());
-        let porcelain = run_git(&repo_root, &["status", "--porcelain=v1"])?;
-
-        let mut untracked = Vec::new();
-        let mut unstaged = Vec::new();
-        let mut staged = Vec::new();
-
-        for line in porcelain.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let bytes = line.as_bytes();
-            let x = bytes[0] as char;
-            let y = bytes[1] as char;
-            let path = line[3..].to_string();
-
-            if x == '?' && y == '?' {
-                untracked.push(StatusEntry {
-                    path,
-                    code: '?',
-                    section: StatusSection::Untracked,
-                });
-            } else {
-                if x != ' ' && x != '?' {
-                    staged.push(StatusEntry {
-                        path: path.clone(),
-                        code: x,
-                        section: StatusSection::Staged,
-                    });
-                }
-                if y != ' ' && y != '?' {
-                    unstaged.push(StatusEntry {
-                        path,
-                        code: y,
-                        section: StatusSection::Unstaged,
-                    });
-                }
-            }
-        }
-
-        let recent_commits = run_git(&repo_root, &["log", "--oneline", "-n", "5"])
-            .unwrap_or_default()
-            .lines()
-            .map(String::from)
-            .collect();
-
-        Ok(Self {
-            repo_root,
-            head,
-            untracked,
-            unstaged,
-            staged,
-            recent_commits,
-            expanded_diffs: HashSet::new(),
-        })
-    }
-
-    pub fn refresh(&mut self) -> Result<()> {
-        let expanded = std::mem::take(&mut self.expanded_diffs);
-        *self = Self::load(&self.repo_root)?;
-        self.expanded_diffs = expanded;
-        Ok(())
-    }
-
-    /// Renders a `vim-fugitive`-style status buffer and returns `(text, line_entry_map)`.
-    pub fn render(&self) -> (String, Vec<Option<StatusEntry>>) {
-        let mut lines = Vec::new();
-        let mut map: Vec<Option<StatusEntry>> = Vec::new();
-
-        lines.push(format!("Head: {}", self.head));
-        map.push(None);
-        lines.push("Help: s=stage u=unstage -=toggle ==diff X=discard cc=commit ca=amend <CR>=open r=refresh".to_string());
-        map.push(None);
-        lines.push(String::new());
-        map.push(None);
-
-        let sections = [
-            ("Untracked", &self.untracked),
-            ("Unstaged", &self.unstaged),
-            ("Staged", &self.staged),
-        ];
-
-        for (title, list) in sections {
-            if list.is_empty() {
-                continue;
-            }
-            lines.push(format!("{title} ({})", list.len()));
-            map.push(None);
-            for entry in list {
-                lines.push(format!("{} {}", entry.code, entry.path));
-                map.push(Some(entry.clone()));
-
-                if self
-                    .expanded_diffs
-                    .contains(&(entry.section, entry.path.clone()))
-                {
-                    let diff_text = match entry.section {
-                        StatusSection::Staged => {
-                            run_git(&self.repo_root, &["diff", "--cached", "--", &entry.path])
-                                .unwrap_or_default()
-                        }
-                        StatusSection::Unstaged => {
-                            run_git(&self.repo_root, &["diff", "--", &entry.path])
-                                .unwrap_or_default()
-                        }
-                        StatusSection::Untracked => {
-                            std::fs::read_to_string(self.repo_root.join(&entry.path))
-                                .map(|c| {
-                                    c.lines()
-                                        .map(|l| format!("+{l}"))
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default()
-                        }
-                    };
-                    for dline in diff_text.lines() {
-                        lines.push(format!("  {dline}"));
-                        map.push(Some(entry.clone()));
-                    }
-                }
-            }
-            lines.push(String::new());
-            map.push(None);
-        }
-
-        if !self.recent_commits.is_empty() {
-            lines.push("Recent Commits".to_string());
-            map.push(None);
-            for c in &self.recent_commits {
-                lines.push(c.clone());
-                map.push(None);
-            }
-        }
-
-        (lines.join("\n"), map)
-    }
-
-    pub fn stage_entry(&mut self, entry: &StatusEntry) -> Result<()> {
-        run_git(&self.repo_root, &["add", "--", &entry.path])?;
-        self.refresh()
-    }
-
-    pub fn unstage_entry(&mut self, entry: &StatusEntry) -> Result<()> {
-        // Works whether HEAD exists or initial commit
-        if run_git(&self.repo_root, &["restore", "--staged", "--", &entry.path]).is_err() {
-            run_git(&self.repo_root, &["rm", "--cached", "--", &entry.path])?;
-        }
-        self.refresh()
-    }
-
-    pub fn toggle_stage(&mut self, entry: &StatusEntry) -> Result<()> {
-        match entry.section {
-            StatusSection::Staged => self.unstage_entry(entry),
-            StatusSection::Unstaged | StatusSection::Untracked => self.stage_entry(entry),
-        }
-    }
-
-    pub fn toggle_inline_diff(&mut self, entry: &StatusEntry) {
-        let key = (entry.section, entry.path.clone());
-        if !self.expanded_diffs.remove(&key) {
-            self.expanded_diffs.insert(key);
-        }
-    }
-
-    pub fn discard_entry(&mut self, entry: &StatusEntry) -> Result<()> {
-        match entry.section {
-            StatusSection::Untracked => {
-                let p = self.repo_root.join(&entry.path);
-                if p.is_dir() {
-                    std::fs::remove_dir_all(p)?;
-                } else if p.exists() {
-                    std::fs::remove_file(p)?;
-                }
-            }
-            StatusSection::Unstaged => {
-                run_git(&self.repo_root, &["checkout", "--", &entry.path])?;
-            }
-            StatusSection::Staged => {
-                self.unstage_entry(entry)?;
-            }
-        }
-        self.refresh()
-    }
-}
-
-pub fn git_commit(repo_root: &Path, message: &str, amend: bool) -> Result<String> {
-    let cleaned: String = message
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() {
-        return Err(anyhow!("Aborting commit due to empty commit message."));
-    }
-    if amend {
-        run_git(repo_root, &["commit", "--amend", "-m", cleaned])
-    } else {
-        run_git(repo_root, &["commit", "-m", cleaned])
-    }
-}
-
-pub fn git_write(repo_root: &Path, file_path: &Path) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root)?;
-    run_git(repo_root, &["add", "--", &rel.to_string_lossy()])
-}
-
-pub fn git_read(repo_root: &Path, file_path: &Path) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root)?;
-    run_git(repo_root, &["show", &format!(":0:{}", rel.to_string_lossy())])
-}
-
-pub fn git_move(repo_root: &Path, from: &Path, to: &Path) -> Result<String> {
-    let f = from.strip_prefix(repo_root).unwrap_or(from);
-    let t = to.strip_prefix(repo_root).unwrap_or(to);
-    run_git(
-        repo_root,
-        &["mv", &f.to_string_lossy(), &t.to_string_lossy()],
-    )
-}
-
-pub fn git_delete(repo_root: &Path, file_path: &Path) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root)?;
-    run_git(repo_root, &["rm", "-f", &rel.to_string_lossy()])
-}
-
-pub fn git_blame(repo_root: &Path, file_path: &Path) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root)?;
-    run_git(repo_root, &["blame", &rel.to_string_lossy()])
-}
-
-pub fn git_log(repo_root: &Path) -> Result<String> {
-    run_git(repo_root, &["log", "--stat", "-n", "30"])
-}
-
-pub fn git_diff(repo_root: &Path, file_path: Option<&Path>) -> Result<String> {
-    match file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
-        Some(rel) => run_git(repo_root, &["diff", "--", &rel.to_string_lossy()]),
-        None => run_git(repo_root, &["diff"]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,12 +354,87 @@ mod tests {
         assert_eq!(signs.get(&3), Some(&GitSignKind::Added));
         assert_eq!(hunks.len(), 2);
 
-        // `=` toggles inline diff in status buffer
+        // `=` toggles inline diff in status buffer & produces hunk patches + highlights
         status.refresh().unwrap();
         assert_eq!(status.unstaged.len(), 1);
         let u_entry = status.unstaged[0].clone();
         status.toggle_inline_diff(&u_entry);
-        let (rendered, _) = status.render();
+        let (rendered, line_info) = status.render();
+        assert!(rendered.contains("Head:"));
+        assert!(rendered.contains("Unstaged (1)"));
         assert!(rendered.contains("+line2_edited"));
+
+        let spans = highlight_fugitive_status(&rendered);
+        assert!(spans.iter().any(|s| s.capture == "fugitive.header"));
+        assert!(spans.iter().any(|s| s.capture == "fugitive.heading.unstaged"));
+        assert!(spans.iter().any(|s| s.capture == "diff.plus"));
+        assert!(spans.iter().any(|s| s.capture == "diff.minus"));
+        assert!(spans.iter().any(|s| s.capture == "diff.hunk"));
+        // Spans must be strictly non-overlapping & sorted
+        for w in spans.windows(2) {
+            assert!(w[0].end_byte <= w[1].start_byte);
+        }
+
+        // Hunk-level staging via StatusLineInfo
+        let hunk_patch = line_info
+            .iter()
+            .find_map(|i| i.hunk_patch().map(|(e, p)| (e.clone(), p.to_string())))
+            .expect("should have inline diff hunk patch");
+        status.stage_hunk_patch(&hunk_patch.0, &hunk_patch.1).unwrap();
+        assert_eq!(status.staged.len(), 1);
+    }
+
+    #[test]
+    fn fugitive_operations_stash_revert_fixup_object_and_highlighters() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+        let file = root.join("a.txt");
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        git_write(root, &file).unwrap();
+        git_commit(root, "first", false).unwrap();
+
+        // Modify and stash (`czz`) then pop (`czp`)
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        git_stash_push(root, false, false, false, false).unwrap();
+        let status = GitStatusView::load(root).unwrap();
+        assert_eq!(status.stashes.len(), 1);
+        assert!(status.unstaged.is_empty());
+
+        git_stash_pop(root, 0, false).unwrap();
+        let status = GitStatusView::load(root).unwrap();
+        assert!(status.stashes.is_empty());
+        assert_eq!(status.unstaged.len(), 1);
+
+        // Commit second, then test :Gedit object resolution & blame highlighting
+        git_write(root, &file).unwrap();
+        git_commit(root, "second", false).unwrap();
+
+        let obj = resolve_fugitive_object(root, "HEAD~1:%", Some(&file)).unwrap();
+        match obj {
+            ResolvedFugitiveObject::GitObject { content, .. } => {
+                assert_eq!(content, "one\ntwo\n");
+            }
+            other => panic!("expected GitObject, got {other:?}"),
+        }
+
+        let blame = git_blame(root, &file).unwrap();
+        let blame_spans = highlight_git_blame(&blame);
+        assert!(!blame_spans.is_empty());
+        for w in blame_spans.windows(2) {
+            assert!(w[0].end_byte <= w[1].start_byte);
+        }
+
+        // Revert second commit (`crc`)
+        let head_hash = run_git(root, &["rev-parse", "--short", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_revert(root, &head_hash, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
     }
 }
