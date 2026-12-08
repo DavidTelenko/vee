@@ -11,7 +11,7 @@
 
 ## Tasks
 
-- [x] Assign git icon to fugitive buffer
-- [x] Measure performance of LSP hover, optimize to tens of millisecond / nanosecond response times.
-- [x] Optimize formatting logic, let buffer be response while formatting is happening.
-- [ ] Implement case insensitive search.
+- [x] Implement case insensitive and regex search.
+- [ ] Add restart command.
+- [ ] Add command autocompletion.
+- [ ] Sometimes text from buffers lingers (one semicolor). It's rare.

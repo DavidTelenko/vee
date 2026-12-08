@@ -105,6 +105,22 @@ fn bench_search_and_motions(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("search_rope_case_insensitive_10k_lines", |b| {
+        let opts = motion::SearchOptions::default();
+        b.iter(|| {
+            let matches = motion::search_rope(&rope, "compute_500", opts).unwrap();
+            black_box(matches.len())
+        });
+    });
+
+    group.bench_function("search_rope_regex_10k_lines", |b| {
+        let opts = motion::SearchOptions::default();
+        b.iter(|| {
+            let matches = motion::search_rope(&rope, r"^pub fn compute_50\d+\(", opts).unwrap();
+            black_box(matches.len())
+        });
+    });
+
     group.bench_function("word_forward_1000_steps", |b| {
         b.iter(|| {
             let pos = motion::move_word_forward(&rope, 0, 1000, false);

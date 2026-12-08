@@ -1,23 +1,20 @@
-# vee-core Plan: Persistent Compressed Undo History (`undofile`)
+# vee-core Plan: Case-Insensitive & Regex Search
 
 ## Goal
-Preserve each file buffer's full non-linear `UndoTree` across editor restarts with compression and content-hash validation (matching Neovim's `vim.o.undofile = true`).
+Support case-insensitive (`ignorecase` + `smartcase`, plus inline `\c`/`\C` overrides) and regular-expression buffer search (`/` / `?` / `n` / `N` / `*` / `#`), matching `~/.configs/configs/nvim/lua/configs/options.lua` (`vim.o.ignorecase = true`, `vim.o.smartcase = true`).
 
 ## Changes
 - [x] Workspace & `crates/vee-core`:
-  - Add `flate2` (pure-Rust `miniz_oxide` backend) and `serde_json` to `vee-core`.
-  - Derive `Serialize, Deserialize` on `UndoNodeId`, `UndoNode`, and `UndoTree`.
-  - Add `UndoTree::save_compressed(&self, undo_path: &Path, file_text: &str) -> std::io::Result<()>` and `UndoTree::load_compressed(undo_path: &Path, file_text: &str) -> std::io::Result<Option<UndoTree>>`:
-    - Magic header `VEEU\x01` + zlib-compressed JSON envelope containing `content_len`, `content_hash` (128-bit FNV-1a), and `tree`.
-    - Validate `content_len` and `content_hash` on load; return `Ok(None)` if the file was modified externally or corrupt.
-    - Atomic write via temporary sibling file + rename.
-  - Add `undo_file_path_for(undo_dir: &Path, file_path: &Path) -> PathBuf` producing a collision-free flat filename `<hash>-<safe_basename>.veeundo.gz`.
-- [x] `crates/vee-editor`:
-  - Add `undofile: bool` (default `true`) and `undodir: Option<PathBuf>` to `EditorConfig`, `[editor]` TOML overrides, `runtime/config.toml`, and `:set undofile` / `:set noundofile`.
-  - Default undo directory to `$XDG_STATE_HOME/vee/undo` (or `~/.local/state/vee/undo`).
-  - Load persisted `UndoTree` in `Editor::open_path` when `undofile` is enabled.
-  - Save compressed `UndoTree` in `Editor::save_active_buffer` when `undofile` is enabled and history has edits.
+  - Add `regex` workspace dependency to `Cargo.toml` and `crates/vee-core/Cargo.toml`.
+  - Add `SearchOptions` (`ignore_case`, `smart_case`, `regex`), `escape_regex`, and `search_rope(rope, pattern, opts) -> Result<Vec<(usize, usize)>, String>` in `crates/vee-core/src/motion.rs`.
+  - Handle inline Vim `\c` (force case-insensitive) and `\C` (force case-sensitive) flags, plus `\<` / `\>` word-boundary escapes mapped to `\b`.
+  - Ensure `smart_case` ignores escaped regex classes (`\S`, `\W`, `\D`, `\B`, `\A`, `\Z`, `\P`) when checking for uppercase characters.
+  - Compile with `RegexBuilder::multi_line(true)` so `^` and `$` match line boundaries; zero-copy single-chunk fast path via `rope.slice(..).as_str()`.
+- [x] `crates/vee-editor` & `runtime/config.toml`:
+  - Add `ignorecase: bool` (default `true`) and `smartcase: bool` (default `true`) to `EditorConfig`, `EditorOverrides`, `runtime/config.toml`, and `:set` (`ic`/`noic`/`ic!`, `scs`/`noscs`/`scs!`, long names).
+  - Wire `update_incsearch`, `search_next`, and `search_word_under_cursor` (`*`/`#` with `\b<escaped>\b`) to `motion::search_rope`.
+  - Handle invalid regexes gracefully during incremental search (no crash, restore origin) and show error on `<CR>`.
 - [x] Tests & Benchmarks:
-  - Unit tests in `vee-core` for round-trip persistence, compression ratio check (compressed < raw), external-modification hash mismatch rejection, and corrupt file resilience.
-  - E2E test in `vee-editor` verifying edits + branching undo history persist across editor restart, and external modification safely resets history.
-  - Benchmark against Helix with `./scripts/bench-vs-helix.sh`.
+  - Unit tests in `vee-core` for case-insensitive, smartcase, `\c`/`\C`, regex patterns (`^`, `$`, `\d+`, `a|b`, `\<word\>`), `\S` smartcase interaction, multiline regex, and invalid regex errors.
+  - E2E tests in `vee-editor` for `/`, `?`, `n`, `N`, `*`, `#`, `:set noic`, `:set noscs`, `\c`/`\C`, and incremental regex search.
+  - Add search benchmarks in `crates/vee-core/benches/core_bench.rs` and run `./scripts/bench-vs-helix.sh`.

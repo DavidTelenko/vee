@@ -1994,6 +1994,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "flate2",
+ "regex",
  "ropey",
  "serde",
  "serde_json",

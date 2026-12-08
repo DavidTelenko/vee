@@ -318,6 +318,8 @@ struct EditorOverrides {
     clipboard: Option<String>,
     undofile: Option<bool>,
     undodir: Option<PathBuf>,
+    ignorecase: Option<bool>,
+    smartcase: Option<bool>,
 }
 
 /// Invisible whitespace symbol configuration (`[listchars]` in `config.toml`),
@@ -883,6 +885,10 @@ pub struct EditorConfig {
     /// Optional override directory for persisted undo files (defaults to `~/.local/state/vee/undo`).
     #[serde(default)]
     pub undodir: Option<PathBuf>,
+    /// Case-insensitive buffer search (`/` and `?`), matching Neovim `vim.o.ignorecase = true`.
+    pub ignorecase: bool,
+    /// Override `ignorecase` when search pattern contains an uppercase letter (`vim.o.smartcase = true`).
+    pub smartcase: bool,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
     #[serde(default, skip_serializing)]
     editor: Option<EditorOverrides>,
@@ -950,6 +956,8 @@ impl Default for EditorConfig {
             clipboard: "unnamedplus".to_string(),
             undofile: true,
             undodir: None,
+            ignorecase: true,
+            smartcase: true,
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
@@ -1021,6 +1029,12 @@ impl EditorConfig {
             }
             if let Some(v) = ov.undodir {
                 cfg.undodir = Some(v);
+            }
+            if let Some(v) = ov.ignorecase {
+                cfg.ignorecase = v;
+            }
+            if let Some(v) = ov.smartcase {
+                cfg.smartcase = v;
             }
         }
         Ok(cfg)

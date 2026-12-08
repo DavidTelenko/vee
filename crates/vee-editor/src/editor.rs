@@ -7179,6 +7179,12 @@ impl Editor {
                 "format_on_save!" | "fos!" => {
                     self.config.format.on_save = !self.config.format.on_save;
                 }
+                "ic" | "ignorecase" => self.config.ignorecase = true,
+                "noic" | "noignorecase" => self.config.ignorecase = false,
+                "ic!" | "ignorecase!" => self.config.ignorecase = !self.config.ignorecase,
+                "scs" | "smartcase" => self.config.smartcase = true,
+                "noscs" | "nosmartcase" => self.config.smartcase = false,
+                "scs!" | "smartcase!" => self.config.smartcase = !self.config.smartcase,
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
             "trim" | "TrimWhitespace" => {
@@ -8587,6 +8593,14 @@ impl Editor {
         }
     }
 
+    fn search_options(&self) -> motion::SearchOptions {
+        motion::SearchOptions {
+            ignore_case: self.config.ignorecase,
+            smart_case: self.config.smartcase,
+            regex: true,
+        }
+    }
+
     fn update_incsearch(&mut self, forward: bool) {
         self.incsearch_matches.clear();
         if self.cmd_input.is_empty() {
@@ -8600,7 +8614,23 @@ impl Editor {
             return;
         }
 
-        let matches = motion::find_all_occurrences(&self.active().rope, &self.cmd_input);
+        let matches = match motion::search_rope(
+            &self.active().rope,
+            &self.cmd_input,
+            self.search_options(),
+        ) {
+            Ok(m) => m,
+            Err(_) => {
+                if let Some((bid, cursors, scroll_line, scroll_col)) = &self.search_origin
+                    && let Some(buf) = self.buffers.get_mut(bid)
+                {
+                    buf.cursors = cursors.clone();
+                    buf.scroll_line = *scroll_line;
+                    buf.scroll_col = *scroll_col;
+                }
+                return;
+            }
+        };
         let origin_pos = self
             .search_origin
             .as_ref()
@@ -8666,7 +8696,17 @@ impl Editor {
             return;
         }
         self.record_current_point_jump();
-        let matches = motion::find_all_occurrences(&self.active().rope, &self.last_search);
+        let matches = match motion::search_rope(
+            &self.active().rope,
+            &self.last_search,
+            self.search_options(),
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                self.status_message = format!("Invalid regex: {err}");
+                return;
+            }
+        };
         if matches.is_empty() {
             self.status_message = format!("Pattern not found: {}", self.last_search);
             return;
@@ -8692,7 +8732,8 @@ impl Editor {
     fn search_word_under_cursor(&mut self, forward: bool) {
         let buf = self.active();
         if let Some((s, e)) = motion::word_range_at(&buf.rope, buf.cursors.primary().head, false) {
-            self.last_search = buf.rope.slice(s..e).to_string();
+            let word = buf.rope.slice(s..e).to_string();
+            self.last_search = format!(r"\<{}\>", motion::escape_regex(&word));
             self.last_search_forward = forward;
             self.search_next(forward);
         }
@@ -11461,6 +11502,66 @@ mod tests {
         .await;
         assert_eq!(ed.active().cursors.primary().head, first_needle);
         assert!(ed.incsearch_matches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn e2e_case_insensitive_smartcase_and_regex_search() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("search_regex.txt");
+        std::fs::write(&file, "Alpha 10\nbeta 20\nALPHA 30\nalpha_beta 40\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        assert!(ed.config.ignorecase);
+        assert!(ed.config.smartcase);
+
+        // Lowercase `/alpha` matches all 3 case-insensitively during incsearch
+        send_keys(&mut ed, &[key('/'), key('a'), key('l'), key('p'), key('h'), key('a')]).await;
+        assert_eq!(ed.incsearch_matches.len(), 3);
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // Uppercase `/ALPHA` triggers smartcase -> matches only `ALPHA 30`
+        send_keys(&mut ed, &[key('/'), key('A'), key('L'), key('P'), key('H'), key('A')]).await;
+        assert_eq!(ed.incsearch_matches.len(), 1);
+        let alpha_upper = "Alpha 10\nbeta 20\n".len();
+        assert_eq!(ed.active().cursors.primary().head, alpha_upper);
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // Regex search `/\d+` matches all 4 numbers, `<CR>` jumps to `10`, `n` jumps to `20`
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        send_keys(&mut ed, &[key('/'), key('\\'), key('d'), key('+')]).await;
+        assert_eq!(ed.incsearch_matches.len(), 4);
+        send_keys(&mut ed, &[enter]).await;
+        assert_eq!(ed.active().cursors.primary().head, "Alpha ".len());
+        send_keys(&mut ed, &[key('n')]).await;
+        assert_eq!(ed.active().cursors.primary().head, "Alpha 10\nbeta ".len());
+
+        // Incomplete/invalid regex `/[` does not panic during incsearch and reports error on Enter
+        send_keys(&mut ed, &[key('/'), key('[')]).await;
+        assert!(ed.incsearch_matches.is_empty());
+        send_keys(&mut ed, &[enter]).await;
+        assert!(ed.status_message.starts_with("Invalid regex:"));
+
+        // `:set noic` disables case-insensitive search
+        ed.execute_ex_command("set noic").await;
+        assert!(!ed.config.ignorecase);
+        send_keys(&mut ed, &[key('/'), key('a'), key('l'), key('p'), key('h'), key('a')]).await;
+        assert_eq!(ed.incsearch_matches.len(), 1);
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // Inline `\c` overrides `:set noic`
+        send_keys(
+            &mut ed,
+            &[key('/'), key('a'), key('l'), key('p'), key('h'), key('a'), key('\\'), key('c')],
+        )
+        .await;
+        assert_eq!(ed.incsearch_matches.len(), 3);
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
     }
 
     #[tokio::test]

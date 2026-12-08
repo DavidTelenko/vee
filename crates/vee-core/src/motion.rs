@@ -1025,6 +1025,147 @@ pub fn find_all_occurrences(rope: &Rope, needle: &str) -> Vec<(usize, usize)> {
     results
 }
 
+/// Options controlling buffer search (`/` and `?`) behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Ignore case when searching (Neovim `ignorecase`).
+    pub ignore_case: bool,
+    /// Override `ignore_case` when the pattern contains an uppercase character (Neovim `smartcase`).
+    pub smart_case: bool,
+    /// Interpret the pattern as a regular expression (when `false`, match literally).
+    pub regex: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            ignore_case: true,
+            smart_case: true,
+            regex: true,
+        }
+    }
+}
+
+/// Escapes all regular expression metacharacters in `s`.
+pub fn escape_regex(s: &str) -> String {
+    regex::escape(s)
+}
+
+fn is_plain_literal(pattern: &str) -> bool {
+    !pattern.bytes().any(|b| {
+        matches!(
+            b,
+            b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}' | b'^' | b'$'
+        )
+    })
+}
+
+/// Strips inline Vim `\c` / `\C` case flags, translates `\<`/`\>` word boundaries to `\b`
+/// (when `opts.regex` is enabled), and resolves effective `case_insensitive`.
+fn preprocess_search_pattern(raw: &str, opts: SearchOptions) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len());
+    let mut explicit_ci: Option<bool> = None;
+    let mut has_unescaped_upper = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                match next {
+                    'c' => {
+                        chars.next();
+                        explicit_ci = Some(true);
+                        continue;
+                    }
+                    'C' => {
+                        chars.next();
+                        explicit_ci = Some(false);
+                        continue;
+                    }
+                    '<' | '>' if opts.regex => {
+                        chars.next();
+                        out.push_str("\\b");
+                        continue;
+                    }
+                    _ => {
+                        chars.next();
+                        out.push('\\');
+                        out.push(next);
+                        continue;
+                    }
+                }
+            }
+            out.push('\\');
+        } else {
+            if c.is_uppercase() {
+                has_unescaped_upper = true;
+            }
+            out.push(c);
+        }
+    }
+
+    let case_insensitive = match explicit_ci {
+        Some(ci) => ci,
+        None => opts.ignore_case && !(opts.smart_case && has_unescaped_upper),
+    };
+
+    (out, case_insensitive)
+}
+
+/// Searches `rope` for all non-overlapping matches of `pattern` according to `opts`.
+///
+/// Returns `(start_char, end_char)` ranges sorted by start position, or an error string
+/// if `opts.regex` is enabled and `pattern` is not a valid regular expression.
+pub fn search_rope(
+    rope: &Rope,
+    pattern: &str,
+    opts: SearchOptions,
+) -> Result<Vec<(usize, usize)>, String> {
+    if pattern.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (processed, case_insensitive) = preprocess_search_pattern(pattern, opts);
+    if processed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Zero-allocation fast path for case-sensitive plain literal searches.
+    if !case_insensitive && (!opts.regex || is_plain_literal(&processed)) {
+        return Ok(find_all_occurrences(rope, &processed));
+    }
+
+    let effective = if opts.regex {
+        processed
+    } else {
+        regex::escape(&processed)
+    };
+
+    let re = regex::RegexBuilder::new(&effective)
+        .case_insensitive(case_insensitive)
+        .multi_line(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let full_slice = rope.slice(..);
+    let owned;
+    let haystack: &str = match full_slice.as_str() {
+        Some(s) => s,
+        None => {
+            owned = rope.to_string();
+            &owned
+        }
+    };
+
+    let mut results = Vec::new();
+    for m in re.find_iter(haystack) {
+        let start_char = rope.byte_to_char(m.start());
+        let end_char = rope.byte_to_char(m.end());
+        results.push((start_char, end_char));
+    }
+    Ok(results)
+}
+
 /// Options for `nvim-spider` subword motions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpiderOptions {
@@ -1449,5 +1590,89 @@ mod tests {
         // Up -> back to char 2 ('l' in "hello")
         let p4 = move_up_wrapped(&rope, p3, 1, &mut sticky, 10, false);
         assert_eq!(p4, 2);
+    }
+
+    #[test]
+    fn search_rope_case_insensitive_and_smartcase() {
+        let rope = Rope::from_str("Hello world\nhello WORLD\nHELLO foo\n");
+        let opts = SearchOptions {
+            ignore_case: true,
+            smart_case: true,
+            regex: true,
+        };
+
+        // Lowercase pattern -> case-insensitive (matches all 3)
+        let m = search_rope(&rope, "hello", opts).unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(&rope.slice(m[0].0..m[0].1).to_string(), "Hello");
+        assert_eq!(&rope.slice(m[1].0..m[1].1).to_string(), "hello");
+        assert_eq!(&rope.slice(m[2].0..m[2].1).to_string(), "HELLO");
+
+        // Pattern with uppercase -> smartcase makes it case-sensitive
+        let m = search_rope(&rope, "Hello", opts).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&rope.slice(m[0].0..m[0].1).to_string(), "Hello");
+
+        // Inline \c forces case-insensitive even with uppercase letters
+        let m = search_rope(&rope, r"Hello\c", opts).unwrap();
+        assert_eq!(m.len(), 3);
+
+        // Inline \C forces case-sensitive even with all lowercase letters
+        let m = search_rope(&rope, r"\Chello", opts).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0], (12, 17));
+
+        // ignore_case = false -> case-sensitive
+        let cs_opts = SearchOptions {
+            ignore_case: false,
+            smart_case: true,
+            regex: true,
+        };
+        let m = search_rope(&rope, "hello", cs_opts).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0], (12, 17));
+
+        // ignore_case = true, smart_case = false -> always case-insensitive
+        let ci_opts = SearchOptions {
+            ignore_case: true,
+            smart_case: false,
+            regex: true,
+        };
+        let m = search_rope(&rope, "HELLO", ci_opts).unwrap();
+        assert_eq!(m.len(), 3);
+    }
+
+    #[test]
+    fn search_rope_regex_features_and_errors() {
+        let rope = Rope::from_str("fn alpha_1() {}\nfn Beta_22() {}\nlet bar = 42;\nfoo_bar\n");
+        let opts = SearchOptions::default();
+
+        // Regex anchors (^, $), quantifiers (\d+), alternation
+        let m = search_rope(&rope, r"^fn\s+[a-z]+_\d+", opts).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(&rope.slice(m[0].0..m[0].1).to_string(), "fn alpha_1");
+        assert_eq!(&rope.slice(m[1].0..m[1].1).to_string(), "fn Beta_22");
+
+        // Vim word boundary \< and \>
+        let m = search_rope(&rope, r"\<bar\>", opts).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&rope.slice(m[0].0..m[0].1).to_string(), "bar");
+
+        // Escaped uppercase regex class (\S, \D, \W) must NOT trigger smartcase
+        let m = search_rope(&rope, r"beta_\S+", opts).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&rope.slice(m[0].0..m[0].1).to_string(), "Beta_22()");
+
+        // Invalid regex returns Err
+        assert!(search_rope(&rope, r"[unclosed", opts).is_err());
+
+        // Literal mode escapes regex metacharacters
+        let lit_opts = SearchOptions {
+            ignore_case: true,
+            smart_case: true,
+            regex: false,
+        };
+        let m = search_rope(&rope, "()", lit_opts).unwrap();
+        assert_eq!(m.len(), 2);
     }
 }
