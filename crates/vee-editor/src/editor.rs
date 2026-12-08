@@ -7188,12 +7188,7 @@ impl Editor {
                 }
             }
             "reload" | "config-reload" => {
-                let (cfg, langs) = crate::config::load_config();
-                self.theme = crate::config::load_theme(&cfg.theme);
-                self.keymaps = cfg.keys.compile(cfg.leader);
-                self.config = cfg;
-                self.languages = langs;
-                self.status_message = format!("Reloaded config (theme: {})", self.theme.name);
+                self.reload_config();
             }
             "Undotree" | "undotree" => {
                 self.open_undotree();
@@ -7314,6 +7309,95 @@ impl Editor {
                 if !self.execute_fugitive_ex_command(cmd, arg).await {
                     self.status_message = format!("Not an editor command: {cmd}");
                 }
+            }
+        }
+    }
+
+    /// Reinitializes all config-dependent subsystems in-place (theme, keymaps, zen mode,
+    /// Tree-sitter registry & highlights, LSP clients/caches, grapple, git caches, popups).
+    pub fn apply_config(&mut self, cfg: EditorConfig, langs: LanguagesConfig) {
+        self.theme = crate::config::load_theme(&cfg.theme);
+        self.keymaps = cfg.keys.compile(cfg.leader);
+        self.saved_line_numbers = cfg.show_line_numbers;
+        self.saved_signcolumn = cfg.show_signcolumn;
+        self.saved_listchars_enabled = cfg.listchars.enabled;
+
+        let syntax_cfg = cfg.treesitter.to_syntax_config();
+        self.config = cfg;
+        self.languages = langs;
+
+        // Reinitialize zen mode cleanly from the reloaded config
+        self.zen_mode = false;
+        if self.config.zen.start_enabled {
+            self.toggle_zen_mode();
+        }
+
+        // Clear transient key/popup/completion caches that may reference old keymaps or config
+        self.pending_custom_keys.clear();
+        self.pending_since = None;
+        self.clear_cmdline_suggestions();
+        self.completion_items = None;
+        self.cursor_popup = None;
+        self.yank_highlight = None;
+        self.grapple_store = None;
+        self.invalidate_git_completion_caches();
+
+        // Rebuild Tree-sitter registry and re-initialize syntax for all open file buffers
+        self.syntax_registry = Arc::new(SyntaxRegistry::with_config(syntax_cfg));
+        self.syntax_states.clear();
+        self.highlight_cache.clear();
+
+        // Reset LSP clients/caches (old child processes terminate via kill_on_drop)
+        self.lsp_clients.clear();
+        self.lsp_spawning.clear();
+        self.lsp_opened_docs.clear();
+        self.hover_cache.clear();
+        self.hover_in_flight = None;
+
+        let buffer_ids: Vec<BufferId> = self.buffer_order.clone();
+        for id in &buffer_ids {
+            if let Some(buf) = self.buffers.get_mut(id) {
+                buf.diagnostics.clear();
+                buf.highlights.clear();
+                if self.config.wrap {
+                    buf.scroll_col = 0;
+                }
+            }
+        }
+        for id in buffer_ids {
+            let is_file = self
+                .buffers
+                .get(&id)
+                .is_some_and(|b| matches!(b.kind, BufferKind::File(_)));
+            if is_file {
+                self.init_syntax_for_buffer(id);
+                if self.config.enable_lsp {
+                    self.ensure_lsp_for_buffer(id);
+                }
+            }
+        }
+    }
+
+    pub fn reload_config_from_dir(&mut self, dir: &Path) {
+        match crate::config::try_load_config_from_dir(dir) {
+            Ok((cfg, langs)) => {
+                self.apply_config(cfg, langs);
+                self.status_message = format!("Reloaded config (theme: {})", self.theme.name);
+            }
+            Err(e) => {
+                self.status_message = format!("Config reload error: {e}");
+            }
+        }
+    }
+
+    pub fn reload_config(&mut self) {
+        match crate::config::try_load_config() {
+            Ok((cfg, langs)) => {
+                self.apply_config(cfg, langs);
+                self.status_message = format!("Reloaded config (theme: {})", self.theme.name);
+            }
+            Err(e) => {
+                self.status_message = format!("Config reload error: {e}");
             }
         }
     }
@@ -11769,6 +11853,87 @@ mod tests {
         // Linux `/proc/self/exe` `(deleted)` suffix stripping
         let cleaned = resolve_restart_exe(PathBuf::from("/usr/local/bin/vee (deleted)"));
         assert_eq!(cleaned, PathBuf::from("/usr/local/bin/vee"));
+    }
+
+    #[tokio::test]
+    async fn e2e_live_config_reload_reinitializes_subsystems_and_preserves_on_error() {
+        let dir = tempdir().unwrap();
+        let cfg_dir = tempdir().unwrap();
+        let file = dir.path().join("demo.rs");
+        std::fs::write(&file, "fn main() { let x = 42; }\n").unwrap();
+
+        let mut initial_cfg = EditorConfig::default();
+        initial_cfg.enable_lsp = false;
+        initial_cfg.show_line_numbers = false;
+        initial_cfg.wrap = false;
+        initial_cfg.zen.start_enabled = true;
+        initial_cfg.zen.show_line_numbers = false;
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            initial_cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        ed.active_mut().scroll_col = 12;
+        ed.git_aliases_cache = Some((dir.path().to_path_buf(), vec![("st".into(), "status".into())]));
+        assert!(ed.zen_mode);
+        assert!(!ed.config.show_line_numbers);
+
+        // Write a new modular config toggling zen off, enabling line numbers + wrap, changing theme & keymaps
+        std::fs::write(
+            cfg_dir.path().join("config.toml"),
+            r#"
+theme = "default"
+
+[editor]
+show_line_numbers = true
+wrap = true
+enable_lsp = false
+cmdline_completion_delay_ms = 50
+
+[zen]
+start_enabled = false
+show_line_numbers = false
+
+[keys.normal]
+"K" = ":set rnu"
+"#,
+        )
+        .unwrap();
+
+        ed.reload_config_from_dir(cfg_dir.path());
+        assert_eq!(ed.theme.name, "default");
+        assert!(!ed.zen_mode, "zen_mode must reinitialize from reloaded zen.start_enabled");
+        assert!(ed.config.show_line_numbers);
+        assert!(ed.config.wrap);
+        assert_eq!(ed.config.cmdline_completion_delay_ms, 50);
+        assert_eq!(ed.active().scroll_col, 0, "enabling wrap must reset scroll_col");
+        assert!(ed.git_aliases_cache.is_none(), "git completion caches must invalidate");
+        assert!(
+            ed.syntax_states.contains_key(&ed.active_buffer),
+            "syntax state must be reinitialized for open file buffers"
+        );
+
+        // Toggling zen mode on and back off must restore the NEW reloaded show_line_numbers (true)
+        ed.toggle_zen_mode();
+        assert!(ed.zen_mode);
+        assert!(!ed.config.show_line_numbers);
+        ed.toggle_zen_mode();
+        assert!(!ed.zen_mode);
+        assert!(ed.config.show_line_numbers);
+
+        // Invalid TOML must NOT clobber current config; it must report an error in status_message
+        std::fs::write(cfg_dir.path().join("config.toml"), "theme = [invalid").unwrap();
+        ed.reload_config_from_dir(cfg_dir.path());
+        assert!(
+            ed.status_message.starts_with("Config reload error:"),
+            "unexpected status: {}",
+            ed.status_message
+        );
+        assert_eq!(ed.theme.name, "default");
+        assert!(ed.config.show_line_numbers);
     }
 
     #[tokio::test]

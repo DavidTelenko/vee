@@ -1,12 +1,16 @@
-# Plan: Delay for `:` Command Completions
+# Plan: Fix Live Config Reload & `:restart` Editor Reinitialization
 
-1. Add `cmdline_completion_delay_ms: u64` (default `200`, matching `which_key.delay_ms`) to `EditorConfig` and `EditorOverrides` in `crates/vee-editor/src/config.rs` so it can be configured under `[editor]` in `config.toml` (including `0` for instant popup).
-2. Add `cmd_suggestions_ready_at: Option<Instant>` to `Editor` and a helper `Editor::cmdline_suggestions_visible(&self) -> bool` in `crates/vee-editor/src/editor.rs`.
-3. Update `clear_cmdline_suggestions`, `update_cmdline_suggestions_inner`, `update_git_cmdline_suggestions`, `apply_cmdline_suggestion`, and `<C-y>` in `crates/vee-editor/src/fugitive.rs` and `crates/vee-editor/src/editor.rs`:
-   - While the popup is hidden, typing/deleting in `:` mode debounces the popup by `cmdline_completion_delay_ms` so fast commands like `:wq<CR>` don't flash completions.
-   - Once the popup is already visible, subsequent keystrokes update it live without flickering away.
-   - Explicit triggers (`<Tab>`, `<S-Tab>`, `<C-n>`, `<C-p>`, `<C-y>`) reveal suggestions immediately.
-   - Clearing/exiting cmdline resets `cmd_suggestions_ready_at = None`.
-4. Gate `render_cmdline_suggestions` in `Editor::render` on `self.cmdline_suggestions_visible()`.
-5. Add an E2E test verifying debounce delay, visibility after delay, live filtering once visible, and immediate reveal on `<Tab>` / `delay_ms = 0`.
-6. Run workspace tests, clippy, and Helix benchmark, then commit with co-author.
+1. Add `try_load_config() -> anyhow::Result<(EditorConfig, LanguagesConfig)>` in `crates/vee-editor/src/config.rs` so config/import/languages parse errors are surfaced instead of silently resetting to `EditorConfig::default()`.
+2. Add `Editor::apply_config(&mut self, cfg: EditorConfig, langs: LanguagesConfig)` and `Editor::reload_config(&mut self)` in `crates/vee-editor/src/editor.rs` to properly reinitialize every config-dependent subsystem on `:reload` / `:config-reload`:
+   - Reload `theme` and recompile `keymaps` with the new `leader`.
+   - Re-sync `saved_line_numbers`, `saved_signcolumn`, `saved_listchars_enabled`, and `zen_mode` from `cfg.zen` so zen mode and base editor options never drift out of sync.
+   - Rebuild `syntax_registry` from `cfg.treesitter`, clear `syntax_states` and `highlight_cache`, and re-initialize syntax for all open file buffers.
+   - Reset `lsp_clients`, `lsp_spawning`, `lsp_opened_docs`, `hover_cache`, `completion_items`, `cursor_popup`, clear stale buffer diagnostics, and re-spawn LSP for open file buffers when `enable_lsp` is enabled.
+   - Invalidate `grapple_store`, git completion caches, pending custom key sequences, cmdline suggestions, yank highlight, and reset `scroll_col = 0` when `wrap` is enabled.
+3. Improve `:restart` and startup in `src/main.rs`:
+   - Use `try_load_config()` on startup so config errors are shown in `status_message` instead of silently ignored.
+   - Break out of the event loop immediately when `editor.should_quit` is set after `handle_key` (avoiding a redundant frame flush before restart/quit).
+   - Drop `editor` (shutting down LSP children and FFF cleanly) BEFORE `TerminalGuard` leaves the alternate screen, and explicitly flush `stdout()` in `TerminalGuard::drop` before `CommandExt::exec`.
+   - Canonicalize/absolutize fallback `args` against original `cwd` if `workspace_root` changed before `:restart`.
+4. Add E2E tests verifying `apply_config` / `:reload` reinitializes theme, keymaps, zen mode & saved options, syntax registry/highlights, LSP state, grapple/git caches, and preserves existing config on invalid TOML.
+5. Run workspace tests and Helix benchmark, then commit with co-author.

@@ -1293,21 +1293,35 @@ pub fn load_theme(name: &str) -> Theme {
     Theme::load(name, dir.as_deref()).unwrap_or_else(|_| Theme::gruvbox())
 }
 
-pub fn load_config() -> (EditorConfig, LanguagesConfig) {
-    let Some(dir) = config_dir() else {
-        return (EditorConfig::default(), LanguagesConfig::default());
+pub fn try_load_config_from_dir(dir: &Path) -> anyhow::Result<(EditorConfig, LanguagesConfig)> {
+    let config_path = dir.join("config.toml");
+    let editor_cfg = if config_path.exists() {
+        EditorConfig::from_file(&config_path)?
+    } else {
+        EditorConfig::default()
     };
-    let editor_cfg = EditorConfig::from_dir(&dir).unwrap_or_default();
 
     let mut langs = LanguagesConfig::default();
-    if let Ok(s) = std::fs::read_to_string(dir.join("languages.toml")) {
-        if let Ok(user_langs) = toml::from_str::<LanguagesConfig>(&s) {
-            for (k, v) in user_langs.languages {
-                langs.languages.insert(k, v);
-            }
+    let langs_path = dir.join("languages.toml");
+    if langs_path.exists() {
+        let s = std::fs::read_to_string(&langs_path)?;
+        let user_langs: LanguagesConfig = toml::from_str(&s)?;
+        for (k, v) in user_langs.languages {
+            langs.languages.insert(k, v);
         }
     }
-    (editor_cfg, langs)
+    Ok((editor_cfg, langs))
+}
+
+pub fn try_load_config() -> anyhow::Result<(EditorConfig, LanguagesConfig)> {
+    let Some(dir) = config_dir() else {
+        return Ok((EditorConfig::default(), LanguagesConfig::default()));
+    };
+    try_load_config_from_dir(&dir)
+}
+
+pub fn load_config() -> (EditorConfig, LanguagesConfig) {
+    try_load_config().unwrap_or_default()
 }
 
 #[cfg(test)]

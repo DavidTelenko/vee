@@ -1,4 +1,4 @@
-use std::io::stdout;
+use std::io::{Write, stdout};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use vee_editor::config::load_config;
+use vee_editor::config::{EditorConfig, LanguagesConfig, try_load_config};
 use vee_editor::editor::{Editor, resolve_restart_exe};
 use vee_ui::Surface;
 
@@ -25,12 +25,14 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let mut out = stdout();
         let _ = execute!(
-            stdout(),
+            out,
             cursor::SetCursorStyle::DefaultUserShape,
             cursor::Show,
             LeaveAlternateScreen
         );
+        let _ = out.flush();
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -39,10 +41,21 @@ impl Drop for TerminalGuard {
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir()?;
-    let (cfg, langs) = load_config();
+    let (cfg, langs, config_err) = match try_load_config() {
+        Ok((c, l)) => (c, l, None),
+        Err(e) => (
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            Some(format!("Config error: {e}")),
+        ),
+    };
 
     let restart_plan: Option<(PathBuf, Vec<String>)> = {
+        let _guard = TerminalGuard::enter()?;
         let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
+        if let Some(err_msg) = config_err {
+            editor.status_message = err_msg;
+        }
 
         if let Some(first_arg) = args.first() {
             let target = PathBuf::from(first_arg);
@@ -54,7 +67,6 @@ async fn main() -> Result<()> {
             let _ = editor.open_oil(&cwd, true);
         }
 
-        let _guard = TerminalGuard::enter()?;
         let (w, h) = terminal::size()?;
         let mut surface = Surface::new(w, h);
         let mut out = stdout();
@@ -93,6 +105,9 @@ async fn main() -> Result<()> {
                 match event::read()? {
                     Event::Key(key) => {
                         editor.handle_key(key).await;
+                        if editor.should_quit {
+                            break;
+                        }
                     }
                     Event::Resize(nw, nh) => {
                         surface.resize(nw, nh);
@@ -102,16 +117,29 @@ async fn main() -> Result<()> {
             }
         }
 
-        if editor.should_restart {
+        let plan = if editor.should_restart {
             let restart_args = if editor.restart_args.is_empty() {
-                args
+                args.iter()
+                    .map(|a| {
+                        let p = PathBuf::from(a);
+                        if p.is_relative() {
+                            cwd.join(p).to_string_lossy().into_owned()
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect()
             } else {
-                editor.restart_args
+                std::mem::take(&mut editor.restart_args)
             };
-            Some((editor.workspace_root, restart_args))
+            Some((editor.workspace_root.clone(), restart_args))
         } else {
             None
-        }
+        };
+
+        // Drop editor (LSP children, FFF engine) before TerminalGuard restores the terminal.
+        drop(editor);
+        plan
     };
 
     if let Some((restart_cwd, restart_args)) = restart_plan {
