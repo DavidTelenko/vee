@@ -1,5 +1,7 @@
-# Plan: Prevent No-Op Edits / Case-Toggle (`~`) from Marking Buffer Modified
+# Plan: Add `vij` / `aj` / `iq` / `aq` Any-Quote Text Object
 
-1. In `crates/vee-core/src/buffer.rs`: guard `Buffer::apply_transaction` so that if every `Change` in a `Transaction` replaces its range with identical text, no undo node is recorded, `version` is unchanged, and `dirty` remains unchanged.
-2. In `crates/vee-editor/src/editor.rs`: in normal-mode `~` (toggle case), skip emitting changes when the toggled slice is identical to the original text, while still advancing the cursor (matching Neovim behavior) without marking the buffer dirty.
-3. Add unit tests verifying no-op transactions and `~` on punctuation/digits leave `buf.dirty == false`.
+1. In `crates/vee-core/src/motion.rs`, handle `'j' | 'q'` in `text_object_range` via `any_quote_text_object(rope, pos, inner)`:
+   - Scans unescaped `"`, `'`, and `` ` `` pairs on the current line.
+   - Prefers the innermost quote pair enclosing `pos`; otherwise selects the nearest upcoming quote pair on the line.
+   - Works automatically in Visual (`vij`, `vaj`, `viq`, `vaq`) and Operator-pending (`dij`, `cij`, `yij`, `daj`, ...) modes.
+2. Add unit tests in `vee-core` and an E2E test in `vee-editor` verifying `vij`, `vaj`, and `dij` across `"..."`, `'...'`, `` `...` ``, and nested quotes.

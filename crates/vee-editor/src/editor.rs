@@ -6021,6 +6021,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_vij_selects_inside_any_quotes() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("quotes.txt");
+        std::fs::write(&file, "let a = \"hello 'world'\" + `tick`;\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        // From start of line, `vij` selects inside the nearest quote (`hello 'world'`)
+        send_keys(&mut ed, &[key('v'), key('i'), key('j')]).await;
+        assert_eq!(ed.mode, Mode::Visual);
+        assert_eq!(ed.visual_primary_selection_text(), "hello 'world'");
+
+        // Exit visual, move inside `'world'` (col 17), `dij` deletes `world` (innermost quote!)
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(17));
+        send_keys(&mut ed, &[key('d'), key('i'), key('j')]).await;
+        assert_eq!(ed.active().text(), "let a = \"hello ''\" + `tick`;\n");
+
+        // Move inside `` `tick` `` and `vij` selects `tick`
+        let tick_pos = ed.active().text().find("tick").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(tick_pos));
+        send_keys(&mut ed, &[key('v'), key('i'), key('j')]).await;
+        assert_eq!(ed.visual_primary_selection_text(), "tick");
+    }
+
+    #[tokio::test]
     async fn e2e_treesitter_textobject_delete_function() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("sample.rs");

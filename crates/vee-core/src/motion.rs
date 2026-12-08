@@ -561,6 +561,7 @@ pub fn text_object_range(rope: &Rope, pos: usize, inner: bool, obj: char) -> Opt
             Some((start, end))
         }
         '"' | '\'' | '`' => quote_text_object(rope, pos, obj, inner),
+        'j' | 'q' => any_quote_text_object(rope, pos, inner),
         '(' | ')' | 'b' => pair_text_object(rope, pos, '(', ')', inner),
         '[' | ']' => pair_text_object(rope, pos, '[', ']', inner),
         '{' | '}' | 'B' => pair_text_object(rope, pos, '{', '}', inner),
@@ -594,6 +595,41 @@ fn quote_text_object(rope: &Rope, pos: usize, quote: char, inner: bool) -> Optio
         }
     }
     None
+}
+
+/// Selects inside/around any quote (`"`, `'`, or `` ` ``), mirroring `nvim-various-textobjs` `iq`/`aq`
+/// and user's `ij`/`aj` mappings. Prefers the innermost enclosing quote pair; otherwise the nearest
+/// upcoming quote pair on the current line.
+fn any_quote_text_object(rope: &Rope, pos: usize, inner: bool) -> Option<(usize, usize)> {
+    let mut best_enclosing: Option<(usize, usize)> = None;
+    let mut best_upcoming: Option<(usize, usize)> = None;
+
+    for q in ['"', '\'', '`'] {
+        if let Some((open, close_excl)) = quote_text_object(rope, pos, q, false) {
+            let close = close_excl.saturating_sub(1);
+            if open <= pos && pos <= close {
+                let better = best_enclosing
+                    .map(|(bo, bc)| (close - open) < (bc - bo))
+                    .unwrap_or(true);
+                if better {
+                    best_enclosing = Some((open, close));
+                }
+            } else if open > pos {
+                let better = best_upcoming.map(|(bo, _)| open < bo).unwrap_or(true);
+                if better {
+                    best_upcoming = Some((open, close));
+                }
+            }
+        }
+    }
+
+    best_enclosing.or(best_upcoming).map(|(open, close)| {
+        if inner {
+            (open + 1, close)
+        } else {
+            (open, close + 1)
+        }
+    })
 }
 
 fn pair_text_object(
