@@ -251,9 +251,11 @@ impl Default for ViewportOptions {
 
 struct OilLineInfo<'a> {
     id_prefix_bytes: usize,
-    name: &'a str,
+    icon_name: &'a str,
     is_dir: bool,
     is_hidden: bool,
+    is_symlink: bool,
+    link_arrow_byte: Option<usize>,
     is_empty: bool,
 }
 
@@ -262,36 +264,68 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
     if trimmed.is_empty() {
         return OilLineInfo {
             id_prefix_bytes: 0,
-            name: "",
+            icon_name: "",
             is_dir: false,
             is_hidden: false,
+            is_symlink: false,
+            link_arrow_byte: None,
             is_empty: true,
         };
     }
-    if let Some(rest) = line.strip_prefix('/')
+    let (id_prefix_bytes, body) = if let Some(rest) = line.strip_prefix('/')
         && let Some((id_str, name_part)) = rest.split_once(' ')
         && !id_str.is_empty()
         && id_str.bytes().all(|b| b.is_ascii_digit())
     {
-        let id_prefix_bytes = 1 + id_str.len() + 1;
-        let name = name_part.trim();
-        let is_dir = name == ".." || name.ends_with('/');
-        let is_hidden = name.starts_with('.');
+        (1 + id_str.len() + 1, name_part)
+    } else {
+        (0, line)
+    };
+
+    let body_trimmed = body.trim();
+    if body_trimmed.is_empty() {
         return OilLineInfo {
             id_prefix_bytes,
-            name,
-            is_dir,
-            is_hidden,
-            is_empty: name.is_empty(),
+            icon_name: "",
+            is_dir: false,
+            is_hidden: false,
+            is_symlink: false,
+            link_arrow_byte: None,
+            is_empty: true,
         };
     }
-    let is_dir = trimmed == ".." || trimmed.ends_with('/');
-    let is_hidden = trimmed.starts_with('.');
+
+    if let Some(rel_arrow) = body.find(" -> ") {
+        let lhs = body[..rel_arrow].trim();
+        let rhs = body[rel_arrow + 4..].trim();
+        let is_dir = lhs.ends_with('/');
+        let is_hidden = lhs.starts_with('.');
+        let target_clean = rhs.trim_end_matches('/');
+        let icon_name = target_clean
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(lhs);
+        return OilLineInfo {
+            id_prefix_bytes,
+            icon_name,
+            is_dir,
+            is_hidden,
+            is_symlink: true,
+            link_arrow_byte: Some(id_prefix_bytes + rel_arrow),
+            is_empty: lhs.is_empty(),
+        };
+    }
+
+    let is_dir = body_trimmed == ".." || body_trimmed.ends_with('/');
+    let is_hidden = body_trimmed.starts_with('.');
     OilLineInfo {
-        id_prefix_bytes: 0,
-        name: trimmed,
+        id_prefix_bytes,
+        icon_name: body_trimmed,
         is_dir,
         is_hidden,
+        is_symlink: false,
+        link_arrow_byte: None,
         is_empty: false,
     }
 }
@@ -501,7 +535,7 @@ pub fn render_buffer_in_rect(
             && !info.is_empty
             && linenr_end < w
         {
-            let dev_icon = icons::icon_for_entry(info.name, info.is_dir);
+            let dev_icon = icons::icon_for_entry(info.icon_name, info.is_dir);
             let icon_style = Style {
                 fg: if info.is_dir {
                     theme.directory.fg
@@ -617,10 +651,16 @@ pub fn render_buffer_in_rect(
                 {
                     theme.style_for_capture(&highlights[span_idx].capture)
                 } else if let Some(info) = &oil_info {
-                    if info.is_hidden {
+                    if let Some(arrow_byte) = info.link_arrow_byte
+                        && byte_offset >= line_start_byte + arrow_byte
+                    {
+                        theme.hidden
+                    } else if info.is_hidden {
                         theme.hidden
                     } else if info.is_dir {
                         theme.directory
+                    } else if info.is_symlink {
+                        theme.diag_info
                     } else {
                         theme.normal
                     }
@@ -2881,6 +2921,47 @@ mod tests {
         let normal_file = surface.cell_at(10, 4).unwrap();
         assert_eq!(normal_file.ch, 'a');
         assert_eq!(normal_file.style.fg, theme.normal.fg);
+    }
+
+    #[test]
+    fn oil_buffer_renders_symlinks_with_target_icon_and_highlight() {
+        use std::path::PathBuf;
+        use vee_core::BufferId;
+
+        let mut surface = Surface::new(80, 10);
+        let theme = Theme::gruvbox();
+        let text = "../\n/001 dir_link/ -> ../src/\n/002 rs_link -> target.rs";
+        let mut buf = Buffer::new(BufferId(1), BufferKind::Oil(PathBuf::from("/tmp")), text);
+        // Keep cursor on row 0 so rows 1-2 aren't covered by block cursor
+        buf.cursors.primary_mut().head = 0;
+
+        let opts = ViewportOptions::default();
+        render_buffer(&mut surface, &buf, &theme, &opts);
+
+        // Row 1: /001 dir_link/ -> ../src/
+        // Folder icon in directory color, name in directory color, `-> ../src/` in hidden/comment color
+        assert_eq!(surface.cell_at(6, 1).unwrap().ch, icons::DIRECTORY_ICON.glyph);
+        assert_eq!(surface.cell_at(6, 1).unwrap().style.fg, theme.directory.fg);
+        let dir_link_name = surface.cell_at(9, 1).unwrap();
+        assert_eq!(dir_link_name.ch, 'd');
+        assert_eq!(dir_link_name.style.fg, theme.directory.fg);
+        // `dir_link/` is 9 chars (x=9..18), ` -> ` starts at x=18
+        let arrow = surface.cell_at(19, 1).unwrap();
+        assert_eq!(arrow.ch, '-');
+        assert_eq!(arrow.style.fg, theme.hidden.fg);
+
+        // Row 2: /002 rs_link -> target.rs
+        // Devicon resolved from target (`target.rs` -> Rust icon), name in diag_info, `-> target.rs` in hidden
+        let rs_icon = icons::file_icon("target.rs");
+        assert_eq!(surface.cell_at(6, 2).unwrap().ch, rs_icon.glyph);
+        assert_eq!(surface.cell_at(6, 2).unwrap().style.fg, rs_icon.color);
+        let file_link_name = surface.cell_at(9, 2).unwrap();
+        assert_eq!(file_link_name.ch, 'r');
+        assert_eq!(file_link_name.style.fg, theme.diag_info.fg);
+        // `rs_link` is 7 chars (x=9..16), ` -> ` starts at x=16
+        let file_arrow = surface.cell_at(17, 2).unwrap();
+        assert_eq!(file_arrow.ch, '-');
+        assert_eq!(file_arrow.style.fg, theme.hidden.fg);
     }
 
     #[test]

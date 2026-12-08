@@ -1,7 +1,9 @@
-# Plan: Oil `~` Set Current Directory as Root
+# Plan: Oil Symlink (`->`) Support
 
-1. Add `KeyAction::OilCd` (`"oil_cd"`, `"oil_set_root"`, `"oil_tcd"`) to `crates/vee-editor/src/keymap.rs`.
-2. Add `Editor::set_workspace_root(&mut self, dir: PathBuf)` to update `workspace_root`, `git_root`, `git_branch`, reinitialize `fff` if active, and report the new root in `status_message`.
-3. Bind `~` in `handle_oil_normal_key` (permitting `KeyModifiers::SHIFT` so shifted ASCII symbols match) and dispatch `KeyAction::OilCd`.
-4. Update `show_oil_help()` and `runtime/config.toml` (`[keys.oil]`).
-5. Add an E2E test verifying `~` updates `workspace_root` without modifying the oil buffer.
+1. Extend `OilEntry` in `crates/vee-oil/src/lib.rs` with `link_target: Option<String>` and `link_is_dir: bool` populated in `OilView::open` via `fs::read_link` and `fs::metadata` (following the link to detect directory targets and orphan links), sorting directory symlinks alongside directories just like `oil.nvim`.
+2. Render symlinks in `OilView::render_buffer_text` using `oil.nvim` format: `/{:03} name -> target` for file/orphan symlinks and `/{:03} name/ -> target/` for directory symlinks.
+3. Update `parse_oil_line`, `OilView::path_at_line`, `OilView::plan_operations`, and `FsOp` (`CreateSymlink { path, target }`) to support:
+   - Navigating `<CR>` on symlinks (opening directory targets in oil and file targets as files).
+   - Creating new symlinks (`name -> target`), renaming symlinks, editing symlink targets (delete + recreate symlink), copying symlinks (preserving symlink rather than copying target), and deleting symlinks (including broken/orphan symlinks and directory symlinks via `unlink`/`remove_file` rather than `remove_dir_all`).
+4. Update `parse_oil_display_line` and Oil rendering in `crates/vee-ui/src/viewport.rs` to parse `name -> target`, resolve devicons from the link target, and style symlink names and `-> target` distinctly.
+5. Add unit tests in `crates/vee-oil/src/lib.rs` and `crates/vee-ui/src/viewport.rs`, run workspace tests + clippy + Helix benchmark, and commit with co-author.
