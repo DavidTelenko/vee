@@ -1,6 +1,3 @@
-mod config;
-mod editor;
-
 use std::io::stdout;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,10 +9,9 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use vee_editor::config::load_config;
+use vee_editor::editor::Editor;
 use vee_ui::Surface;
-
-use crate::config::load_config;
-use crate::editor::Editor;
 
 struct TerminalGuard;
 
