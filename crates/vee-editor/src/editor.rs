@@ -1448,7 +1448,7 @@ impl Editor {
 
     async fn handle_finder_key(&mut self, key: KeyEvent) {
         match (key.modifiers, key.code) {
-            (_, KeyCode::Esc) => {
+            (_, KeyCode::Esc) | (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
                 self.finder = None;
                 self.overlay = None;
             }
@@ -1493,6 +1493,29 @@ impl Editor {
                     }
                 }
             }
+            (KeyModifiers::CONTROL, KeyCode::Backspace)
+            | (KeyModifiers::ALT, KeyCode::Backspace)
+            | (KeyModifiers::CONTROL, KeyCode::Char('h'))
+            | (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
+                if let Some(s) = &self.finder {
+                    let pid = s.prompt_buf;
+                    if let Some(b) = self.buffers.get_mut(&pid) {
+                        let mut t = b.text();
+                        delete_last_word_in_string(&mut t);
+                        b.set_virtual_content(&t);
+                    }
+                }
+                self.update_finder_results();
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
+                if let Some(s) = &self.finder {
+                    let pid = s.prompt_buf;
+                    if let Some(b) = self.buffers.get_mut(&pid) {
+                        b.set_virtual_content("");
+                    }
+                }
+                self.update_finder_results();
+            }
             (_, KeyCode::Backspace) => {
                 if let Some(s) = &self.finder {
                     let pid = s.prompt_buf;
@@ -1504,7 +1527,7 @@ impl Editor {
                 }
                 self.update_finder_results();
             }
-            (_, KeyCode::Char(c)) => {
+            (m, KeyCode::Char(c)) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 if let Some(s) = &self.finder {
                     let pid = s.prompt_buf;
                     if let Some(b) = self.buffers.get_mut(&pid) {
@@ -5626,6 +5649,31 @@ impl Editor {
     }
 }
 
+/// Deletes the previous word (or punctuation run) backward from `s`,
+/// matching Neovim/readline `<C-w>` / `<C-BS>` behavior.
+fn delete_last_word_in_string(s: &mut String) {
+    while s.chars().last().is_some_and(|c| c.is_whitespace()) {
+        s.pop();
+    }
+    let Some(last) = s.chars().last() else {
+        return;
+    };
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if is_word(last) {
+        while s.chars().last().is_some_and(is_word) {
+            s.pop();
+        }
+    } else {
+        while s
+            .chars()
+            .last()
+            .is_some_and(|c| !c.is_whitespace() && !is_word(c))
+        {
+            s.pop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5888,6 +5936,39 @@ mod tests {
         // Even in debug builds on a 50k-line file, bounded streaming preview + 50-line parse is fast
         assert!(first_ms < 250.0, "preview load+highlight took {first_ms:.2}ms");
         assert!(cached_ms < 20.0, "cached preview refresh took {cached_ms:.2}ms");
+    }
+
+    #[tokio::test]
+    async fn e2e_finder_ctrl_backspace_deletes_word() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_finder_with_query(PickerKind::Buffers, "foo/bar baz_qux");
+
+        // Ctrl+Backspace deletes `baz_qux`
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)],
+        )
+        .await;
+        let prompt = |ed: &Editor| match &ed.overlay {
+            Some(Overlay::Finder { prompt, .. }) => prompt.clone(),
+            _ => panic!("expected Finder overlay"),
+        };
+        assert_eq!(prompt(&ed), "foo/bar ");
+
+        // Ctrl+H (legacy terminal Ctrl+Backspace) deletes `bar `
+        send_keys(&mut ed, &[ctrl('h')]).await;
+        assert_eq!(prompt(&ed), "foo/");
+
+        // Ctrl+W deletes `/`
+        send_keys(&mut ed, &[ctrl('w')]).await;
+        assert_eq!(prompt(&ed), "foo");
+
+        // Ctrl+U clears the prompt
+        send_keys(&mut ed, &[ctrl('u')]).await;
+        assert_eq!(prompt(&ed), "");
     }
 
     #[tokio::test]
