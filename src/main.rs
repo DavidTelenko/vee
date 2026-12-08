@@ -10,7 +10,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use vee_editor::config::load_config;
-use vee_editor::editor::Editor;
+use vee_editor::editor::{Editor, resolve_restart_exe};
 use vee_ui::Surface;
 
 struct TerminalGuard;
@@ -41,63 +41,100 @@ async fn main() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let (cfg, langs) = load_config();
 
-    let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
+    let restart_plan: Option<(PathBuf, Vec<String>)> = {
+        let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
 
-    if let Some(first_arg) = args.first() {
-        let target = PathBuf::from(first_arg);
-        if let Err(e) = editor.open_path(&target).await {
-            editor.status_message = format!("Error opening {}: {e}", target.display());
-        }
-    } else {
-        // Default: open current working directory in oil.nvim view if no file given
-        let _ = editor.open_oil(&cwd, true);
-    }
-
-    let _guard = TerminalGuard::enter()?;
-    let (w, h) = terminal::size()?;
-    let mut surface = Surface::new(w, h);
-    let mut out = stdout();
-    let mut last_cursor_shape = None;
-    let mut last_cursor_pos: Option<Option<(u16, u16)>> = None;
-
-    loop {
-        editor.poll_lsp_events();
-        let cursor_pos = editor.render(&mut surface);
-        let did_flush = surface.flush(&mut out)?;
-
-        let desired_shape = editor.desired_cursor_shape();
-        if last_cursor_shape != Some(desired_shape) {
-            execute!(out, desired_shape.to_crossterm())?;
-            last_cursor_shape = Some(desired_shape);
-        }
-        if did_flush || last_cursor_pos != Some(cursor_pos) {
-            if let Some((cx, cy)) = cursor_pos {
-                execute!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
-            } else {
-                execute!(out, cursor::Hide)?;
+        if let Some(first_arg) = args.first() {
+            let target = PathBuf::from(first_arg);
+            if let Err(e) = editor.open_path(&target).await {
+                editor.status_message = format!("Error opening {}: {e}", target.display());
             }
-            last_cursor_pos = Some(cursor_pos);
-        }
-
-        if editor.should_quit {
-            break;
-        }
-
-        let poll_ms = if editor.has_pending_async_work() {
-            2
         } else {
-            16
-        };
-        if event::poll(Duration::from_millis(poll_ms))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    editor.handle_key(key).await;
-                }
-                Event::Resize(nw, nh) => {
-                    surface.resize(nw, nh);
-                }
-                _ => {}
+            // Default: open current working directory in oil.nvim view if no file given
+            let _ = editor.open_oil(&cwd, true);
+        }
+
+        let _guard = TerminalGuard::enter()?;
+        let (w, h) = terminal::size()?;
+        let mut surface = Surface::new(w, h);
+        let mut out = stdout();
+        let mut last_cursor_shape = None;
+        let mut last_cursor_pos: Option<Option<(u16, u16)>> = None;
+
+        loop {
+            editor.poll_lsp_events();
+            let cursor_pos = editor.render(&mut surface);
+            let did_flush = surface.flush(&mut out)?;
+
+            let desired_shape = editor.desired_cursor_shape();
+            if last_cursor_shape != Some(desired_shape) {
+                execute!(out, desired_shape.to_crossterm())?;
+                last_cursor_shape = Some(desired_shape);
             }
+            if did_flush || last_cursor_pos != Some(cursor_pos) {
+                if let Some((cx, cy)) = cursor_pos {
+                    execute!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+                } else {
+                    execute!(out, cursor::Hide)?;
+                }
+                last_cursor_pos = Some(cursor_pos);
+            }
+
+            if editor.should_quit {
+                break;
+            }
+
+            let poll_ms = if editor.has_pending_async_work() {
+                2
+            } else {
+                16
+            };
+            if event::poll(Duration::from_millis(poll_ms))? {
+                match event::read()? {
+                    Event::Key(key) => {
+                        editor.handle_key(key).await;
+                    }
+                    Event::Resize(nw, nh) => {
+                        surface.resize(nw, nh);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if editor.should_restart {
+            let restart_args = if editor.restart_args.is_empty() {
+                args
+            } else {
+                editor.restart_args
+            };
+            Some((editor.workspace_root, restart_args))
+        } else {
+            None
+        }
+    };
+
+    if let Some((restart_cwd, restart_args)) = restart_plan {
+        let exe = std::env::current_exe()
+            .map(resolve_restart_exe)
+            .or_else(|_| {
+                std::env::args_os()
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| anyhow::anyhow!("unable to determine executable path"))
+            })?;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&restart_args).current_dir(&restart_cwd);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = cmd.exec();
+            return Err(err.into());
+        }
+        #[cfg(not(unix))]
+        {
+            let status = cmd.status()?;
+            std::process::exit(status.code().unwrap_or(0));
         }
     }
 

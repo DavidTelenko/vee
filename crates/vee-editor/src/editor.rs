@@ -290,6 +290,8 @@ pub struct Editor {
 
     pub status_message: String,
     pub should_quit: bool,
+    pub should_restart: bool,
+    pub restart_args: Vec<String>,
     pub theme: Theme,
     pub keymaps: Keymaps,
     pub(crate) pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
@@ -435,6 +437,8 @@ impl Editor {
             last_find_char: None,
             status_message: String::new(),
             should_quit: false,
+            should_restart: false,
+            restart_args: Vec::new(),
             theme,
             keymaps,
             pending_custom_keys: Vec::new(),
@@ -6990,6 +6994,8 @@ impl Editor {
                 }
             }
             "qa!" | "qall!" => self.should_quit = true,
+            "restart" => self.request_restart(false, arg),
+            "restart!" => self.request_restart(true, arg),
             "wq" | "x" => {
                 let id = self.active_buffer;
                 self.save_active_buffer(None).await;
@@ -7197,6 +7203,31 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Prepares the editor to cleanly restart the current executable in-place.
+    fn request_restart(&mut self, force: bool, arg: &str) {
+        if !force && self.buffers.values().any(|b| b.dirty) {
+            self.status_message = "No write since last change (add ! to override)".into();
+            return;
+        }
+        let target_arg = if !arg.is_empty() {
+            Some(arg.to_string())
+        } else {
+            match &self.active().kind {
+                BufferKind::File(path) => Some(path.to_string_lossy().into_owned()),
+                BufferKind::Oil(dir) => Some(dir.to_string_lossy().into_owned()),
+                _ => self
+                    .buffer_order
+                    .iter()
+                    .rev()
+                    .find_map(|id| self.buffers.get(id)?.kind.file_path())
+                    .map(|p| p.to_string_lossy().into_owned()),
+            }
+        };
+        self.restart_args = target_arg.into_iter().collect();
+        self.should_restart = true;
+        self.should_quit = true;
     }
 
     /// Removes trailing spaces and tabs from every line in the active buffer as one undoable transaction.
@@ -9800,6 +9831,20 @@ pub fn highlight_lsp_hover(
     spans
 }
 
+/// Resolves the executable path to re-exec on `:restart`.
+///
+/// On Linux, if the running binary was replaced on disk (e.g. via `cargo install --path .`),
+/// `/proc/self/exe` appends `" (deleted)"`. Stripping that suffix lets `:restart` launch
+/// the newly installed binary seamlessly.
+pub fn resolve_restart_exe(exe: PathBuf) -> PathBuf {
+    let raw = exe.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        exe
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11562,6 +11607,48 @@ mod tests {
         .await;
         assert_eq!(ed.incsearch_matches.len(), 3);
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    }
+
+    #[tokio::test]
+    async fn e2e_restart_command_guards_dirty_buffers_and_resolves_target() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("restart_test.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Dirty buffer blocks `:restart` without `!`
+        send_keys(&mut ed, &[key('i'), key('x'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.active().dirty);
+        ed.execute_ex_command("restart").await;
+        assert!(!ed.should_restart);
+        assert!(!ed.should_quit);
+        assert!(ed.status_message.contains("No write since last change"));
+
+        // `:restart!` overrides dirty check and captures active file path
+        ed.execute_ex_command("restart!").await;
+        assert!(ed.should_restart);
+        assert!(ed.should_quit);
+        assert_eq!(ed.restart_args, vec![file.to_string_lossy().into_owned()]);
+
+        // Explicit argument overrides active buffer path on clean buffer
+        ed.should_restart = false;
+        ed.should_quit = false;
+        ed.active_mut().dirty = false;
+        ed.execute_ex_command("restart other.rs").await;
+        assert!(ed.should_restart);
+        assert!(ed.should_quit);
+        assert_eq!(ed.restart_args, vec!["other.rs".to_string()]);
+
+        // Linux `/proc/self/exe` `(deleted)` suffix stripping
+        let cleaned = resolve_restart_exe(PathBuf::from("/usr/local/bin/vee (deleted)"));
+        assert_eq!(cleaned, PathBuf::from("/usr/local/bin/vee"));
     }
 
     #[tokio::test]

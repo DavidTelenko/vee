@@ -12,6 +12,6 @@
 ## Tasks
 
 - [x] Implement case insensitive and regex search.
-- [ ] Add restart command.
+- [x] Add restart command.
 - [ ] Add command autocompletion.
 - [ ] Sometimes text from buffers lingers (one semicolor). It's rare.
