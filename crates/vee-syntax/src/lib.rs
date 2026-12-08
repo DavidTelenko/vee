@@ -17,6 +17,57 @@ const PYTHON_TEXTOBJECTS: &str = include_str!("../../../runtime/queries/python/t
 const JS_TEXTOBJECTS: &str = include_str!("../../../runtime/queries/javascript/textobjects.scm");
 const C_TEXTOBJECTS: &str = include_str!("../../../runtime/queries/c/textobjects.scm");
 
+fn bundled_nvim_ts_highlight(lang: &str) -> Option<&'static str> {
+    match lang {
+        "rust" => Some(include_str!("../../../runtime/queries/rust/highlights.scm")),
+        "python" => Some(include_str!("../../../runtime/queries/python/highlights.scm")),
+        "javascript" => Some(include_str!("../../../runtime/queries/javascript/highlights.scm")),
+        "typescript" => Some(include_str!("../../../runtime/queries/typescript/highlights.scm")),
+        "tsx" => Some(include_str!("../../../runtime/queries/tsx/highlights.scm")),
+        "json" => Some(include_str!("../../../runtime/queries/json/highlights.scm")),
+        "toml" => Some(include_str!("../../../runtime/queries/toml/highlights.scm")),
+        "c" => Some(include_str!("../../../runtime/queries/c/highlights.scm")),
+        "bash" => Some(include_str!("../../../runtime/queries/bash/highlights.scm")),
+        "ecma" => Some(include_str!("../../../runtime/queries/ecma/highlights.scm")),
+        "jsx" => Some(include_str!("../../../runtime/queries/jsx/highlights.scm")),
+        _ => None,
+    }
+}
+
+/// Resolves `nvim-treesitter` `; inherits: a,b` header directives recursively.
+fn resolve_inherits(
+    lang: &str,
+    override_root: Option<&PathBuf>,
+    visited: &mut Vec<String>,
+) -> Option<String> {
+    if visited.iter().any(|v| v == lang) {
+        return Some(String::new());
+    }
+    visited.push(lang.to_string());
+
+    let raw = override_root
+        .and_then(|r| std::fs::read_to_string(r.join(lang).join("highlights.scm")).ok())
+        .or_else(|| bundled_nvim_ts_highlight(lang).map(String::from))?;
+
+    let mut out = String::new();
+    if let Some(first_line) = raw.lines().next() {
+        let trimmed = first_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("; inherits:") {
+            for parent in rest.split(',') {
+                let parent = parent.trim().trim_matches(|c| c == '(' || c == ')');
+                if !parent.is_empty() {
+                    if let Some(parent_src) = resolve_inherits(parent, override_root, visited) {
+                        out.push_str(&parent_src);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    out.push_str(&raw);
+    Some(out)
+}
+
 pub struct LanguageGrammar {
     pub name: &'static str,
     pub language: Language,
@@ -194,10 +245,7 @@ impl SyntaxRegistry {
             _ => return None,
         };
 
-        let hl_src = self
-            .override_root
-            .as_ref()
-            .and_then(|r| std::fs::read_to_string(r.join(name).join("highlights.scm")).ok())
+        let hl_src = resolve_inherits(name, self.override_root.as_ref(), &mut Vec::new())
             .unwrap_or_else(|| default_hl.to_string());
 
         let highlights_query = Query::new(&language, &hl_src)
@@ -419,5 +467,35 @@ mod tests {
         state.apply_edits(&rope, &edits);
         let spans2 = state.highlights_in_range(&rope, &reg, 0..25);
         assert!(!spans2.is_empty());
+    }
+
+    #[test]
+    fn all_bundled_languages_compile_with_nvim_treesitter_queries() {
+        let reg = SyntaxRegistry::new();
+        let samples = [
+            ("rust", "pub fn main() { let x = 42; }\n"),
+            ("python", "def hello(x):\n    return x + 1\n"),
+            ("javascript", "const f = (x) => x + 1;\n"),
+            ("typescript", "interface Foo { x: number }\nconst f = (a: Foo) => a.x;\n"),
+            ("tsx", "export const App = () => <div>hello</div>;\n"),
+            ("json", "{\"key\": [1, true, \"val\"]}\n"),
+            ("toml", "[section]\nkey = \"value\"\n"),
+            ("c", "int main(void) { return 0; }\n"),
+            ("bash", "echo \"hello $USER\"\n"),
+        ];
+        for (lang, src) in samples {
+            let rope = Rope::from_str(src);
+            let mut state = SyntaxState::new(lang, &reg)
+                .unwrap_or_else(|e| panic!("failed to init {lang}: {e}"));
+            state.parse_full(&rope);
+            let spans = state.highlights(&rope, &reg);
+            assert!(
+                !spans.is_empty(),
+                "expected non-empty highlights for {lang}"
+            );
+        }
+        // Verify `; inherits:` resolved ecma/jsx for tsx
+        let tsx_resolved = resolve_inherits("tsx", None, &mut Vec::new()).unwrap();
+        assert!(tsx_resolved.contains("@tag") || tsx_resolved.contains("jsx"));
     }
 }

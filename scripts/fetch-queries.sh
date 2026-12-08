@@ -4,7 +4,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE_URL="https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/main/runtime/queries"
-LANGS=(rust python javascript typescript json toml c bash)
+LANGS=(rust python javascript typescript tsx json toml c bash ecma jsx)
 
 for lang in "${LANGS[@]}"; do
     mkdir -p "$REPO_ROOT/runtime/queries/$lang"
