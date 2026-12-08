@@ -160,6 +160,8 @@ pub struct Editor {
     pub buffer_history: Vec<BufferId>,
     pub buffer_history_idx: usize,
     pub buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>,
+    pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
+    last_mtime_check: std::time::Instant,
     pub zen_mode: bool,
     saved_line_numbers: bool,
     saved_signcolumn: bool,
@@ -254,6 +256,8 @@ impl Editor {
             buffer_history: Vec::new(),
             buffer_history_idx: 0,
             buffer_jumplists: HashMap::new(),
+            buffer_mtimes: HashMap::new(),
+            last_mtime_check: std::time::Instant::now(),
             zen_mode: false,
             saved_line_numbers,
             saved_signcolumn,
@@ -446,13 +450,14 @@ impl Editor {
             self.workspace_root.join(path)
         };
 
-        // Reuse already open buffer if present
+        // Reuse already open buffer if present (and reload if changed on disk while clean)
         if let Some((&id, _)) = self
             .buffers
             .iter()
             .find(|(_, b)| matches!(&b.kind, BufferKind::File(p) if p == &abs))
         {
             self.switch_buffer(id);
+            self.check_external_modifications(true);
             return Ok(id);
         }
 
@@ -463,6 +468,11 @@ impl Editor {
         };
 
         let id = self.create_buffer(BufferKind::File(abs.clone()), &text);
+        if let Ok(meta) = std::fs::metadata(&abs)
+            && let Ok(mtime) = meta.modified()
+        {
+            self.buffer_mtimes.insert(id, mtime);
+        }
         self.switch_buffer(id);
 
         if let Some(fff) = &self.fff {
@@ -476,6 +486,89 @@ impl Editor {
         }
 
         Ok(id)
+    }
+
+    /// Reloads a file buffer from disk (`:e` / `:e!`).
+    /// When `force == false`, refuses if the buffer has unsaved local edits.
+    pub fn reload_buffer(&mut self, id: BufferId, force: bool) -> bool {
+        let Some(buf) = self.buffers.get(&id) else {
+            return false;
+        };
+        let BufferKind::File(path) = buf.kind.clone() else {
+            self.status_message = "Not a file buffer".into();
+            return false;
+        };
+        if !force && buf.dirty {
+            self.status_message = "No write since last change (add ! to override)".into();
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            self.status_message = format!("Failed to read {}", path.display());
+            return false;
+        };
+        if let Some(buf) = self.buffers.get_mut(&id) {
+            buf.rope = ropey::Rope::from_str(&text);
+            buf.cursors.clamp_all(buf.rope.len_chars());
+            buf.version += 1;
+            buf.mark_saved();
+        }
+        if let Ok(meta) = std::fs::metadata(&path)
+            && let Ok(mtime) = meta.modified()
+        {
+            self.buffer_mtimes.insert(id, mtime);
+        }
+        self.init_syntax_for_buffer(id);
+        self.reload_git_base_and_signs(id);
+        self.highlight_cache.remove(&id);
+        if let Some(buf) = self.buffers.get(&id)
+            && let Some(lang) = &buf.language
+            && let Some(client) = self.lsp_clients.get(lang)
+        {
+            let _ = client.did_change(&path, buf.version as i32, &text);
+        }
+        self.status_message = format!("Reloaded {}", path.display());
+        true
+    }
+
+    /// Checks whether the active file buffer was modified externally on disk.
+    /// If clean, auto-reloads it; if dirty, warns the user to run `:e!`.
+    pub fn check_external_modifications(&mut self, force_check: bool) {
+        if !force_check && self.last_mtime_check.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        self.last_mtime_check = std::time::Instant::now();
+        let id = self.active_buffer;
+        let Some(buf) = self.buffers.get(&id) else {
+            return;
+        };
+        let BufferKind::File(path) = buf.kind.clone() else {
+            return;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        let Ok(disk_mtime) = meta.modified() else {
+            return;
+        };
+        let prev_mtime = self.buffer_mtimes.get(&id).copied();
+        if prev_mtime.is_some_and(|m| m != disk_mtime) {
+            if !buf.dirty {
+                if self.reload_buffer(id, true) {
+                    self.status_message = format!(
+                        "File changed on disk; reloaded {}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    );
+                }
+            } else {
+                self.buffer_mtimes.insert(id, disk_mtime);
+                self.status_message =
+                    "Warning: file changed on disk (use :e! to reload)".into();
+            }
+        } else if prev_mtime.is_none() {
+            self.buffer_mtimes.insert(id, disk_mtime);
+        }
     }
 
     /// Updates the editor's workspace root directory (and refreshes git/fff context).
@@ -900,6 +993,7 @@ impl Editor {
 
     /// Drains any pending async LSP and background Tree-sitter events.
     pub fn poll_lsp_events(&mut self) {
+        self.check_external_modifications(false);
         while let Ok((id, state)) = self.syntax_ready_rx.try_recv() {
             self.syntax_states.insert(id, state);
             self.highlight_cache.remove(&id);
@@ -4442,11 +4536,26 @@ impl Editor {
                 }
             }
             "e" | "edit" => {
-                if !arg.is_empty() {
-                    if let Err(e) = self.open_path(arg).await {
-                        self.status_message = format!("Error opening {arg}: {e}");
+                if arg.is_empty() {
+                    self.reload_buffer(self.active_buffer, false);
+                } else if let Err(e) = self.open_path(arg).await {
+                    self.status_message = format!("Error opening {arg}: {e}");
+                }
+            }
+            "e!" | "edit!" => {
+                if arg.is_empty() {
+                    self.reload_buffer(self.active_buffer, true);
+                } else {
+                    match self.open_path(arg).await {
+                        Ok(id) => {
+                            self.reload_buffer(id, true);
+                        }
+                        Err(e) => self.status_message = format!("Error opening {arg}: {e}"),
                     }
                 }
+            }
+            "checktime" => {
+                self.check_external_modifications(true);
             }
             "bn" | "bnext" => self.cycle_buffer(1),
             "bp" | "bprev" => self.cycle_buffer(-1),
@@ -4583,6 +4692,11 @@ impl Editor {
                 match std::fs::write(&target, &text) {
                     Ok(()) => {
                         self.active_mut().mark_saved();
+                        if let Ok(meta) = std::fs::metadata(&target)
+                            && let Ok(mtime) = meta.modified()
+                        {
+                            self.buffer_mtimes.insert(id, mtime);
+                        }
                         self.reload_git_base_and_signs(id);
                         if let Some(lang) = self.active().language.clone() {
                             if let Some(client) = self.lsp_clients.get(&lang) {
@@ -6366,6 +6480,39 @@ mod tests {
         send_keys(&mut ed, &[ctrl('i')]).await;
         assert_eq!(ed.active_buffer, b1);
         assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 2);
+    }
+
+    #[tokio::test]
+    async fn e2e_reload_buffer_modified_externally() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("ext.txt");
+        std::fs::write(&file, "original\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+        assert_eq!(ed.active().text(), "original\n");
+
+        // Modify file externally on disk; `:e` reloads it cleanly
+        std::fs::write(&file, "updated_v1\n").unwrap();
+        ed.execute_ex_command("e").await;
+        assert_eq!(ed.active().text(), "updated_v1\n");
+        assert!(!ed.active().dirty);
+
+        // Make a local unsaved edit, then modify file externally:
+        // `:e` refuses to overwrite unsaved edits, `:e!` forces reload!
+        send_keys(&mut ed, &[key('i'), key('X'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.active().dirty);
+        std::fs::write(&file, "updated_v2\n").unwrap();
+
+        ed.execute_ex_command("e").await;
+        assert!(ed.active().text().starts_with('X'));
+        assert!(ed.status_message.contains("add !"));
+
+        ed.execute_ex_command("e!").await;
+        assert_eq!(ed.active().text(), "updated_v2\n");
+        assert!(!ed.active().dirty);
     }
 
     #[tokio::test]

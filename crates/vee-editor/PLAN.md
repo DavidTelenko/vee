@@ -1,9 +1,11 @@
-# Plan: Fix Buffer Navigation (`Alt+o`/`Alt+i`) and In-Buffer Jumplist (`Ctrl+o`/`Ctrl+i`)
+# Plan: Support Reloading Externally Modified Buffers (`:e`, `:e!`, `:checktime`, Auto-Reload)
 
-1. Add `KeyAction::BufferPrev` and `KeyAction::BufferNext` to `crates/vee-editor/src/keymap.rs`.
-2. In `crates/vee-editor/src/editor.rs`:
-   - Track dedicated buffer navigation history (`buffer_history: Vec<BufferId>`, `buffer_history_idx: usize`) updated on `switch_buffer`, with `buffer_prev()` (`Alt+o`) and `buffer_next()` (`Alt+i`) navigating cleanly without truncating forward history.
-   - Track per-buffer point jumplist (`buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>`) for `Ctrl+o` (`jump_back`) and `Ctrl+i` / Normal `Tab` (`jump_forward`).
-   - Record in-buffer jump points on `gg`, `G`, search (`/`, `?`, `n`, `N`), `half_page_scroll`, `%`/`gm`, `{`/`}`, hop jump, and LSP goto-definition.
-3. Update `runtime/config.toml` (`A-o = "buffer_prev"`, `A-i = "buffer_next"`, `C-o = "jump_backward"`, `C-i = "jump_forward"`).
-4. Add an E2E test verifying both `Alt+o`/`Alt+i` multi-buffer navigation and `Ctrl+o`/`Ctrl+i` in-buffer point navigation.
+1. Track per-buffer file modification timestamps (`buffer_mtimes: HashMap<BufferId, SystemTime>`) in `Editor` (`crates/vee-editor/src/editor.rs`), updated on `open_path`, `save_active_buffer`, and `reload_buffer`.
+2. Add `Editor::reload_buffer(&mut self, id: BufferId, force: bool) -> bool`:
+   - Refuses to discard unsaved changes unless `force == true` (`:e!`).
+   - Reloads file text from disk, clamps cursors, resets `dirty`, refreshes Tree-sitter syntax, git signs, and notifies LSP.
+3. Add `Editor::check_external_modifications(&mut self, force_check: bool)`:
+   - Checks active file buffer mtime (throttled to ~1s in `poll_lsp_events`, immediate on `:checktime` or `open_path` buffer reuse).
+   - Auto-reloads when buffer is clean; warns user to use `:e!` when buffer has unsaved edits.
+4. Wire `:e` (no-arg reload), `:e!` (force reload), and `:checktime` in `execute_ex_command`.
+5. Add an E2E test verifying external modification reload via `:e`, `:e!` (when dirty), and `:checktime` (auto-reload when clean).
