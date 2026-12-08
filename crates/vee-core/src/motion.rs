@@ -150,6 +150,81 @@ fn line_visible_len(rope: &Rope, line_idx: usize) -> usize {
     n
 }
 
+/// Computes the char-offset starts of continuation visual rows for `line` wrapped to
+/// `wrap_width` columns, breaking after whitespace so words are kept intact whenever possible.
+///
+/// Returns an empty `Vec` when the line fits on a single row (`vis_len <= wrap_width`).
+pub fn wrap_line_row_starts(line: ropey::RopeSlice<'_>, wrap_width: usize) -> Vec<usize> {
+    if wrap_width == 0 {
+        return Vec::new();
+    }
+    let mut vis_len = line.len_chars();
+    if vis_len > 0 && line.char(vis_len - 1) == '\n' {
+        vis_len -= 1;
+    }
+    if vis_len > 0 && line.char(vis_len - 1) == '\r' {
+        vis_len -= 1;
+    }
+    if vis_len <= wrap_width {
+        return Vec::new();
+    }
+
+    let mut breaks = Vec::new();
+    let mut row_start = 0usize;
+
+    while row_start + wrap_width < vis_len {
+        let hard_end = row_start + wrap_width;
+        // Scan backward from `hard_end` to find the latest whitespace boundary `b`
+        // (where `line.char(b - 1)` is whitespace) so we don't split a word mid-word.
+        let mut chosen_break = None;
+        for b in ((row_start + 1)..=hard_end).rev() {
+            if line.char(b - 1).is_whitespace() {
+                // Avoid creating a whitespace-only row if the following word still exceeds
+                // `wrap_width` anyway (in that case hard-breaking is cleaner).
+                let has_non_ws_before = (row_start..b).any(|i| !line.char(i).is_whitespace());
+                if has_non_ws_before {
+                    chosen_break = Some(b);
+                    break;
+                }
+                let mut next_word_end = b;
+                while next_word_end < vis_len && !line.char(next_word_end).is_whitespace() {
+                    next_word_end += 1;
+                }
+                if next_word_end - b <= wrap_width {
+                    chosen_break = Some(b);
+                    break;
+                }
+            }
+        }
+        let next_start = chosen_break.unwrap_or(hard_end);
+        breaks.push(next_start);
+        row_start = next_start;
+    }
+
+    breaks
+}
+
+fn wrapped_row_bounds(vis_len: usize, breaks: &[usize], row: usize) -> (usize, usize) {
+    let start = if row == 0 { 0 } else { breaks[row - 1] };
+    let end = if row < breaks.len() {
+        breaks[row]
+    } else {
+        vis_len
+    };
+    (start, end)
+}
+
+fn wrapped_row_count(vis_len: usize, breaks: &[usize], wrap_width: usize, allow_past_end: bool) -> usize {
+    let base = breaks.len() + 1;
+    if allow_past_end && vis_len > 0 {
+        let last_start = breaks.last().copied().unwrap_or(0);
+        if vis_len.saturating_sub(last_start) >= wrap_width {
+            return base + 1;
+        }
+    }
+    base
+}
+
 /// Move down by visual wrapped display lines (width `wrap_width`), preserving sticky visual column.
 pub fn move_down_wrapped(
     rope: &Rope,
@@ -167,23 +242,24 @@ pub fn move_down_wrapped(
         .char_to_line(pos.min(rope.len_chars()))
         .min(total_lines.saturating_sub(1));
     let cur_col = pos.saturating_sub(rope.line_to_char(cur_line));
-    let mut sub_row = cur_col / wrap_width;
-    let vis_col = cur_col % wrap_width;
+
+    let mut breaks = wrap_line_row_starts(rope.line(cur_line), wrap_width);
+    let mut vis_len = line_visible_len(rope, cur_line);
+    let mut sub_row = breaks.partition_point(|&b| b <= cur_col);
+    let (cur_r_start, _) = wrapped_row_bounds(vis_len, &breaks, sub_row.min(breaks.len()));
+    let vis_col = cur_col.saturating_sub(cur_r_start);
     let target_vis_col = *sticky_col.get_or_insert(vis_col);
     let max_line = total_lines.saturating_sub(1);
 
     for _ in 0..count {
-        let vis_len = line_visible_len(rope, cur_line);
-        let has_next_sub_row = if allow_past_end {
-            vis_len > 0 && (sub_row + 1) * wrap_width <= vis_len
-        } else {
-            (sub_row + 1) * wrap_width < vis_len
-        };
-        if has_next_sub_row {
+        let num_rows = wrapped_row_count(vis_len, &breaks, wrap_width, allow_past_end);
+        if sub_row + 1 < num_rows {
             sub_row += 1;
         } else if cur_line < max_line {
             cur_line += 1;
             sub_row = 0;
+            breaks = wrap_line_row_starts(rope.line(cur_line), wrap_width);
+            vis_len = line_visible_len(rope, cur_line);
         } else {
             break;
         }
@@ -191,8 +267,16 @@ pub fn move_down_wrapped(
 
     let start = rope.line_to_char(cur_line);
     let end = line_last_char(rope, cur_line, allow_past_end);
-    let row_end_col = (sub_row + 1) * wrap_width - 1;
-    let desired_col = (sub_row * wrap_width + target_vis_col).min(row_end_col);
+    if sub_row > breaks.len() {
+        // Extra Insert-mode EOL row after a full-width last row
+        return end;
+    }
+    let (r_start, r_end) = wrapped_row_bounds(vis_len, &breaks, sub_row);
+    let desired_col = if sub_row < breaks.len() {
+        (r_start + target_vis_col).min(r_end.saturating_sub(1))
+    } else {
+        r_start + target_vis_col
+    };
     (start + desired_col).min(end)
 }
 
@@ -213,8 +297,12 @@ pub fn move_up_wrapped(
         .char_to_line(pos.min(rope.len_chars()))
         .min(total_lines.saturating_sub(1));
     let cur_col = pos.saturating_sub(rope.line_to_char(cur_line));
-    let mut sub_row = cur_col / wrap_width;
-    let vis_col = cur_col % wrap_width;
+
+    let mut breaks = wrap_line_row_starts(rope.line(cur_line), wrap_width);
+    let mut vis_len = line_visible_len(rope, cur_line);
+    let mut sub_row = breaks.partition_point(|&b| b <= cur_col);
+    let (cur_r_start, _) = wrapped_row_bounds(vis_len, &breaks, sub_row.min(breaks.len()));
+    let vis_col = cur_col.saturating_sub(cur_r_start);
     let target_vis_col = *sticky_col.get_or_insert(vis_col);
 
     for _ in 0..count {
@@ -222,12 +310,10 @@ pub fn move_up_wrapped(
             sub_row -= 1;
         } else if cur_line > 0 {
             cur_line -= 1;
-            let prev_len = line_visible_len(rope, cur_line);
-            sub_row = if allow_past_end {
-                prev_len / wrap_width
-            } else {
-                prev_len.saturating_sub(1) / wrap_width
-            };
+            breaks = wrap_line_row_starts(rope.line(cur_line), wrap_width);
+            vis_len = line_visible_len(rope, cur_line);
+            let num_rows = wrapped_row_count(vis_len, &breaks, wrap_width, allow_past_end);
+            sub_row = num_rows.saturating_sub(1);
         } else {
             break;
         }
@@ -235,8 +321,15 @@ pub fn move_up_wrapped(
 
     let start = rope.line_to_char(cur_line);
     let end = line_last_char(rope, cur_line, allow_past_end);
-    let row_end_col = (sub_row + 1) * wrap_width - 1;
-    let desired_col = (sub_row * wrap_width + target_vis_col).min(row_end_col);
+    if sub_row > breaks.len() {
+        return end;
+    }
+    let (r_start, r_end) = wrapped_row_bounds(vis_len, &breaks, sub_row);
+    let desired_col = if sub_row < breaks.len() {
+        (r_start + target_vis_col).min(r_end.saturating_sub(1))
+    } else {
+        r_start + target_vis_col
+    };
     (start + desired_col).min(end)
 }
 
@@ -1307,5 +1400,32 @@ mod tests {
             ..opts
         };
         assert_eq!(spider_move_w(&rope, p6, 1, skip_opts), p8);
+    }
+
+    #[test]
+    fn word_boundary_wrapping_and_visual_navigation() {
+        let rope = Rope::from_str("hello world foo\nsupercalifragilistic\n");
+        // Line 0 ("hello world foo", len 15) at width 10 wraps at index 6 ("hello " | "world foo")
+        assert_eq!(wrap_line_row_starts(rope.line(0), 10), vec![6]);
+        // Line 1 ("supercalifragilistic", len 20) has no spaces -> hard wrap at 10
+        assert_eq!(wrap_line_row_starts(rope.line(1), 10), vec![10]);
+
+        // Visual navigation from col 2 ('l' in "hello") down -> col 2 of row 1 ('r' in "world" = char 8)
+        let mut sticky = None;
+        let p1 = move_down_wrapped(&rope, 2, 1, &mut sticky, 10, false);
+        assert_eq!(p1, 8);
+        assert_eq!(rope.char(p1), 'r');
+
+        // Down again -> line 1, col 2 ('p' in "supercalif")
+        let p2 = move_down_wrapped(&rope, p1, 1, &mut sticky, 10, false);
+        assert_eq!(rope.char(p2), 'p');
+
+        // Up -> back to char 8 ('r' in "world")
+        let p3 = move_up_wrapped(&rope, p2, 1, &mut sticky, 10, false);
+        assert_eq!(p3, 8);
+
+        // Up -> back to char 2 ('l' in "hello")
+        let p4 = move_up_wrapped(&rope, p3, 1, &mut sticky, 10, false);
+        assert_eq!(p4, 2);
     }
 }

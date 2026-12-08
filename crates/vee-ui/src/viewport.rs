@@ -526,6 +526,13 @@ pub fn render_buffer_in_rect(
         } else {
             usize::MAX
         };
+        let text_w = w.saturating_sub(gutter_w) as usize;
+        let wrap_breaks = if wrap && text_w > 0 && line_slice.len_chars() > text_w {
+            vee_core::motion::wrap_line_row_starts(line_slice, text_w)
+        } else {
+            Vec::new()
+        };
+        let mut next_wrap_idx = 0usize;
         for ch in line_slice.chars() {
             if ch == '\n' || ch == '\r' {
                 break;
@@ -547,7 +554,13 @@ pub fn render_buffer_in_rect(
                 char_offset += 1;
                 continue;
             }
-            if wrap && x >= w {
+            let at_word_break = wrap
+                && next_wrap_idx < wrap_breaks.len()
+                && visible_col == wrap_breaks[next_wrap_idx];
+            if wrap && (x >= w || at_word_break) {
+                if at_word_break {
+                    next_wrap_idx += 1;
+                }
                 screen_row += 1;
                 if screen_row >= text_height {
                     line_clipped_bottom = true;
@@ -1629,6 +1642,7 @@ mod tests {
         opts.show_line_numbers = false;
         opts.show_signcolumn = true; // gutter_w = 2, text_w = 10
         opts.wrap = true;
+        opts.list_chars.enabled = false;
 
         let cursor_pos = render_buffer(&mut surface, &buf, &theme, &opts);
         // Row 0: "0123456789" at x=2..12
@@ -1864,5 +1878,39 @@ mod tests {
         assert_eq!(surface.cell_at(0, 2).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(1, 2).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(2, 2).unwrap().ch, 'l');
+    }
+
+    #[test]
+    fn render_buffer_word_wraps_without_splitting_words() {
+        use vee_core::{Buffer, BufferId, BufferKind};
+        // "hello world foo" (15 chars) with text_w = 10 should wrap as:
+        //   row 0: "hello "
+        //   row 1: "world foo"
+        // (keeping "world" intact instead of splitting "worl" / "d foo").
+        let buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Scratch("wordwrap".into()),
+            "hello world foo\nsupercalifragilistic\n",
+        );
+        let mut surface = Surface::new(12, 8);
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = true; // gutter_w = 2, text_w = 10
+        opts.wrap = true;
+        opts.list_chars.enabled = false;
+
+        render_buffer(&mut surface, &buf, &theme, &opts);
+
+        let row_str = |y: u16| -> String {
+            (2..12)
+                .map(|x| surface.cell_at(x, y).unwrap().ch)
+                .collect::<String>()
+        };
+        assert_eq!(row_str(0).trim_end(), "hello");
+        assert_eq!(row_str(1).trim_end(), "world foo");
+        // Single 20-char word falls back to hard-wrap at width 10
+        assert_eq!(row_str(2), "supercalif");
+        assert_eq!(row_str(3), "ragilistic");
     }
 }
