@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::ops::{apply_patch, git_dir};
-use crate::{current_branch, run_git};
+use crate::run_git;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatusSection {
@@ -199,34 +199,142 @@ pub struct GitStatusView {
     pub expanded_diffs: HashSet<(StatusSection, String)>,
 }
 
+/// Parsed header from the `## ...` line of `git status --porcelain=v1 -b`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PorcelainBranchHeader {
+    branch: Option<String>,
+    upstream: Option<String>,
+    ahead: usize,
+    behind: usize,
+    unborn: bool,
+    gone: bool,
+}
+
+fn parse_porcelain_branch_header(line: &str) -> PorcelainBranchHeader {
+    let mut out = PorcelainBranchHeader::default();
+    let Some(rest) = line.strip_prefix("## ") else {
+        return out;
+    };
+    if let Some(b) = rest
+        .strip_prefix("No commits yet on ")
+        .or_else(|| rest.strip_prefix("Initial commit on "))
+    {
+        out.unborn = true;
+        out.branch = Some(b.trim().to_string());
+        return out;
+    }
+    if rest.starts_with("HEAD (no branch)") {
+        return out;
+    }
+    if let Some((local, rhs)) = rest.split_once("...") {
+        out.branch = Some(local.to_string());
+        if let Some((up, bracket)) = rhs.split_once(" [") {
+            out.upstream = Some(up.to_string());
+            let inner = bracket.trim_end_matches(']');
+            for part in inner.split(',') {
+                let p = part.trim();
+                if let Some(n) = p.strip_prefix("ahead ") {
+                    out.ahead = n.parse().unwrap_or(0);
+                } else if let Some(n) = p.strip_prefix("behind ") {
+                    out.behind = n.parse().unwrap_or(0);
+                } else if p == "gone" {
+                    out.gone = true;
+                }
+            }
+        } else {
+            out.upstream = Some(rhs.trim().to_string());
+        }
+    } else {
+        out.branch = Some(rest.trim().to_string());
+    }
+    out
+}
+
 impl GitStatusView {
     pub fn load(repo_root: impl AsRef<Path>) -> Result<Self> {
         let repo_root = repo_root.as_ref().to_path_buf();
-        let branch = current_branch(&repo_root);
-        let head = match branch.as_deref() {
-            Some("HEAD") | None => run_git(&repo_root, &["rev-parse", "--short", "HEAD"])
+
+        // Run independent git metadata queries concurrently to minimize subprocess wall-clock time.
+        let (porcelain_res, gdir, rebase_cfg_raw, push_target_raw) = std::thread::scope(|s| {
+            let root = repo_root.as_path();
+            let h_status = s.spawn(move || run_git(root, &["status", "--porcelain=v1", "-b"]));
+            let h_gdir = s.spawn(move || git_dir(root));
+            let h_cfg = s.spawn(move || {
+                run_git(
+                    root,
+                    &[
+                        "config",
+                        "--get-regexp",
+                        r"^(branch\..*\.rebase|pull\.rebase)$",
+                    ],
+                )
+                .ok()
+            });
+            let h_push = s.spawn(move || {
+                run_git(
+                    root,
+                    &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}"],
+                )
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            });
+            (
+                h_status.join().unwrap_or_else(|_| Err(anyhow::anyhow!("git status panicked"))),
+                h_gdir.join().unwrap_or(None),
+                h_cfg.join().unwrap_or(None),
+                h_push.join().unwrap_or(None),
+            )
+        });
+
+        let porcelain = porcelain_res?;
+        let mut lines_iter = porcelain.lines();
+        let mut branch_hdr = PorcelainBranchHeader::default();
+        let mut first_entry_line: Option<&str> = None;
+        if let Some(first) = lines_iter.next() {
+            if first.starts_with("## ") {
+                branch_hdr = parse_porcelain_branch_header(first);
+            } else {
+                first_entry_line = Some(first);
+            }
+        }
+
+        let branch = branch_hdr.branch.clone();
+        let head = if branch_hdr.unborn {
+            branch_hdr
+                .branch
+                .clone()
+                .unwrap_or_else(|| "(unborn)".to_string())
+        } else if let Some(ref b) = branch {
+            b.clone()
+        } else {
+            run_git(&repo_root, &["rev-parse", "--short", "HEAD"])
                 .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "(unborn)".to_string()),
-            Some(b) => b.to_string(),
+                .unwrap_or_else(|_| "(unborn)".to_string())
         };
 
-        // Upstream / push refs (like vim-fugitive's Merge/Rebase/Pull/Push headers)
-        let upstream = run_git(
-            &repo_root,
-            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-        )
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        let upstream = if branch_hdr.gone {
+            None
+        } else {
+            branch_hdr.upstream.clone()
+        };
 
         let pull_label = upstream.as_ref().map(|u| {
-            let rebase_cfg = branch
-                .as_deref()
-                .and_then(|b| {
-                    run_git(&repo_root, &["config", "--get", &format!("branch.{b}.rebase")]).ok()
-                })
-                .or_else(|| run_git(&repo_root, &["config", "--get", "pull.rebase"]).ok())
-                .map(|s| s.trim().to_lowercase());
+            let mut branch_rebase: Option<String> = None;
+            let mut pull_rebase: Option<String> = None;
+            let branch_key = branch.as_deref().map(|b| format!("branch.{b}.rebase"));
+            if let Some(ref raw) = rebase_cfg_raw {
+                for line in raw.lines() {
+                    if let Some((k, v)) = line.split_once(' ') {
+                        if branch_key.as_deref() == Some(k) {
+                            branch_rebase = Some(v.trim().to_lowercase());
+                        } else if k == "pull.rebase" {
+                            pull_rebase = Some(v.trim().to_lowercase());
+                        }
+                    }
+                }
+            }
+            let rebase_cfg = branch_rebase.or(pull_rebase);
             let label = match rebase_cfg.as_deref() {
                 Some("true" | "merges" | "interactive" | "preserve") => "Rebase",
                 Some("false") => "Merge",
@@ -235,21 +343,13 @@ impl GitStatusView {
             (label.to_string(), u.clone())
         });
 
-        let push_target = run_git(
-            &repo_root,
-            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}"],
-        )
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && Some(s) != upstream.as_ref());
+        let push_target = push_target_raw.filter(|s| Some(s) != upstream.as_ref());
 
-        // Parse `git status --porcelain=v1`
-        let porcelain = run_git(&repo_root, &["status", "--porcelain=v1"])?;
         let mut untracked = Vec::new();
         let mut unstaged = Vec::new();
         let mut staged = Vec::new();
 
-        for line in porcelain.lines() {
+        for line in first_entry_line.into_iter().chain(lines_iter) {
             if line.len() < 4 {
                 continue;
             }
@@ -309,67 +409,122 @@ impl GitStatusView {
         }
 
         // Rebase / Cherry-pick / Revert state from `.git/`
-        let gdir = git_dir(&repo_root);
         let (rebasing_head, rebasing) = load_rebase_state(gdir.as_deref());
         let (sequencing_label, sequencing) = load_sequencing_state(&repo_root, gdir.as_deref());
 
-        // Unpushed & Unpulled commits (matching vim-fugitive)
-        let mut unpushed_label = None;
-        let mut unpushed = Vec::new();
-        let mut unpulled_label = None;
-        let mut unpulled = Vec::new();
+        let has_stash_ref = gdir.as_deref().map_or(true, |d| {
+            d.join("refs/stash").exists() || d.join("logs/refs/stash").exists()
+        });
 
-        if let Some(ref up) = upstream {
-            let up_commits = query_log_commits(&repo_root, &[&format!("{up}..HEAD")], StatusSection::Unpushed, 128);
-            if !up_commits.is_empty() {
-                unpushed_label = Some(format!("Unpushed to {up}"));
-                unpushed = up_commits;
-            }
-            let down_commits = query_log_commits(&repo_root, &[&format!("HEAD..{up}")], StatusSection::Unpulled, 128);
-            if !down_commits.is_empty() {
-                unpulled_label = Some(format!("Unpulled from {up}"));
-                unpulled = down_commits;
-            }
-        } else if rebasing.is_empty() {
-            // Check commits not on any remote (if remotes exist)
-            let has_remotes = run_git(&repo_root, &["remote"])
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            if has_remotes {
-                let local_only = query_log_commits(
-                    &repo_root,
-                    &["HEAD", "--not", "--remotes"],
-                    StatusSection::Unpushed,
-                    64,
-                );
-                if !local_only.is_empty() {
-                    unpushed_label = Some("Unpushed to *".to_string());
-                    unpushed = local_only;
+        // Second parallel wave: only query commit logs & stashes that are actually needed.
+        let (unpushed_label, unpushed, unpulled_label, unpulled, stashes, recent_commits) =
+            std::thread::scope(|s| {
+                let root = repo_root.as_path();
+                let up_ref = upstream.as_deref();
+                let ahead = branch_hdr.ahead;
+                let behind = branch_hdr.behind;
+                let is_rebasing = !rebasing.is_empty();
+                let is_unborn = branch_hdr.unborn;
+
+                let h_stashes = s.spawn(move || {
+                    if !has_stash_ref {
+                        return Vec::new();
+                    }
+                    run_git(root, &["stash", "list", "--pretty=format:%gd\t%s"])
+                        .unwrap_or_default()
+                        .lines()
+                        .enumerate()
+                        .filter_map(|(idx, line)| {
+                            let (r, subj) = line.split_once('\t')?;
+                            Some(StashEntry {
+                                index: idx,
+                                reference: r.to_string(),
+                                subject: subj.to_string(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+
+                let h_unpushed = s.spawn(move || -> (Option<String>, Vec<CommitEntry>) {
+                    if is_unborn {
+                        return (None, Vec::new());
+                    }
+                    if let Some(up) = up_ref {
+                        if ahead > 0 {
+                            let commits = query_log_commits(
+                                root,
+                                &[&format!("{up}..HEAD")],
+                                StatusSection::Unpushed,
+                                128,
+                            );
+                            if !commits.is_empty() {
+                                return (Some(format!("Unpushed to {up}")), commits);
+                            }
+                        }
+                    } else if !is_rebasing {
+                        let has_remotes = run_git(root, &["remote"])
+                            .map(|r| !r.trim().is_empty())
+                            .unwrap_or(false);
+                        if has_remotes {
+                            let local_only = query_log_commits(
+                                root,
+                                &["HEAD", "--not", "--remotes"],
+                                StatusSection::Unpushed,
+                                64,
+                            );
+                            if !local_only.is_empty() {
+                                return (Some("Unpushed to *".to_string()), local_only);
+                            }
+                        }
+                    }
+                    (None, Vec::new())
+                });
+
+                let h_unpulled = s.spawn(move || -> (Option<String>, Vec<CommitEntry>) {
+                    if !is_unborn
+                        && let Some(up) = up_ref
+                        && behind > 0
+                    {
+                        let commits = query_log_commits(
+                            root,
+                            &[&format!("HEAD..{up}")],
+                            StatusSection::Unpulled,
+                            128,
+                        );
+                        if !commits.is_empty() {
+                            return (Some(format!("Unpulled from {up}")), commits);
+                        }
+                    }
+                    (None, Vec::new())
+                });
+
+                // When upstream is set and ahead == 0 && behind == 0, we already know we need recent commits;
+                // fetch them in parallel with stashes!
+                let need_recent_now = !is_unborn && up_ref.is_some() && ahead == 0 && behind == 0;
+                let h_recent = s.spawn(move || {
+                    if need_recent_now {
+                        query_log_commits(root, &["HEAD"], StatusSection::Recent, 10)
+                    } else {
+                        Vec::new()
+                    }
+                });
+
+                let (unpushed_label, unpushed) = h_unpushed.join().unwrap_or((None, Vec::new()));
+                let (unpulled_label, unpulled) = h_unpulled.join().unwrap_or((None, Vec::new()));
+                let stashes = h_stashes.join().unwrap_or_default();
+                let mut recent_commits = h_recent.join().unwrap_or_default();
+                if !need_recent_now && !is_unborn && unpushed.is_empty() && unpulled.is_empty() {
+                    recent_commits = query_log_commits(root, &["HEAD"], StatusSection::Recent, 10);
                 }
-            }
-        }
-
-        // Stashes
-        let stashes: Vec<StashEntry> = run_git(&repo_root, &["stash", "list", "--pretty=format:%gd\t%s"])
-            .unwrap_or_default()
-            .lines()
-            .enumerate()
-            .filter_map(|(idx, line)| {
-                let (r, subj) = line.split_once('\t')?;
-                Some(StashEntry {
-                    index: idx,
-                    reference: r.to_string(),
-                    subject: subj.to_string(),
-                })
-            })
-            .collect();
-
-        // Recent commits (shown when no unpushed/unpulled so local-only repos still have commits to inspect/fixup/revert)
-        let recent_commits = if unpushed.is_empty() && unpulled.is_empty() {
-            query_log_commits(&repo_root, &["HEAD"], StatusSection::Recent, 10)
-        } else {
-            Vec::new()
-        };
+                (
+                    unpushed_label,
+                    unpushed,
+                    unpulled_label,
+                    unpulled,
+                    stashes,
+                    recent_commits,
+                )
+            });
 
         Ok(Self {
             repo_root,

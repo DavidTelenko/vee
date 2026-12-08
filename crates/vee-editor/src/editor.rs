@@ -152,6 +152,18 @@ pub struct FinderSession {
     pub preview_syntax_states: HashMap<String, SyntaxState>,
 }
 
+#[derive(Debug, Clone)]
+pub struct GitPushState {
+    pub repo_root: PathBuf,
+    pub started_at: std::time::Instant,
+    pub label: String,
+}
+
+pub(crate) struct GitPushResult {
+    pub repo_root: PathBuf,
+    pub outcome: std::result::Result<String, String>,
+}
+
 pub struct Editor {
     pub config: EditorConfig,
     pub languages: LanguagesConfig,
@@ -161,7 +173,7 @@ pub struct Editor {
     pub active_buffer: BufferId,
     pub previous_buffer: Option<BufferId>,
     pub windows: WindowTree,
-    last_surface_size: (u16, u16),
+    pub(crate) last_surface_size: (u16, u16),
     next_buf_id: usize,
 
     pub mode: Mode,
@@ -216,6 +228,10 @@ pub struct Editor {
     pub git_hunks: HashMap<BufferId, Vec<GitHunk>>,
     /// Cached git index (`:0:<path>`) text per buffer so typing never spawns a git subprocess.
     git_base_cache: HashMap<BufferId, Option<String>>,
+    /// Active background `git push` task state (for push indicator).
+    pub git_push_in_flight: Option<GitPushState>,
+    pub(crate) git_push_tx: mpsc::UnboundedSender<GitPushResult>,
+    git_push_rx: mpsc::UnboundedReceiver<GitPushResult>,
 
     pub undotree_maps: HashMap<BufferId, (BufferId, Vec<Option<UndoNodeId>>)>,
 
@@ -251,6 +267,7 @@ impl Editor {
     ) -> Self {
         let (lsp_events_tx, lsp_events_rx) = mpsc::unbounded_channel();
         let (syntax_ready_tx, syntax_ready_rx) = mpsc::unbounded_channel();
+        let (git_push_tx, git_push_rx) = mpsc::unbounded_channel();
         let git_root = vee_git::find_repo_root(&workspace_root);
         let git_branch = git_root.as_deref().and_then(vee_git::current_branch);
 
@@ -325,6 +342,9 @@ impl Editor {
             git_commit_opts: HashMap::new(),
             git_hunks: HashMap::new(),
             git_base_cache: HashMap::new(),
+            git_push_in_flight: None,
+            git_push_tx,
+            git_push_rx,
             undotree_maps: HashMap::new(),
             syntax_registry: Arc::new(SyntaxRegistry::with_config(syntax_cfg)),
             syntax_states: HashMap::new(),
@@ -1295,9 +1315,66 @@ impl Editor {
         }
     }
 
-    /// Drains any pending async LSP and background Tree-sitter events.
+    /// Returns the animated push indicator text while a background `git push` is running.
+    pub fn git_push_indicator(&self) -> Option<String> {
+        let state = self.git_push_in_flight.as_ref()?;
+        const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let frame = ((state.started_at.elapsed().as_millis() / 80) as usize) % SPINNER.len();
+        Some(format!("↑ {} {}", SPINNER[frame], state.label))
+    }
+
+    pub fn is_git_push_in_flight(&self) -> bool {
+        self.git_push_in_flight.is_some()
+    }
+
+    /// Awaits completion of an in-flight background `git push` (primarily for deterministic tests).
+    pub async fn wait_for_git_push(&mut self) {
+        if self.git_push_in_flight.is_some()
+            && let Some(res) = self.git_push_rx.recv().await
+        {
+            self.handle_git_push_result(res);
+        }
+    }
+
+    fn handle_git_push_result(&mut self, res: GitPushResult) {
+        self.git_push_in_flight = None;
+        match res.outcome {
+            Ok(out) => {
+                let summary = out
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("Pushed");
+                if summary.eq_ignore_ascii_case("Everything up-to-date") {
+                    self.status_message = summary.to_string();
+                } else {
+                    self.status_message = format!("Pushed: {summary}");
+                }
+            }
+            Err(e) => {
+                self.status_message = format!("Push failed: {e}");
+            }
+        }
+        self.git_branch = vee_git::current_branch(&res.repo_root);
+        let status_ids: Vec<BufferId> = self
+            .buffers
+            .iter()
+            .filter_map(|(&id, b)| {
+                matches!(&b.kind, BufferKind::GitStatus(r) if r == &res.repo_root).then_some(id)
+            })
+            .collect();
+        for sid in status_ids {
+            self.refresh_fugitive_status_buffer(sid);
+        }
+    }
+
+    /// Drains any pending async LSP and background Tree-sitter / Git events.
     pub fn poll_lsp_events(&mut self) {
         self.check_external_modifications(false);
+        while let Ok(res) = self.git_push_rx.try_recv() {
+            self.handle_git_push_result(res);
+        }
         while let Ok((id, state)) = self.syntax_ready_rx.try_recv() {
             self.syntax_states.insert(id, state);
             self.highlight_cache.remove(&id);
@@ -7744,6 +7821,22 @@ impl Editor {
             }
         }
 
+        let push_indicator = self.git_push_indicator();
+        let display_git_branch = match (&self.git_branch, &push_indicator) {
+            (Some(b), Some(ind)) => Some(format!("{b} {ind}")),
+            (None, Some(ind)) => Some(ind.clone()),
+            (b, None) => b.clone(),
+        };
+        let display_status_message = if let Some(ref ind) = push_indicator {
+            if self.status_message.is_empty() || self.status_message.starts_with("Pushing") {
+                ind.clone()
+            } else {
+                self.status_message.clone()
+            }
+        } else {
+            self.status_message.clone()
+        };
+
         let opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
             relative_line_numbers: self.config.relative_line_numbers,
@@ -7756,8 +7849,8 @@ impl Editor {
             is_insert: self.mode == Mode::Insert,
             wrap: self.config.wrap,
             cursor_is_block: self.desired_cursor_shape().is_block(),
-            git_branch: self.git_branch.clone(),
-            status_message: self.status_message.clone(),
+            git_branch: display_git_branch,
+            status_message: display_status_message,
             cmdline,
             hop_hints,
             hop_dim_unmatched: self.config.hop.dim_unmatched,
@@ -8791,8 +8884,19 @@ mod tests {
         assert!(wk.items.iter().any(|i| i.key == "p" && i.desc == "Push"));
         assert!(wk.items.iter().any(|i| i.key == "u"));
 
-        // 2. Completing with `u` (`pu`) pushes & sets upstream, clearing Unpushed
+        // 2. Completing with `u` (`pu`) starts async push with live indicator, then reloads status buffer
         send_keys(&mut ed, &[key('u')]).await;
+        assert!(
+            ed.is_git_push_in_flight(),
+            "push should start asynchronously with in-flight indicator"
+        );
+        assert!(
+            ed.git_push_indicator()
+                .is_some_and(|s| s.contains("Pushing")),
+            "push indicator should be active while pushing"
+        );
+        ed.wait_for_git_push().await;
+        assert!(!ed.is_git_push_in_flight());
         assert!(
             ed.status_message.starts_with("Pushed:"),
             "unexpected status after pu: {}",
@@ -8804,7 +8908,7 @@ mod tests {
             ed.active().text()
         );
 
-        // 3. Make a second commit, refresh, then `pp` pushes to configured upstream
+        // 3. Make a second commit, refresh, then `pp` pushes asynchronously and reloads status buffer
         std::fs::write(&file, "v2\n").unwrap();
         vee_git::run_git(root, &["add", "hello.txt"]).unwrap();
         vee_git::run_git(root, &["commit", "-m", "second commit"]).unwrap();
@@ -8812,12 +8916,37 @@ mod tests {
         assert!(ed.active().text().contains("Unpushed"));
 
         send_keys(&mut ed, &[key('p'), key('p')]).await;
+        assert!(ed.is_git_push_in_flight());
+        ed.wait_for_git_push().await;
         assert!(
             ed.status_message.starts_with("Pushed:"),
             "unexpected status after pp: {}",
             ed.status_message
         );
         assert!(!ed.active().text().contains("Unpushed"));
+
+        // 3b. `:Git push` also pushes asynchronously, reloads unfocused Fugitive buffer, and does NOT replace it
+        std::fs::write(&file, "v3\n").unwrap();
+        vee_git::run_git(root, &["add", "hello.txt"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "third commit"]).unwrap();
+        send_keys(&mut ed, &[key('R')]).await;
+        let status_buf_id = ed.active_buffer;
+        assert!(ed.buffers[&status_buf_id].text().contains("Unpushed"));
+        // Focus the window below before running `:Git push`
+        let mut surf = Surface::new(100, 30);
+        ed.render(&mut surf);
+        ed.execute_ex_command("Git push").await;
+        assert!(ed.is_git_push_in_flight());
+        ed.wait_for_git_push().await;
+        assert!(matches!(
+            ed.buffers[&status_buf_id].kind,
+            BufferKind::GitStatus(_)
+        ));
+        assert!(
+            !ed.buffers[&status_buf_id].text().contains("Unpushed"),
+            "status buffer should reload after :Git push:\n{}",
+            ed.buffers[&status_buf_id].text()
+        );
 
         // 4. `p?` opens Push help popup, Esc closes it
         send_keys(&mut ed, &[key('p'), key('?')]).await;
@@ -8829,6 +8958,49 @@ mod tests {
         send_keys(&mut ed, &[key('p'), key(' ')]).await;
         assert!(matches!(ed.mode, Mode::Command(CmdKind::Ex)));
         assert_eq!(ed.cmd_input, "Git push ");
+    }
+
+    #[tokio::test]
+    async fn e2e_fugitive_open_file_replaces_buffer_below() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vee_git::run_git(root, &["init"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+        let file_a = root.join("a.txt");
+        let file_b = root.join("b.txt");
+        std::fs::write(&file_a, "alpha\n").unwrap();
+        std::fs::write(&file_b, "beta\n").unwrap();
+        vee_git::run_git(root, &["add", "a.txt"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "add a"]).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file_a).await.unwrap();
+        assert_eq!(ed.windows.window_count(), 1);
+
+        // Open Fugitive in top split (now 2 windows: top = GitStatus, bottom = a.txt)
+        ed.execute_ex_command("Git").await;
+        assert_eq!(ed.windows.window_count(), 2);
+        let fugitive_win = ed.windows.active;
+        let fugitive_buf = ed.active_buffer;
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+
+        let mut surf = Surface::new(100, 30);
+        ed.render(&mut surf);
+
+        // Cursor starts on untracked `b.txt`; press Enter to open it
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+
+        // Window count MUST remain 2 (did not add a new split)
+        assert_eq!(ed.windows.window_count(), 2);
+        // Active window is now the window below, showing `b.txt`
+        assert_ne!(ed.windows.active, fugitive_win);
+        assert_eq!(ed.active().kind.file_path(), Some(file_b.as_path()));
+        // Top window still holds the Fugitive GitStatus buffer
+        assert_eq!(ed.windows.windows[&fugitive_win].buffer, fugitive_buf);
     }
 
     #[tokio::test]

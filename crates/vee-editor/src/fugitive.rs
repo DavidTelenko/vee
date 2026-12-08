@@ -15,13 +15,13 @@ use vee_git::{
     highlight_git_commit, highlight_git_diff, highlight_git_grep, highlight_git_log,
     highlight_git_rebase_todo, next_file_line, next_item_line, next_section_line, prev_file_line,
     prev_item_line, prev_section_line, rebase_upstream_for_commit, resolve_fugitive_object,
-    run_git, section_first_item_line,
+    run_git, run_git_with_env, section_first_item_line,
 };
 use vee_ui::Overlay;
 
 use crate::window::{FocusDir, SplitDirection, SplitPlacement};
 
-use crate::editor::{CmdKind, Editor, Mode, Pending};
+use crate::editor::{CmdKind, Editor, GitPushResult, GitPushState, Mode, Pending};
 
 /// Default height ratio for the top Git Fugitive status split (48% of screen).
 const FUGITIVE_SPLIT_RATIO: f32 = 0.48;
@@ -1956,6 +1956,15 @@ impl Editor {
             "grep" => {
                 self.open_git_grep_buffer(root, rest);
             }
+            "push" => {
+                let args: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
+                let label = if rest.is_empty() {
+                    "Pushing...".to_string()
+                } else {
+                    format!("Pushing {}...", rest.join(" "))
+                };
+                self.spawn_git_push_args(root, args, label);
+            }
             _ => match run_git(&root, &tokens) {
                 Ok(out) => {
                     self.git_branch = vee_git::current_branch(&root);
@@ -1981,30 +1990,63 @@ impl Editor {
     // Internal helpers for status actions & help overlay
     // =========================================================================
 
-    fn fugitive_push(&mut self, id: BufferId, opts: PushOptions) {
+    fn spawn_git_push_args(&mut self, root: PathBuf, args: Vec<String>, label: String) {
+        if self.git_push_in_flight.is_some() {
+            self.status_message = "Git push already in progress...".into();
+            return;
+        }
+        self.git_push_in_flight = Some(GitPushState {
+            repo_root: root.clone(),
+            started_at: std::time::Instant::now(),
+            label: label.clone(),
+        });
+        self.status_message = label;
+        let tx = self.git_push_tx.clone();
+        std::thread::spawn(move || {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let outcome = run_git_with_env(&root, &refs, &[("GIT_TERMINAL_PROMPT", "0")])
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GitPushResult {
+                repo_root: root,
+                outcome,
+            });
+        });
+    }
+
+    fn fugitive_push(&mut self, _id: BufferId, opts: PushOptions) {
         let Ok(root) = self.resolve_git_root() else {
             self.status_message = "Not inside a git repository".into();
             return;
         };
-        match git_push(&root, &opts) {
-            Ok(out) => {
-                let summary = out
-                    .lines()
-                    .rev()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("Pushed");
-                if summary.eq_ignore_ascii_case("Everything up-to-date") {
-                    self.status_message = summary.to_string();
-                } else {
-                    self.status_message = format!("Pushed: {summary}");
-                }
-                if matches!(self.buffers.get(&id).map(|b| &b.kind), Some(BufferKind::GitStatus(_))) {
-                    self.refresh_fugitive_status_buffer(id);
-                }
-            }
-            Err(e) => self.status_message = format!("Push failed: {e}"),
+        if self.git_push_in_flight.is_some() {
+            self.status_message = "Git push already in progress...".into();
+            return;
         }
+        let label = if opts.force_with_lease {
+            "Pushing (--force-with-lease)...".to_string()
+        } else if opts.force {
+            "Pushing (--force)...".to_string()
+        } else if opts.set_upstream {
+            "Pushing (-u)...".to_string()
+        } else if opts.tags {
+            "Pushing (--tags)...".to_string()
+        } else {
+            "Pushing...".to_string()
+        };
+        self.git_push_in_flight = Some(GitPushState {
+            repo_root: root.clone(),
+            started_at: std::time::Instant::now(),
+            label: label.clone(),
+        });
+        self.status_message = label;
+        let tx = self.git_push_tx.clone();
+        std::thread::spawn(move || {
+            let outcome = git_push(&root, &opts).map_err(|e| e.to_string());
+            let _ = tx.send(GitPushResult {
+                repo_root: root,
+                outcome,
+            });
+        });
     }
 
     fn fugitive_stage_at_line(&mut self, id: BufferId, line_info: Option<StatusLineInfo>) {
@@ -2174,6 +2216,44 @@ impl Editor {
         }
     }
 
+    /// Focuses the window below the Fugitive status split so opening a file replaces that
+    /// window's buffer instead of replacing Fugitive or creating a new split.
+    fn focus_window_below_fugitive(&mut self) {
+        if !matches!(self.active().kind, BufferKind::GitStatus(_)) {
+            return;
+        }
+        if self.windows.window_count() <= 1 {
+            return;
+        }
+        let cur_win = self.windows.active;
+        let (w, h) = self.last_surface_size;
+        let area = vee_ui::Rect {
+            x: 0,
+            y: 0,
+            width: w.max(80),
+            height: h.max(24),
+        };
+        if self.windows.focus_direction(FocusDir::Down, area) && self.windows.active != cur_win {
+            self.sync_active_buffer_from_window();
+            return;
+        }
+        let fallback = self.windows.leaf_order().into_iter().find(|&wid| {
+            wid != cur_win
+                && self
+                    .windows
+                    .windows
+                    .get(&wid)
+                    .and_then(|w| self.buffers.get(&w.buffer))
+                    .is_some_and(|b| {
+                        !matches!(b.kind, BufferKind::GitStatus(_) | BufferKind::UndoTree { .. })
+                    })
+        });
+        if let Some(wid) = fallback {
+            self.windows.active = wid;
+            self.sync_active_buffer_from_window();
+        }
+    }
+
     async fn fugitive_open_line_info(&mut self, line_info: Option<StatusLineInfo>) {
         let Some(li) = line_info else { return };
         let Ok(root) = self.resolve_git_root() else {
@@ -2183,15 +2263,18 @@ impl Editor {
             StatusLineInfo::File(e)
             | StatusLineInfo::DiffHunkHeader { entry: e, .. }
             | StatusLineInfo::DiffLine { entry: e, .. } => {
+                self.focus_window_below_fugitive();
                 let _ = self.open_path(root.join(&e.path)).await;
             }
             StatusLineInfo::Commit(c) => {
                 if let Ok(out) = git_show(&root, &c.hash) {
+                    self.focus_window_below_fugitive();
                     self.open_git_object_buffer(root, c.hash, &out, true);
                 }
             }
             StatusLineInfo::Stash(s) => {
                 if let Ok(out) = git_stash_show(&root, s.index) {
+                    self.focus_window_below_fugitive();
                     self.open_git_object_buffer(root, s.reference, &out, true);
                 }
             }
