@@ -1,13 +1,12 @@
-# Plan: Window Splits, Vim & User Keybindings, Left Undotree, Top Fugitive
+# Plan: Which-Key Live Keybinding Guide Popup (`which-key.nvim` Helix Preset)
 
 1. `crates/vee-ui/src/viewport.rs` & `crates/vee-ui/src/lib.rs`:
-   - Add `Rect { x, y, width, height }`, `render_buffer_in_rect`, `render_statusline_and_cmdline`, and `render_split_separator`.
-   - Render each split pane clipped and offset to its `Rect`, drawing active cursor only in the focused window.
-2. `crates/vee-editor/src/window.rs`:
-   - Implement binary-tree `WindowTree` supporting horizontal/vertical splits (`Before`/`After`, active leaf or root), geometric directional focus (`h`/`j`/`k`/`l`), cycle (`w`/`W`), close (`c`/`q`), `:only` (`o`), equalize (`=`), resize (`+`/`-`/`>`/`<`), and swap (`x`/`r`).
-3. `crates/vee-editor/src/keymap.rs`, `editor.rs`, `fugitive.rs`, `runtime/config.toml`:
-   - Add window split/focus `KeyAction`s, `Pending::CtrlW` for Vim `<C-w>` commands, user keybindings (`gh`/`gj`/`gk`/`gl`, `<leader><CR>` -> `:only`, Oil `<C-s>`/`<C-h>`), and Ex commands (`:sp`/`:split`, `:vsp`/`:vsplit`, `:only`, `:close`, `:qa`, and split-aware `:q`).
-   - Open Undotree (`<leader>u`) in a vertical split on the left (toggling closes the split).
-   - Open Git Fugitive (`<leader>gg`, `:Git`) in a horizontal split on top (toggling closes the split).
-   - Render all split windows + separators in `Editor::render` with per-window scroll and lazy viewport highlights.
-4. Add unit and integration tests for window tree layout, keybindings, left-split undotree, and top-split fugitive.
+   - Add `WhichKeyItem`, `WhichKeyPreset` (`Helix` bottom-right compact popup matching `which-key.lua`, `Classic` bottom multi-column popup), `WhichKeyPopup`, and `render_which_key`.
+2. `crates/vee-editor/src/config.rs` & `runtime/config.toml`:
+   - Add `[which_key]` (`enabled`, `delay_ms`, `preset`, `border`) to `EditorConfig`, defaulting to `enabled = true`, `delay_ms = 0`, `preset = "helix"`, `border = "rounded"`.
+3. `crates/vee-editor/src/keymap.rs`:
+   - Add `KeyCombo::display_label`, `KeyAction::description`, and `KeyTrie::children` so custom user prefix bindings from `config.toml` appear automatically in which-key.
+4. `crates/vee-editor/src/which_key.rs` & `crates/vee-editor/src/editor.rs`:
+   - Build live `WhichKeyPopup` entries from `Pending` states (`Leader`, `LeaderSearch`, `LeaderGit`, `LeaderRefactor`, `LeaderFile`, `G`, `CtrlW`, `BracketNext`, `BracketPrev`, `HopPrefix`, `Operator`, `OperatorTextObj`, `VisualTextObj`, `Surround*`, `Register`, `FugitivePrefix`) and `pending_custom_keys` in `KeyTrie`.
+   - Track `pending_since` for optional `delay_ms` and render `render_which_key` in `Editor::render`.
+5. Add unit & E2E tests verifying live updates as keys are typed (`<leader>` -> `<leader>g`, `<C-w>`, `g`, custom trie prefixes) and dismissal on completion / `<Esc>`.

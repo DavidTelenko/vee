@@ -51,6 +51,41 @@ impl KeyCombo {
             _ => Self { code, modifiers },
         }
     }
+
+    /// Formats a `KeyCombo` for human-readable display in which-key popups.
+    pub fn display_label(&self, leader: char) -> String {
+        let mut prefix = String::new();
+        if self.modifiers.contains(KeyModifiers::CONTROL) {
+            prefix.push_str("C-");
+        }
+        if self.modifiers.contains(KeyModifiers::ALT) {
+            prefix.push_str("A-");
+        }
+        if self.modifiers.contains(KeyModifiers::SHIFT) {
+            prefix.push_str("S-");
+        }
+        let base = match self.code {
+            KeyCode::Char(c) if c == leader && prefix.is_empty() => "<leader>".to_string(),
+            KeyCode::Char(' ') => "<Space>".to_string(),
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Enter => "<CR>".to_string(),
+            KeyCode::Esc => "<Esc>".to_string(),
+            KeyCode::Tab => "<Tab>".to_string(),
+            KeyCode::Backspace => "<BS>".to_string(),
+            KeyCode::Delete => "<Del>".to_string(),
+            KeyCode::Up => "<Up>".to_string(),
+            KeyCode::Down => "<Down>".to_string(),
+            KeyCode::Left => "<Left>".to_string(),
+            KeyCode::Right => "<Right>".to_string(),
+            KeyCode::F(n) => format!("<F{n}>"),
+            other => format!("{other:?}"),
+        };
+        if prefix.is_empty() {
+            base
+        } else {
+            format!("<{prefix}{}>", base.trim_matches(|c| c == '<' || c == '>'))
+        }
+    }
 }
 
 /// Action bound to a key sequence in `config.toml` under `[keys.<mode>]`.
@@ -353,6 +388,99 @@ impl KeyAction {
             _ => Err(anyhow!("keymap value must be a string, array, or nested table")),
         }
     }
+
+    /// Human-readable description for which-key guides.
+    pub fn description(&self) -> String {
+        match self {
+            Self::NoOp => "No-op".into(),
+            Self::ExCommand(cmd) => format!(":{cmd}"),
+            Self::Sequence(seq) => seq
+                .iter()
+                .map(|a| a.description())
+                .collect::<Vec<_>>()
+                .join(", "),
+            Self::NormalMode => "Normal mode".into(),
+            Self::SaveIfModified => "Save buffer".into(),
+            Self::Quit => "Quit / Close split".into(),
+            Self::Undo => "Undo".into(),
+            Self::Redo => "Redo".into(),
+            Self::OpenOil => "Open parent dir (Oil)".into(),
+            Self::OilSelect => "Open entry".into(),
+            Self::OilSelectVsplit => "Open in vsplit".into(),
+            Self::OilSelectSplit => "Open in split".into(),
+            Self::OilParent => "Parent directory".into(),
+            Self::OilOpenCwd => "Open workspace root".into(),
+            Self::OilCd => "Set cwd to directory".into(),
+            Self::OilRefresh => "Refresh Oil".into(),
+            Self::OilClose => "Close Oil".into(),
+            Self::OilToggleHidden => "Toggle hidden files".into(),
+            Self::OilHelp => "Oil help".into(),
+            Self::FindFiles => "Find files".into(),
+            Self::LiveGrep => "Live grep".into(),
+            Self::LiveGrepSelection => "Live grep selection".into(),
+            Self::FindBuffers => "Buffers".into(),
+            Self::FindDiagnostics => "Diagnostics".into(),
+            Self::FindErrors => "Errors".into(),
+            Self::FindDocumentSymbols => "Document symbols".into(),
+            Self::FindGitCommits => "Git commits".into(),
+            Self::FindCurrentBuffer => "Search current buffer".into(),
+            Self::ToggleGitStatus => "Git status (Fugitive)".into(),
+            Self::ToggleGitDiff => "Toggle Git diff".into(),
+            Self::GitPreviewHunk => "Preview hunk".into(),
+            Self::GitStageHunk => "Stage hunk".into(),
+            Self::GitResetHunk => "Reset hunk".into(),
+            Self::GitBlameLine => "Blame line".into(),
+            Self::GitBlameFile => "Blame file".into(),
+            Self::NextGitHunk => "Next git hunk".into(),
+            Self::PrevGitHunk => "Prev git hunk".into(),
+            Self::LspGotoDefinition => "Goto definition".into(),
+            Self::LspReferences => "References".into(),
+            Self::LspHover => "Hover docs".into(),
+            Self::FormatBuffer => "Format buffer".into(),
+            Self::ReplaceWord => "Replace word".into(),
+            Self::ReplaceSelection => "Replace selection".into(),
+            Self::NextDiagnostic => "Next diagnostic".into(),
+            Self::PrevDiagnostic => "Prev diagnostic".into(),
+            Self::NextError => "Next error".into(),
+            Self::PrevError => "Prev error".into(),
+            Self::NextWarning => "Next warning".into(),
+            Self::PrevWarning => "Prev warning".into(),
+            Self::OpenUndotree => "Undotree".into(),
+            Self::ToggleZenMode => "Zen mode".into(),
+            Self::CloseAllBuffers => "Close all buffers".into(),
+            Self::YankRelativePath => "Yank relative path".into(),
+            Self::WindowFocusLeft => "Left pane".into(),
+            Self::WindowFocusDown => "Bottom pane".into(),
+            Self::WindowFocusUp => "Top pane".into(),
+            Self::WindowFocusRight => "Right pane".into(),
+            Self::WindowSplitHorizontal => "Split horizontal".into(),
+            Self::WindowSplitVertical => "Split vertical".into(),
+            Self::WindowClose => "Close window".into(),
+            Self::WindowOnly => "Focus current window".into(),
+            Self::WindowNext => "Next window".into(),
+            Self::WindowPrev => "Prev window".into(),
+            Self::WindowEqualize => "Equalize windows".into(),
+            Self::WindowSwap => "Swap windows".into(),
+            Self::MatchBracket => "Matching bracket".into(),
+            Self::OpenFileUnderCursor => "Open file under cursor".into(),
+            Self::HopWord => "Hop word".into(),
+            Self::HopChar1 => "Hop char".into(),
+            Self::HopLine => "Hop line".into(),
+            Self::HopPattern => "Hop pattern".into(),
+            Self::SurroundNormal => "Add surround".into(),
+            Self::SurroundNormalCur => "Add surround line".into(),
+            Self::SurroundNormalLine => "Add surround (newline)".into(),
+            Self::SurroundNormalCurLine => "Add surround line (newline)".into(),
+            Self::SurroundDelete => "Delete surround".into(),
+            Self::SurroundChange => "Change surround".into(),
+            Self::SurroundChangeLine => "Change surround (newline)".into(),
+            Self::SurroundVisual => "Surround selection".into(),
+            Self::SurroundVisualLine => "Surround selection (newline)".into(),
+            Self::SurroundInsert => "Surround insert".into(),
+            Self::SurroundInsertLine => "Surround insert (newline)".into(),
+            other => format!("{other:?}"),
+        }
+    }
 }
 
 /// Parses a single key token in either Helix (`C-S-w`, `A-u`, `space`, `ret`) or
@@ -528,6 +656,24 @@ impl KeyTrie {
             }
         }
         LookupResult::NoMatch
+    }
+
+    /// Returns the immediate children under `prefix` in the trie (for which-key guides).
+    /// Each entry is `(next_key, Some(action))` for a leaf or `(next_key, None)` for a subgroup.
+    pub fn children(&self, prefix: &[KeyCombo]) -> Vec<(KeyCombo, Option<KeyAction>)> {
+        let mut map = &self.root;
+        for combo in prefix {
+            match map.get(combo) {
+                Some(KeyNode::Prefix(next)) => map = next,
+                _ => return Vec::new(),
+            }
+        }
+        map.iter()
+            .map(|(&combo, node)| match node {
+                KeyNode::Action(act) => (combo, Some(act.clone())),
+                KeyNode::Prefix(_) => (combo, None),
+            })
+            .collect()
     }
 
     /// Loads a Helix-style TOML table (supporting both flat keys like `"<leader>sf"` and

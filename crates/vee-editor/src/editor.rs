@@ -20,7 +20,7 @@ use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{
     HopHint, Overlay, Rect, Surface, Theme, ViewportOptions, render_buffer_in_rect,
-    render_overlay, render_split_separator, render_statusline_and_cmdline,
+    render_overlay, render_split_separator, render_statusline_and_cmdline, render_which_key,
 };
 
 use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
@@ -177,7 +177,8 @@ pub struct Editor {
     pub should_quit: bool,
     pub theme: Theme,
     pub keymaps: Keymaps,
-    pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
+    pub(crate) pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
+    pub(crate) pending_since: Option<std::time::Instant>,
     pub overlay: Option<Overlay>,
 
     // Navigation & UI state (per-buffer jumplist + buffer history + Zen mode + viewport height)
@@ -290,6 +291,7 @@ impl Editor {
             theme,
             keymaps,
             pending_custom_keys: Vec::new(),
+            pending_since: None,
             overlay: None,
             jumplist: Vec::new(),
             jump_index: 0,
@@ -1493,6 +1495,18 @@ impl Editor {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.handle_visual_key(key),
             Mode::Replace => self.handle_replace_key(key),
             Mode::Command(kind) => self.handle_command_key(key, kind).await,
+        }
+        self.update_pending_timestamp();
+    }
+
+    fn update_pending_timestamp(&mut self) {
+        let is_pending = self.pending != Pending::None || !self.pending_custom_keys.is_empty();
+        if is_pending {
+            if self.pending_since.is_none() {
+                self.pending_since = Some(std::time::Instant::now());
+            }
+        } else {
+            self.pending_since = None;
         }
     }
 
@@ -7692,6 +7706,10 @@ impl Editor {
             return None;
         }
 
+        if let Some(wk) = self.active_which_key() {
+            render_which_key(surface, &wk, &self.theme, bottom_chrome);
+        }
+
         cmdline_cursor.or(cursor_pos)
     }
 }
@@ -9621,5 +9639,59 @@ mod tests {
         send_keys(&mut ed, &[key(' '), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
         assert_eq!(ed.windows.window_count(), 1);
         assert_eq!(ed.active_buffer, id_a);
+    }
+
+    #[tokio::test]
+    async fn e2e_which_key_updates_live_as_keys_are_typed() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("wk.txt");
+        std::fs::write(&file, "hello world\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        let mut surf = Surface::new(100, 30);
+
+        // No pending keys -> no which-key popup
+        assert!(ed.active_which_key().is_none());
+
+        // Type `<leader>` -> shows top-level leader guide with +Git, +Search, Oil, Undotree
+        send_keys(&mut ed, &[key(' ')]).await;
+        let wk1 = ed.active_which_key().expect("leader should show which-key");
+        assert!(wk1.title.contains("<leader>"));
+        assert!(wk1.items.iter().any(|i| i.key == "g" && i.is_group && i.desc == "+Git"));
+        assert!(wk1.items.iter().any(|i| i.key == "s" && i.is_group && i.desc == "+Search"));
+        assert!(wk1.items.iter().any(|i| i.key == "u"));
+
+        // Render and verify rounded border popup is drawn in bottom-right (Helix preset)
+        ed.render(&mut surf);
+        let has_rounded_corner = (50..100).any(|x| {
+            (0..29).any(|y| surf.cell_at(x, y).is_some_and(|c| c.ch == '╭'))
+        });
+        assert!(has_rounded_corner, "Helix preset should draw rounded box in bottom-right");
+
+        // Type `g` next -> live updates to `<leader>g · +Git`
+        send_keys(&mut ed, &[key('g')]).await;
+        let wk2 = ed.active_which_key().expect("leader+g should show Git guide");
+        assert!(wk2.title.contains("+Git"));
+        assert!(wk2.items.iter().any(|i| i.key == "g" && i.desc.contains("Fugitive")));
+
+        // Pressing Esc dismisses pending sequence and hides which-key
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.active_which_key().is_none());
+
+        // `<C-w>` shows Window guide
+        send_keys(&mut ed, &[ctrl('w')]).await;
+        let wk_win = ed.active_which_key().expect("<C-w> should show Window guide");
+        assert!(wk_win.title.contains("+Window"));
+        assert!(wk_win.items.iter().any(|i| i.key == "v" && i.desc.contains("vertical")));
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.active_which_key().is_none());
     }
 }

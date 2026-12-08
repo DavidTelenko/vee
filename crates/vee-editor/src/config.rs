@@ -482,6 +482,31 @@ pub struct ResolvedLspServer {
     pub root_markers: Vec<String>,
 }
 
+/// `which-key.nvim` live keybinding guide configuration (`[which_key]` in `config.toml`),
+/// matching `~/.configs/configs/nvim/lua/plugins/menus/which-key.lua` (`preset = 'helix'`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhichKeyConfig {
+    pub enabled: bool,
+    /// Delay in milliseconds before showing the guide popup (`0` shows immediately as keys are typed).
+    pub delay_ms: u64,
+    /// Layout preset: `"helix"` (bottom-right compact popup) or `"classic"` (bottom multi-column).
+    pub preset: String,
+    /// Border style: `"rounded"` | `"plain"` | `"double"` | `"none"`.
+    pub border: String,
+}
+
+impl Default for WhichKeyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            delay_ms: 0,
+            preset: "helix".to_string(),
+            border: "rounded".to_string(),
+        }
+    }
+}
+
 /// LSP configuration (`[lsp]` in `config.toml`), piggybacking off Neovim's Mason binaries by default
 /// (`~/.local/share/nvim/mason/bin`) while letting users override binary paths per language.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,6 +692,9 @@ pub struct EditorConfig {
     /// LSP server binary paths & Mason piggyback settings (`[lsp]`).
     #[serde(default)]
     pub lsp: LspConfig,
+    /// `which-key.nvim` live keybinding guide popup (`[which_key]`).
+    #[serde(default)]
+    pub which_key: WhichKeyConfig,
 }
 
 impl Default for EditorConfig {
@@ -699,6 +727,7 @@ impl Default for EditorConfig {
             treesitter: TreeSitterConfig::default(),
             surround: SurroundConfig::default(),
             lsp: LspConfig::default(),
+            which_key: WhichKeyConfig::default(),
         }
     }
 }

@@ -1316,6 +1316,183 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
     }
 }
 
+/// Layout preset for the `which-key.nvim`-style keybinding popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhichKeyPreset {
+    /// Bottom-right compact floating popup (matches `preset = 'helix'` in `which-key.lua`).
+    Helix,
+    /// Full-width bottom multi-column floating popup (`preset = 'classic'`).
+    Classic,
+}
+
+impl WhichKeyPreset {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" | "modern" | "bottom" => Self::Classic,
+            _ => Self::Helix,
+        }
+    }
+}
+
+/// Single keybinding entry displayed inside the which-key popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhichKeyItem {
+    pub key: String,
+    pub desc: String,
+    pub is_group: bool,
+    pub icon: Option<String>,
+}
+
+/// Data model for rendering a live `which-key.nvim` guide popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhichKeyPopup {
+    pub title: String,
+    pub items: Vec<WhichKeyItem>,
+    pub preset: WhichKeyPreset,
+    pub border: BorderStyle,
+}
+
+/// Renders a `which-key.nvim`-style popup above the bottom statusline/cmdline.
+pub fn render_which_key(
+    surface: &mut Surface,
+    popup: &WhichKeyPopup,
+    theme: &Theme,
+    bottom_chrome: u16,
+) {
+    if popup.items.is_empty() {
+        return;
+    }
+    let w = surface.width;
+    let h = surface.height;
+    let avail_h = h.saturating_sub(bottom_chrome);
+    if w < 18 || avail_h < 4 {
+        return;
+    }
+
+    let key_style = Style {
+        fg: theme.line_nr_active.fg,
+        bg: theme.float_bg.bg,
+        bold: true,
+        ..Style::default()
+    };
+    let sep_style = Style {
+        fg: theme.line_nr.fg,
+        bg: theme.float_bg.bg,
+        ..Style::default()
+    };
+    let group_style = Style {
+        fg: theme.directory.fg,
+        bg: theme.float_bg.bg,
+        bold: true,
+        ..Style::default()
+    };
+    let desc_style = theme.float_bg;
+
+    match popup.preset {
+        WhichKeyPreset::Helix => {
+            let max_key_w = popup
+                .items
+                .iter()
+                .map(|it| it.key.chars().count())
+                .max()
+                .unwrap_or(1)
+                .clamp(1, 8);
+            let max_desc_w = popup
+                .items
+                .iter()
+                .map(|it| {
+                    let icon_extra = it.icon.as_ref().map(|i| i.chars().count() + 1).unwrap_or(0);
+                    icon_extra + it.desc.chars().count()
+                })
+                .max()
+                .unwrap_or(8);
+
+            // Box inner width: padding(1) + key + " ➜ "(3) + desc + padding(1)
+            let desired_w = (max_key_w + 3 + max_desc_w + 4) as u16;
+            let min_w = (popup.title.chars().count() as u16 + 4).max(26);
+            let box_w = desired_w.max(min_w).min(w.saturating_sub(2)).min(52);
+            let max_rows = avail_h.saturating_sub(3).min(20) as usize;
+            if max_rows == 0 {
+                return;
+            }
+            let visible_rows = popup.items.len().min(max_rows);
+            let box_h = (visible_rows as u16) + 2;
+
+            let x0 = w.saturating_sub(box_w + 1);
+            let y0 = avail_h.saturating_sub(box_h);
+
+            surface.draw_box_styled(
+                x0,
+                y0,
+                box_w,
+                box_h,
+                &popup.title,
+                theme.float_bg,
+                theme.float_border,
+                theme.finder_title,
+                popup.border,
+            );
+
+            let right_limit = x0 + box_w.saturating_sub(1);
+            for (i, item) in popup.items.iter().take(visible_rows).enumerate() {
+                let row_y = y0 + 1 + i as u16;
+                let mut cx = x0 + 2;
+                let key_pad = format!("{:>width$}", item.key, width = max_key_w);
+                cx = surface.put_str(cx, row_y, &key_pad, key_style, right_limit);
+                cx = surface.put_str(cx, row_y, " ➜ ", sep_style, right_limit);
+                if let Some(icon) = &item.icon {
+                    let icon_str = format!("{icon} ");
+                    cx = surface.put_str(
+                        cx,
+                        row_y,
+                        &icon_str,
+                        if item.is_group { group_style } else { key_style },
+                        right_limit,
+                    );
+                }
+                let st = if item.is_group { group_style } else { desc_style };
+                surface.put_str(cx, row_y, &item.desc, st, right_limit);
+            }
+        }
+        WhichKeyPreset::Classic => {
+            let box_w = w;
+            let col_w: u16 = 28;
+            let cols = ((box_w.saturating_sub(2)) / col_w).max(1) as usize;
+            let rows_needed = popup.items.len().div_ceil(cols);
+            let visible_rows = rows_needed.min(avail_h.saturating_sub(3).max(1) as usize);
+            let box_h = (visible_rows as u16) + 2;
+            let y0 = avail_h.saturating_sub(box_h);
+
+            surface.draw_box_styled(
+                0,
+                y0,
+                box_w,
+                box_h,
+                &popup.title,
+                theme.float_bg,
+                theme.float_border,
+                theme.finder_title,
+                popup.border,
+            );
+
+            for (idx, item) in popup.items.iter().enumerate() {
+                let col = idx / visible_rows;
+                let row = idx % visible_rows;
+                if col >= cols {
+                    break;
+                }
+                let cell_x = 2 + (col as u16) * col_w;
+                let cell_end = (cell_x + col_w - 1).min(box_w.saturating_sub(1));
+                let row_y = y0 + 1 + row as u16;
+                let mut cx = surface.put_str(cell_x, row_y, &item.key, key_style, cell_end);
+                cx = surface.put_str(cx, row_y, " ➜ ", sep_style, cell_end);
+                let st = if item.is_group { group_style } else { desc_style };
+                surface.put_str(cx, row_y, &item.desc, st, cell_end);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

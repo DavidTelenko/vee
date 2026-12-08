@@ -10,6 +10,7 @@ pub use surface::{BorderStyle, Cell, Surface};
 pub use theme::{Style, Theme};
 pub use viewport::{
     FinderLayout, FinderResultItem, HopHint, ListCharsOptions, Overlay, PreviewPosition,
-    PromptPosition, Rect, ResultsOrder, ViewportOptions, render_buffer, render_buffer_in_rect,
-    render_overlay, render_split_separator, render_statusline_and_cmdline,
+    PromptPosition, Rect, ResultsOrder, ViewportOptions, WhichKeyItem, WhichKeyPopup,
+    WhichKeyPreset, render_buffer, render_buffer_in_rect, render_overlay, render_split_separator,
+    render_statusline_and_cmdline, render_which_key,
 };
