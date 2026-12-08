@@ -33,6 +33,9 @@ pub const DEFAULT_FILE_ICON: DevIcon = icon('\u{f016}', 0x6d, 0x80, 0x86); // �
 /// Symlink icon (`nf-oct-file_symlink_file`, U+F481).
 pub const SYMLINK_ICON: DevIcon = icon('\u{f481}', 0x8e, 0xc0, 0x7c); // 
 
+/// Git icon used for Fugitive buffers and git config files (`nf-dev-git`, U+E702).
+pub const GIT_ICON: DevIcon = icon('\u{e702}', 0xf5, 0x4d, 0x27); // 
+
 /// Returns the Nerd Font icon for a directory entry (e.g. `../`, `src/`).
 pub fn directory_icon(_name: &str) -> DevIcon {
     DIRECTORY_ICON
@@ -50,6 +53,9 @@ pub fn icon_for_entry(name: &str, is_dir: bool) -> DevIcon {
 /// Looks up the Nerd Font icon and color for a filename/path, mirroring `nvim-web-devicons`.
 pub fn file_icon(path_or_name: &str) -> DevIcon {
     let trimmed = path_or_name.trim().trim_end_matches('/');
+    if trimmed.starts_with("fugitive://") {
+        return GIT_ICON;
+    }
     let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
     if basename.is_empty() {
         return DEFAULT_FILE_ICON;
@@ -96,9 +102,7 @@ fn icon_by_exact_filename(name: &str) -> Option<DevIcon> {
 
 fn icon_by_lower_filename(name: &str) -> Option<DevIcon> {
     let ic = match name {
-        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitconfig" | ".gitkeep" => {
-            icon('\u{e702}', 0xf5, 0x4d, 0x27) // 
-        }
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitconfig" | ".gitkeep" => GIT_ICON,
         ".editorconfig" => icon('\u{e652}', 0xff, 0xf2, 0xf2), // 
         ".env" | ".env.local" | ".env.example" | ".env.development" | ".env.production" => {
             icon('\u{f462}', 0xfa, 0xf7, 0x43) // 
@@ -195,6 +199,7 @@ fn icon_by_extension(ext: &str) -> Option<DevIcon> {
         "lock" => icon('\u{f023}', 0xbb, 0xbb, 0xbb),                     // 
         "log" => icon('\u{f18d}', 0xdd, 0xdd, 0xdd),                      // 
         "diff" | "patch" => icon('\u{e728}', 0x41, 0x53, 0x5b),           // 
+        "git" => GIT_ICON,
         "tf" | "tfvars" => icon('\u{e69a}', 0x5f, 0x43, 0xe9),            // 
         "mk" => icon('\u{e779}', 0x6d, 0x80, 0x86),                       // 
         "dockerfile" => icon('\u{f308}', 0x45, 0x8e, 0xe6),               // 
@@ -229,6 +234,10 @@ mod tests {
         assert_eq!(file_icon("Cargo.toml").glyph, '\u{e6b2}');
         assert_eq!(file_icon("Dockerfile").glyph, '\u{f308}');
         assert_eq!(file_icon(".gitignore").glyph, '\u{e702}');
+        assert_eq!(file_icon("fugitive://status"), GIT_ICON);
+        assert_eq!(file_icon("fugitive://diff/src/main.rs"), GIT_ICON);
+        assert_eq!(file_icon("fugitive://commit"), GIT_ICON);
+        assert_eq!(file_icon("fugitive://log"), GIT_ICON);
         assert_eq!(file_icon("README.md").glyph, '\u{f48a}');
         assert_eq!(file_icon("script.PY").glyph, '\u{e606}');
         assert_eq!(file_icon("app.tsx").glyph, '\u{e7ba}');

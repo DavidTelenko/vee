@@ -1,9 +1,9 @@
-# Plan: Word-Boundary Soft Wrapping
+# Plan: Assign Git Icon to Fugitive Buffers
 
-1. `crates/vee-core/src/motion.rs`:
-   - Add `pub fn wrap_line_row_starts(line: RopeSlice<'_>, wrap_width: usize) -> Vec<usize>` returning the char offsets of continuation visual rows for a line, breaking on whitespace boundaries whenever possible so words are never split mid-word unless a single word exceeds `wrap_width`.
-   - Update `move_down_wrapped` and `move_up_wrapped` to use `wrap_line_row_starts` so visual-row `j`/`k`/arrow navigation matches word-wrapped rendering 1:1.
-   - Add unit tests in `vee-core` for word-boundary wrapping and wrapped `j`/`k` navigation.
-2. `crates/vee-ui/src/viewport.rs`:
-   - In `render_buffer_in_rect`, when `wrap` is enabled and `line_vis_len > text_w`, compute `wrap_breaks = vee_core::motion::wrap_line_row_starts(line_slice, text_w)` (zero allocation for lines that fit within `text_w`) and break to the next visual row at each word-boundary break offset.
-   - Add unit test `render_buffer_word_wraps_without_splitting_words` in `vee-ui` verifying full words move intact to the next row while words longer than `text_w` gracefully fall back to hard wrapping.
+1. `crates/vee-ui/src/icons.rs` & `crates/vee-ui/src/lib.rs`:
+   - Define and export `pub const GIT_ICON: DevIcon = icon('\u{e702}', 0xf5, 0x4d, 0x27);` (Nerd Font Git icon ``, matching `nvim-web-devicons`).
+   - Return `GIT_ICON` in `file_icon` for `fugitive://...` buffer names and `.git` extensions, and reuse `GIT_ICON` for `.gitignore`/`.gitattributes`/`.gitmodules`/`.gitconfig`/`.gitkeep`.
+2. `crates/vee-ui/src/lualine.rs`:
+   - In the `filename` component icon match, explicitly map all Fugitive `BufferKind` variants (`GitStatus`, `GitDiff`, `GitCommit`, `GitBlame`, `GitLog`, `GitObject`, `GitGrep`) to `icons::GIT_ICON`.
+3. Tests:
+   - Add unit tests in `icons.rs` and `lualine.rs` verifying `GIT_ICON` glyph and color for Fugitive buffers.

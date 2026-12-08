@@ -242,6 +242,13 @@ fn build_component(
             if use_icons {
                 let dev = match &buf.kind {
                     BufferKind::Oil(_) => icons::DIRECTORY_ICON,
+                    BufferKind::GitStatus(_)
+                    | BufferKind::GitDiff { .. }
+                    | BufferKind::GitCommit { .. }
+                    | BufferKind::GitBlame { .. }
+                    | BufferKind::GitLog { .. }
+                    | BufferKind::GitObject { .. }
+                    | BufferKind::GitGrep { .. } => icons::GIT_ICON,
                     BufferKind::File(p) => icons::file_icon(&p.to_string_lossy()),
                     _ => icons::file_icon(&raw_name),
                 };
@@ -574,5 +581,52 @@ mod tests {
         // Diff & location
         assert!(row.contains("\u{ea71} 1"), "missing git added diff in {row:?}");
         assert!(row.contains("1:5"), "missing location in {row:?}");
+    }
+
+    #[test]
+    fn lualine_renders_git_icon_for_fugitive_buffers() {
+        let kinds = [
+            BufferKind::GitStatus(PathBuf::from("/repo")),
+            BufferKind::GitDiff {
+                title: "src/main.rs".into(),
+                repo_root: PathBuf::from("/repo"),
+            },
+            BufferKind::GitCommit {
+                repo_root: PathBuf::from("/repo"),
+                amend: false,
+            },
+            BufferKind::GitBlame {
+                path: PathBuf::from("src/main.rs"),
+                repo_root: PathBuf::from("/repo"),
+                rev: None,
+            },
+            BufferKind::GitLog {
+                repo_root: PathBuf::from("/repo"),
+            },
+            BufferKind::GitObject {
+                spec: "HEAD:src/main.rs".into(),
+                repo_root: PathBuf::from("/repo"),
+            },
+            BufferKind::GitGrep {
+                query: "main".into(),
+                repo_root: PathBuf::from("/repo"),
+            },
+        ];
+
+        let opts = ViewportOptions::default();
+        let theme = Theme::gruvbox();
+
+        for kind in kinds {
+            let buf = Buffer::new(BufferId(2), kind, "");
+            let mut surface = Surface::new(100, 4);
+            let y = surface.height - 2;
+            render_lualine(&mut surface, &buf, &theme, &opts, 0, 0, y);
+
+            let icon_cell = (0..100)
+                .filter_map(|x| surface.cell_at(x, y))
+                .find(|c| c.ch == icons::GIT_ICON.glyph);
+            let cell = icon_cell.expect("missing git icon for fugitive buffer");
+            assert_eq!(cell.style.fg, icons::GIT_ICON.color);
+        }
     }
 }
