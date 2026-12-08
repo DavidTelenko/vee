@@ -2445,6 +2445,11 @@ impl Editor {
                             self.resync_after_undo();
                         }
                     }
+                    KeyCode::Char('J') => {
+                        let count = self.take_count();
+                        self.record_join_dot_repeat(count, false);
+                        self.join_lines(count, false);
+                    }
                     // Neovim `gm` -> `%` (matching bracket)
                     KeyCode::Char('m') => {
                         self.move_all_cursors(|rope, c| {
@@ -3392,7 +3397,10 @@ impl Editor {
             }
             KeyCode::Char('p') => self.paste(true, count),
             KeyCode::Char('P') => self.paste(false, count),
-            KeyCode::Char('J') => self.join_lines(count),
+            KeyCode::Char('J') => {
+                self.record_join_dot_repeat(count, true);
+                self.join_lines(count, true);
+            }
             KeyCode::Char('u') => {
                 for _ in 0..count {
                     if !self.active_mut().undo() {
@@ -4013,6 +4021,7 @@ impl Editor {
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     KeyCode::Char('a') => self.multicursor_add_for_visual_selection(),
                     KeyCode::Char('V') => self.multicursor_restore(),
+                    KeyCode::Char('J') => self.visual_join_lines(false),
                     KeyCode::Char('m') => {
                         self.move_visual_heads(|rope, c| {
                             motion::match_bracket(rope, c.head).unwrap_or(c.head)
@@ -4395,6 +4404,9 @@ impl Editor {
             KeyCode::Char('A') if self.mode == Mode::VisualBlock => {
                 self.spawn_visual_block_cursors(true);
                 self.mode = Mode::Insert;
+            }
+            KeyCode::Char('J') => {
+                self.visual_join_lines(true);
             }
             KeyCode::Char('d') | KeyCode::Char('x') => {
                 self.apply_visual_operator(Operator::Delete);
@@ -5673,43 +5685,222 @@ impl Editor {
         }
     }
 
-    fn join_lines(&mut self, count: usize) {
+    fn record_join_dot_repeat(&mut self, count: usize, add_spaces: bool) {
+        if self.recording_edit {
+            return;
+        }
+        let mut keys = Vec::new();
+        if count > 1 {
+            for ch in count.to_string().chars() {
+                keys.push(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+        }
+        if !add_spaces {
+            keys.push(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        }
+        keys.push(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT));
+        self.last_edit_keys = keys;
+    }
+
+    /// Computes the index of the last real line in a buffer (ignoring any empty phantom
+    /// line after a trailing `\n`).
+    fn last_real_line(rope: &ropey::Rope) -> usize {
+        let len = rope.len_chars();
+        if len > 0 && rope.char(len - 1) == '\n' {
+            rope.len_lines().saturating_sub(2)
+        } else {
+            rope.len_lines().saturating_sub(1)
+        }
+    }
+
+    /// Builds a single atomic join change for lines `start_line..=end_line` (inclusive)
+    /// returning `(change, cursor_offset_within_joined_text)`.
+    fn build_line_range_join(
+        rope: &ropey::Rope,
+        start_line: usize,
+        end_line: usize,
+        add_spaces: bool,
+    ) -> Option<(Change, usize)> {
+        if start_line >= end_line {
+            return None;
+        }
+        let range_start = rope.line_to_char(start_line);
+        let range_end = motion::line_last_char(rope, end_line, true);
+
+        let first_line_end = motion::line_last_char(rope, start_line, true);
+        let mut joined = rope.slice(range_start..first_line_end).to_string();
+        let mut last_join_offset = joined.chars().count();
+
+        for line_idx in (start_line + 1)..=end_line {
+            let l_start = rope.line_to_char(line_idx);
+            let l_end = motion::line_last_char(rope, line_idx, true);
+            let raw_next = rope.slice(l_start..l_end).to_string();
+
+            if !add_spaces {
+                last_join_offset = joined.chars().count();
+                joined.push_str(&raw_next);
+            } else {
+                let trimmed_next = raw_next.trim_start_matches([' ', '\t']);
+                let left_empty = joined.is_empty();
+                let left_ends_ws = joined.ends_with([' ', '\t']);
+                let right_empty = trimmed_next.is_empty();
+                let right_starts_rparen = trimmed_next.starts_with(')');
+
+                last_join_offset = joined.chars().count();
+                if !left_empty && !right_empty && !left_ends_ws && !right_starts_rparen {
+                    joined.push(' ');
+                }
+                joined.push_str(trimmed_next);
+            }
+        }
+
+        Some((Change::new(range_start, range_end, joined), last_join_offset))
+    }
+
+    fn join_lines(&mut self, count: usize, add_spaces: bool) {
         let joins = count.saturating_sub(1).max(1);
-        for _ in 0..joins {
-            let buf = self.active();
-            let mut target_positions = Vec::new();
-            let mut shift: isize = 0;
-            let changes: Vec<Change> = buf
-                .cursors
-                .cursors()
-                .iter()
-                .filter_map(|c| {
-                    let l = buf.rope.char_to_line(c.head.min(buf.rope.len_chars()));
-                    if l + 1 >= buf.line_count() {
-                        return None;
-                    }
-                    let eol = motion::line_last_char(&buf.rope, l, true);
-                    let next_non_blank = motion::line_first_non_blank(&buf.rope, l + 1);
-                    let new_pos = (eol as isize + shift).max(0) as usize;
-                    target_positions.push(new_pos);
-                    shift += 1 - (next_non_blank - eol) as isize;
-                    Some(Change::new(eol, next_non_blank, " "))
-                })
-                .collect();
-            if changes.is_empty() {
-                break;
+        let buf = self.active();
+        let last_real = Self::last_real_line(&buf.rope);
+
+        // Deduplicate overlapping line ranges across cursors (sorted ascending)
+        let mut ranges: Vec<(usize, usize)> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                let start = buf.rope.char_to_line(c.head.min(buf.rope.len_chars()));
+                let end = (start + joins).min(last_real);
+                (start < end).then_some((start, end))
+            })
+            .collect();
+        ranges.sort_by_key(|r| r.0);
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in ranges {
+            if let Some(prev) = merged.last_mut()
+                && s <= prev.1
+            {
+                prev.1 = prev.1.max(e);
+            } else {
+                merged.push((s, e));
             }
-            self.apply_tx(Transaction::from_changes(changes), "join lines", Assoc::Before);
-            let buf = self.active_mut();
-            let len = buf.rope.len_chars();
-            let updated: Vec<Cursor> = target_positions
-                .into_iter()
-                .map(|p| Cursor::point(p.min(len.saturating_sub(1))))
-                .collect();
-            if !updated.is_empty() {
-                let primary_idx = buf.cursors.primary_index().min(updated.len() - 1);
-                buf.cursors = CursorSet::from_cursors(updated, primary_idx);
+        }
+
+        let mut changes = Vec::new();
+        let mut target_positions = Vec::new();
+        let mut shift: isize = 0;
+
+        for (start, end) in merged {
+            if let Some((chg, join_off)) =
+                Self::build_line_range_join(&buf.rope, start, end, add_spaces)
+            {
+                let old_len = (chg.to - chg.from) as isize;
+                let new_len = chg.insert_char_len() as isize;
+                let base_pos = (chg.from as isize + shift).max(0) as usize;
+                target_positions.push(base_pos + join_off);
+                shift += new_len - old_len;
+                changes.push(chg);
             }
+        }
+
+        if changes.is_empty() {
+            return;
+        }
+        let label = if add_spaces { "join lines" } else { "join lines (gJ)" };
+        self.apply_tx(Transaction::from_changes(changes), label, Assoc::Before);
+
+        let buf = self.active_mut();
+        let len = buf.rope.len_chars();
+        let updated: Vec<Cursor> = target_positions
+            .into_iter()
+            .map(|p| {
+                let clamped = p.min(len.saturating_sub(1));
+                let l = buf.rope.char_to_line(clamped);
+                let line_max = motion::line_last_char(&buf.rope, l, false);
+                Cursor::point(clamped.min(line_max))
+            })
+            .collect();
+        if !updated.is_empty() {
+            let primary_idx = buf.cursors.primary_index().min(updated.len() - 1);
+            buf.cursors = CursorSet::from_cursors(updated, primary_idx);
+        }
+    }
+
+    fn visual_join_lines(&mut self, add_spaces: bool) {
+        let buf = self.active();
+        let last_real = Self::last_real_line(&buf.rope);
+        let len = buf.rope.len_chars();
+
+        let mut ranges: Vec<(usize, usize)> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                let (s_ch, e_ch) = c.range();
+                let start = buf.rope.char_to_line(s_ch.min(len));
+                let mut end = buf.rope.char_to_line(e_ch.min(len)).min(last_real);
+                if end == start {
+                    end = (start + 1).min(last_real);
+                }
+                (start < end).then_some((start, end))
+            })
+            .collect();
+        ranges.sort_by_key(|r| r.0);
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in ranges {
+            if let Some(prev) = merged.last_mut()
+                && s <= prev.1
+            {
+                prev.1 = prev.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+
+        let mut changes = Vec::new();
+        let mut target_positions = Vec::new();
+        let mut shift: isize = 0;
+
+        for (start, end) in merged {
+            if let Some((chg, join_off)) =
+                Self::build_line_range_join(&buf.rope, start, end, add_spaces)
+            {
+                let old_len = (chg.to - chg.from) as isize;
+                let new_len = chg.insert_char_len() as isize;
+                let base_pos = (chg.from as isize + shift).max(0) as usize;
+                target_positions.push(base_pos + join_off);
+                shift += new_len - old_len;
+                changes.push(chg);
+            }
+        }
+
+        self.mode = Mode::Normal;
+        if changes.is_empty() {
+            for c in self.active_mut().cursors.cursors_mut() {
+                c.anchor = c.head;
+            }
+            return;
+        }
+        let label = if add_spaces {
+            "visual join lines"
+        } else {
+            "visual join lines (gJ)"
+        };
+        self.apply_tx(Transaction::from_changes(changes), label, Assoc::Before);
+
+        let buf = self.active_mut();
+        let len = buf.rope.len_chars();
+        let updated: Vec<Cursor> = target_positions
+            .into_iter()
+            .map(|p| {
+                let clamped = p.min(len.saturating_sub(1));
+                let l = buf.rope.char_to_line(clamped);
+                let line_max = motion::line_last_char(&buf.rope, l, false);
+                Cursor::point(clamped.min(line_max))
+            })
+            .collect();
+        if !updated.is_empty() {
+            let primary_idx = buf.cursors.primary_index().min(updated.len() - 1);
+            buf.cursors = CursorSet::from_cursors(updated, primary_idx);
         }
     }
 
@@ -10170,5 +10361,103 @@ mod tests {
                 "Horizontal split flickered on idle frame {frame}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn e2e_vim_join_lines_normal_visual_and_gj() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        let shift_j = KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT);
+
+        // 1. Normal `J`: strips leading whitespace on joined line, places cursor on space
+        let f1 = dir.path().join("j1.txt");
+        std::fs::write(&f1, "hello\n    world\n").unwrap();
+        ed.open_path(&f1).await.unwrap();
+        send_keys(&mut ed, &[shift_j]).await;
+        assert_eq!(ed.active().text(), "hello world\n");
+        assert_eq!(ed.active().cursors.primary().head, 5); // on the inserted space
+
+        // 2. `J` on last real line is a no-op (never eats trailing newline!)
+        send_keys(&mut ed, &[shift_j]).await;
+        assert_eq!(ed.active().text(), "hello world\n");
+
+        // 3. Edge cases: empty line, trailing whitespace, empty next line, `)` rule
+        let f2 = dir.path().join("j2.txt");
+        std::fs::write(&f2, "\nfoo\nbar \n  baz\nfn(\n  )\nqux\n\n").unwrap();
+        ed.open_path(&f2).await.unwrap();
+        // "" + "foo" -> "foo" (no leading space)
+        send_keys(&mut ed, &[shift_j]).await;
+        assert!(ed.active().text().starts_with("foo\n"));
+        // "bar " + "  baz" -> "bar baz" (no double space)
+        send_keys(&mut ed, &[key('j'), shift_j]).await;
+        assert!(ed.active().text().contains("bar baz\n"));
+        // "fn(" + "  )" -> "fn()" (no space before ')')
+        send_keys(&mut ed, &[key('j'), shift_j]).await;
+        assert!(ed.active().text().contains("fn()\n"));
+        // "qux" + "" -> "qux" (no trailing space)
+        send_keys(&mut ed, &[key('j'), shift_j]).await;
+        assert!(ed.active().text().ends_with("qux\n"));
+
+        // 4. `3J` is ONE atomic undo step and `.` repeats it
+        let f3 = dir.path().join("j3.txt");
+        std::fs::write(&f3, "a\nb\nc\nd\ne\nf\n").unwrap();
+        ed.open_path(&f3).await.unwrap();
+        send_keys(&mut ed, &[key('3'), shift_j]).await;
+        assert_eq!(ed.active().text(), "a b c\nd\ne\nf\n");
+        // Single `u` restores all 3 lines atomically
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "a\nb\nc\nd\ne\nf\n");
+        // Dot-repeat `.` re-runs `3J`
+        send_keys(&mut ed, &[key('.')]).await;
+        assert_eq!(ed.active().text(), "a b c\nd\ne\nf\n");
+
+        // 5. `gJ` joins without modifying whitespace or inserting spaces
+        let f4 = dir.path().join("j4.txt");
+        std::fs::write(&f4, "foo\n  bar\n").unwrap();
+        ed.open_path(&f4).await.unwrap();
+        send_keys(&mut ed, &[key('g'), shift_j]).await;
+        assert_eq!(ed.active().text(), "foo  bar\n");
+
+        // 6. Visual `J` joins all selected lines and returns to Normal mode
+        let f5 = dir.path().join("j5.txt");
+        std::fs::write(&f5, "one\n  two\n  three\nfour\n").unwrap();
+        ed.open_path(&f5).await.unwrap();
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+                key('j'),
+                key('j'),
+                shift_j,
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "one two three\nfour\n");
+
+        // 7. Visual `gJ` joins selected lines without adding/stripping spaces
+        let f6 = dir.path().join("j6.txt");
+        std::fs::write(&f6, "x\n  y\nz\n").unwrap();
+        ed.open_path(&f6).await.unwrap();
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+                key('j'),
+                key('g'),
+                shift_j,
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "x  y\nz\n");
     }
 }
