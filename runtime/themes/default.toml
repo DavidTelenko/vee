@@ -47,6 +47,19 @@
 "variable" = { fg = "orange" }
 "tag" = { fg = "red" }
 "label" = { fg = "red" }
+"markup.heading" = { fg = "blue", modifiers = ["bold"] }
+"markup.strong" = { fg = "fg", modifiers = ["bold"] }
+"markup.italic" = { fg = "yellow", modifiers = ["italic"] }
+"markup.strikethrough" = { fg = "comment" }
+"markup.quote" = { fg = "comment" }
+"markup.link" = { fg = "cyan", modifiers = ["underlined"] }
+"markup.link.label" = { fg = "orange" }
+"markup.link.url" = { fg = "cyan", modifiers = ["underlined"] }
+"markup.raw" = { fg = "teal" }
+"markup.raw.block" = { fg = "teal" }
+"markup.list" = { fg = "orange" }
+"markup.list.checked" = { fg = "green", modifiers = ["bold"] }
+"markup.list.unchecked" = { fg = "comment" }
 
 [palette]
 bg = "#16181e"

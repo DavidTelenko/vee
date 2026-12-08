@@ -278,7 +278,7 @@ pub fn detect_language_from_path(path: &Path) -> Option<&'static str> {
         "diff" | "patch" => Some("diff"),
         "go" => Some("go"),
         "lua" => Some("lua"),
-        "md" | "markdown" => Some("markdown"),
+        "md" | "markdown" | "mdx" => Some("markdown"),
         "nu" => Some("nu"),
         "sh" | "bash" | "zsh" => Some("bash"),
         "sql" => Some("sql"),

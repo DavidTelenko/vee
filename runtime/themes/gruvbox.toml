@@ -112,10 +112,18 @@
 "tag.builtin" = { fg = "bright_orange" }
 "label" = { fg = "bright_red" }
 "markup.heading" = { fg = "bright_green", modifiers = ["bold"] }
-"markup.strong" = { fg = "light1", modifiers = ["bold"] }
+"markup.strong" = { fg = "light0", modifiers = ["bold"] }
+"markup.italic" = { fg = "bright_yellow" }
+"markup.strikethrough" = { fg = "gray" }
+"markup.quote" = { fg = "light4" }
 "markup.link" = { fg = "bright_blue", modifiers = ["underlined"] }
+"markup.link.label" = { fg = "bright_orange" }
+"markup.link.url" = { fg = "bright_blue", modifiers = ["underlined"] }
 "markup.raw" = { fg = "bright_aqua" }
+"markup.raw.block" = { fg = "bright_aqua" }
 "markup.list" = { fg = "bright_orange" }
+"markup.list.checked" = { fg = "bright_green", modifiers = ["bold"] }
+"markup.list.unchecked" = { fg = "gray" }
 
 [palette]
 bg = "#000000"

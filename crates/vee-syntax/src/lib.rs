@@ -248,6 +248,7 @@ pub struct LanguageGrammar {
     pub name: String,
     pub language: Language,
     pub highlights_query: Query,
+    injections_query: OnceLock<Option<Query>>,
     textobjects_query: OnceLock<Option<Query>>,
     query_dirs: Vec<PathBuf>,
     /// Pre-interned static capture names mapped by capture index for zero-alloc highlighting.
@@ -255,6 +256,22 @@ pub struct LanguageGrammar {
 }
 
 impl LanguageGrammar {
+    pub fn injections_query(&self) -> Option<&Query> {
+        if !matches!(self.name.as_str(), "markdown" | "typst" | "vimdoc" | "html") {
+            return None;
+        }
+        self.injections_query
+            .get_or_init(|| {
+                compile_query_from_dirs(
+                    &self.name,
+                    "injections.scm",
+                    &self.language,
+                    &self.query_dirs,
+                )
+            })
+            .as_ref()
+    }
+
     pub fn textobjects_query(&self) -> Option<&Query> {
         self.textobjects_query
             .get_or_init(|| {
@@ -343,13 +360,25 @@ fn intern_capture(name: &str) -> &'static str {
         "tag.attribute" => return "tag.attribute",
         "tag.delimiter" => return "tag.delimiter",
         "tag.builtin" => return "tag.builtin",
-        "markup.heading" | "markup.heading.1" | "markup.heading.2" | "markup.heading.3"
-        | "markup.heading.4" | "markup.heading.5" | "markup.heading.6" => return "markup.heading",
+        "markup.heading" => return "markup.heading",
+        "markup.heading.1" => return "markup.heading.1",
+        "markup.heading.2" => return "markup.heading.2",
+        "markup.heading.3" => return "markup.heading.3",
+        "markup.heading.4" => return "markup.heading.4",
+        "markup.heading.5" => return "markup.heading.5",
+        "markup.heading.6" => return "markup.heading.6",
         "markup.strong" => return "markup.strong",
         "markup.italic" => return "markup.italic",
-        "markup.link" | "markup.link.label" | "markup.link.url" => return "markup.link",
-        "markup.raw" | "markup.raw.block" => return "markup.raw",
-        "markup.list" | "markup.list.checked" | "markup.list.unchecked" => return "markup.list",
+        "markup.strikethrough" => return "markup.strikethrough",
+        "markup.quote" => return "markup.quote",
+        "markup.link" => return "markup.link",
+        "markup.link.label" => return "markup.link.label",
+        "markup.link.url" => return "markup.link.url",
+        "markup.raw" => return "markup.raw",
+        "markup.raw.block" => return "markup.raw.block",
+        "markup.list" => return "markup.list",
+        "markup.list.checked" => return "markup.list.checked",
+        "markup.list.unchecked" => return "markup.list.unchecked",
         "diff.plus" => return "diff.plus",
         "diff.minus" => return "diff.minus",
         "diff.delta" => return "diff.delta",
@@ -840,6 +869,7 @@ impl SyntaxRegistry {
                 name: lang.to_string(),
                 language,
                 highlights_query,
+                injections_query: OnceLock::new(),
                 textobjects_query: OnceLock::new(),
                 query_dirs: self.query_dirs.clone(),
                 capture_names_static,
@@ -869,12 +899,113 @@ fn parse_rope(parser: &mut Parser, rope: &Rope, old_tree: Option<&Tree>) -> Opti
     )
 }
 
+/// Maps fenced-code / injection language identifiers to canonical `SyntaxRegistry` names.
+fn normalize_injection_lang(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "rs" => Cow::Borrowed("rust"),
+        "py" | "python3" => Cow::Borrowed("python"),
+        "js" | "mjs" | "cjs" => Cow::Borrowed("javascript"),
+        "ts" | "mts" | "cts" => Cow::Borrowed("typescript"),
+        "sh" | "shell" | "zsh" => Cow::Borrowed("bash"),
+        "yml" => Cow::Borrowed("yaml"),
+        "md" => Cow::Borrowed("markdown"),
+        "c++" | "cc" | "cxx" => Cow::Borrowed("cpp"),
+        "nushell" => Cow::Borrowed("nu"),
+        "viml" | "vimscript" => Cow::Borrowed("vim"),
+        _ => Cow::Owned(lower),
+    }
+}
+
+/// Applies `nvim-treesitter` `(#offset! @cap sr sc er ec)` row/col adjustments to a node range.
+fn apply_node_offset(
+    node: Node<'_>,
+    rope: &Rope,
+    offset: Option<(isize, isize, isize, isize)>,
+) -> Option<tree_sitter::Range> {
+    let mut start_byte = node.start_byte();
+    let mut end_byte = node.end_byte();
+    let mut start_point = node.start_position();
+    let mut end_point = node.end_position();
+
+    if let Some((sr, sc, er, ec)) = offset {
+        let total_lines = rope.len_lines();
+        if total_lines == 0 {
+            return None;
+        }
+        let s_row = (start_point.row as isize + sr).clamp(0, total_lines.saturating_sub(1) as isize)
+            as usize;
+        let e_row = (end_point.row as isize + er).clamp(0, total_lines.saturating_sub(1) as isize)
+            as usize;
+        let s_line_start = rope.line_to_byte(s_row);
+        let s_line_len = rope.line(s_row).len_bytes();
+        let s_col = (start_point.column as isize + sc).clamp(0, s_line_len as isize) as usize;
+        let e_line_start = rope.line_to_byte(e_row);
+        let e_line_len = rope.line(e_row).len_bytes();
+        let e_col = (end_point.column as isize + ec).clamp(0, e_line_len as isize) as usize;
+
+        start_byte = (s_line_start + s_col).min(rope.len_bytes());
+        end_byte = (e_line_start + e_col).min(rope.len_bytes());
+        start_point = Point::new(s_row, s_col);
+        end_point = Point::new(e_row, e_col);
+    }
+
+    if start_byte >= end_byte {
+        return None;
+    }
+
+    Some(tree_sitter::Range {
+        start_byte,
+        end_byte,
+        start_point,
+        end_point,
+    })
+}
+
+/// Extracts `(#offset! @cap sr sc er ec)` from general predicates if present for `cap_id`.
+fn query_offset_for_capture(
+    query: &Query,
+    pattern_index: usize,
+    cap_id: u32,
+) -> Option<(isize, isize, isize, isize)> {
+    for pred in query.general_predicates(pattern_index) {
+        if pred.operator.as_ref() != "offset!" {
+            continue;
+        }
+        let args = pred.args.as_ref();
+        if args.len() < 5 {
+            continue;
+        }
+        if !matches!(args[0], QueryPredicateArg::Capture(id) if id == cap_id) {
+            continue;
+        }
+        let parse_i = |arg: &QueryPredicateArg| -> Option<isize> {
+            match arg {
+                QueryPredicateArg::String(s) => s.as_ref().parse::<isize>().ok(),
+                _ => None,
+            }
+        };
+        if let (Some(sr), Some(sc), Some(er), Some(ec)) = (
+            parse_i(&args[1]),
+            parse_i(&args[2]),
+            parse_i(&args[3]),
+            parse_i(&args[4]),
+        ) {
+            return Some((sr, sc, er, ec));
+        }
+    }
+    None
+}
+
 /// Per-buffer incremental Tree-sitter syntax state.
 pub struct SyntaxState {
     pub lang: String,
     parser: Parser,
     tree: Option<Tree>,
     query_cursor: QueryCursor,
+    inj_parser: Parser,
+    inj_cursor: QueryCursor,
 }
 
 impl SyntaxState {
@@ -889,6 +1020,8 @@ impl SyntaxState {
             parser,
             tree: None,
             query_cursor: QueryCursor::new(),
+            inj_parser: Parser::new(),
+            inj_cursor: QueryCursor::new(),
         })
     }
 
@@ -929,7 +1062,7 @@ impl SyntaxState {
             return Vec::new();
         };
 
-        self.query_cursor.set_byte_range(byte_range);
+        self.query_cursor.set_byte_range(byte_range.clone());
         let provider = RopeTextProvider(rope);
         let mut raw: Vec<(usize, usize, usize, &'static str)> = Vec::new();
         let mut order = 0usize;
@@ -952,6 +1085,111 @@ impl SyntaxState {
             if s < e {
                 raw.push((s, e, order, name));
                 order += 1;
+            }
+        }
+
+        // Viewport-scoped language injections (e.g. `markdown_inline` & fenced code blocks in Markdown)
+        if let Some(inj_query) = grammar.injections_query() {
+            let mut pending_injections: Vec<(String, tree_sitter::Range)> = Vec::new();
+            let inj_cap_names = inj_query.capture_names();
+            self.inj_cursor.set_byte_range(byte_range.clone());
+            let mut matches =
+                self.inj_cursor
+                    .matches(inj_query, tree.root_node(), RopeTextProvider(rope));
+            while let Some(mat) = matches.next() {
+                if !eval_general_predicates(inj_query, mat, rope) {
+                    continue;
+                }
+                let mut lang_name: Option<String> = None;
+                for cap in mat.captures {
+                    if inj_cap_names[cap.index as usize] == "injection.language" {
+                        let s = cap.node.start_byte().min(rope.len_bytes());
+                        let e = cap.node.end_byte().min(rope.len_bytes());
+                        if s < e {
+                            let slice = rope.byte_slice(s..e);
+                            let raw_lang: Cow<'_, str> = match slice.as_str() {
+                                Some(st) => Cow::Borrowed(st),
+                                None => Cow::Owned(slice.to_string()),
+                            };
+                            lang_name = Some(normalize_injection_lang(&raw_lang).into_owned());
+                        }
+                    }
+                }
+                if lang_name.is_none() {
+                    for prop in inj_query.property_settings(mat.pattern_index) {
+                        if prop.key.as_ref() == "injection.language"
+                            && let Some(val) = prop.value.as_ref()
+                        {
+                            lang_name = Some(normalize_injection_lang(val.as_ref()).into_owned());
+                            break;
+                        }
+                    }
+                }
+                let Some(lang_name) = lang_name else {
+                    continue;
+                };
+                // Skip self-injections to avoid redundant re-parses (e.g. Rust macro token_trees)
+                if lang_name == self.lang {
+                    continue;
+                }
+                for cap in mat.captures {
+                    if inj_cap_names[cap.index as usize] != "injection.content" {
+                        continue;
+                    }
+                    let offset = query_offset_for_capture(inj_query, mat.pattern_index, cap.index);
+                    if let Some(ts_range) = apply_node_offset(cap.node, rope, offset)
+                        && ts_range.end_byte > byte_range.start
+                        && ts_range.start_byte < byte_range.end
+                    {
+                        pending_injections.push((lang_name.clone(), ts_range));
+                    }
+                }
+            }
+
+            let mut last_lang = String::new();
+            for (inj_lang, ts_range) in pending_injections {
+                let Some(inj_grammar) = registry.get(&inj_lang) else {
+                    continue;
+                };
+                if last_lang != inj_lang {
+                    if self.inj_parser.set_language(&inj_grammar.language).is_err() {
+                        continue;
+                    }
+                    last_lang = inj_lang;
+                }
+                if self.inj_parser.set_included_ranges(&[ts_range]).is_err() {
+                    continue;
+                }
+                let Some(inj_tree) = parse_rope(&mut self.inj_parser, rope, None) else {
+                    continue;
+                };
+                let clip_start = byte_range.start.max(ts_range.start_byte);
+                let clip_end = byte_range.end.min(ts_range.end_byte);
+                if clip_start >= clip_end {
+                    continue;
+                }
+                self.inj_cursor.set_byte_range(clip_start..clip_end);
+                let mut inj_captures = self.inj_cursor.captures(
+                    &inj_grammar.highlights_query,
+                    inj_tree.root_node(),
+                    RopeTextProvider(rope),
+                );
+                while let Some((mat, cap_idx)) = inj_captures.next() {
+                    if !eval_general_predicates(&inj_grammar.highlights_query, mat, rope) {
+                        continue;
+                    }
+                    let cap = mat.captures[*cap_idx];
+                    let name = inj_grammar.capture_names_static[cap.index as usize];
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let s = cap.node.start_byte();
+                    let e = cap.node.end_byte();
+                    if s < e {
+                        raw.push((s, e, order, name));
+                        order += 1;
+                    }
+                }
             }
         }
 
@@ -1143,5 +1381,61 @@ mod tests {
             .find(|s| s.start_byte <= call_start && call_start < s.end_byte)
             .map(|s| s.capture.as_ref());
         assert_eq!(call_cap, Some("function.call"));
+    }
+
+    #[test]
+    fn markdown_highlights_include_inline_and_fenced_code_injections() {
+        let reg = SyntaxRegistry::new();
+        let src = concat!(
+            "---\n",
+            "title: hello\n",
+            "---\n",
+            "# Heading\n\n",
+            "Some **bold**, *italic*, ~~strike~~, `inline_code`, and [link](https://example.com).\n\n",
+            "> A blockquote\n\n",
+            "- [x] Done item\n",
+            "- [ ] Todo item\n\n",
+            "```rust\n",
+            "fn main() { let x = 42; }\n",
+            "```\n",
+        );
+        let rope = Rope::from_str(src);
+        let mut state = SyntaxState::new("markdown", &reg).unwrap();
+        state.parse_full(&rope);
+        let spans = state.highlights(&rope, &reg);
+
+        // Spans must remain strictly sorted and non-overlapping after merging injections
+        for win in spans.windows(2) {
+            assert!(
+                win[0].end_byte <= win[1].start_byte,
+                "overlapping spans: {:?} vs {:?}",
+                win[0],
+                win[1]
+            );
+        }
+
+        let cap_of = |needle: &str| -> Option<&str> {
+            let start = src.find(needle)?;
+            spans
+                .iter()
+                .find(|s| s.start_byte <= start && start < s.end_byte)
+                .map(|s| s.capture.as_ref())
+        };
+
+        assert_eq!(cap_of("Heading"), Some("markup.heading.1"));
+        assert_eq!(cap_of("bold"), Some("markup.strong"));
+        assert_eq!(cap_of("italic"), Some("markup.italic"));
+        assert_eq!(cap_of("strike"), Some("markup.strikethrough"));
+        assert_eq!(cap_of("inline_code"), Some("markup.raw"));
+        assert_eq!(cap_of("link"), Some("markup.link.label"));
+        assert_eq!(cap_of("https://example.com"), Some("markup.link.url"));
+        assert_eq!(cap_of("[x]"), Some("markup.list.checked"));
+        assert_eq!(cap_of("[ ]"), Some("markup.list.unchecked"));
+        assert_eq!(cap_of("A blockquote"), Some("markup.quote"));
+        // Fenced Rust code block receives injected Rust highlights!
+        assert_eq!(cap_of("fn main"), Some("keyword.function"));
+        assert_eq!(cap_of("42"), Some("number"));
+        // YAML frontmatter receives injected YAML highlights!
+        assert_eq!(cap_of("title"), Some("property"));
     }
 }

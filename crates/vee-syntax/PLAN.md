@@ -1,14 +1,15 @@
-# Plan: Use `nvim-treesitter` Queries and Dynamically Loaded Compiled Parsers
+# Plan: Fix Missing Markdown Syntax Highlights (Injections + Markup Scopes)
 
-1. Remove hand-maintained queries (`runtime/queries/`) and `scripts/fetch-queries.sh`, and remove the 8 bundled `tree-sitter-*` Rust grammar crates from `Cargo.toml` and `crates/vee-syntax/Cargo.toml`.
-2. In `crates/vee-syntax/src/lib.rs`:
-   - Add `SyntaxConfig` (`languages`, `parser_dirs`, `query_dirs`) and `SyntaxRegistry::with_config(...)`.
-   - Dynamically load compiled `<lang>.so` parsers via `libc::dlopen`/`dlsym` (`tree_sitter_<lang>`) from `parser_dirs` (`~/.local/share/vee/parsers`, `runtime/parsers`, `~/.local/share/nvim/site/parser`), validating ABI compatibility with `tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=LANGUAGE_VERSION`.
-   - Load `highlights.scm` and `textobjects.scm` (with recursive `; inherits:` resolution) from `query_dirs` (`~/.config/vee/queries`, `runtime/nvim-treesitter/runtime/queries`, `~/.local/share/nvim/lazy/nvim-treesitter/runtime/queries`, `~/.local/share/nvim/lazy/nvim-treesitter-textobjects/queries`).
-3. In `crates/vee-core/src/buffer.rs`:
-   - Expand `detect_language_from_path` to cover all languages in the user's Neovim config (`bash`, `c`, `c3`, `caddy`, `cpp`, `css`, `diff`, `go`, `javascript`, `json`, `lua`, `markdown`, `nu`, `python`, `rust`, `sql`, `toml`, `tsx`, `typescript`, `typst`, `vim`, `yaml`, `zig`).
-4. In `crates/vee-editor/src/config.rs`, `crates/vee-editor/src/editor.rs`, and `runtime/config.toml`:
-   - Add `[treesitter]` (`TreeSitterConfig`) with `languages`, `parser_dirs`, and `query_dirs`, defaulting to all languages from the user's Neovim config (+ `toml`).
-   - Pass `config.treesitter` into `SyntaxRegistry::with_config(...)`.
-5. Add `scripts/build-parsers.sh` to compile any parser from `runtime/nvim-treesitter/lua/nvim-treesitter/parsers.lua` into `~/.local/share/vee/parsers/<lang>.so`.
-6. Test loading and highlighting across all 28 Neovim-configured languages and run existing syntax/editor tests + benchmarks.
+1. In `crates/vee-syntax/src/lib.rs`:
+   - Add lazy `injections_query: OnceLock<Option<Query>>` to `LanguageGrammar`, compiled from `nvim-treesitter`'s `<lang>/injections.scm`.
+   - Add reusable `inj_parser: Parser` and `inj_cursor: QueryCursor` to `SyntaxState`.
+   - Run viewport-scoped Tree-sitter injections in `SyntaxState::highlights_in_range(...)`:
+     - Support `@injection.language` captures (with common fenced-code aliases such as `rs`/`py`/`js`/`ts`/`sh`/`yml`/`md`) and `(#set! injection.language "...")` directives.
+     - Support `(#offset! @injection.content sr sc er ec)` (for YAML/TOML frontmatter).
+     - Parse injected ranges zero-copy directly from `&Rope` via `Parser::set_included_ranges` so `markdown_inline` (bold, italic, strikethrough, inline code, links) and fenced code blocks (`rust`, `bash`, `lua`, etc.) are highlighted with exact document byte offsets and merged into `resolve_overlapping_spans`.
+   - Preserve distinct `markup.*` sub-captures in `intern_capture` (`markup.heading.1`..`6`, `markup.strikethrough`, `markup.quote`, `markup.link.label`, `markup.link.url`, `markup.raw.block`, `markup.list.checked`, `markup.list.unchecked`).
+2. In `crates/vee-core/src/buffer.rs`:
+   - Detect `.mdx` as `"markdown"` alongside `.md` and `.markdown`.
+3. In `runtime/themes/gruvbox.toml` and `runtime/themes/default.toml`:
+   - Add theme styles for all `markup.*` scopes (`markup.italic`, `markup.strikethrough`, `markup.quote`, `markup.link.label`, `markup.link.url`, `markup.raw.block`, `markup.list.checked`, `markup.list.unchecked`).
+4. Add unit tests verifying full Markdown highlighting (headings, bold, italic, strikethrough, inline code, links, blockquotes, task lists, YAML frontmatter, and fenced code blocks) and Gruvbox theme style resolution.
