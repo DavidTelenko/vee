@@ -16,6 +16,8 @@ format_on_save = false
 trim_trailing_whitespace = true
 enable_lsp = true
 wrap = false
+highlight_yank = true
+highlight_yank_timeout_ms = 200
 
 # Per-mode terminal cursor shapes (like Neovim `guicursor`: "block" | "bar" | "underline" | "blinking_bar" ...)
 [cursor]

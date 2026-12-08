@@ -184,6 +184,8 @@ pub struct ViewportOptions {
     pub cmdline: Option<String>,
     pub hop_hints: Vec<HopHint>,
     pub hop_dim_unmatched: bool,
+    /// Temporary char ranges `[start, end)` to highlight (e.g. highlight-on-yank, incremental search).
+    pub highlight_ranges: Vec<(usize, usize)>,
     pub relative_path: Option<String>,
     pub lsp_clients: Vec<String>,
     pub lualine: LualineOptions,
@@ -208,6 +210,7 @@ impl Default for ViewportOptions {
             cmdline: None,
             hop_hints: Vec::new(),
             hop_dim_unmatched: true,
+            highlight_ranges: Vec::new(),
             relative_path: None,
             lsp_clients: Vec::new(),
             lualine: LualineOptions::default(),
@@ -500,6 +503,16 @@ pub fn render_buffer(
                             .any(|&(s, e)| abs_char >= s && abs_char <= e))
                 {
                     style.bg = theme.selection.bg;
+                }
+
+                // Temporary highlight ranges (yank flash / incremental search matches)
+                if !opts.highlight_ranges.is_empty()
+                    && opts
+                        .highlight_ranges
+                        .iter()
+                        .any(|&(s, e)| abs_char >= s && abs_char < e)
+                {
+                    style = theme.statusline_mode_visual;
                 }
 
                 // Advance sorted cursor sweep pointer in O(1) amortized time

@@ -172,6 +172,8 @@ pub struct Editor {
     saved_signcolumn: bool,
     last_viewport_height: usize,
     last_viewport_text_width: usize,
+    /// Temporary highlight-on-yank overlay: `(buffer_id, char_ranges, expires_at)`.
+    pub yank_highlight: Option<(BufferId, Vec<(usize, usize)>, std::time::Instant)>,
 
     // Subsystem state
     pub oil_views: HashMap<BufferId, OilView>,
@@ -270,6 +272,7 @@ impl Editor {
             saved_signcolumn,
             last_viewport_height: 30,
             last_viewport_text_width: 80,
+            yank_highlight: None,
             oil_views: HashMap::new(),
             pending_oil_ops: None,
             git_root,
@@ -3761,6 +3764,7 @@ impl Editor {
         match op {
             Operator::Yank => {
                 self.registers.set_yank(reg, content);
+                self.trigger_yank_highlight(ranges);
                 self.mode = Mode::Normal;
                 // Neovim `v_y` places cursor at the start of the yanked selection
                 for c in self.active_mut().cursors.cursors_mut() {
@@ -4231,6 +4235,7 @@ impl Editor {
         let len = buf.rope.len_chars();
         let mut yanked = String::new();
         let mut delete_ranges = Vec::new();
+        let mut yank_ranges = Vec::new();
 
         for (sl, el) in line_ranges {
             let line_start = buf.rope.line_to_char(sl);
@@ -4240,6 +4245,7 @@ impl Editor {
             } else {
                 len
             };
+            yank_ranges.push((line_start, slice_end));
 
             // Neovim linewise yank/delete register ALWAYS ends with `\n`
             let mut chunk = buf.rope.slice(line_start..slice_end).to_string();
@@ -4272,6 +4278,7 @@ impl Editor {
         match op {
             Operator::Yank => {
                 self.registers.set_yank(reg, content);
+                self.trigger_yank_highlight(yank_ranges);
                 self.status_message = "Yanked".into();
             }
             Operator::Delete => {
@@ -4306,6 +4313,14 @@ impl Editor {
         }
     }
 
+    fn trigger_yank_highlight(&mut self, ranges: Vec<(usize, usize)>) {
+        if !self.config.highlight_yank || ranges.is_empty() {
+            return;
+        }
+        let dur = std::time::Duration::from_millis(self.config.highlight_yank_timeout_ms);
+        self.yank_highlight = Some((self.active_buffer, ranges, std::time::Instant::now() + dur));
+    }
+
     fn apply_operator_ranges(&mut self, op: Operator, ranges: Vec<(usize, usize)>, linewise: bool) {
         if ranges.is_empty() {
             return;
@@ -4326,6 +4341,7 @@ impl Editor {
         match op {
             Operator::Yank => {
                 self.registers.set_yank(reg, content);
+                self.trigger_yank_highlight(ranges);
                 self.status_message = "Yanked".into();
             }
             Operator::Delete => {
@@ -6313,6 +6329,17 @@ impl Editor {
             .into_iter()
             .collect();
 
+        let mut highlight_ranges = Vec::new();
+        if let Some((bid, ranges, expires_at)) = &self.yank_highlight {
+            if std::time::Instant::now() < *expires_at {
+                if *bid == self.active_buffer {
+                    highlight_ranges.extend(ranges.iter().copied());
+                }
+            } else {
+                self.yank_highlight = None;
+            }
+        }
+
         let opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
             relative_line_numbers: self.config.relative_line_numbers,
@@ -6330,6 +6357,7 @@ impl Editor {
             cmdline,
             hop_hints,
             hop_dim_unmatched: self.config.hop.dim_unmatched,
+            highlight_ranges,
             relative_path,
             lsp_clients,
             lualine: self.config.lualine.to_options(),
@@ -7500,5 +7528,38 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "hello\nworld\n  indented\n"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_highlight_on_yank_configurable() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("yank.txt");
+        std::fs::write(&file, "hello world\nsecond line\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        ed.config.show_line_numbers = false;
+        ed.config.show_signcolumn = false;
+
+        // Default highlight_yank = true -> `yy` populates yank_highlight and paints line 0
+        send_keys(&mut ed, &[key('y'), key('y')]).await;
+        assert!(ed.yank_highlight.is_some());
+        let mut surface = Surface::new(30, 6);
+        let _ = ed.render(&mut surface);
+        assert_eq!(
+            surface.cell_at(1, 0).unwrap().style.bg,
+            ed.theme.statusline_mode_visual.bg
+        );
+
+        // Disabled -> `yy` does NOT set yank_highlight
+        ed.yank_highlight = None;
+        ed.config.highlight_yank = false;
+        send_keys(&mut ed, &[key('y'), key('y')]).await;
+        assert!(ed.yank_highlight.is_none());
     }
 }

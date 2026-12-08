@@ -310,6 +310,8 @@ struct EditorOverrides {
     trim_trailing_whitespace: Option<bool>,
     enable_lsp: Option<bool>,
     wrap: Option<bool>,
+    highlight_yank: Option<bool>,
+    highlight_yank_timeout_ms: Option<u64>,
 }
 
 /// Invisible whitespace symbol configuration (`[listchars]` in `config.toml`),
@@ -363,6 +365,8 @@ pub struct EditorConfig {
     pub trim_trailing_whitespace: bool,
     pub enable_lsp: bool,
     pub wrap: bool,
+    pub highlight_yank: bool,
+    pub highlight_yank_timeout_ms: u64,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
     #[serde(default, skip_serializing)]
     editor: Option<EditorOverrides>,
@@ -407,6 +411,8 @@ impl Default for EditorConfig {
             trim_trailing_whitespace: false,
             enable_lsp: true,
             wrap: false,
+            highlight_yank: true,
+            highlight_yank_timeout_ms: 200,
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
@@ -457,6 +463,12 @@ impl EditorConfig {
             }
             if let Some(v) = ov.wrap {
                 cfg.wrap = v;
+            }
+            if let Some(v) = ov.highlight_yank {
+                cfg.highlight_yank = v;
+            }
+            if let Some(v) = ov.highlight_yank_timeout_ms {
+                cfg.highlight_yank_timeout_ms = v;
             }
         }
         Ok(cfg)
