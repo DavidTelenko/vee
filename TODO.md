@@ -13,5 +13,5 @@
 
 - [x] Implement case insensitive and regex search.
 - [x] Add restart command.
-- [ ] Add command autocompletion.
+- [x] Add command autocompletion.
 - [ ] Sometimes text from buffers lingers (one semicolor). It's rare.

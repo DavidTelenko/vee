@@ -726,9 +726,14 @@ impl Editor {
         files
     }
 
-    /// Recomputes live Ex command-line auto-suggestions (focused on `:Git` / `:G` passthrough
-    /// including custom git aliases, standard subcommands, refs, files, and flags).
+    /// Recomputes live Ex command-line auto-suggestions for all Ex commands,
+    /// command arguments (`:set`, `:theme`, `:Grapple`, `:lsp`, file/dir paths),
+    /// and `:Git` / `:G` passthrough (aliases, subcommands, refs, files, flags).
     pub(crate) fn update_cmdline_suggestions(&mut self) {
+        self.update_cmdline_suggestions_inner(false);
+    }
+
+    pub(crate) fn update_cmdline_suggestions_inner(&mut self, allow_empty: bool) {
         if self.mode != Mode::Command(CmdKind::Ex) {
             self.clear_cmdline_suggestions();
             return;
@@ -736,12 +741,159 @@ impl Editor {
 
         let input = self.cmd_input.clone();
         let trimmed_start = input.trim_start();
-        let Some(after_git) = strip_git_cmd_prefix(trimmed_start) else {
+
+        if trimmed_start.is_empty() && !allow_empty {
             self.cmd_suggestions.clear();
             self.cmd_suggestion_idx = None;
             return;
-        };
+        }
 
+        // 1. `:Git ...` / `:G ...` passthrough keeps its dedicated Git completer
+        if let Some(after_git) = strip_git_cmd_prefix(trimmed_start) {
+            self.update_git_cmdline_suggestions(after_git);
+            return;
+        }
+
+        let mut suggestions: Vec<(u8, CmdSuggestion)> = Vec::new();
+
+        // 2. First token (no whitespace yet) -> Ex command name completion
+        if !trimmed_start.contains(char::is_whitespace) {
+            let query_lower = trimmed_start.to_ascii_lowercase();
+            for &(name, desc) in EX_COMMANDS {
+                let name_lower = name.to_ascii_lowercase();
+                if let Some(mut rank) = match_rank(&name_lower, &query_lower) {
+                    // Slight preference for exact-case prefix matches when user typed uppercase
+                    if !trimmed_start.is_empty() && name.starts_with(trimmed_start) {
+                        rank = rank.saturating_sub(0);
+                    } else if !trimmed_start.is_empty()
+                        && trimmed_start.chars().any(char::is_uppercase)
+                        && !name.starts_with(trimmed_start)
+                    {
+                        rank = rank.saturating_add(1);
+                    }
+                    suggestions.push((
+                        rank,
+                        CmdSuggestion {
+                            label: name.to_string(),
+                            kind: "cmd".into(),
+                            detail: Some(desc.to_string()),
+                        },
+                    ));
+                }
+            }
+        } else {
+            // 3. Argument position -> dispatch by Ex command
+            let mut parts = trimmed_start.splitn(2, char::is_whitespace);
+            let cmd = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("");
+            let ends_with_space = rest.is_empty() || rest.ends_with(char::is_whitespace);
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let partial = if ends_with_space {
+                ""
+            } else {
+                tokens.last().copied().unwrap_or("")
+            };
+            let partial_lower = partial.to_ascii_lowercase();
+
+            match cmd {
+                "set" => {
+                    for &(opt, desc) in SET_OPTIONS {
+                        if let Some(rank) = match_rank(&opt.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: opt.to_string(),
+                                    kind: "opt".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
+                "theme" | "colorscheme" | "colo" => {
+                    let mut seen = std::collections::HashSet::new();
+                    for &name in vee_ui::Theme::builtin_names() {
+                        seen.insert(name.to_string());
+                        if let Some(rank) = match_rank(&name.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: name.to_string(),
+                                    kind: "theme".into(),
+                                    detail: Some("built-in theme".into()),
+                                },
+                            ));
+                        }
+                    }
+                    if let Some(dir) = crate::config::themes_dir()
+                        && let Ok(entries) = std::fs::read_dir(&dir)
+                    {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.extension().and_then(|e| e.to_str()) == Some("toml")
+                                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                                && seen.insert(stem.to_string())
+                                && let Some(rank) =
+                                    match_rank(&stem.to_ascii_lowercase(), &partial_lower)
+                            {
+                                suggestions.push((
+                                    rank,
+                                    CmdSuggestion {
+                                        label: stem.to_string(),
+                                        kind: "theme".into(),
+                                        detail: Some("user theme".into()),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                "Grapple" | "grapple" => {
+                    for &(sub, desc) in GRAPPLE_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
+                "lsp" => {
+                    for &(sub, desc) in LSP_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
+                "e" | "edit" | "e!" | "edit!" | "w" | "write" | "sp" | "split" | "vs" | "vsp"
+                | "vsplit" | "Oil" | "oil" | "restart" | "restart!" | "GMove" | "Gmove"
+                | "GRename" | "Grename" | "Gedit" | "Ge" | "Gsplit" | "Gvsplit" => {
+                    let dirs_only = matches!(cmd, "Oil" | "oil");
+                    complete_fs_paths(&self.workspace_root, partial, dirs_only, &mut suggestions);
+                }
+                _ => {}
+            }
+        }
+
+        suggestions.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.label.cmp(&b.label)));
+        suggestions.truncate(50);
+        self.cmd_suggestions = suggestions.into_iter().map(|(_, s)| s).collect();
+        self.cmd_suggestion_idx = None;
+        self.cmd_suggestion_base = self.cmd_input.clone();
+    }
+
+    fn update_git_cmdline_suggestions(&mut self, after_git: &str) {
         let Ok(root) = self.resolve_git_root() else {
             self.cmd_suggestions.clear();
             self.cmd_suggestion_idx = None;
@@ -862,6 +1014,9 @@ impl Editor {
     /// Cycles Ex command-line auto-suggestions (`<Tab>`/`<C-n>` forward, `<S-Tab>`/`<C-p>` backward)
     /// and replaces the current token in `cmd_input` with the selected suggestion.
     pub(crate) fn apply_cmdline_suggestion(&mut self, forward: bool) -> bool {
+        if self.cmd_suggestions.is_empty() {
+            self.update_cmdline_suggestions_inner(true);
+        }
         if self.cmd_suggestions.is_empty() {
             return false;
         }
@@ -3277,6 +3432,217 @@ fn git_flags_for_subcommand(subcmd: &str) -> &'static [(&'static str, &'static s
             ("--name-only", "Show file names only"),
             ("--help", "Show git help"),
         ],
+    }
+}
+
+const EX_COMMANDS: &[(&str, &str)] = &[
+    ("w", "Write current buffer"),
+    ("write", "Write current buffer"),
+    ("update", "Write buffer if modified"),
+    ("q", "Close window or quit"),
+    ("quit", "Close window or quit"),
+    ("q!", "Force close window or quit"),
+    ("quit!", "Force close window or quit"),
+    ("qa", "Quit all windows"),
+    ("qall", "Quit all windows"),
+    ("qa!", "Force quit all windows"),
+    ("qall!", "Force quit all windows"),
+    ("wq", "Write and quit"),
+    ("x", "Write and quit"),
+    ("restart", "Restart editor in-place"),
+    ("restart!", "Force restart editor in-place"),
+    ("e", "Edit file or reload current buffer"),
+    ("edit", "Edit file or reload current buffer"),
+    ("e!", "Force reload current buffer"),
+    ("edit!", "Force reload current buffer"),
+    ("checktime", "Check buffers for external modifications"),
+    ("sp", "Horizontal split"),
+    ("split", "Horizontal split"),
+    ("vs", "Vertical split"),
+    ("vsp", "Vertical split"),
+    ("vsplit", "Vertical split"),
+    ("clo", "Close current window"),
+    ("close", "Close current window"),
+    ("only", "Close all other windows"),
+    ("on", "Close all other windows"),
+    ("bn", "Next buffer"),
+    ("bnext", "Next buffer"),
+    ("bp", "Previous buffer"),
+    ("bprev", "Previous buffer"),
+    ("%bd", "Close all buffers"),
+    ("set", "Set editor option"),
+    ("theme", "Switch colorscheme"),
+    ("colorscheme", "Switch colorscheme"),
+    ("colo", "Switch colorscheme"),
+    ("reload", "Reload config.toml and keymaps"),
+    ("config-reload", "Reload config.toml and keymaps"),
+    ("Oil", "Open oil.nvim directory buffer"),
+    ("oil", "Open oil.nvim directory buffer"),
+    ("Undotree", "Open interactive non-linear undotree"),
+    ("undotree", "Open interactive non-linear undotree"),
+    ("Format", "Format current buffer"),
+    ("format", "Format current buffer"),
+    ("Grapple", "Manage per-branch Grapple quick list"),
+    ("grapple", "Manage per-branch Grapple quick list"),
+    ("FindFiles", "Open file finder"),
+    ("LiveGrep", "Open live grep finder"),
+    ("Buffers", "Open buffer switcher"),
+    ("LspInfo", "Show active LSP servers"),
+    ("LspRestart", "Restart LSP server for current buffer"),
+    ("lsp", "LSP control commands"),
+    ("trim", "Trim trailing whitespace"),
+    ("TrimWhitespace", "Trim trailing whitespace"),
+    ("Git", "Open Fugitive status or run git command"),
+    ("G", "Open Fugitive status or run git command"),
+    ("Gstatus", "Open Fugitive status"),
+    ("Gwrite", "Write and stage current file"),
+    ("Gw", "Write and stage current file"),
+    ("Gwq", "Write, stage, and close"),
+    ("Gread", "Checkout current file from index"),
+    ("Gr", "Checkout current file from index"),
+    ("Gedit", "Edit git object or file"),
+    ("Ge", "Edit git object or file"),
+    ("Gsplit", "Open git object in horizontal split"),
+    ("Gvsplit", "Open git object in vertical split"),
+    ("Gdiff", "Diff current buffer against index"),
+    ("Gdiffsplit", "Diff current buffer in split"),
+    ("Gvdiffsplit", "Diff current buffer in vertical split"),
+    ("Ghdiffsplit", "Diff current buffer in horizontal split"),
+    ("Gblame", "Open interactive git blame"),
+    ("Gclog", "Open git commit log"),
+    ("Glog", "Open git commit log"),
+    ("Ggrep", "Search repository with git grep"),
+    ("GMove", "Move/rename file in git"),
+    ("GRename", "Rename file in git"),
+    ("GDelete", "Delete file in git"),
+    ("GBrowse", "Open file/commit in browser"),
+    ("Gcd", "Change directory to git root"),
+    ("Gcommit", "Open git commit buffer"),
+    ("Gpush", "Push to git remote"),
+    ("Gpull", "Pull from git remote"),
+    ("Gfetch", "Fetch from git remote"),
+    ("Gmerge", "Merge git branch"),
+    ("Grebase", "Rebase git branch"),
+    ("Grevert", "Revert git commit"),
+];
+
+const SET_OPTIONS: &[(&str, &str)] = &[
+    ("ic", "Case-insensitive search"),
+    ("ignorecase", "Case-insensitive search"),
+    ("noic", "Case-sensitive search"),
+    ("noignorecase", "Case-sensitive search"),
+    ("ic!", "Toggle ignorecase"),
+    ("ignorecase!", "Toggle ignorecase"),
+    ("scs", "Smart-case search (uppercase => case-sensitive)"),
+    ("smartcase", "Smart-case search (uppercase => case-sensitive)"),
+    ("noscs", "Disable smartcase"),
+    ("nosmartcase", "Disable smartcase"),
+    ("scs!", "Toggle smartcase"),
+    ("smartcase!", "Toggle smartcase"),
+    ("nu", "Show line numbers"),
+    ("number", "Show line numbers"),
+    ("nonu", "Hide line numbers"),
+    ("nonumber", "Hide line numbers"),
+    ("rnu", "Show relative line numbers"),
+    ("relativenumber", "Show relative line numbers"),
+    ("nornu", "Hide relative line numbers"),
+    ("norelativenumber", "Hide relative line numbers"),
+    ("wrap", "Enable line wrapping"),
+    ("nowrap", "Disable line wrapping"),
+    ("wrap!", "Toggle line wrapping"),
+    ("list", "Show invisible whitespace symbols"),
+    ("nolist", "Hide invisible whitespace symbols"),
+    ("list!", "Toggle listchars"),
+    ("trim", "Trim trailing whitespace on save"),
+    ("notrim", "Disable trim trailing whitespace on save"),
+    ("undofile", "Enable persistent undo history"),
+    ("noundofile", "Disable persistent undo history"),
+    ("undofile!", "Toggle persistent undo history"),
+    ("format_on_save", "Enable format on save"),
+    ("noformat_on_save", "Disable format on save"),
+    ("format_on_save!", "Toggle format on save"),
+    ("fos", "Enable format on save"),
+    ("nofos", "Disable format on save"),
+    ("fos!", "Toggle format on save"),
+    ("hide_cmdline", "Hide cmdline when idle (cmdheight=0)"),
+    ("nohide_cmdline", "Always show cmdline (cmdheight=1)"),
+    ("cmdheight=0", "Hide cmdline when idle"),
+    ("cmdheight=1", "Always show cmdline"),
+    ("clipboard=unnamedplus", "Sync default register with system clipboard"),
+    ("clipboard=unnamed", "Sync default register with primary clipboard"),
+    ("clipboard=none", "Disable automatic clipboard sync"),
+];
+
+const GRAPPLE_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("toggle", "Toggle tag on current file"),
+    ("tag", "Tag current file"),
+    ("untag", "Untag current file"),
+    ("toggle_tags", "Open/close Grapple tag menu"),
+    ("open_tags", "Open Grapple tag menu"),
+    ("tags", "Open Grapple tag menu"),
+    ("cycle_tags", "Cycle to next/prev tagged file"),
+    ("cycle", "Cycle to next/prev tagged file"),
+    ("select", "Jump to tagged file by index or name"),
+    ("reset", "Clear all tags in current scope"),
+    ("prune", "Remove tags pointing to deleted files"),
+];
+
+const LSP_SUBCOMMANDS: &[(&str, &str)] = &[("restart", "Restart LSP server for current buffer")];
+
+fn complete_fs_paths(
+    workspace_root: &Path,
+    partial: &str,
+    dirs_only: bool,
+    out: &mut Vec<(u8, CmdSuggestion)>,
+) {
+    let (dir_prefix, file_prefix) = match partial.rfind('/') {
+        Some(idx) => (&partial[..=idx], &partial[idx + 1..]),
+        None => ("", partial),
+    };
+
+    let search_dir = if dir_prefix.is_empty() {
+        workspace_root.to_path_buf()
+    } else if let Some(rest) = dir_prefix.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| PathBuf::from(dir_prefix))
+    } else if dir_prefix.starts_with('/') {
+        PathBuf::from(dir_prefix)
+    } else {
+        workspace_root.join(dir_prefix)
+    };
+
+    let Ok(entries) = std::fs::read_dir(&search_dir) else {
+        return;
+    };
+
+    let show_hidden = file_prefix.starts_with('.');
+    let prefix_lower = file_prefix.to_ascii_lowercase();
+
+    for entry in entries.flatten().take(200) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        if dirs_only && !is_dir {
+            continue;
+        }
+        if let Some(rank) = match_rank(&name.to_ascii_lowercase(), &prefix_lower) {
+            let label = if is_dir {
+                format!("{dir_prefix}{name}/")
+            } else {
+                format!("{dir_prefix}{name}")
+            };
+            out.push((
+                if is_dir { rank } else { rank + 1 },
+                CmdSuggestion {
+                    label,
+                    kind: if is_dir { "dir".into() } else { "file".into() },
+                    detail: None,
+                },
+            ));
+        }
     }
 }
 

@@ -11652,6 +11652,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_ex_command_autocompletion_commands_options_themes_and_paths() {
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let main_rs = sub.join("main.rs");
+        std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "# hi\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&main_rs).await.unwrap();
+
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        // 1. Command name completion: `:res` -> `restart`
+        send_keys(&mut ed, &[key(':'), key('r'), key('e'), key('s')]).await;
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "restart"));
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "restart!"));
+        send_keys(&mut ed, &[tab]).await;
+        assert_eq!(ed.cmd_input, "restart");
+        send_keys(&mut ed, &[esc]).await;
+
+        // 2. Empty `:` stays uncluttered until `<Tab>` is pressed
+        send_keys(&mut ed, &[key(':')]).await;
+        assert!(ed.cmd_suggestions.is_empty());
+        send_keys(&mut ed, &[tab]).await;
+        assert!(!ed.cmd_suggestions.is_empty());
+        assert!(!ed.cmd_input.is_empty());
+        send_keys(&mut ed, &[esc]).await;
+
+        // 3. `:set` option completion
+        send_keys(
+            &mut ed,
+            &[key(':'), key('s'), key('e'), key('t'), key(' '), key('i'), key('g'), key('n')],
+        )
+        .await;
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "ignorecase"));
+        send_keys(&mut ed, &[tab]).await;
+        assert_eq!(ed.cmd_input, "set ignorecase");
+        send_keys(&mut ed, &[esc]).await;
+
+        // 4. `:theme` completion
+        send_keys(
+            &mut ed,
+            &[key(':'), key('t'), key('h'), key('e'), key('m'), key('e'), key(' '), key('g'), key('r')],
+        )
+        .await;
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "gruvbox"));
+        send_keys(&mut ed, &[tab]).await;
+        assert_eq!(ed.cmd_input, "theme gruvbox");
+        send_keys(&mut ed, &[esc]).await;
+
+        // 5. Filesystem path completion for `:e src/`
+        send_keys(
+            &mut ed,
+            &[key(':'), key('e'), key(' '), key('s'), key('r'), key('c'), key('/')],
+        )
+        .await;
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "src/main.rs"));
+        send_keys(&mut ed, &[tab]).await;
+        assert_eq!(ed.cmd_input, "e src/main.rs");
+        send_keys(&mut ed, &[esc]).await;
+    }
+
+    #[tokio::test]
     async fn e2e_hide_cmdline_replaces_lualine_on_colon() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("cmdline.txt");
