@@ -1044,8 +1044,11 @@ impl Editor {
                     Some(PickerItem {
                         display: format!("[{}] {}", id.0, b.kind.display_name()),
                         path: b.kind.file_path().map(PathBuf::from),
+                        relative_path: None,
                         line: Some(b.cursor_line_col(b.cursors.primary().head).0),
                         col: None,
+                        line_content: None,
+                        match_ranges: Vec::new(),
                         buffer_id: Some(*id),
                         preview_override: None,
                         git_status: None,
@@ -1070,8 +1073,11 @@ impl Editor {
                                 d.message
                             ),
                             path: b.kind.file_path().map(PathBuf::from),
+                            relative_path: None,
                             line: Some(d.line),
                             col: Some(d.col),
+                            line_content: None,
+                            match_ranges: Vec::new(),
                             buffer_id: Some(b.id),
                             preview_override: None,
                             git_status: None,
@@ -1096,8 +1102,11 @@ impl Editor {
                             line.to_string()
                         },
                         path: path.clone(),
+                        relative_path: None,
                         line: Some(idx),
                         col: Some(0),
+                        line_content: None,
+                        match_ranges: Vec::new(),
                         buffer_id: Some(active_id),
                         preview_override: None,
                         git_status: None,
@@ -1117,8 +1126,11 @@ impl Editor {
                             PickerItem {
                                 display: l.to_string(),
                                 path: None,
+                                relative_path: None,
                                 line: None,
                                 col: None,
+                                line_content: None,
+                                match_ranges: Vec::new(),
                                 buffer_id: None,
                                 preview_override: Some(show.lines().map(String::from).collect()),
                                 git_status: None,
@@ -1240,6 +1252,79 @@ impl Editor {
         }
     }
 
+    /// Batch-highlights live grep match lines grouped by detected language using
+    /// cached Tree-sitter `SyntaxState`s so each language is parsed at most once.
+    fn highlight_grep_items(
+        items: &[PickerItem],
+        syntax_states: &mut HashMap<String, SyntaxState>,
+        syntax_registry: &SyntaxRegistry,
+    ) -> Vec<Vec<HighlightSpan>> {
+        let mut per_item: Vec<Vec<HighlightSpan>> = vec![Vec::new(); items.len()];
+        let mut by_lang: HashMap<&'static str, Vec<usize>> = HashMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            if item.line_content.is_some()
+                && let Some(path) = &item.path
+                && let Some(lang) = vee_core::buffer::detect_language_from_path(path)
+            {
+                by_lang.entry(lang).or_default().push(idx);
+            }
+        }
+        for (lang, indices) in by_lang {
+            let mut combined = String::new();
+            let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(indices.len());
+            for &idx in &indices {
+                let Some(line) = items[idx].line_content.as_deref() else {
+                    continue;
+                };
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                let start = combined.len();
+                combined.push_str(line);
+                let end = combined.len();
+                ranges.push((idx, start, end));
+            }
+            if combined.is_empty() {
+                continue;
+            }
+            let rope = ropey::Rope::from_str(&combined);
+            let state = match syntax_states.entry(lang.to_string()) {
+                std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    SyntaxState::new(lang, syntax_registry)
+                        .ok()
+                        .map(|st| e.insert(st))
+                }
+            };
+            let Some(st) = state else {
+                continue;
+            };
+            st.parse_full(&rope);
+            let spans = st.highlights_in_range(&rope, syntax_registry, 0..rope.len_bytes());
+            let mut span_idx = 0usize;
+            for (item_idx, line_start, line_end) in ranges {
+                while span_idx < spans.len() && spans[span_idx].end_byte <= line_start {
+                    span_idx += 1;
+                }
+                let mut k = span_idx;
+                while k < spans.len() && spans[k].start_byte < line_end {
+                    let sp = &spans[k];
+                    let s = sp.start_byte.max(line_start) - line_start;
+                    let e = sp.end_byte.min(line_end) - line_start;
+                    if s < e {
+                        per_item[item_idx].push(HighlightSpan {
+                            start_byte: s,
+                            end_byte: e,
+                            capture: sp.capture.clone(),
+                        });
+                    }
+                    k += 1;
+                }
+            }
+        }
+        per_item
+    }
+
     pub fn update_finder_results(&mut self) {
         let Some(session) = &mut self.finder else {
             return;
@@ -1261,7 +1346,7 @@ impl Editor {
             PickerKind::LiveGrep => {
                 if let Some(fff) = &self.fff {
                     let (items, regex_err) =
-                        fff.live_grep_with_mode(&query, session.grep_mode, 100);
+                        fff.live_grep_with_mode(&query, session.grep_mode, 200);
                     session.grep_regex_error = regex_err;
                     items
                 } else {
@@ -1289,25 +1374,48 @@ impl Editor {
             Self::resolve_selected_preview(session, &self.syntax_registry);
         let preview_text = preview_lines.join("\n");
 
-        let title = if session.kind == PickerKind::LiveGrep {
-            if let Some(err) = &session.grep_regex_error {
-                format!(
-                    "Grep [{} | fallback: {}] (S-Tab: mode)",
-                    session.grep_mode.label(),
-                    err
-                )
+        let is_live_grep = session.kind == PickerKind::LiveGrep;
+        let (title, prompt_hint) = if is_live_grep {
+            let t = if let Some(err) = &session.grep_regex_error {
+                format!("Grep [fallback: {}]", err)
             } else {
-                format!("Grep [{}] (S-Tab: mode)", session.grep_mode.label())
-            }
+                "Grep".to_string()
+            };
+            let hint = format!("<S-Tab> {}", session.grep_mode.label());
+            (t, Some(hint))
         } else {
-            session.kind.title().to_string()
+            (session.kind.title().to_string(), None)
+        };
+        let grep_highlights = if is_live_grep {
+            Self::highlight_grep_items(
+                &session.filtered,
+                &mut session.preview_syntax_states,
+                &self.syntax_registry,
+            )
+        } else {
+            Vec::new()
         };
         let show_finder_ln = self.config.finder.show_line_numbers;
-        let is_live_grep = session.kind == PickerKind::LiveGrep;
         let results_display: Vec<vee_ui::FinderResultItem> = session
             .filtered
             .iter()
-            .map(|i| {
+            .enumerate()
+            .map(|(idx, i)| {
+                let grep = if is_live_grep {
+                    i.line_content.as_ref().map(|lc| vee_ui::GrepResultInfo {
+                        relative_path: i
+                            .relative_path
+                            .clone()
+                            .unwrap_or_else(|| i.display.clone()),
+                        line_number: i.line.unwrap_or(0) + 1,
+                        col_number: i.col.unwrap_or(0) + 1,
+                        line_content: lc.clone(),
+                        match_ranges: i.match_ranges.clone(),
+                        highlights: grep_highlights.get(idx).cloned().unwrap_or_default(),
+                    })
+                } else {
+                    None
+                };
                 let display = if !show_finder_ln && is_live_grep {
                     if let Some(line) = i.line {
                         let needle = format!(":{}: ", line + 1);
@@ -1323,6 +1431,7 @@ impl Editor {
                     path: i.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     git_status: i.git_status.clone(),
                     frecency: i.frecency,
+                    grep,
                 }
             })
             .collect();
@@ -1342,6 +1451,7 @@ impl Editor {
         self.overlay = Some(Overlay::Finder {
             title,
             prompt: query,
+            prompt_hint,
             results: results_display,
             selected,
             preview_title,
@@ -7862,8 +7972,11 @@ impl Editor {
                     .map(|(p, l, c)| PickerItem {
                         display: format!("{}:{}", p.display(), l + 1),
                         path: Some(p),
+                        relative_path: None,
                         line: Some(l),
                         col: Some(c),
+                        line_content: None,
+                        match_ranges: Vec::new(),
                         buffer_id: None,
                         preview_override: None,
                         git_status: None,
@@ -7893,8 +8006,11 @@ impl Editor {
                     .map(|(name, l)| PickerItem {
                         display: format!("{name} (line {})", l + 1),
                         path: Some(path.clone()),
+                        relative_path: None,
                         line: Some(l),
                         col: Some(0),
+                        line_content: None,
+                        match_ranges: Vec::new(),
                         buffer_id: Some(self.active_buffer),
                         preview_override: None,
                         git_status: None,
@@ -10571,32 +10687,32 @@ mod tests {
         );
         ed.open_finder(PickerKind::LiveGrep);
 
-        let title = |ed: &Editor| match &ed.overlay {
-            Some(Overlay::Finder { title, .. }) => title.clone(),
+        let hint = |ed: &Editor| match &ed.overlay {
+            Some(Overlay::Finder { prompt_hint, .. }) => prompt_hint.clone().unwrap_or_default(),
             _ => panic!("expected Finder overlay"),
         };
-        assert!(title(&ed).contains("[plain]"));
+        assert_eq!(hint(&ed), "<S-Tab> plain");
 
         send_keys(
             &mut ed,
             &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)],
         )
         .await;
-        assert!(title(&ed).contains("[regex]"));
+        assert_eq!(hint(&ed), "<S-Tab> regex");
 
         send_keys(
             &mut ed,
             &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)],
         )
         .await;
-        assert!(title(&ed).contains("[fuzzy]"));
+        assert_eq!(hint(&ed), "<S-Tab> fuzzy");
 
         send_keys(
             &mut ed,
             &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)],
         )
         .await;
-        assert!(title(&ed).contains("[plain]"));
+        assert_eq!(hint(&ed), "<S-Tab> plain");
     }
 
     #[tokio::test]

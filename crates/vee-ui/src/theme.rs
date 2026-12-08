@@ -160,6 +160,7 @@ pub struct Theme {
     pub finder_prompt: Style,
     pub finder_selected: Style,
     pub finder_preview: Style,
+    pub finder_match: Style,
     pub directory: Style,
     pub hidden: Style,
     pub git_add: Style,
@@ -546,6 +547,18 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         &["ui.popup", "ui.finder.bg", "ui.finder.preview"],
         finder_bg,
     );
+    let finder_match = if let Some(ps) = entries.get("ui.finder.match") {
+        ps.apply_over(normal)
+    } else {
+        Style {
+            fg: cursor_secondary.fg,
+            bg: cursor_secondary.bg,
+            bold: false,
+            italic: false,
+            underline: false,
+            reverse: false,
+        }
+    };
 
     let git_add = resolve_on_normal(&["diff.plus"], normal);
     let git_change = resolve_on_normal(&["diff.delta"], normal);
@@ -662,6 +675,7 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         finder_prompt,
         finder_selected,
         finder_preview,
+        finder_match,
         directory,
         hidden,
         git_add,

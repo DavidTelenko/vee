@@ -21,6 +21,7 @@
 "ui.window" = { fg = "blue", bg = "float_bg" }
 "ui.menu.selected" = { fg = "fg", bg = "float_sel", modifiers = ["bold"] }
 "ui.finder.selected" = { fg = "fg", bg = "#252938", modifiers = ["bold"] }
+"ui.finder.match" = { fg = "bg", bg = "orange" }
 "ui.directory" = { fg = "blue", modifiers = ["bold"] }
 "ui.hidden" = { fg = "comment" }
 

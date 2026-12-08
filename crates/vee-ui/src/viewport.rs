@@ -103,6 +103,23 @@ impl Default for FinderLayout {
     }
 }
 
+/// Structured grep match metadata for grouped, syntax-highlighted live grep results.
+#[derive(Debug, Clone)]
+pub struct GrepResultInfo {
+    /// Relative path used to group matches under a single file header (e.g. `"runtime/config.toml"`).
+    pub relative_path: String,
+    /// 1-based line number.
+    pub line_number: usize,
+    /// 1-based column number.
+    pub col_number: usize,
+    /// Raw matched line content (preserving original indentation).
+    pub line_content: String,
+    /// Byte ranges `(start, end)` within `line_content` for matched spans.
+    pub match_ranges: Vec<(usize, usize)>,
+    /// Tree-sitter syntax highlight spans (byte offsets within `line_content`).
+    pub highlights: Vec<HighlightSpan>,
+}
+
 /// A single item displayed in the Finder results list.
 #[derive(Debug, Clone)]
 pub struct FinderResultItem {
@@ -113,6 +130,9 @@ pub struct FinderResultItem {
     pub git_status: Option<String>,
     /// Optional `fff.nvim`-style frecency indicator `(emoji, score)`.
     pub frecency: Option<(char, i32)>,
+    /// Optional live-grep metadata; when present, results are grouped by file with
+    /// `:line:col` prefixes, syntax highlighting, and inline match highlights.
+    pub grep: Option<GrepResultInfo>,
 }
 
 impl From<String> for FinderResultItem {
@@ -122,6 +142,7 @@ impl From<String> for FinderResultItem {
             path: None,
             git_status: None,
             frecency: None,
+            grep: None,
         }
     }
 }
@@ -133,6 +154,7 @@ impl From<&str> for FinderResultItem {
             path: None,
             git_status: None,
             frecency: None,
+            grep: None,
         }
     }
 }
@@ -958,6 +980,8 @@ pub enum Overlay {
     Finder {
         title: String,
         prompt: String,
+        /// Optional right-aligned hint inside the prompt box (e.g. `"<S-Tab> plain"`).
+        prompt_hint: Option<String>,
         results: Vec<FinderResultItem>,
         selected: usize,
         preview_title: String,
@@ -1007,6 +1031,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
         Overlay::Finder {
             title,
             prompt,
+            prompt_hint,
             results,
             selected,
             preview_title,
@@ -1079,24 +1104,60 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                 PromptPosition::Bottom => (my + res_h, my),
             };
 
+            let is_grouped_grep = !results.is_empty() && results.iter().all(|r| r.grep.is_some());
+            let (prompt_box_title, results_box_title): (&str, Cow<'_, str>) =
+                if is_grouped_grep || prompt_hint.is_some() {
+                    if layout.prompt_position == PromptPosition::Bottom {
+                        ("", Cow::Borrowed(title.as_str()))
+                    } else {
+                        (
+                            title.as_str(),
+                            Cow::Owned(format!("Results ({})", results.len())),
+                        )
+                    }
+                } else {
+                    (
+                        title.as_str(),
+                        Cow::Owned(format!("Results ({})", results.len())),
+                    )
+                };
+
             // Prompt box
             surface.draw_box_styled(
                 mx,
                 prompt_y,
                 mw,
                 prompt_h,
-                title,
+                prompt_box_title,
                 theme.finder_bg,
                 theme.finder_border,
                 theme.finder_title,
                 layout.border,
             );
+            let prompt_right_limit = if let Some(hint) = prompt_hint.as_deref() {
+                let hint_w = hint.chars().count() as u16;
+                let inner_right = mx + mw.saturating_sub(2);
+                if inner_right > mx + 2 + hint_w + 2 {
+                    let hint_x = inner_right - hint_w;
+                    let hint_style = Style {
+                        fg: theme.line_nr.fg,
+                        bg: theme.finder_bg.bg,
+                        ..Style::default()
+                    };
+                    surface.put_str(hint_x, prompt_y + 1, hint, hint_style, inner_right);
+                    hint_x.saturating_sub(1)
+                } else {
+                    mx + mw.saturating_sub(1)
+                }
+            } else {
+                mx + mw.saturating_sub(1)
+            };
             surface.put_str(
                 mx + 2,
                 prompt_y + 1,
                 &format!("{}{prompt}", layout.prompt_prefix),
                 theme.finder_prompt,
-                mx + mw.saturating_sub(1),
+                prompt_right_limit,
             );
 
             // Results box
@@ -1105,153 +1166,503 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                 res_y,
                 mw,
                 res_h,
-                &format!("Results ({})", results.len()),
+                &results_box_title,
                 theme.finder_bg,
                 theme.finder_border,
                 theme.finder_title,
                 layout.border,
             );
             let visible_rows = res_h.saturating_sub(2) as usize;
-            let scroll = if *selected >= visible_rows {
-                *selected - visible_rows + 1
-            } else {
-                0
-            };
             let pointer_width = layout.pointer.chars().count();
             let unselected_prefix: String = " ".repeat(pointer_width);
             let bar_start_x = mx + 2;
             let bar_end_x = mx + mw.saturating_sub(2);
             let num_fg = theme.style_for_capture("constant.numeric").fg;
-            for (i, item) in results.iter().skip(scroll).take(visible_rows).enumerate() {
-                let row_y = match layout.results_order {
-                    ResultsOrder::BottomToTop => res_y + res_h.saturating_sub(2) - i as u16,
-                    ResultsOrder::TopToBottom => res_y + 1 + i as u16,
-                };
-                let is_sel = scroll + i == *selected;
-                let st = if is_sel {
-                    theme.finder_selected
-                } else {
-                    theme.finder_bg
-                };
-                if is_sel {
-                    for cx in bar_start_x..bar_end_x {
-                        surface.set(cx, row_y, ' ', st);
+
+            if is_grouped_grep {
+                #[derive(Clone, Copy)]
+                enum GrepRow {
+                    FileHeader { first_item_idx: usize },
+                    Match { item_idx: usize },
+                }
+
+                // Group consecutive matches sharing the same relative path under a file header.
+                let mut rows: Vec<GrepRow> = Vec::with_capacity(results.len() + 16);
+                let mut idx = 0usize;
+                while idx < results.len() {
+                    let group_path = results[idx]
+                        .grep
+                        .as_ref()
+                        .map(|g| g.relative_path.as_str())
+                        .unwrap_or("");
+                    let start = idx;
+                    while idx < results.len()
+                        && results[idx]
+                            .grep
+                            .as_ref()
+                            .map(|g| g.relative_path.as_str())
+                            .unwrap_or("")
+                            == group_path
+                    {
+                        idx += 1;
+                    }
+                    match layout.results_order {
+                        ResultsOrder::TopToBottom => {
+                            rows.push(GrepRow::FileHeader {
+                                first_item_idx: start,
+                            });
+                            for item_idx in start..idx {
+                                rows.push(GrepRow::Match { item_idx });
+                            }
+                        }
+                        ResultsOrder::BottomToTop => {
+                            for item_idx in start..idx {
+                                rows.push(GrepRow::Match { item_idx });
+                            }
+                            // In BottomToTop, pushing the header after its group places it
+                            // visually directly above the group's matches.
+                            rows.push(GrepRow::FileHeader {
+                                first_item_idx: start,
+                            });
+                        }
                     }
                 }
-                let mut cx = bar_start_x;
 
-                // 1. Left git status sign bar (`fff.nvim` style: `┆` untracked, `┃` modified/staged, `▁` deleted)
-                let git_sign = item.git_status.as_deref().and_then(|s| match s {
-                    "untracked" | "ignored" => Some(('┆', theme.git_change.fg)),
-                    "modified" => Some(('┃', theme.diag_warn.fg)),
-                    "staged_new" | "staged_modified" => Some(('┃', theme.git_add.fg)),
-                    "deleted" | "staged_deleted" => Some(('▁', theme.git_delete.fg)),
-                    "renamed" => Some(('┃', theme.diag_info.fg)),
-                    _ => None,
-                });
-                if cx < bar_end_x {
-                    if let Some((sign_ch, sign_fg)) = git_sign {
-                        let sign_style = Style {
-                            fg: sign_fg,
+                let selected_row_idx = rows
+                    .iter()
+                    .position(|r| matches!(r, GrepRow::Match { item_idx } if *item_idx == *selected))
+                    .unwrap_or(0);
+                let mut scroll = if selected_row_idx >= visible_rows {
+                    selected_row_idx - visible_rows + 1
+                } else {
+                    0
+                };
+                // Keep the file header directly adjacent to the selected match visible when possible.
+                match layout.results_order {
+                    ResultsOrder::BottomToTop => {
+                        if visible_rows > 1
+                            && selected_row_idx + 1 < rows.len()
+                            && matches!(rows[selected_row_idx + 1], GrepRow::FileHeader { .. })
+                            && selected_row_idx + 1 == scroll + visible_rows
+                        {
+                            scroll += 1;
+                        }
+                    }
+                    ResultsOrder::TopToBottom => {
+                        if visible_rows > 1
+                            && selected_row_idx > 0
+                            && matches!(rows[selected_row_idx - 1], GrepRow::FileHeader { .. })
+                            && scroll == selected_row_idx
+                        {
+                            scroll -= 1;
+                        }
+                    }
+                }
+
+                // Compute a consistent `:line:col` column width across visible match rows.
+                let mut max_loc_w: usize = 7;
+                for row in rows.iter().skip(scroll).take(visible_rows) {
+                    if let GrepRow::Match { item_idx } = row
+                        && let Some(g) = &results[*item_idx].grep
+                    {
+                        let w = format!(":{}:{}", g.line_number, g.col_number).len();
+                        if w > max_loc_w {
+                            max_loc_w = w;
+                        }
+                    }
+                }
+                let loc_col_w = (max_loc_w + 2).min(14);
+
+                for (i, row) in rows.iter().skip(scroll).take(visible_rows).enumerate() {
+                    let row_y = match layout.results_order {
+                        ResultsOrder::BottomToTop => res_y + res_h.saturating_sub(2) - i as u16,
+                        ResultsOrder::TopToBottom => res_y + 1 + i as u16,
+                    };
+                    match *row {
+                        GrepRow::FileHeader { first_item_idx } => {
+                            let item = &results[first_item_idx];
+                            let st = theme.finder_bg;
+                            let mut cx = bar_start_x;
+
+                            // Optional git status sign
+                            let git_sign = item.git_status.as_deref().and_then(|s| match s {
+                                "untracked" | "ignored" => Some(('┆', theme.git_change.fg)),
+                                "modified" => Some(('┃', theme.diag_warn.fg)),
+                                "staged_new" | "staged_modified" => Some(('┃', theme.git_add.fg)),
+                                "deleted" | "staged_deleted" => Some(('▁', theme.git_delete.fg)),
+                                "renamed" => Some(('┃', theme.diag_info.fg)),
+                                _ => None,
+                            });
+                            if let Some((sign_ch, sign_fg)) = git_sign
+                                && cx + 1 < bar_end_x
+                            {
+                                let sign_style = Style {
+                                    fg: sign_fg,
+                                    bg: st.bg,
+                                    bold: false,
+                                    ..Style::default()
+                                };
+                                surface.set(cx, row_y, sign_ch, sign_style);
+                                surface.set(cx + 1, row_y, ' ', st);
+                                cx += 2;
+                            }
+
+                            // Nerd Font devicon
+                            if layout.nerd_font
+                                && let Some(path) = &item.path
+                            {
+                                let devicon = icons::file_icon(path);
+                                let icon_style = Style {
+                                    fg: devicon.color,
+                                    bg: st.bg,
+                                    bold: false,
+                                    ..Style::default()
+                                };
+                                if cx < bar_end_x {
+                                    surface.set(cx, row_y, devicon.glyph, icon_style);
+                                    cx += 1;
+                                }
+                                if cx < bar_end_x {
+                                    surface.set(cx, row_y, ' ', icon_style);
+                                    cx += 1;
+                                }
+                            }
+
+                            // Basename in primary fg + parent dir dimmed
+                            let rel = item
+                                .grep
+                                .as_ref()
+                                .map(|g| g.relative_path.as_str())
+                                .unwrap_or(item.display.as_str());
+                            if let Some((dir, file)) = rel.rsplit_once('/') {
+                                cx = surface.put_str(cx, row_y, file, st, bar_end_x);
+                                let dir_style = Style {
+                                    fg: theme.line_nr.fg,
+                                    bg: st.bg,
+                                    ..Style::default()
+                                };
+                                if cx + 1 < bar_end_x {
+                                    surface.set(cx, row_y, ' ', st);
+                                    cx += 1;
+                                    cx = surface.put_str(cx, row_y, dir, dir_style, bar_end_x);
+                                }
+                            } else {
+                                cx = surface.put_str(cx, row_y, rel, st, bar_end_x);
+                            }
+
+                            // Frecency indicator right after directory
+                            if let Some((emoji, score)) = item.frecency {
+                                let score_str = score.to_string();
+                                let emoji_w: u16 = if emoji == '•' { 1 } else { 2 };
+                                if cx + 1 + emoji_w + score_str.len() as u16 <= bar_end_x {
+                                    surface.set(cx, row_y, ' ', st);
+                                    cx += 1;
+                                    let frec_style = Style {
+                                        fg: num_fg,
+                                        bg: st.bg,
+                                        bold: false,
+                                        ..Style::default()
+                                    };
+                                    surface.set(cx, row_y, emoji, frec_style);
+                                    if emoji_w == 2 {
+                                        surface.set(cx + 1, row_y, '\0', frec_style);
+                                    }
+                                    cx += emoji_w;
+                                    surface.put_str(cx, row_y, &score_str, frec_style, bar_end_x);
+                                }
+                            }
+                        }
+                        GrepRow::Match { item_idx } => {
+                            let item = &results[item_idx];
+                            let Some(grep) = &item.grep else {
+                                continue;
+                            };
+                            let is_sel = item_idx == *selected;
+                            let st = if is_sel {
+                                theme.finder_selected
+                            } else {
+                                theme.finder_bg
+                            };
+                            if is_sel {
+                                for fx in bar_start_x..bar_end_x {
+                                    surface.set(fx, row_y, ' ', st);
+                                }
+                            }
+                            let mut cx = bar_start_x;
+
+                            // 1-space indent under file header (or pointer if configured)
+                            if !layout.pointer.is_empty() {
+                                let prefix = if is_sel {
+                                    layout.pointer.as_str()
+                                } else {
+                                    unselected_prefix.as_str()
+                                };
+                                cx = surface.put_str(cx, row_y, prefix, st, bar_end_x);
+                            } else if cx < bar_end_x {
+                                surface.set(cx, row_y, ' ', st);
+                                cx += 1;
+                            }
+
+                            // `:line:col` in muted line_nr color, padded to `loc_col_w`
+                            let loc = format!(":{}:{}", grep.line_number, grep.col_number);
+                            let loc_style = Style {
+                                fg: theme.line_nr.fg,
+                                bg: st.bg,
+                                ..Style::default()
+                            };
+                            let loc_start = cx;
+                            cx = surface.put_str(cx, row_y, &loc, loc_style, bar_end_x);
+                            let target_code_x = (loc_start + loc_col_w as u16).min(bar_end_x);
+                            while cx < target_code_x {
+                                surface.set(cx, row_y, ' ', st);
+                                cx += 1;
+                            }
+
+                            // Expand tabs and render syntax + match highlighted line content
+                            let avail_w = bar_end_x.saturating_sub(cx) as usize;
+                            if avail_w == 0 {
+                                continue;
+                            }
+                            let mut cells: Vec<(char, usize, usize)> =
+                                Vec::with_capacity(grep.line_content.len());
+                            let mut total_w = 0usize;
+                            let first_match_byte = grep.match_ranges.first().map(|&(s, _)| s);
+                            let mut first_match_col: Option<usize> = None;
+                            for (b, ch) in grep.line_content.char_indices() {
+                                if first_match_col.is_none()
+                                    && first_match_byte.is_some_and(|mb| b >= mb)
+                                {
+                                    first_match_col = Some(total_w);
+                                }
+                                if ch == '\t' {
+                                    let tab_spaces = 4 - (total_w % 4);
+                                    for _ in 0..tab_spaces {
+                                        cells.push((' ', b, 1));
+                                        total_w += 1;
+                                    }
+                                } else if !ch.is_control() {
+                                    let w = ch.width().unwrap_or(1).max(1);
+                                    cells.push((ch, b, w));
+                                    total_w += w;
+                                }
+                            }
+
+                            // If deep indentation pushes the first match past the right edge,
+                            // scroll horizontally so the match stays visible.
+                            let skip_cols = if let Some(mc) = first_match_col
+                                && mc + 6 > avail_w
+                            {
+                                mc.saturating_sub(avail_w / 3)
+                            } else {
+                                0
+                            };
+
+                            if skip_cols > 0 && cx < bar_end_x {
+                                surface.set(cx, row_y, '…', loc_style);
+                                cx += 1;
+                            }
+                            let remaining_w = bar_end_x.saturating_sub(cx) as usize;
+                            let needs_ellipsis = total_w.saturating_sub(skip_cols) > remaining_w
+                                && remaining_w >= 4;
+                            let content_limit_x = if needs_ellipsis {
+                                bar_end_x.saturating_sub(3)
+                            } else {
+                                bar_end_x
+                            };
+
+                            let is_in_match = |byte_idx: usize| -> bool {
+                                grep.match_ranges
+                                    .iter()
+                                    .any(|&(ms, me)| byte_idx >= ms && byte_idx < me)
+                            };
+
+                            let mut col = 0usize;
+                            let mut span_idx = 0usize;
+                            let mut trunc_byte: Option<usize> = None;
+                            for (ch, byte_idx, ch_w) in cells {
+                                if col < skip_cols {
+                                    col += ch_w;
+                                    continue;
+                                }
+                                if cx + ch_w as u16 > content_limit_x {
+                                    trunc_byte = Some(byte_idx);
+                                    break;
+                                }
+                                let cell_style = if is_in_match(byte_idx) {
+                                    theme.finder_match
+                                } else {
+                                    while span_idx < grep.highlights.len()
+                                        && grep.highlights[span_idx].end_byte <= byte_idx
+                                    {
+                                        span_idx += 1;
+                                    }
+                                    if let Some(span) = grep.highlights.get(span_idx)
+                                        && byte_idx >= span.start_byte
+                                        && byte_idx < span.end_byte
+                                    {
+                                        let mut s = theme.style_for_capture(&span.capture);
+                                        s.bg = st.bg;
+                                        s
+                                    } else {
+                                        st
+                                    }
+                                };
+                                surface.set(cx, row_y, ch, cell_style);
+                                if ch_w == 2 && cx + 1 < content_limit_x {
+                                    surface.set(cx + 1, row_y, '\0', cell_style);
+                                }
+                                cx += ch_w as u16;
+                                col += ch_w;
+                            }
+
+                            if needs_ellipsis {
+                                let ell_style = if trunc_byte.is_some_and(is_in_match) {
+                                    theme.finder_match
+                                } else {
+                                    loc_style
+                                };
+                                surface.put_str(cx, row_y, "...", ell_style, bar_end_x);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let scroll = if *selected >= visible_rows {
+                    *selected - visible_rows + 1
+                } else {
+                    0
+                };
+                for (i, item) in results.iter().skip(scroll).take(visible_rows).enumerate() {
+                    let row_y = match layout.results_order {
+                        ResultsOrder::BottomToTop => res_y + res_h.saturating_sub(2) - i as u16,
+                        ResultsOrder::TopToBottom => res_y + 1 + i as u16,
+                    };
+                    let is_sel = scroll + i == *selected;
+                    let st = if is_sel {
+                        theme.finder_selected
+                    } else {
+                        theme.finder_bg
+                    };
+                    if is_sel {
+                        for cx in bar_start_x..bar_end_x {
+                            surface.set(cx, row_y, ' ', st);
+                        }
+                    }
+                    let mut cx = bar_start_x;
+
+                    // 1. Left git status sign bar (`fff.nvim` style: `┆` untracked, `┃` modified/staged, `▁` deleted)
+                    let git_sign = item.git_status.as_deref().and_then(|s| match s {
+                        "untracked" | "ignored" => Some(('┆', theme.git_change.fg)),
+                        "modified" => Some(('┃', theme.diag_warn.fg)),
+                        "staged_new" | "staged_modified" => Some(('┃', theme.git_add.fg)),
+                        "deleted" | "staged_deleted" => Some(('▁', theme.git_delete.fg)),
+                        "renamed" => Some(('┃', theme.diag_info.fg)),
+                        _ => None,
+                    });
+                    if cx < bar_end_x {
+                        if let Some((sign_ch, sign_fg)) = git_sign {
+                            let sign_style = Style {
+                                fg: sign_fg,
+                                bg: st.bg,
+                                bold: false,
+                                ..Style::default()
+                            };
+                            surface.set(cx, row_y, sign_ch, sign_style);
+                        } else {
+                            surface.set(cx, row_y, ' ', st);
+                        }
+                        cx += 1;
+                    }
+                    if cx < bar_end_x {
+                        surface.set(cx, row_y, ' ', st);
+                        cx += 1;
+                    }
+
+                    // 2. Optional user-configured pointer prefix
+                    if !layout.pointer.is_empty() {
+                        let prefix = if is_sel {
+                            layout.pointer.as_str()
+                        } else {
+                            unselected_prefix.as_str()
+                        };
+                        cx = surface.put_str(cx, row_y, prefix, st, bar_end_x);
+                    }
+
+                    // 3. Nerd Font devicon (icon + trailing space share exact `icon_style` so bg is seamless)
+                    if layout.nerd_font
+                        && let Some(path) = &item.path
+                    {
+                        let is_dir_path = path.ends_with('/');
+                        let devicon = if is_dir_path {
+                            icons::directory_icon(path)
+                        } else {
+                            icons::file_icon(path)
+                        };
+                        let icon_style = Style {
+                            fg: if is_dir_path {
+                                theme.directory.fg
+                            } else {
+                                devicon.color
+                            },
                             bg: st.bg,
                             bold: false,
                             ..Style::default()
                         };
-                        surface.set(cx, row_y, sign_ch, sign_style);
-                    } else {
-                        surface.set(cx, row_y, ' ', st);
-                    }
-                    cx += 1;
-                }
-                if cx < bar_end_x {
-                    surface.set(cx, row_y, ' ', st);
-                    cx += 1;
-                }
-
-                // 2. Optional user-configured pointer prefix
-                if !layout.pointer.is_empty() {
-                    let prefix = if is_sel {
-                        layout.pointer.as_str()
-                    } else {
-                        unselected_prefix.as_str()
-                    };
-                    cx = surface.put_str(cx, row_y, prefix, st, bar_end_x);
-                }
-
-                // 3. Nerd Font devicon (icon + trailing space share exact `icon_style` so bg is seamless)
-                if layout.nerd_font
-                    && let Some(path) = &item.path
-                {
-                    let is_dir_path = path.ends_with('/');
-                    let devicon = if is_dir_path {
-                        icons::directory_icon(path)
-                    } else {
-                        icons::file_icon(path)
-                    };
-                    let icon_style = Style {
-                        fg: if is_dir_path {
-                            theme.directory.fg
-                        } else {
-                            devicon.color
-                        },
-                        bg: st.bg,
-                        bold: false,
-                        ..Style::default()
-                    };
-                    if cx < bar_end_x {
-                        surface.set(cx, row_y, devicon.glyph, icon_style);
-                        cx += 1;
-                    }
-                    if cx < bar_end_x {
-                        surface.set(cx, row_y, ' ', icon_style);
-                        cx += 1;
-                    }
-                }
-
-                // 4. Filename (basename in primary fg, parent dir dimmed like `fff.nvim`)
-                let is_plain_file_path = item.path.is_some()
-                    && !item.display.contains(": ")
-                    && item.display.contains('/');
-                if is_plain_file_path {
-                    if let Some((dir, file)) = item.display.rsplit_once('/') {
-                        cx = surface.put_str(cx, row_y, file, st, bar_end_x);
-                        let dir_style = Style {
-                            fg: theme.line_nr.fg,
-                            bg: st.bg,
-                            ..Style::default()
-                        };
-                        if cx + 1 < bar_end_x {
-                            surface.set(cx, row_y, ' ', st);
+                        if cx < bar_end_x {
+                            surface.set(cx, row_y, devicon.glyph, icon_style);
                             cx += 1;
-                            cx = surface.put_str(cx, row_y, dir, dir_style, bar_end_x);
+                        }
+                        if cx < bar_end_x {
+                            surface.set(cx, row_y, ' ', icon_style);
+                            cx += 1;
+                        }
+                    }
+
+                    // 4. Filename (basename in primary fg, parent dir dimmed like `fff.nvim`)
+                    let is_plain_file_path = item.path.is_some()
+                        && !item.display.contains(": ")
+                        && item.display.contains('/');
+                    if is_plain_file_path {
+                        if let Some((dir, file)) = item.display.rsplit_once('/') {
+                            cx = surface.put_str(cx, row_y, file, st, bar_end_x);
+                            let dir_style = Style {
+                                fg: theme.line_nr.fg,
+                                bg: st.bg,
+                                ..Style::default()
+                            };
+                            if cx + 1 < bar_end_x {
+                                surface.set(cx, row_y, ' ', st);
+                                cx += 1;
+                                cx = surface.put_str(cx, row_y, dir, dir_style, bar_end_x);
+                            }
+                        } else {
+                            cx = surface.put_str(cx, row_y, &item.display, st, bar_end_x);
                         }
                     } else {
                         cx = surface.put_str(cx, row_y, &item.display, st, bar_end_x);
                     }
-                } else {
-                    cx = surface.put_str(cx, row_y, &item.display, st, bar_end_x);
-                }
 
-                // 5. Frecency indicator (`🔥25`, `⭐16`, `✨3`, `•1`) right after filename
-                if let Some((emoji, score)) = item.frecency {
-                    let score_str = score.to_string();
-                    let emoji_w: u16 = if emoji == '•' { 1 } else { 2 };
-                    if cx + 2 + emoji_w + score_str.len() as u16 <= bar_end_x {
-                        surface.set(cx, row_y, ' ', st);
-                        surface.set(cx + 1, row_y, ' ', st);
-                        cx += 2;
-                        let frec_style = Style {
-                            fg: num_fg,
-                            bg: st.bg,
-                            bold: false,
-                            ..Style::default()
-                        };
-                        surface.set(cx, row_y, emoji, frec_style);
-                        if emoji_w == 2 {
-                            surface.set(cx + 1, row_y, '\0', frec_style);
+                    // 5. Frecency indicator (`🔥25`, `⭐16`, `✨3`, `•1`) right after filename
+                    if let Some((emoji, score)) = item.frecency {
+                        let score_str = score.to_string();
+                        let emoji_w: u16 = if emoji == '•' { 1 } else { 2 };
+                        if cx + 2 + emoji_w + score_str.len() as u16 <= bar_end_x {
+                            surface.set(cx, row_y, ' ', st);
+                            surface.set(cx + 1, row_y, ' ', st);
+                            cx += 2;
+                            let frec_style = Style {
+                                fg: num_fg,
+                                bg: st.bg,
+                                bold: false,
+                                ..Style::default()
+                            };
+                            surface.set(cx, row_y, emoji, frec_style);
+                            if emoji_w == 2 {
+                                surface.set(cx + 1, row_y, '\0', frec_style);
+                            }
+                            cx += emoji_w;
+                            surface.put_str(cx, row_y, &score_str, frec_style, bar_end_x);
                         }
-                        cx += emoji_w;
-                        surface.put_str(cx, row_y, &score_str, frec_style, bar_end_x);
                     }
                 }
             }
@@ -2075,18 +2486,21 @@ mod tests {
         let overlay = Overlay::Finder {
             title: "Files".into(),
             prompt: "main".into(),
+            prompt_hint: None,
             results: vec![
                 FinderResultItem {
                     display: "src/main.rs".into(),
                     path: Some("src/main.rs".into()),
                     git_status: Some("modified".into()),
                     frecency: Some(('🔥', 25)),
+                    grep: None,
                 },
                 FinderResultItem {
                     display: "Cargo.toml".into(),
                     path: Some("Cargo.toml".into()),
                     git_status: Some("untracked".into()),
                     frecency: Some(('⭐', 16)),
+                    grep: None,
                 },
             ],
             selected: 0,
@@ -2165,6 +2579,7 @@ mod tests {
         let overlay = Overlay::Finder {
             title: "Search".into(),
             prompt: "abc".into(),
+            prompt_hint: None,
             results: vec!["one".into()],
             selected: 0,
             preview_title: String::new(),
@@ -2180,6 +2595,131 @@ mod tests {
         assert_eq!(surface.cell_at(10, 6).unwrap().ch, '╔');
         // Prompt at top -> y = 7, prefix '?' at x = 12
         assert_eq!(surface.cell_at(12, 7).unwrap().ch, '?');
+    }
+
+    #[test]
+    fn finder_grouped_live_grep_renders_headers_line_col_and_match_highlight() {
+        let mut surface = Surface::new(120, 24);
+        let theme = Theme::gruvbox();
+        let line0 = "show_line_numbers = false";
+        let line1 = "    ed.config.show_line_numbers = false;";
+        let overlay = Overlay::Finder {
+            title: "Grep".into(),
+            prompt: "show_line_numbers".into(),
+            prompt_hint: Some("<S-Tab> plain".into()),
+            results: vec![
+                FinderResultItem {
+                    display: "runtime/config.toml:17: show_line_numbers = false".into(),
+                    path: Some("/repo/runtime/config.toml".into()),
+                    git_status: None,
+                    frecency: Some(('⭐', 12)),
+                    grep: Some(GrepResultInfo {
+                        relative_path: "runtime/config.toml".into(),
+                        line_number: 17,
+                        col_number: 1,
+                        line_content: line0.into(),
+                        match_ranges: vec![(0, 17)],
+                        highlights: vec![HighlightSpan {
+                            start_byte: 20,
+                            end_byte: 25,
+                            capture: "boolean".into(),
+                        }],
+                    }),
+                },
+                FinderResultItem {
+                    display: "runtime/config.toml:54: show_line_numbers = false".into(),
+                    path: Some("/repo/runtime/config.toml".into()),
+                    git_status: None,
+                    frecency: Some(('⭐', 12)),
+                    grep: Some(GrepResultInfo {
+                        relative_path: "runtime/config.toml".into(),
+                        line_number: 54,
+                        col_number: 1,
+                        line_content: line0.into(),
+                        match_ranges: vec![(0, 17)],
+                        highlights: vec![],
+                    }),
+                },
+                FinderResultItem {
+                    display: "src/editor.rs:11488: ed.config.show_line_numbers = false;".into(),
+                    path: Some("/repo/src/editor.rs".into()),
+                    git_status: None,
+                    frecency: None,
+                    grep: Some(GrepResultInfo {
+                        relative_path: "src/editor.rs".into(),
+                        line_number: 11488,
+                        col_number: 19,
+                        line_content: line1.into(),
+                        match_ranges: vec![(14, 31)],
+                        highlights: vec![],
+                    }),
+                },
+            ],
+            selected: 0,
+            preview_title: "runtime/config.toml:17".into(),
+            preview_lines: vec![line0.into()],
+            preview_start_line: Some(16),
+            preview_highlight_line: Some(0),
+            preview_highlights: vec![],
+            layout: FinderLayout::default(),
+        };
+        render_overlay(&mut surface, &overlay, &theme);
+
+        let row_text = |y: u16, x_end: u16| -> String {
+            (0..x_end)
+                .filter_map(|x| surface.cell_at(x, y).map(|c| c.ch))
+                .filter(|&c| c != '\0')
+                .collect()
+        };
+
+        // Results box is y=0..21 (inner y=1..=19), BottomToTop:
+        // y=19 -> :17:1  show_line_numbers = false (selected)
+        // y=18 -> :54:1  show_line_numbers = false
+        // y=17 -> <icon> config.toml runtime ⭐12 (file header ABOVE its matches!)
+        // y=16 -> :11488:19  ed.config.show_line_numbers = false;
+        // y=15 -> <icon> editor.rs src
+        let r19 = row_text(19, 72);
+        let r18 = row_text(18, 72);
+        let r17 = row_text(17, 72);
+        let r16 = row_text(16, 72);
+        let r15 = row_text(15, 72);
+        assert!(r19.contains(":17:1"), "row 19: {r19}");
+        assert!(r19.contains("show_line_numbers = false"), "row 19: {r19}");
+        assert!(r18.contains(":54:1"), "row 18: {r18}");
+        assert!(
+            r17.contains("config.toml") && r17.contains("runtime") && r17.contains("12"),
+            "row 17 header: {r17}"
+        );
+        assert!(r16.contains(":11488:19"), "row 16: {r16}");
+        assert!(
+            r15.contains("editor.rs") && r15.contains("src"),
+            "row 15 header: {r15}"
+        );
+
+        // Matched text on selected row y=19 has finder_match orange bg,
+        // while syntax-highlighted `false` keeps finder_selected bg + boolean fg.
+        let s_col = (0..72u16)
+            .find(|&x| surface.cell_at(x, 19).unwrap().ch == 's')
+            .expect("expected 's' of show_line_numbers on y=19");
+        assert_eq!(surface.cell_at(s_col, 19).unwrap().style.bg, theme.finder_match.bg);
+        assert_eq!(surface.cell_at(s_col, 19).unwrap().style.fg, theme.finder_match.fg);
+
+        let f_col = (s_col + 17..72u16)
+            .find(|&x| surface.cell_at(x, 19).unwrap().ch == 'f')
+            .expect("expected 'f' of false on y=19");
+        assert_eq!(
+            surface.cell_at(f_col, 19).unwrap().style.bg,
+            theme.finder_selected.bg
+        );
+        assert_eq!(
+            surface.cell_at(f_col, 19).unwrap().style.fg,
+            theme.style_for_capture("boolean").fg
+        );
+
+        // Prompt box at y=21..24, text on y=22 includes right-aligned `<S-Tab> plain`
+        let prompt_row = row_text(22, 72);
+        assert!(prompt_row.contains("> show_line_numbers"), "prompt: {prompt_row}");
+        assert!(prompt_row.contains("<S-Tab> plain"), "prompt: {prompt_row}");
     }
 
     #[test]

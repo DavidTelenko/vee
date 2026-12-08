@@ -78,13 +78,40 @@ impl PickerKind {
 pub struct PickerItem {
     pub display: String,
     pub path: Option<PathBuf>,
+    /// Relative path from project root (e.g. `"runtime/config.toml"`), when available.
+    pub relative_path: Option<String>,
     pub line: Option<usize>, // 0-based
     pub col: Option<usize>,
+    /// Raw matched line content (untrimmed) for live grep display.
+    pub line_content: Option<String>,
+    /// Byte ranges `(start, end)` within `line_content` for matched spans.
+    pub match_ranges: Vec<(usize, usize)>,
     pub buffer_id: Option<BufferId>,
     pub preview_override: Option<Vec<String>>,
     pub git_status: Option<String>,
     /// Optional `fff.nvim`-style frecency indicator `(emoji, total_score)`.
     pub frecency: Option<(char, i32)>,
+}
+
+fn compute_frecency(
+    total_frec: i32,
+    modification_frec: i16,
+    access_frec: i16,
+) -> Option<(char, i32)> {
+    if total_frec > 0 {
+        let indicator = if modification_frec >= 6 {
+            '🔥'
+        } else if access_frec >= 4 {
+            '⭐'
+        } else if total_frec >= 3 {
+            '✨'
+        } else {
+            '•'
+        };
+        Some((indicator, total_frec))
+    } else {
+        None
+    }
 }
 
 /// Persistent pre-indexed finder engine built directly on `fff-search`.
@@ -180,26 +207,19 @@ impl FffEngine {
                 let git_status = fff_search::git::format_git_status_opt(item.git_status)
                     .filter(|s| !matches!(*s, "clean" | "ignored"))
                     .map(str::to_string);
-                let total_frec = item.total_frecency_score();
-                let frecency = if total_frec > 0 {
-                    let indicator = if item.modification_frecency_score >= 6 {
-                        '🔥'
-                    } else if item.access_frecency_score >= 4 {
-                        '⭐'
-                    } else if total_frec >= 3 {
-                        '✨'
-                    } else {
-                        '•'
-                    };
-                    Some((indicator, total_frec))
-                } else {
-                    None
-                };
+                let frecency = compute_frecency(
+                    item.total_frecency_score(),
+                    item.modification_frecency_score,
+                    item.access_frecency_score,
+                );
                 PickerItem {
-                    display: rel,
+                    display: rel.clone(),
                     path: Some(full),
+                    relative_path: Some(rel),
                     line: None,
                     col: None,
+                    line_content: None,
+                    match_ranges: Vec::new(),
                     buffer_id: None,
                     preview_override: None,
                     git_status,
@@ -231,7 +251,7 @@ impl FffEngine {
         let parser = QueryParser::default();
         let query = parser.parse(query_str);
         let opts = GrepSearchOptions {
-            max_matches_per_file: 10,
+            max_matches_per_file: 50,
             mode: mode.to_fff(),
             ..Default::default()
         };
@@ -251,15 +271,28 @@ impl FffEngine {
                 let git_status = fff_search::git::format_git_status_opt(file.git_status)
                     .filter(|s| !matches!(*s, "clean" | "ignored"))
                     .map(str::to_string);
+                let frecency = compute_frecency(
+                    file.total_frecency_score(),
+                    file.modification_frecency_score,
+                    file.access_frecency_score,
+                );
+                let match_ranges = m
+                    .match_byte_offsets
+                    .iter()
+                    .map(|&(s, e)| (s as usize, e as usize))
+                    .collect();
                 Some(PickerItem {
                     display: format!("{rel}:{}: {snippet}", m.line_number),
                     path: Some(full),
+                    relative_path: Some(rel),
                     line: Some(line_0),
                     col: Some(m.col),
+                    line_content: Some(m.line_content),
+                    match_ranges,
                     buffer_id: None,
                     preview_override: None,
                     git_status,
-                    frecency: None,
+                    frecency,
                 })
             })
             .collect();
@@ -348,10 +381,16 @@ pub fn load_preview_data(item: &PickerItem, max_lines: usize) -> PreviewData {
             highlight_line: None,
         };
     };
-    let title = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let base_title = item.relative_path.clone().unwrap_or_else(|| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    });
+    let title = if let Some(l) = item.line {
+        format!("{base_title}:{}", l + 1)
+    } else {
+        base_title
+    };
 
     let Ok(file) = std::fs::File::open(path) else {
         return PreviewData {

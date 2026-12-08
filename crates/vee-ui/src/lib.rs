@@ -9,9 +9,9 @@ pub use lualine::LualineOptions;
 pub use surface::{BorderStyle, Cell, Surface};
 pub use theme::{Style, Theme};
 pub use viewport::{
-    CmdSuggestion, FinderLayout, FinderResultItem, GrappleItem, HopHint, ListCharsOptions, Overlay,
-    PreviewPosition, PromptPosition, Rect, ResultsOrder, ViewportOptions, WhichKeyItem,
-    WhichKeyPopup, WhichKeyPreset, cursor_popup_rect, render_buffer, render_buffer_in_rect,
-    render_cmdline_suggestions, render_cursor_popup, render_overlay, render_split_separator,
-    render_statusline_and_cmdline, render_which_key,
+    CmdSuggestion, FinderLayout, FinderResultItem, GrappleItem, GrepResultInfo, HopHint,
+    ListCharsOptions, Overlay, PreviewPosition, PromptPosition, Rect, ResultsOrder,
+    ViewportOptions, WhichKeyItem, WhichKeyPopup, WhichKeyPreset, cursor_popup_rect,
+    render_buffer, render_buffer_in_rect, render_cmdline_suggestions, render_cursor_popup,
+    render_overlay, render_split_separator, render_statusline_and_cmdline, render_which_key,
 };
