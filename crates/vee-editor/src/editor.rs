@@ -708,13 +708,18 @@ impl Editor {
             }
             PickerKind::CurrentBuffer => {
                 let active_id = self.active_buffer;
+                let show_ln = self.config.finder.show_line_numbers;
                 let buf = self.active();
                 let path = buf.kind.file_path().map(PathBuf::from);
                 buf.text()
                     .lines()
                     .enumerate()
                     .map(|(idx, line)| PickerItem {
-                        display: format!("{:>4}: {}", idx + 1, line),
+                        display: if show_ln {
+                            format!("{:>4}: {}", idx + 1, line)
+                        } else {
+                            line.to_string()
+                        },
                         path: path.clone(),
                         line: Some(idx),
                         col: Some(0),
@@ -878,13 +883,27 @@ impl Editor {
         } else {
             session.kind.title().to_string()
         };
+        let show_finder_ln = self.config.finder.show_line_numbers;
+        let is_live_grep = session.kind == PickerKind::LiveGrep;
         let results_display: Vec<vee_ui::FinderResultItem> = session
             .filtered
             .iter()
-            .map(|i| vee_ui::FinderResultItem {
-                display: i.display.clone(),
-                path: i.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                git_status: i.git_status.clone(),
+            .map(|i| {
+                let display = if !show_finder_ln && is_live_grep {
+                    if let Some(line) = i.line {
+                        let needle = format!(":{}: ", line + 1);
+                        i.display.replacen(&needle, ": ", 1)
+                    } else {
+                        i.display.clone()
+                    }
+                } else {
+                    i.display.clone()
+                };
+                vee_ui::FinderResultItem {
+                    display,
+                    path: i.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    git_status: i.git_status.clone(),
+                }
             })
             .collect();
         let selected = session.selected;

@@ -74,6 +74,7 @@ pub struct FinderLayout {
     pub prompt_prefix: String,
     pub pointer: String,
     pub nerd_font: bool,
+    pub show_line_numbers: bool,
     pub prompt_position: PromptPosition,
     pub results_order: ResultsOrder,
     pub preview_position: PreviewPosition,
@@ -90,6 +91,7 @@ impl Default for FinderLayout {
             prompt_prefix: "> ".to_string(),
             pointer: "● ".to_string(),
             nerd_font: true,
+            show_line_numbers: false,
             prompt_position: PromptPosition::Bottom,
             results_order: ResultsOrder::BottomToTop,
             preview_position: PreviewPosition::Right,
@@ -927,7 +929,9 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     }
 
                     let mut cx = px + 2;
-                    if let Some(start_line) = preview_start_line {
+                    if layout.show_line_numbers
+                        && let Some(start_line) = preview_start_line
+                    {
                         let gutter = format!("{:>4} │ ", start_line + i + 1);
                         let mut g_style = theme.line_nr;
                         g_style.bg = base_style.bg;
@@ -1106,6 +1110,9 @@ mod tests {
         let prev_tl = surface.cell_at(72, 0).unwrap();
         assert_eq!(prev_tl.ch, '╭');
         assert_eq!(prev_tl.style.bg, Color::Rgb { r: 0, g: 0, b: 0 });
+        // Default show_line_numbers = false: preview line starts directly with "fn main() {}" at x = 74
+        assert_eq!(surface.cell_at(74, 1).unwrap().ch, 'f');
+        assert_eq!(surface.cell_at(75, 1).unwrap().ch, 'n');
     }
 
     #[test]
@@ -1118,6 +1125,7 @@ mod tests {
             prompt_prefix: "? ".into(),
             pointer: "● ".into(),
             nerd_font: true,
+            show_line_numbers: false,
             prompt_position: PromptPosition::Top,
             results_order: ResultsOrder::TopToBottom,
             preview_position: PreviewPosition::None,
