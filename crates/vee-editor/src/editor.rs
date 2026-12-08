@@ -4147,7 +4147,7 @@ impl Editor {
 
     fn apply_linewise_operator(&mut self, op: Operator, count: usize) {
         let buf = self.active();
-        let total_lines = buf.rope.len_lines();
+        let total_lines = buf.line_count();
         let len = buf.rope.len_chars();
         let line_ranges: Vec<(usize, usize)> = buf
             .cursors
@@ -4402,7 +4402,7 @@ impl Editor {
             .iter()
             .filter_map(|c| {
                 let l = buf.rope.char_to_line(c.head.min(buf.rope.len_chars()));
-                if l + 1 >= buf.rope.len_lines() {
+                if l + 1 >= buf.line_count() {
                     return None;
                 }
                 let eol = motion::line_last_char(&buf.rope, l, true);

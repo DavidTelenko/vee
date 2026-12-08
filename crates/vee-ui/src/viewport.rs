@@ -1180,6 +1180,8 @@ mod tests {
         assert_eq!(surface.cell_at(4, 1).unwrap().ch, 'c');
         // Row 2: "next"
         assert_eq!(surface.cell_at(2, 2).unwrap().ch, 'n');
+        // Row 3: past EOF -> '~' (no phantom blank line from trailing '\n')
+        assert_eq!(surface.cell_at(0, 3).unwrap().ch, '~');
         // Cursor on 'c' is at (x=4, y=1)
         assert_eq!(cursor_pos, Some((4, 1)));
     }

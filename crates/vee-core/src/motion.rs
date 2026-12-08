@@ -18,6 +18,18 @@ fn classify(c: char, big_word: bool) -> CharClass {
     }
 }
 
+/// Returns the number of logical lines in `rope`, matching Vim/Neovim semantics:
+/// a trailing `\n` terminates the last line rather than creating a phantom empty line.
+pub fn effective_line_count(rope: &Rope) -> usize {
+    let n = rope.len_lines();
+    let len = rope.len_chars();
+    if n > 1 && len > 0 && rope.char(len - 1) == '\n' {
+        n - 1
+    } else {
+        n.max(1)
+    }
+}
+
 /// Returns the char index of the start of `line_idx`.
 pub fn line_start_char(rope: &Rope, line_idx: usize) -> usize {
     let clamped = line_idx.min(rope.len_lines().saturating_sub(1));
@@ -118,7 +130,7 @@ pub fn move_down(rope: &Rope, pos: usize, count: usize, sticky_col: &mut Option<
     let cur_line = rope.char_to_line(pos.min(rope.len_chars()));
     let cur_col = pos - rope.line_to_char(cur_line);
     let target_col = *sticky_col.get_or_insert(cur_col);
-    let max_line = rope.len_lines().saturating_sub(1);
+    let max_line = effective_line_count(rope).saturating_sub(1);
     let target_line = (cur_line + count).min(max_line);
     let start = rope.line_to_char(target_line);
     let end = line_last_char(rope, target_line, allow_past_end);
@@ -132,7 +144,7 @@ pub fn move_word_forward(rope: &Rope, mut pos: usize, count: usize, big_word: bo
     if len == 0 || count == 0 {
         return pos.min(len.saturating_sub(1));
     }
-    let last_line = rope.len_lines().saturating_sub(1);
+    let last_line = effective_line_count(rope).saturating_sub(1);
     let max_pos = line_last_char(rope, last_line, false);
     if pos >= max_pos {
         return max_pos;
@@ -306,7 +318,7 @@ pub fn move_word_end(rope: &Rope, mut pos: usize, count: usize, big_word: bool) 
     if len == 0 {
         return 0;
     }
-    let last_line = rope.len_lines().saturating_sub(1);
+    let last_line = effective_line_count(rope).saturating_sub(1);
     let max_pos = line_last_char(rope, last_line, false);
     for _ in 0..count {
         if pos >= max_pos {
@@ -905,7 +917,7 @@ fn spider_line_tokens_from_rope(
 
 /// `nvim-spider` `w` motion: start of next subword/token (caches tokenized line across steps).
 pub fn spider_move_w(rope: &Rope, mut pos: usize, count: usize, opts: SpiderOptions) -> usize {
-    let total_lines = rope.len_lines();
+    let total_lines = effective_line_count(rope);
     if rope.len_chars() == 0 || count == 0 {
         return pos;
     }
@@ -949,7 +961,7 @@ pub fn spider_move_w(rope: &Rope, mut pos: usize, count: usize, opts: SpiderOpti
 
 /// `nvim-spider` `e` motion: end of current/next subword/token.
 pub fn spider_move_e(rope: &Rope, mut pos: usize, count: usize, opts: SpiderOptions) -> usize {
-    let total_lines = rope.len_lines();
+    let total_lines = effective_line_count(rope);
     if rope.len_chars() == 0 || count == 0 {
         return pos;
     }

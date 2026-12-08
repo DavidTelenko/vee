@@ -240,7 +240,7 @@ impl Buffer {
     }
 
     pub fn line_count(&self) -> usize {
-        self.rope.len_lines().max(1)
+        crate::motion::effective_line_count(&self.rope)
     }
 
     pub fn text(&self) -> String {
