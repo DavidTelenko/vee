@@ -120,11 +120,17 @@ pub struct Editor {
     pub git_branch: Option<String>,
     pub git_status_views: HashMap<BufferId, (GitStatusView, Vec<Option<StatusEntry>>)>,
     pub git_hunks: HashMap<BufferId, Vec<GitHunk>>,
+    /// Cached git index (`:0:<path>`) text per buffer so typing never spawns a git subprocess.
+    git_base_cache: HashMap<BufferId, Option<String>>,
 
     pub undotree_maps: HashMap<BufferId, (BufferId, Vec<Option<UndoNodeId>>)>,
 
-    pub syntax_registry: SyntaxRegistry,
+    pub syntax_registry: Arc<SyntaxRegistry>,
     pub syntax_states: HashMap<BufferId, SyntaxState>,
+    syntax_ready_tx: mpsc::UnboundedSender<(BufferId, SyntaxState)>,
+    syntax_ready_rx: mpsc::UnboundedReceiver<(BufferId, SyntaxState)>,
+    /// Tracks `(buffer_version, scroll_line, viewport_height)` of the last viewport highlight pass.
+    highlight_cache: HashMap<BufferId, (u64, usize, usize)>,
 
     pub fff: Option<FffEngine>,
     pub finder: Option<FinderSession>,
@@ -148,6 +154,7 @@ impl Editor {
         init_fff: bool,
     ) -> Self {
         let (lsp_events_tx, lsp_events_rx) = mpsc::unbounded_channel();
+        let (syntax_ready_tx, syntax_ready_rx) = mpsc::unbounded_channel();
         let git_root = vee_git::find_repo_root(&workspace_root);
         let git_branch = git_root.as_deref().and_then(vee_git::current_branch);
 
@@ -186,9 +193,13 @@ impl Editor {
             git_branch,
             git_status_views: HashMap::new(),
             git_hunks: HashMap::new(),
+            git_base_cache: HashMap::new(),
             undotree_maps: HashMap::new(),
-            syntax_registry: SyntaxRegistry::new(),
+            syntax_registry: Arc::new(SyntaxRegistry::new()),
             syntax_states: HashMap::new(),
+            syntax_ready_tx,
+            syntax_ready_rx,
+            highlight_cache: HashMap::new(),
             fff,
             finder: None,
             lsp_clients: HashMap::new(),
@@ -266,9 +277,9 @@ impl Editor {
         }
 
         self.init_syntax_for_buffer(id);
-        self.refresh_git_signs(id);
+        self.reload_git_base_and_signs(id);
         if self.config.enable_lsp {
-            self.ensure_lsp_for_buffer(id).await;
+            self.ensure_lsp_for_buffer(id);
         }
 
         Ok(id)
@@ -488,63 +499,120 @@ impl Editor {
         let Some(lang) = buf.language.clone() else {
             return;
         };
-        if let Ok(mut state) = SyntaxState::new(&lang, &self.syntax_registry) {
-            state.parse_full(&buf.rope);
-            buf.highlights = state.highlights(&buf.rope, &self.syntax_registry);
-            self.syntax_states.insert(id, state);
+        // Synchronous parse for small/medium files (<= 2,000 lines);
+        // non-blocking background parse for huge files so first-frame startup stays instant!
+        if buf.line_count() <= 2_000 {
+            if let Ok(mut state) = SyntaxState::new(&lang, &self.syntax_registry) {
+                state.parse_full(&buf.rope);
+                let end_line = 80.min(buf.rope.len_lines());
+                let end_byte = if end_line < buf.rope.len_lines() {
+                    buf.rope.line_to_byte(end_line)
+                } else {
+                    buf.rope.len_bytes()
+                };
+                buf.highlights =
+                    state.highlights_in_range(&buf.rope, &self.syntax_registry, 0..end_byte);
+                self.syntax_states.insert(id, state);
+                self.highlight_cache.remove(&id);
+            }
+        } else {
+            let rope_clone = buf.rope.clone();
+            let reg = self.syntax_registry.clone();
+            let tx = self.syntax_ready_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(mut state) = SyntaxState::new(&lang, &reg) {
+                    state.parse_full(&rope_clone);
+                    let _ = tx.send((id, state));
+                }
+            });
         }
     }
 
-    pub fn refresh_git_signs(&mut self, id: BufferId) {
+    /// Loads git index base from `git show` once (on open/save/stage) and updates signs.
+    pub fn reload_git_base_and_signs(&mut self, id: BufferId) {
         let Some(root) = self.git_root.clone() else {
+            return;
+        };
+        let Some(path) = self
+            .buffers
+            .get(&id)
+            .and_then(|b| b.kind.file_path().map(PathBuf::from))
+        else {
+            return;
+        };
+        let base = vee_git::load_git_index_base(&root, &path);
+        self.git_base_cache.insert(id, base);
+        self.refresh_git_signs(id);
+    }
+
+    /// Computes git signs purely in memory against cached git index base (zero subprocesses!).
+    pub fn refresh_git_signs(&mut self, id: BufferId) {
+        let Some(base_opt) = self.git_base_cache.get(&id) else {
             return;
         };
         let Some(buf) = self.buffers.get_mut(&id) else {
             return;
         };
-        let Some(path) = buf.kind.file_path().map(PathBuf::from) else {
-            return;
+        let (signs, hunks) = match base_opt {
+            Some(base_text) => vee_git::compute_diff_signs(base_text, &buf.text()),
+            None => {
+                let mut signs = HashMap::new();
+                for i in 0..buf.line_count() {
+                    signs.insert(i, vee_core::GitSignKind::Added);
+                }
+                (signs, Vec::new())
+            }
         };
-        let (signs, hunks) = vee_git::compute_git_signs(&root, &path, &buf.text());
         buf.git_signs = signs;
         self.git_hunks.insert(id, hunks);
     }
 
-    pub async fn ensure_lsp_for_buffer(&mut self, id: BufferId) {
+    /// Spawns the language server in a non-blocking background task so file open never stalls.
+    pub fn ensure_lsp_for_buffer(&mut self, id: BufferId) {
         let Some(buf) = self.buffers.get(&id) else {
             return;
         };
-        let (Some(lang), Some(path)) = (buf.language.clone(), buf.kind.file_path().map(PathBuf::from)) else {
+        let (Some(lang), Some(path)) = (
+            buf.language.clone(),
+            buf.kind.file_path().map(PathBuf::from),
+        ) else {
             return;
         };
-        let text = buf.text();
-        let version = buf.version as i32;
-
-        if !self.lsp_clients.contains_key(&lang) {
-            if let Some(entry) = self.languages.languages.get(&lang) {
-                if let Some(cmd) = &entry.lsp_command {
-                    if let Ok(client) = LspClient::spawn(
-                        lang.clone(),
-                        cmd,
-                        &entry.lsp_args,
-                        &self.workspace_root,
-                        self.lsp_events_tx.clone(),
-                    )
-                    .await
-                    {
-                        self.lsp_clients.insert(lang.clone(), Arc::new(client));
-                    }
-                }
-            }
-        }
 
         if let Some(client) = self.lsp_clients.get(&lang) {
-            let _ = client.did_open(&path, &lang, version, &text);
+            let _ = client.did_open(&path, &lang, buf.version as i32, &buf.text());
+            return;
+        }
+
+        if let Some(entry) = self.languages.languages.get(&lang) {
+            if let Some(cmd) = entry.lsp_command.clone() {
+                let args = entry.lsp_args.clone();
+                let root = self.workspace_root.clone();
+                let tx = self.lsp_events_tx.clone();
+                let text = buf.text();
+                let version = buf.version as i32;
+                tokio::spawn(async move {
+                    if let Ok(client) =
+                        LspClient::spawn(lang.clone(), &cmd, &args, &root, tx.clone()).await
+                    {
+                        let client = Arc::new(client);
+                        let _ = client.did_open(&path, &lang, version, &text);
+                        let _ = tx.send(LspEvent::ClientReady {
+                            language: lang,
+                            client,
+                        });
+                    }
+                });
+            }
         }
     }
 
-    /// Drains any pending async LSP events (diagnostics, log messages).
+    /// Drains any pending async LSP and background Tree-sitter events.
     pub fn poll_lsp_events(&mut self) {
+        while let Ok((id, state)) = self.syntax_ready_rx.try_recv() {
+            self.syntax_states.insert(id, state);
+            self.highlight_cache.remove(&id);
+        }
         while let Ok(ev) = self.lsp_events_rx.try_recv() {
             match ev {
                 LspEvent::Diagnostics { path, diagnostics } => {
@@ -554,6 +622,9 @@ impl Editor {
                         }
                     }
                 }
+                LspEvent::ClientReady { language, client } => {
+                    self.lsp_clients.insert(language, client);
+                }
                 LspEvent::LogMessage(msg) => {
                     self.status_message = msg;
                 }
@@ -561,7 +632,8 @@ impl Editor {
         }
     }
 
-    /// Applies a `Transaction` to the active buffer and syncs Tree-sitter, Git signs, and LSP.
+    /// Applies a `Transaction` to the active buffer and syncs Tree-sitter (zero-copy),
+    /// cached Git signs (zero subprocess), and LSP.
     fn apply_tx(&mut self, tx: Transaction, label: &str, assoc: Assoc) {
         let id = self.active_buffer;
         let edits = {
@@ -571,15 +643,16 @@ impl Editor {
         if edits.is_empty() {
             return;
         }
-        // Incremental Tree-sitter update
+        // Incremental Tree-sitter parse only (viewport highlights run lazily in render!)
         if let Some(state) = self.syntax_states.get_mut(&id) {
-            let buf = self.buffers.get_mut(&id).unwrap();
+            let buf = self.buffers.get(&id).unwrap();
             state.apply_edits(&buf.rope, &edits);
-            buf.highlights = state.highlights(&buf.rope, &self.syntax_registry);
         }
-        // Update git signs
-        self.refresh_git_signs(id);
-        // Notify LSP didChange
+        // Update git signs purely in memory (only for buffers <= 2k lines per keystroke; larger buffers refresh on save)
+        if self.buffers.get(&id).is_some_and(|b| b.line_count() <= 2_000) {
+            self.refresh_git_signs(id);
+        }
+        // Notify LSP didChange only if a client is active for this language
         if let Some(buf) = self.buffers.get(&id) {
             if let (Some(lang), Some(path)) = (&buf.language, buf.kind.file_path()) {
                 if let Some(client) = self.lsp_clients.get(lang) {
@@ -1781,7 +1854,7 @@ impl Editor {
 
     fn apply_operator_text_object(&mut self, op: Operator, inner: bool, obj: char) {
         let id = self.active_buffer;
-        let buf = self.active();
+        let buf = &self.buffers[&id];
         let mut ranges = Vec::new();
 
         for c in buf.cursors.cursors() {
@@ -1797,7 +1870,7 @@ impl Editor {
             };
 
             let range = if let Some(cap) = ts_capture {
-                self.syntax_states.get(&id).and_then(|st| {
+                self.syntax_states.get_mut(&id).and_then(|st| {
                     let byte_pos = buf.rope.char_to_byte(c.head.min(buf.rope.len_chars()));
                     let (sb, eb) = st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
                     Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
@@ -2103,7 +2176,7 @@ impl Editor {
                 {
                     match vee_git::git_write(&root, &path) {
                         Ok(_) => {
-                            self.refresh_git_signs(self.active_buffer);
+                            self.reload_git_base_and_signs(self.active_buffer);
                             self.status_message = format!("Gwrite: staged {}", path.display());
                         }
                         Err(e) => self.status_message = format!("Gwrite error: {e}"),
@@ -2265,7 +2338,7 @@ impl Editor {
                 match std::fs::write(&target, &text) {
                     Ok(()) => {
                         self.active_mut().mark_saved();
-                        self.refresh_git_signs(id);
+                        self.reload_git_base_and_signs(id);
                         if let Some(lang) = self.active().language.clone() {
                             if let Some(client) = self.lsp_clients.get(&lang) {
                                 let _ = client.did_save(&target);
@@ -2386,7 +2459,7 @@ impl Editor {
         ) {
             match vee_git::stage_hunk(&root, &path, &hunk) {
                 Ok(()) => {
-                    self.refresh_git_signs(self.active_buffer);
+                    self.reload_git_base_and_signs(self.active_buffer);
                     self.status_message = "Staged hunk".into();
                 }
                 Err(e) => self.status_message = format!("Stage hunk failed: {e}"),
@@ -2706,10 +2779,10 @@ impl Editor {
     fn resync_after_undo(&mut self) {
         let id = self.active_buffer;
         if let Some(state) = self.syntax_states.get_mut(&id) {
-            let buf = self.buffers.get_mut(&id).unwrap();
+            let buf = self.buffers.get(&id).unwrap();
             state.parse_full(&buf.rope);
-            buf.highlights = state.highlights(&buf.rope, &self.syntax_registry);
         }
+        self.highlight_cache.remove(&id);
         self.refresh_git_signs(id);
     }
 
@@ -2733,16 +2806,39 @@ impl Editor {
         }
     }
 
-    /// Ensures the viewport scroll follows the primary cursor, then renders to `surface`.
+    /// Ensures the viewport scroll follows the primary cursor, refreshes viewport-only
+    /// Tree-sitter highlights if needed, then renders to `surface`.
     pub fn render(&mut self, surface: &mut Surface) -> Option<(u16, u16)> {
         let text_h = surface.height.saturating_sub(2) as usize;
+        let id = self.active_buffer;
         if text_h > 0 {
-            let buf = self.active_mut();
+            let buf = self.buffers.get_mut(&id).unwrap();
             let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
             if line < buf.scroll_line {
                 buf.scroll_line = line;
             } else if line >= buf.scroll_line + text_h {
                 buf.scroll_line = line - text_h + 1;
+            }
+
+            // Lazily highlight ONLY the visible viewport byte range when version/scroll changed!
+            let key = (buf.version, buf.scroll_line, text_h);
+            if self.highlight_cache.get(&id) != Some(&key) {
+                if let Some(state) = self.syntax_states.get_mut(&id) {
+                    let start_line = buf.scroll_line.min(buf.rope.len_lines().saturating_sub(1));
+                    let end_line = (buf.scroll_line + text_h).min(buf.rope.len_lines());
+                    let start_byte = buf.rope.line_to_byte(start_line);
+                    let end_byte = if end_line < buf.rope.len_lines() {
+                        buf.rope.line_to_byte(end_line)
+                    } else {
+                        buf.rope.len_bytes()
+                    };
+                    buf.highlights = state.highlights_in_range(
+                        &buf.rope,
+                        &self.syntax_registry,
+                        start_byte..end_byte,
+                    );
+                }
+                self.highlight_cache.insert(id, key);
             }
         }
 

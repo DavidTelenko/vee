@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -95,7 +96,7 @@ pub enum GitSignKind {
 pub struct HighlightSpan {
     pub start_byte: usize,
     pub end_byte: usize,
-    pub capture: String,
+    pub capture: Cow<'static, str>,
 }
 
 /// The central unified buffer structure.

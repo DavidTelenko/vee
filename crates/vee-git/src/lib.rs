@@ -112,31 +112,31 @@ impl GitHunk {
     }
 }
 
+/// Loads the git index (`:0:<rel_path>`) text once for caching in memory.
+pub fn load_git_index_base(repo_root: &Path, file_path: &Path) -> Option<String> {
+    let rel = file_path.strip_prefix(repo_root).ok()?;
+    let spec = format!(":0:{}", rel.to_string_lossy());
+    run_git(repo_root, &["show", &spec]).ok()
+}
+
 /// Computes `gitsigns.nvim`-style signcolumn markers and hunks for a buffer against git index.
 pub fn compute_git_signs(
     repo_root: &Path,
     file_path: &Path,
     current_text: &str,
 ) -> (HashMap<usize, GitSignKind>, Vec<GitHunk>) {
-    let Ok(rel) = file_path.strip_prefix(repo_root) else {
-        return (HashMap::new(), Vec::new());
-    };
-    let rel_str = rel.to_string_lossy();
-    let spec = format!(":0:{rel_str}");
-    let base_text = match run_git(repo_root, &["show", &spec]) {
-        Ok(s) => s,
-        Err(_) => {
+    match load_git_index_base(repo_root, file_path) {
+        Some(base_text) => compute_diff_signs(&base_text, current_text),
+        None => {
             // Untracked file: mark all lines as Added
             let mut signs = HashMap::new();
             let line_count = current_text.lines().count();
             for i in 0..line_count {
                 signs.insert(i, GitSignKind::Added);
             }
-            return (signs, Vec::new());
+            (signs, Vec::new())
         }
-    };
-
-    compute_diff_signs(&base_text, current_text)
+    }
 }
 
 /// Pure diff computation between `base_text` and `current_text`.

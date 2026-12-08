@@ -452,20 +452,72 @@ fn paragraph_text_object(rope: &Rope, pos: usize, inner: bool) -> Option<(usize,
     Some((start_char, end_char))
 }
 
-/// Finds all occurrences of `needle` in `rope`, returning `(start_char, end_char)` pairs.
+/// Finds all occurrences of `needle` in `rope` without copying the whole rope into a `String`.
+/// Returns `(start_char, end_char)` pairs.
 pub fn find_all_occurrences(rope: &Rope, needle: &str) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return Vec::new();
     }
-    let text = rope.to_string();
+    let needle_bytes = needle.as_bytes();
+    let needle_len = needle_bytes.len();
     let needle_chars = needle.chars().count();
     let mut results = Vec::new();
-    let mut search_start = 0;
-    while let Some(rel_byte) = text[search_start..].find(needle) {
-        let abs_byte = search_start + rel_byte;
-        let char_idx = rope.byte_to_char(abs_byte);
-        results.push((char_idx, char_idx + needle_chars));
-        search_start = abs_byte + needle.len();
+
+    // Stream rope chunks with a single reused boundary buffer (zero allocs inside loop!)
+    let mut chunk_byte_offset = 0usize;
+    let mut tail = String::with_capacity(needle_len);
+    let mut bridge = String::with_capacity(needle_len * 2);
+
+    for chunk in rope.chunks() {
+        // 1. Check cross-chunk boundary matches using `tail + prefix of chunk`
+        if !tail.is_empty() && needle_len > 1 {
+            let tail_len = tail.len();
+            let prefix_len = chunk
+                .char_indices()
+                .take_while(|&(i, _)| i < needle_len - 1)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            if prefix_len > 0 {
+                bridge.clear();
+                bridge.push_str(&tail);
+                bridge.push_str(&chunk[..prefix_len]);
+                let mut pos = 0;
+                while let Some(rel) = bridge[pos..].find(needle) {
+                    let abs_in_bridge = pos + rel;
+                    if abs_in_bridge < tail_len && abs_in_bridge + needle_len > tail_len {
+                        let abs_byte = chunk_byte_offset - tail_len + abs_in_bridge;
+                        let char_idx = rope.byte_to_char(abs_byte);
+                        results.push((char_idx, char_idx + needle_chars));
+                    }
+                    pos = abs_in_bridge + 1;
+                    while pos < bridge.len() && !bridge.is_char_boundary(pos) {
+                        pos += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Search directly inside the chunk slice (zero allocation!)
+        let mut search_start = 0;
+        while let Some(rel_byte) = chunk[search_start..].find(needle) {
+            let abs_byte = chunk_byte_offset + search_start + rel_byte;
+            let char_idx = rope.byte_to_char(abs_byte);
+            results.push((char_idx, char_idx + needle_chars));
+            search_start += rel_byte + needle_len;
+        }
+
+        // Keep up to `needle_len - 1` trailing bytes for boundary matching with next chunk
+        tail.clear();
+        if needle_len > 1 {
+            let keep_from = chunk.len().saturating_sub(needle_len - 1);
+            let mut valid = keep_from;
+            while valid < chunk.len() && !chunk.is_char_boundary(valid) {
+                valid += 1;
+            }
+            tail.push_str(&chunk[valid..]);
+        }
+        chunk_byte_offset += chunk.len();
     }
     results
 }

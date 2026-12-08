@@ -122,16 +122,27 @@ impl Surface {
     }
 
     /// Flushes only changed cells to `out` and swaps buffers.
+    /// Elides redundant `MoveTo` escapes for contiguous runs on the same row.
     pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<()> {
         let mut last_style: Option<Style> = None;
+        let mut last_pos: Option<(u16, u16)> = None;
+        let w = self.width as usize;
+
         for y in 0..self.height {
+            let row_off = (y as usize) * w;
             for x in 0..self.width {
-                let idx = (y as usize) * (self.width as usize) + (x as usize);
+                let idx = row_off + (x as usize);
                 let cell = self.current[idx];
                 if cell == self.previous[idx] {
                     continue;
                 }
-                queue!(out, cursor::MoveTo(x, y))?;
+                let need_move = match last_pos {
+                    Some((lx, ly)) => ly != y || lx + 1 != x,
+                    None => true,
+                };
+                if need_move {
+                    queue!(out, cursor::MoveTo(x, y))?;
+                }
                 if last_style != Some(cell.style) {
                     queue!(
                         out,
@@ -155,6 +166,7 @@ impl Surface {
                 }
                 write!(out, "{}", cell.ch)?;
                 self.previous[idx] = cell;
+                last_pos = Some((x, y));
             }
         }
         out.flush()?;

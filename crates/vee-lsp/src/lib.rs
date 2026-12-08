@@ -13,11 +13,14 @@ use url::Url;
 use vee_core::{Diagnostic, DiagnosticSeverity};
 
 /// Server-initiated events delivered to the editor's async event loop.
-#[derive(Debug, Clone)]
 pub enum LspEvent {
     Diagnostics {
         path: PathBuf,
         diagnostics: Vec<Diagnostic>,
+    },
+    ClientReady {
+        language: String,
+        client: Arc<LspClient>,
     },
     LogMessage(String),
 }

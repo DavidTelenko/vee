@@ -1,7 +1,7 @@
 use vee_core::{Buffer, DiagnosticSeverity, GitSignKind};
 
 use crate::surface::Surface;
-use crate::theme::{Style, Theme};
+use crate::theme::Theme;
 
 /// Render options for the main single-viewport buffer display.
 #[derive(Debug, Clone)]
@@ -66,6 +66,18 @@ pub fn render_buffer(
         Vec::new()
     };
 
+    // O(log N) binary search once at viewport start for sorted highlights & cursors
+    let first_vis_line = buf.scroll_line.min(total_lines.saturating_sub(1));
+    let first_vis_byte = buf.rope.line_to_byte(first_vis_line);
+    let first_vis_char = buf.rope.line_to_char(first_vis_line);
+
+    let highlights = &buf.highlights;
+    let mut span_idx = highlights.partition_point(|s| s.end_byte <= first_vis_byte);
+
+    let cursors = buf.cursors.cursors();
+    let primary_idx = buf.cursors.primary_index();
+    let mut cursor_idx = cursors.partition_point(|c| c.head < first_vis_char);
+
     for row in 0..text_height {
         let line_idx = buf.scroll_line + row;
         let y = row as u16;
@@ -87,19 +99,21 @@ pub fn render_buffer(
                 };
                 surface.set(0, y, ch, st);
             }
-            if let Some(diag) = buf
-                .diagnostics
-                .iter()
-                .filter(|d| d.line == line_idx)
-                .min_by_key(|d| d.severity)
-            {
-                let (ch, st) = match diag.severity {
-                    DiagnosticSeverity::Error => ('E', theme.diag_error),
-                    DiagnosticSeverity::Warning => ('W', theme.diag_warn),
-                    DiagnosticSeverity::Info => ('I', theme.diag_info),
-                    DiagnosticSeverity::Hint => ('H', theme.diag_hint),
-                };
-                surface.set(1, y, ch, st);
+            if !buf.diagnostics.is_empty() {
+                if let Some(diag) = buf
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.line == line_idx)
+                    .min_by_key(|d| d.severity)
+                {
+                    let (ch, st) = match diag.severity {
+                        DiagnosticSeverity::Error => ('E', theme.diag_error),
+                        DiagnosticSeverity::Warning => ('W', theme.diag_warn),
+                        DiagnosticSeverity::Info => ('I', theme.diag_info),
+                        DiagnosticSeverity::Hint => ('H', theme.diag_hint),
+                    };
+                    surface.set(1, y, ch, st);
+                }
             }
         }
 
@@ -119,46 +133,61 @@ pub fn render_buffer(
             surface.put_str(sign_w, y, &label, style, gutter_w);
         }
 
-        // 3. Buffer text + syntax highlights + visual selections + simultaneous multi-cursors
+        // 3. Buffer text + O(1) amortized syntax highlights + O(1) amortized multi-cursors (zero String alloc!)
         let line_start_char = buf.rope.line_to_char(line_idx);
         let line_start_byte = buf.rope.line_to_byte(line_idx);
         let line_slice = buf.rope.line(line_idx);
-        let line_str = line_slice.to_string();
-        let trimmed = line_str.trim_end_matches(&['\n', '\r'][..]);
 
         let mut x = gutter_w;
         let mut byte_offset = line_start_byte;
+        let mut char_offset = 0usize;
 
-        for (char_offset, ch) in trimmed.chars().enumerate() {
+        let line_visual_selected = opts.is_visual_line
+            && selections.iter().any(|&(s, e)| {
+                let sl = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
+                let el = buf.rope.char_to_line(e.min(buf.rope.len_chars()));
+                line_idx >= sl && line_idx <= el
+            });
+
+        for ch in line_slice.chars() {
+            if ch == '\n' || ch == '\r' {
+                break;
+            }
             let abs_char = line_start_char + char_offset;
             if char_offset >= buf.scroll_col && x < w {
-                let mut style = syntax_style_at(buf, byte_offset, theme);
+                // Advance highlight sweep pointer in O(1) amortized time
+                while span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
+                    span_idx += 1;
+                }
+                let mut style = if span_idx < highlights.len()
+                    && byte_offset >= highlights[span_idx].start_byte
+                {
+                    theme.style_for_capture(&highlights[span_idx].capture)
+                } else {
+                    theme.normal
+                };
 
                 // Visual selection highlight
-                if opts.is_visual_line {
-                    if selections.iter().any(|&(s, e)| {
-                        let sl = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
-                        let el = buf.rope.char_to_line(e.min(buf.rope.len_chars()));
-                        line_idx >= sl && line_idx <= el
-                    }) {
-                        style.bg = theme.selection.bg;
-                    }
-                } else if selections
-                    .iter()
-                    .any(|&(s, e)| abs_char >= s && abs_char <= e)
+                if line_visual_selected
+                    || (!opts.is_visual_line
+                        && !selections.is_empty()
+                        && selections
+                            .iter()
+                            .any(|&(s, e)| abs_char >= s && abs_char <= e))
                 {
                     style.bg = theme.selection.bg;
                 }
 
-                // Multi-cursor highlight (every cursor visible simultaneously!)
-                for (ci, cursor) in buf.cursors.cursors().iter().enumerate() {
-                    if cursor.head == abs_char {
-                        if ci == buf.cursors.primary_index() {
-                            style = theme.cursor_primary;
-                            primary_screen_pos = Some((x, y));
-                        } else {
-                            style = theme.cursor_secondary;
-                        }
+                // Advance sorted cursor sweep pointer in O(1) amortized time
+                while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
+                    cursor_idx += 1;
+                }
+                if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
+                    if cursor_idx == primary_idx {
+                        style = theme.cursor_primary;
+                        primary_screen_pos = Some((x, y));
+                    } else {
+                        style = theme.cursor_secondary;
                     }
                 }
 
@@ -167,32 +196,36 @@ pub fn render_buffer(
                 x += 1;
             }
             byte_offset += ch.len_utf8();
+            char_offset += 1;
         }
 
         // Render cursors positioned at end-of-line (e.g., empty line or Insert mode EOL)
-        let eol_char = line_start_char + trimmed.chars().count();
-        for (ci, cursor) in buf.cursors.cursors().iter().enumerate() {
-            if cursor.head == eol_char && x < w {
-                if ci == buf.cursors.primary_index() {
-                    surface.set(x, y, ' ', theme.cursor_primary);
-                    primary_screen_pos = Some((x, y));
-                } else {
-                    surface.set(x, y, ' ', theme.cursor_secondary);
-                }
+        let eol_char = line_start_char + char_offset;
+        while cursor_idx < cursors.len() && cursors[cursor_idx].head < eol_char {
+            cursor_idx += 1;
+        }
+        if cursor_idx < cursors.len() && cursors[cursor_idx].head == eol_char && x < w {
+            if cursor_idx == primary_idx {
+                surface.set(x, y, ' ', theme.cursor_primary);
+                primary_screen_pos = Some((x, y));
+            } else {
+                surface.set(x, y, ' ', theme.cursor_secondary);
             }
         }
 
         // Inline virtual diagnostic text at end of line
-        if let Some(diag) = buf.diagnostics.iter().find(|d| d.line == line_idx) {
-            if x + 4 < w {
-                let st = match diag.severity {
-                    DiagnosticSeverity::Error => theme.diag_error,
-                    DiagnosticSeverity::Warning => theme.diag_warn,
-                    DiagnosticSeverity::Info => theme.diag_info,
-                    DiagnosticSeverity::Hint => theme.diag_hint,
-                };
-                let msg = format!("  ■ {}", diag.message);
-                surface.put_str(x + 1, y, &msg, st, w);
+        if !buf.diagnostics.is_empty() {
+            if let Some(diag) = buf.diagnostics.iter().find(|d| d.line == line_idx) {
+                if x + 4 < w {
+                    let st = match diag.severity {
+                        DiagnosticSeverity::Error => theme.diag_error,
+                        DiagnosticSeverity::Warning => theme.diag_warn,
+                        DiagnosticSeverity::Info => theme.diag_info,
+                        DiagnosticSeverity::Hint => theme.diag_hint,
+                    };
+                    let msg = format!("  ■ {}", diag.message);
+                    surface.put_str(x + 1, y, &msg, st, w);
+                }
             }
         }
     }
@@ -209,18 +242,6 @@ pub fn render_buffer(
     }
 
     primary_screen_pos
-}
-
-fn syntax_style_at(buf: &Buffer, byte_offset: usize, theme: &Theme) -> Style {
-    for span in &buf.highlights {
-        if byte_offset >= span.start_byte && byte_offset < span.end_byte {
-            return theme.style_for_capture(&span.capture);
-        }
-        if span.start_byte > byte_offset {
-            break;
-        }
-    }
-    theme.normal
 }
 
 fn render_statusline(

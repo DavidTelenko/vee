@@ -80,3 +80,10 @@ Keep roadmap in this file. Edit underneath as needed. If necessary create smalle
 - [x] **Phase 8: Integration, End-to-End Tests & Verification**
   - [x] Headless modal editor integration tests across all subsystems
   - [x] `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `cargo build --release`
+- [x] **Phase 9: Benchmarking & Engine Optimization (Helix Baseline)**
+  - [x] Criterion benchmark suite (`vee-core`, `vee-syntax`, `vee-ui`, `vee-editor`)
+  - [x] Head-to-head Helix (`hx`) startup & large-file open harness (`scripts/bench-vs-helix.sh`)
+  - [x] Zero-copy Tree-sitter Rope parsing & viewport-only highlighting
+  - [x] Linear `O(N + M)` multi-cursor mapping & chunked search
+  - [x] Single-pass `O(1)`-amortized viewport render & contiguous `Surface::flush`
+  - [x] Cached git index base text (zero subprocesses on keystroke)

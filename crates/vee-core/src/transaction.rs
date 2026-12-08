@@ -126,11 +126,13 @@ impl Transaction {
             let old_end_row = rope.char_to_line(cur_to);
             let old_end_col_byte = old_end_byte - rope.line_to_byte(old_end_row);
 
-            let removed_text = rope.slice(cur_from..cur_to).to_string();
-
-            if cur_from < cur_to {
+            let removed_text = if cur_from < cur_to {
+                let s = rope.slice(cur_from..cur_to).to_string();
                 rope.remove(cur_from..cur_to);
-            }
+                s
+            } else {
+                String::new()
+            };
             if !change.insert.is_empty() {
                 rope.insert(cur_from, &change.insert);
             }
@@ -198,6 +200,55 @@ impl Transaction {
             delta += ins_len - del_len;
         }
         ((pos as isize + delta).max(0)) as usize
+    }
+
+    /// Maps a slice of positions that are sorted in non-decreasing order in `O(positions + changes)` time.
+    pub fn map_positions_sorted(&self, positions: &mut [usize], assoc: Assoc, max_pos: usize) {
+        if self.changes.is_empty() || positions.is_empty() {
+            for p in positions {
+                *p = (*p).min(max_pos);
+            }
+            return;
+        }
+
+        let mut ci = 0usize;
+        let mut delta: isize = 0;
+        let n_changes = self.changes.len();
+
+        for pos in positions.iter_mut() {
+            let p = *pos;
+            while ci < n_changes && self.changes[ci].to <= p {
+                let c = &self.changes[ci];
+                if c.from == c.to && c.from == p {
+                    break;
+                }
+                delta += c.insert_char_len() as isize - (c.to - c.from) as isize;
+                ci += 1;
+            }
+
+            let mapped = if ci < n_changes {
+                let c = &self.changes[ci];
+                let ins_len = c.insert_char_len() as isize;
+                if p < c.from {
+                    (p as isize + delta).max(0) as usize
+                } else if p == c.from {
+                    match assoc {
+                        Assoc::Before => (c.from as isize + delta).max(0) as usize,
+                        Assoc::After => (c.from as isize + delta + ins_len).max(0) as usize,
+                    }
+                } else {
+                    // c.from < p < c.to
+                    match assoc {
+                        Assoc::Before => (c.from as isize + delta).max(0) as usize,
+                        Assoc::After => (c.from as isize + delta + ins_len).max(0) as usize,
+                    }
+                }
+            } else {
+                (p as isize + delta).max(0) as usize
+            };
+
+            *pos = mapped.min(max_pos);
+        }
     }
 }
 

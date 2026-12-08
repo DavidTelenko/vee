@@ -142,12 +142,45 @@ impl CursorSet {
         self.normalize(p);
     }
 
-    /// Maps every cursor simultaneously through an applied `Transaction`.
+    /// Maps every cursor simultaneously through an applied `Transaction` in `O(cursors + changes)` time.
     pub fn map_through(&mut self, tx: &Transaction, assoc: Assoc, max_pos: usize) {
-        for c in &mut self.cursors {
-            c.head = tx.map_pos(c.head, assoc).min(max_pos);
-            c.anchor = tx.map_pos(c.anchor, assoc).min(max_pos);
-            c.sticky_col = None;
+        if tx.is_empty() {
+            self.clamp_all(max_pos);
+            return;
+        }
+        // Fast path when all cursors are collapsed (the common case in Insert/Normal multicursor)
+        if self.cursors.iter().all(|c| c.is_collapsed()) {
+            let mut heads: Vec<usize> = self.cursors.iter().map(|c| c.head).collect();
+            tx.map_positions_sorted(&mut heads, assoc, max_pos);
+            for (c, h) in self.cursors.iter_mut().zip(heads) {
+                c.head = h;
+                c.anchor = h;
+                c.sticky_col = None;
+            }
+        } else {
+            let mut heads: Vec<usize> = self.cursors.iter().map(|c| c.head).collect();
+            let mut anchors: Vec<usize> = self.cursors.iter().map(|c| c.anchor).collect();
+            let heads_sorted = heads.windows(2).all(|w| w[0] <= w[1]);
+            let anchors_sorted = anchors.windows(2).all(|w| w[0] <= w[1]);
+            if heads_sorted {
+                tx.map_positions_sorted(&mut heads, assoc, max_pos);
+            } else {
+                for h in &mut heads {
+                    *h = tx.map_pos(*h, assoc).min(max_pos);
+                }
+            }
+            if anchors_sorted {
+                tx.map_positions_sorted(&mut anchors, assoc, max_pos);
+            } else {
+                for a in &mut anchors {
+                    *a = tx.map_pos(*a, assoc).min(max_pos);
+                }
+            }
+            for ((c, h), a) in self.cursors.iter_mut().zip(heads).zip(anchors) {
+                c.head = h;
+                c.anchor = a;
+                c.sticky_col = None;
+            }
         }
         let p = *self.primary();
         self.normalize(p);
@@ -163,7 +196,25 @@ impl CursorSet {
 
     /// Sorts cursors by start position and merges overlapping/duplicate cursors.
     pub fn normalize(&mut self, preferred_primary: Cursor) {
-        self.cursors.sort_by_key(|c| (c.range().0, c.range().1));
+        // Fast path: already sorted and strictly non-overlapping (common after O(N+M) map_through)
+        if self.cursors.len() > 1 {
+            let already_clean = self.cursors.windows(2).all(|w| {
+                let (a_s, a_e) = w[0].range();
+                let (b_s, b_e) = w[1].range();
+                if w[0].is_collapsed() && w[1].is_collapsed() {
+                    a_s < b_s
+                } else {
+                    a_e <= b_s && (a_s < b_s || a_e < b_e)
+                }
+            });
+            if already_clean {
+                return;
+            }
+        }
+
+        if !self.cursors.is_sorted_by_key(|c| (c.range().0, c.range().1)) {
+            self.cursors.sort_by_key(|c| (c.range().0, c.range().1));
+        }
         let mut merged: Vec<Cursor> = Vec::with_capacity(self.cursors.len());
 
         for c in self.cursors.drain(..) {
