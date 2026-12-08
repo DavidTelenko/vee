@@ -8566,7 +8566,10 @@ mod tests {
             false,
         );
         ed.open_path(&file).await.unwrap();
-        ed.config.hide_cmdline = true;
+        assert!(
+            ed.config.hide_cmdline,
+            "hide_cmdline should be enabled by default"
+        );
         ed.config.show_line_numbers = false;
         ed.config.show_signcolumn = false;
 
@@ -8595,6 +8598,20 @@ mod tests {
             .map(|x| surface_after.cell_at(x, 4).unwrap().ch)
             .collect();
         assert!(bottom_row_after.contains("cmdline.txt"));
+
+        // `:set nohide_cmdline` restores dedicated cmdline on row 4 and moves lualine to row 3
+        ed.execute_ex_command("set nohide_cmdline").await;
+        assert!(!ed.config.hide_cmdline);
+        let mut surface_shown = Surface::new(40, 5);
+        let _ = ed.render(&mut surface_shown);
+        let row3_lualine: String = (0..40)
+            .map(|x| surface_shown.cell_at(x, 3).unwrap().ch)
+            .collect();
+        assert!(row3_lualine.contains("cmdline.txt"));
+
+        // `:set hide_cmdline` hides cmdline again and moves lualine back to row 4
+        ed.execute_ex_command("set hide_cmdline").await;
+        assert!(ed.config.hide_cmdline);
     }
 
     #[tokio::test]

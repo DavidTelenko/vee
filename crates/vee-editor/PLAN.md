@@ -1,6 +1,6 @@
-# Plan: Fix `hop` Keybinding Conflict with `nvim-surround`
+# Plan: Fix `hide_cmdline` Default and Behavior
 
-1. In `crates/vee-editor/src/editor.rs` (`handle_normal_key`):
-   - Remove the erroneous `KeyCode::Char('s') if self.config.surround.enabled => { self.pending = Pending::SurroundVisual { linewise: false }; }` arm in Normal mode, which shadowed `KeyCode::Char('s') if self.config.hop.enabled => { self.pending = Pending::HopPrefix; }` when running with default config (without explicit `[keys.normal]` overrides).
-   - Keep `s` -> `Pending::SurroundVisual` only in `handle_visual_key` (Visual mode).
-2. Add an E2E test (`e2e_hop_works_with_default_config_and_surround_enabled`) using `EditorConfig::default()` verifying `sd`, `sf`, `sl`, and `s/` work in Normal mode alongside `nvim-surround`.
+1. In `crates/vee-editor/src/config.rs`:
+   - Change `EditorConfig::default().hide_cmdline` from `false` to `true` (matching `runtime/config.toml` and Neovim `zen.lua` `cmdheight = 0`), so `hide_cmdline` actually takes effect out of the box when running without a custom `~/.config/vee/config.toml`.
+2. In `crates/vee-editor/src/editor.rs`:
+   - Update `e2e_hide_cmdline_replaces_lualine_on_colon` to verify `EditorConfig::default().hide_cmdline == true` without manually overriding it, plus verify `:set nohide_cmdline` / `:set hide_cmdline` toggle the dedicated bottom command-line row.

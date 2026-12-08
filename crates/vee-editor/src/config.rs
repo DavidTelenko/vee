@@ -507,7 +507,7 @@ impl Default for EditorConfig {
             wrap: true,
             highlight_yank: true,
             highlight_yank_timeout_ms: 200,
-            hide_cmdline: false,
+            hide_cmdline: true,
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
