@@ -14,4 +14,4 @@
 - [x] Implement oil support for symlinks `->` see reference implementation.
 - [x] Add delay for : command completions.
 - [x] Live config reload does not seem to properly reinitialize editor. Same can be said about :restart.
-- [ ] Remove `G<commands>` commands, use only `Git <command>` commands.
+- [x] Remove `G<commands>` commands, use only `Git <command>` commands.

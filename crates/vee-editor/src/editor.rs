@@ -2533,14 +2533,14 @@ impl Editor {
                             self.switch_buffer(prev);
                         }
                     } else {
-                        self.execute_ex_command("Gdiff").await;
+                        self.execute_ex_command("Git diff").await;
                     }
                 }
                 KeyAction::GitPreviewHunk => self.git_preview_current_hunk(),
                 KeyAction::GitStageHunk => self.git_stage_current_hunk(),
                 KeyAction::GitResetHunk => self.git_reset_current_hunk(),
                 KeyAction::GitBlameLine => self.git_blame_current_line(),
-                KeyAction::GitBlameFile => self.execute_ex_command("Gblame").await,
+                KeyAction::GitBlameFile => self.execute_ex_command("Git blame").await,
                 KeyAction::NextGitHunk => self.jump_git_hunk(true),
                 KeyAction::PrevGitHunk => self.jump_git_hunk(false),
                 KeyAction::LspGotoDefinition => self.lsp_goto_definition().await,
@@ -3259,14 +3259,14 @@ impl Editor {
                                 self.switch_buffer(prev);
                             }
                         } else {
-                            self.execute_ex_command("Gdiff").await;
+                            self.execute_ex_command("Git diff").await;
                         }
                     }
                     KeyCode::Char('p') => self.git_preview_current_hunk(),
                     KeyCode::Char('s') => self.git_stage_current_hunk(),
                     KeyCode::Char('r') => self.git_reset_current_hunk(),
                     KeyCode::Char('b') => self.git_blame_current_line(),
-                    KeyCode::Char('B') => self.execute_ex_command("Gblame").await,
+                    KeyCode::Char('B') => self.execute_ex_command("Git blame").await,
                     _ => {}
                 }
                 return;
@@ -11549,9 +11549,9 @@ mod tests {
         send_keys(&mut ed, &[key('c'), key('z'), key('p')]).await;
         assert!(ed.active().text().contains("Unstaged (1)"));
 
-        // 6. Test `:Gdiffsplit`, `:Gblame`, `:Gclog`, `:Ggrep`, `:Gedit`, `:GBrowse!`
+        // 6. Test `:Git diff`, `:Git blame`, `:Git log`, `:Git grep`, `:Git edit`, `:Git! browse`
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Gdiffsplit").await;
+        ed.execute_ex_command("Git diff").await;
         assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
         assert!(
             ed.active()
@@ -11561,11 +11561,11 @@ mod tests {
         );
 
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Gblame").await;
+        ed.execute_ex_command("Git blame").await;
         assert!(matches!(ed.active().kind, BufferKind::GitBlame { .. }));
         assert!(!ed.active().highlights.is_empty());
 
-        ed.execute_ex_command("Gclog").await;
+        ed.execute_ex_command("Git log").await;
         assert!(matches!(ed.active().kind, BufferKind::GitLog { .. }));
         assert!(
             ed.active()
@@ -11574,22 +11574,34 @@ mod tests {
                 .any(|h| h.capture == "fugitive.hash")
         );
 
-        ed.execute_ex_command("Ggrep println").await;
+        ed.execute_ex_command("Git grep println").await;
         assert!(matches!(ed.active().kind, BufferKind::GitGrep { .. }));
         assert!(ed.active().text().contains("main.rs:"));
         assert!(!ed.active().highlights.is_empty());
 
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Gedit HEAD:%").await;
+        ed.execute_ex_command("Git edit HEAD:%").await;
         assert!(matches!(ed.active().kind, BufferKind::GitObject { .. }));
         assert!(ed.active().text().contains("println!(\"hello\")"));
 
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("GBrowse!").await;
+        ed.execute_ex_command("Git! browse").await;
         assert!(
             ed.status_message
                 .contains("https://github.com/example/repo/blob/")
         );
+
+        // 7. Legacy `G<command>` aliases are removed; only `:Git <command>` is accepted
+        for removed in ["G", "Gstatus", "Gdiff", "Gdiffsplit", "Gblame", "Gwrite", "GBrowse"] {
+            ed.execute_ex_command(removed).await;
+            assert_eq!(ed.status_message, format!("Not an editor command: {removed}"));
+        }
+        send_keys(&mut ed, &[key(':'), key('G')]).await;
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "Git"));
+        assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "G"));
+        assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "Gdiff"));
+        assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "Gblame"));
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use vee_git::{
     CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
     StatusLineInfo, StatusSection, append_to_exclude, build_browse_url, build_commit_template,
     extract_blame_hash, git_blame_at, git_checkout, git_commit_amend_no_edit, git_commit_fixup,
-    git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_against, git_diff_staged,
+    git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged,
     git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_push, git_read,
     git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
     git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
@@ -415,7 +415,7 @@ impl Editor {
                 }
                 self.switch_buffer(id);
             }
-            Err(e) => self.status_message = format!("Gblame error: {e}"),
+            Err(e) => self.status_message = format!("Git blame error: {e}"),
         }
     }
 
@@ -430,7 +430,7 @@ impl Editor {
                 }
                 self.switch_buffer(id);
             }
-            Err(e) => self.status_message = format!("Gclog error: {e}"),
+            Err(e) => self.status_message = format!("Git log error: {e}"),
         }
     }
 
@@ -446,7 +446,7 @@ impl Editor {
                 }
                 self.switch_buffer(id);
             }
-            Err(e) => self.status_message = format!("Ggrep error: {e}"),
+            Err(e) => self.status_message = format!("Git grep error: {e}"),
         }
     }
 
@@ -905,8 +905,7 @@ impl Editor {
                     }
                 }
                 "e" | "edit" | "e!" | "edit!" | "w" | "write" | "sp" | "split" | "vs" | "vsp"
-                | "vsplit" | "Oil" | "oil" | "restart" | "restart!" | "GMove" | "Gmove"
-                | "GRename" | "Grename" | "Gedit" | "Ge" | "Gsplit" | "Gvsplit" => {
+                | "vsplit" | "Oil" | "oil" | "restart" | "restart!" => {
                     let dirs_only = matches!(cmd, "Oil" | "oil");
                     complete_fs_paths(&self.workspace_root, partial, dirs_only, &mut suggestions);
                 }
@@ -2372,7 +2371,7 @@ impl Editor {
     }
 
     // =========================================================================
-    // Ex commands (`:Git`, `:G`, `:Gedit`, `:Gwrite`, `:Gread`, `:GMove`, `:GBrowse`, etc.)
+    // Ex commands (`:Git <command>`)
     // =========================================================================
 
     pub(crate) async fn execute_fugitive_ex_command(&mut self, cmd: &str, arg: &str) -> bool {
@@ -2382,276 +2381,15 @@ impl Editor {
         };
 
         match base_cmd {
-            "Git" | "G" => {
+            "Git" => {
                 self.execute_git_subcommand(arg, bang).await;
-                true
-            }
-            "Gstatus" => {
-                if let Err(e) = self.open_git_status() {
-                    self.status_message = format!("Git error: {e}");
-                }
-                true
-            }
-            "Gwrite" | "Gw" | "Gwq" => {
-                self.save_active_buffer(None).await;
-                if let (Ok(root), Some(path)) = (
-                    self.resolve_git_root(),
-                    self.active().kind.file_path().map(PathBuf::from),
-                ) {
-                    let target = if arg.is_empty() {
-                        path
-                    } else {
-                        root.join(arg)
-                    };
-                    match git_write(&root, &target) {
-                        Ok(_) => {
-                            self.reload_git_base_and_signs(self.active_buffer);
-                            self.status_message = format!("Gwrite: staged {}", target.display());
-                            if base_cmd == "Gwq" {
-                                if let Some(prev) = self.previous_buffer {
-                                    self.switch_buffer(prev);
-                                }
-                            }
-                        }
-                        Err(e) => self.status_message = format!("Gwrite error: {e}"),
-                    }
-                }
-                true
-            }
-            "Gread" | "Gr" => {
-                if let Ok(root) = self.resolve_git_root() {
-                    let current_file = self.active().kind.file_path().map(PathBuf::from);
-                    let res = if arg.is_empty() {
-                        match current_file.as_deref() {
-                            Some(p) => git_read(&root, p),
-                            None => Err(anyhow::anyhow!("No file in current buffer")),
-                        }
-                    } else {
-                        resolve_fugitive_object(&root, arg, current_file.as_deref()).map(|o| match o {
-                            ResolvedFugitiveObject::GitObject { content, .. } => content,
-                            ResolvedFugitiveObject::WorktreeFile(p) => {
-                                std::fs::read_to_string(p).unwrap_or_default()
-                            }
-                            ResolvedFugitiveObject::Status => String::new(),
-                        })
-                    };
-                    match res {
-                        Ok(orig) => {
-                            let tx = vee_format::diff_to_transaction(&self.active().text(), &orig);
-                            self.apply_tx(tx, "Gread", Assoc::Before);
-                            self.status_message = "Gread: restored content".into();
-                        }
-                        Err(e) => self.status_message = format!("Gread error: {e}"),
-                    }
-                }
-                true
-            }
-            "Gedit" | "Ge" | "Gsplit" | "Gvsplit" | "Gtabedit" | "Gpedit" | "Gdrop" => {
-                if let Ok(root) = self.resolve_git_root() {
-                    let current_file = self.active().kind.file_path().map(PathBuf::from);
-                    match resolve_fugitive_object(&root, arg, current_file.as_deref()) {
-                        Ok(ResolvedFugitiveObject::Status) => {
-                            let _ = self.open_git_status();
-                        }
-                        Ok(ResolvedFugitiveObject::WorktreeFile(p)) => {
-                            let _ = self.open_path(p).await;
-                        }
-                        Ok(ResolvedFugitiveObject::GitObject {
-                            spec,
-                            content,
-                            is_diff_or_commit,
-                            ..
-                        }) => {
-                            self.open_git_object_buffer(root, spec, &content, is_diff_or_commit);
-                        }
-                        Err(e) => self.status_message = format!("Gedit error: {e}"),
-                    }
-                }
-                true
-            }
-            "GMove" | "Gmove" => {
-                if !arg.is_empty() {
-                    if let (Ok(root), Some(path)) = (
-                        self.resolve_git_root(),
-                        self.active().kind.file_path().map(PathBuf::from),
-                    ) {
-                        let dst = root.join(arg);
-                        match git_move_force(&root, &path, &dst, bang) {
-                            Ok(_) => {
-                                self.active_mut().kind = BufferKind::File(dst);
-                                self.status_message = format!("GMove -> {arg}");
-                            }
-                            Err(e) => self.status_message = format!("GMove error: {e}"),
-                        }
-                    }
-                }
-                true
-            }
-            "GRename" | "Grename" => {
-                if !arg.is_empty() {
-                    if let (Ok(root), Some(path)) = (
-                        self.resolve_git_root(),
-                        self.active().kind.file_path().map(PathBuf::from),
-                    ) {
-                        let dst = path
-                            .parent()
-                            .unwrap_or(Path::new(&root))
-                            .join(arg);
-                        match git_move_force(&root, &path, &dst, bang) {
-                            Ok(_) => {
-                                self.active_mut().kind = BufferKind::File(dst.clone());
-                                self.status_message = format!("GRename -> {}", dst.display());
-                            }
-                            Err(e) => self.status_message = format!("GRename error: {e}"),
-                        }
-                    }
-                }
-                true
-            }
-            "GDelete" | "Gdelete" | "GRemove" | "Gremove" | "GUnlink" => {
-                if let (Ok(root), Some(path)) = (
-                    self.resolve_git_root(),
-                    self.active().kind.file_path().map(PathBuf::from),
-                ) {
-                    match git_delete_opts(&root, &path, bang || base_cmd == "GDelete", false) {
-                        Ok(_) => {
-                            self.status_message = format!("{base_cmd}: removed {}", path.display());
-                            if matches!(base_cmd, "GDelete" | "Gdelete") {
-                                if let Some(prev) = self.previous_buffer {
-                                    self.switch_buffer(prev);
-                                }
-                            }
-                        }
-                        Err(e) => self.status_message = format!("{base_cmd} error: {e}"),
-                    }
-                }
-                true
-            }
-            "Gblame" => {
-                if let (Ok(root), Some(path)) = (
-                    self.resolve_git_root(),
-                    self.active().kind.file_path().map(PathBuf::from),
-                ) {
-                    let flags: Vec<&str> = arg.split_whitespace().collect();
-                    self.open_git_blame_buffer(root, path, None, &flags);
-                }
-                true
-            }
-            "Gclog" | "Gllog" | "Glog" => {
-                if let Ok(root) = self.resolve_git_root() {
-                    let args: Vec<&str> = arg.split_whitespace().collect();
-                    self.open_git_log_buffer(root, &args);
-                }
-                true
-            }
-            "Ggrep" | "Glgrep" => {
-                if let Ok(root) = self.resolve_git_root() {
-                    let args: Vec<&str> = arg.split_whitespace().collect();
-                    if args.is_empty() {
-                        self.status_message = "Usage: :Ggrep <pattern>".into();
-                    } else {
-                        self.open_git_grep_buffer(root, &args);
-                    }
-                }
-                true
-            }
-            "Gdiff" | "Gdiffsplit" | "Gvdiffsplit" | "Gvdiff" | "Ghdiffsplit" | "Gsdiff" => {
-                if let Ok(root) = self.resolve_git_root() {
-                    let path = self.active().kind.file_path().map(PathBuf::from);
-                    let diff_res = if arg.is_empty() {
-                        git_diff(&root, path.as_deref())
-                    } else {
-                        git_diff_against(&root, arg, path.as_deref())
-                    };
-                    match diff_res {
-                        Ok(out) => {
-                            let title = path
-                                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                                .unwrap_or_else(|| "repo".into());
-                            self.open_git_diff_buffer(root, title, &out);
-                        }
-                        Err(e) => self.status_message = format!("Gdiff error: {e}"),
-                    }
-                }
-                true
-            }
-            "Gcd" | "Glcd" => {
-                if let Ok(root) = self.resolve_git_root() {
-                    let target = if arg.is_empty() { root } else { root.join(arg) };
-                    if target.is_dir() {
-                        self.workspace_root = target.clone();
-                        self.status_message = format!("cd {}", target.display());
-                    } else {
-                        self.status_message = format!("Not a directory: {}", target.display());
-                    }
-                }
-                true
-            }
-            "GBrowse" | "Gbrowse" => {
-                if let Ok(root) = self.resolve_git_root() {
-                    let path = self.active().kind.file_path().map(PathBuf::from);
-                    let line_1based = Some(
-                        self.active()
-                            .cursor_line_col(self.active().cursors.primary().head)
-                            .0
-                            + 1,
-                    );
-                    let remote_override = arg.strip_prefix('@');
-                    match build_browse_url(&root, path.as_deref(), line_1based, remote_override) {
-                        Ok(url) => {
-                            if bang {
-                                self.registers
-                                    .set_yank(None, RegisterContent::charwise(url.clone()));
-                                self.status_message = format!("Copied URL: {url}");
-                            } else {
-                                let opener = if cfg!(target_os = "macos") {
-                                    "open"
-                                } else {
-                                    "xdg-open"
-                                };
-                                let _ = std::process::Command::new(opener).arg(&url).spawn();
-                                self.status_message = format!("GBrowse: {url}");
-                            }
-                        }
-                        Err(e) => self.status_message = format!("GBrowse error: {e}"),
-                    }
-                }
-                true
-            }
-            // Legacy deprecated aliases from `doc/fugitive.txt`
-            "Gcommit" => {
-                self.execute_git_subcommand(&format!("commit {arg}"), bang).await;
-                true
-            }
-            "Gpush" => {
-                self.execute_git_subcommand(&format!("push {arg}"), bang).await;
-                true
-            }
-            "Gpull" => {
-                self.execute_git_subcommand(&format!("pull {arg}"), bang).await;
-                true
-            }
-            "Gfetch" => {
-                self.execute_git_subcommand(&format!("fetch {arg}"), bang).await;
-                true
-            }
-            "Gmerge" => {
-                self.execute_git_subcommand(&format!("merge {arg}"), bang).await;
-                true
-            }
-            "Grebase" => {
-                self.execute_git_subcommand(&format!("rebase {arg}"), bang).await;
-                true
-            }
-            "Grevert" => {
-                self.execute_git_subcommand(&format!("revert {arg}"), bang).await;
                 true
             }
             _ => false,
         }
     }
 
-    async fn execute_git_subcommand(&mut self, arg: &str, _bang: bool) {
+    async fn execute_git_subcommand(&mut self, arg: &str, bang: bool) {
         let trimmed = arg.trim();
         if trimmed.is_empty() {
             if let Err(e) = self.open_git_status() {
@@ -2684,10 +2422,160 @@ impl Editor {
             return;
         };
         let rest = &tokens[1..];
+        let rest_joined = rest.join(" ");
 
         match subcmd {
             "status" if rest.is_empty() => {
                 let _ = self.open_git_status();
+            }
+            "write" => {
+                self.save_active_buffer(None).await;
+                if let Some(path) = self.active().kind.file_path().map(PathBuf::from) {
+                    let target = if rest_joined.is_empty() {
+                        path
+                    } else {
+                        root.join(&rest_joined)
+                    };
+                    match git_write(&root, &target) {
+                        Ok(_) => {
+                            self.reload_git_base_and_signs(self.active_buffer);
+                            self.status_message = format!("Git write: staged {}", target.display());
+                        }
+                        Err(e) => self.status_message = format!("Git write error: {e}"),
+                    }
+                }
+            }
+            "read" => {
+                let current_file = self.active().kind.file_path().map(PathBuf::from);
+                let res = if rest_joined.is_empty() {
+                    match current_file.as_deref() {
+                        Some(p) => git_read(&root, p),
+                        None => Err(anyhow::anyhow!("No file in current buffer")),
+                    }
+                } else {
+                    resolve_fugitive_object(&root, &rest_joined, current_file.as_deref()).map(
+                        |o| match o {
+                            ResolvedFugitiveObject::GitObject { content, .. } => content,
+                            ResolvedFugitiveObject::WorktreeFile(p) => {
+                                std::fs::read_to_string(p).unwrap_or_default()
+                            }
+                            ResolvedFugitiveObject::Status => String::new(),
+                        },
+                    )
+                };
+                match res {
+                    Ok(orig) => {
+                        let tx = vee_format::diff_to_transaction(&self.active().text(), &orig);
+                        self.apply_tx(tx, "Git read", Assoc::Before);
+                        self.status_message = "Git read: restored content".into();
+                    }
+                    Err(e) => self.status_message = format!("Git read error: {e}"),
+                }
+            }
+            "edit" => {
+                let current_file = self.active().kind.file_path().map(PathBuf::from);
+                match resolve_fugitive_object(&root, &rest_joined, current_file.as_deref()) {
+                    Ok(ResolvedFugitiveObject::Status) => {
+                        let _ = self.open_git_status();
+                    }
+                    Ok(ResolvedFugitiveObject::WorktreeFile(p)) => {
+                        let _ = self.open_path(p).await;
+                    }
+                    Ok(ResolvedFugitiveObject::GitObject {
+                        spec,
+                        content,
+                        is_diff_or_commit,
+                        ..
+                    }) => {
+                        self.open_git_object_buffer(root, spec, &content, is_diff_or_commit);
+                    }
+                    Err(e) => self.status_message = format!("Git edit error: {e}"),
+                }
+            }
+            "move" => {
+                if !rest_joined.is_empty()
+                    && let Some(path) = self.active().kind.file_path().map(PathBuf::from)
+                {
+                    let dst = root.join(&rest_joined);
+                    match git_move_force(&root, &path, &dst, bang) {
+                        Ok(_) => {
+                            self.active_mut().kind = BufferKind::File(dst);
+                            self.status_message = format!("Git move -> {rest_joined}");
+                        }
+                        Err(e) => self.status_message = format!("Git move error: {e}"),
+                    }
+                }
+            }
+            "rename" => {
+                if !rest_joined.is_empty()
+                    && let Some(path) = self.active().kind.file_path().map(PathBuf::from)
+                {
+                    let dst = path
+                        .parent()
+                        .unwrap_or(Path::new(&root))
+                        .join(&rest_joined);
+                    match git_move_force(&root, &path, &dst, bang) {
+                        Ok(_) => {
+                            self.active_mut().kind = BufferKind::File(dst.clone());
+                            self.status_message = format!("Git rename -> {}", dst.display());
+                        }
+                        Err(e) => self.status_message = format!("Git rename error: {e}"),
+                    }
+                }
+            }
+            "delete" => {
+                if let Some(path) = self.active().kind.file_path().map(PathBuf::from) {
+                    match git_delete_opts(&root, &path, bang, false) {
+                        Ok(_) => {
+                            self.status_message = format!("Git delete: removed {}", path.display());
+                            if let Some(prev) = self.previous_buffer {
+                                self.switch_buffer(prev);
+                            }
+                        }
+                        Err(e) => self.status_message = format!("Git delete error: {e}"),
+                    }
+                }
+            }
+            "cd" => {
+                let target = if rest_joined.is_empty() {
+                    root
+                } else {
+                    root.join(&rest_joined)
+                };
+                if target.is_dir() {
+                    self.workspace_root = target.clone();
+                    self.status_message = format!("cd {}", target.display());
+                } else {
+                    self.status_message = format!("Not a directory: {}", target.display());
+                }
+            }
+            "browse" => {
+                let path = self.active().kind.file_path().map(PathBuf::from);
+                let line_1based = Some(
+                    self.active()
+                        .cursor_line_col(self.active().cursors.primary().head)
+                        .0
+                        + 1,
+                );
+                let remote_override = rest_joined.strip_prefix('@');
+                match build_browse_url(&root, path.as_deref(), line_1based, remote_override) {
+                    Ok(url) => {
+                        if bang {
+                            self.registers
+                                .set_yank(None, RegisterContent::charwise(url.clone()));
+                            self.status_message = format!("Copied URL: {url}");
+                        } else {
+                            let opener = if cfg!(target_os = "macos") {
+                                "open"
+                            } else {
+                                "xdg-open"
+                            };
+                            let _ = std::process::Command::new(opener).arg(&url).spawn();
+                            self.status_message = format!("Git browse: {url}");
+                        }
+                    }
+                    Err(e) => self.status_message = format!("Git browse error: {e}"),
+                }
             }
             "blame" => {
                 let file_arg = rest.iter().rfind(|a| !a.starts_with('-')).copied();
@@ -2737,11 +2625,26 @@ impl Editor {
                 }
             }
             "diff" | "difftool" => {
-                let mut diff_args = vec!["diff"];
-                diff_args.extend_from_slice(rest);
-                match run_git(&root, &diff_args) {
-                    Ok(out) => self.open_git_diff_buffer(root, rest.join(" "), &out),
-                    Err(e) => self.status_message = format!("{e}"),
+                if rest.is_empty() {
+                    let path = self.active().kind.file_path().map(PathBuf::from);
+                    match git_diff(&root, path.as_deref()) {
+                        Ok(out) => {
+                            let title = path
+                                .and_then(|p| {
+                                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                                })
+                                .unwrap_or_else(|| "repo".into());
+                            self.open_git_diff_buffer(root, title, &out);
+                        }
+                        Err(e) => self.status_message = format!("Git diff error: {e}"),
+                    }
+                } else {
+                    let mut diff_args = vec!["diff"];
+                    diff_args.extend_from_slice(rest);
+                    match run_git(&root, &diff_args) {
+                        Ok(out) => self.open_git_diff_buffer(root, rest.join(" "), &out),
+                        Err(e) => self.status_message = format!("{e}"),
+                    }
                 }
             }
             "show" => match run_git(&root, &tokens) {
@@ -2755,7 +2658,11 @@ impl Editor {
                 self.open_git_log_buffer(root, rest);
             }
             "grep" => {
-                self.open_git_grep_buffer(root, rest);
+                if rest.is_empty() {
+                    self.status_message = "Usage: :Git grep <pattern>".into();
+                } else {
+                    self.open_git_grep_buffer(root, rest);
+                }
             }
             "push" => {
                 let args: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
@@ -3248,7 +3155,7 @@ impl Editor {
                 "Push:      pp=push  pu=set-upstream  pf=force-with-lease  pF=force  pt=tags  p<Space>=:Git push".into(),
                 "Ops:       crc/crn=revert  coo=checkout  czz/czp/cza/czv=stash  rr/rs/ra/rf/rd=rebase".into(),
                 "Misc:      gi/gI=exclude(.gitignore with count)  .=cmdline  R=refresh  gq/q=close".into(),
-                "Commands:  :Git :G :Gedit :Gread :Gwrite :Gwq :Gdiffsplit :Gblame :Gclog :Ggrep :GMove :GRename :GDelete :GBrowse :Gcd".into(),
+                "Commands:  :Git [status|diff|blame|log|grep|edit|read|write|move|rename|delete|browse|cd|...]".into(),
             ],
         });
     }
@@ -3325,7 +3232,7 @@ pub(crate) fn split_shell_args(input: &str) -> Vec<String> {
 }
 
 fn strip_git_cmd_prefix(trimmed_start: &str) -> Option<&str> {
-    for prefix in ["Git! ", "Git ", "G! ", "G "] {
+    for prefix in ["Git! ", "Git "] {
         if let Some(rest) = trimmed_start.strip_prefix(prefix) {
             return Some(rest);
         }
@@ -3531,37 +3438,6 @@ const EX_COMMANDS: &[(&str, &str)] = &[
     ("trim", "Trim trailing whitespace"),
     ("TrimWhitespace", "Trim trailing whitespace"),
     ("Git", "Open Fugitive status or run git command"),
-    ("G", "Open Fugitive status or run git command"),
-    ("Gstatus", "Open Fugitive status"),
-    ("Gwrite", "Write and stage current file"),
-    ("Gw", "Write and stage current file"),
-    ("Gwq", "Write, stage, and close"),
-    ("Gread", "Checkout current file from index"),
-    ("Gr", "Checkout current file from index"),
-    ("Gedit", "Edit git object or file"),
-    ("Ge", "Edit git object or file"),
-    ("Gsplit", "Open git object in horizontal split"),
-    ("Gvsplit", "Open git object in vertical split"),
-    ("Gdiff", "Diff current buffer against index"),
-    ("Gdiffsplit", "Diff current buffer in split"),
-    ("Gvdiffsplit", "Diff current buffer in vertical split"),
-    ("Ghdiffsplit", "Diff current buffer in horizontal split"),
-    ("Gblame", "Open interactive git blame"),
-    ("Gclog", "Open git commit log"),
-    ("Glog", "Open git commit log"),
-    ("Ggrep", "Search repository with git grep"),
-    ("GMove", "Move/rename file in git"),
-    ("GRename", "Rename file in git"),
-    ("GDelete", "Delete file in git"),
-    ("GBrowse", "Open file/commit in browser"),
-    ("Gcd", "Change directory to git root"),
-    ("Gcommit", "Open git commit buffer"),
-    ("Gpush", "Push to git remote"),
-    ("Gpull", "Pull from git remote"),
-    ("Gfetch", "Fetch from git remote"),
-    ("Gmerge", "Merge git branch"),
-    ("Grebase", "Rebase git branch"),
-    ("Grevert", "Revert git commit"),
 ];
 
 const SET_OPTIONS: &[(&str, &str)] = &[
