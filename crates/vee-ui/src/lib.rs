@@ -9,6 +9,6 @@ pub use lualine::LualineOptions;
 pub use surface::{BorderStyle, Cell, Surface};
 pub use theme::{Style, Theme};
 pub use viewport::{
-    FinderLayout, HopHint, Overlay, PreviewPosition, PromptPosition, ViewportOptions,
-    render_buffer, render_overlay,
+    FinderLayout, FinderResultItem, HopHint, Overlay, PreviewPosition, PromptPosition,
+    ViewportOptions, render_buffer, render_overlay,
 };

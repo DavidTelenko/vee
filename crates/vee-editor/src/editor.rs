@@ -874,8 +874,14 @@ impl Editor {
         } else {
             session.kind.title().to_string()
         };
-        let results_display: Vec<String> =
-            session.filtered.iter().map(|i| i.display.clone()).collect();
+        let results_display: Vec<vee_ui::FinderResultItem> = session
+            .filtered
+            .iter()
+            .map(|i| vee_ui::FinderResultItem {
+                display: i.display.clone(),
+                path: i.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            })
+            .collect();
         let selected = session.selected;
 
         if let Some(rb) = self.buffers.get_mut(&results_id) {
@@ -885,6 +891,9 @@ impl Editor {
             pb.set_virtual_content(&preview_text);
             pb.highlights = preview_highlights.clone();
         }
+
+        let mut layout = self.config.finder.to_layout();
+        layout.nerd_font = self.config.nerd_font;
 
         self.overlay = Some(Overlay::Finder {
             title,
@@ -896,7 +905,7 @@ impl Editor {
             preview_start_line,
             preview_highlight_line: preview_hl,
             preview_highlights,
-            layout: self.config.finder.to_layout(),
+            layout,
         });
     }
 

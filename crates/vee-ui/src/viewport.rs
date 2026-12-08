@@ -55,6 +55,8 @@ pub struct FinderLayout {
     pub width: f32,
     pub height: f32,
     pub prompt_prefix: String,
+    pub pointer: String,
+    pub nerd_font: bool,
     pub prompt_position: PromptPosition,
     pub preview_position: PreviewPosition,
     pub preview_size: f32,
@@ -68,11 +70,39 @@ impl Default for FinderLayout {
             width: 1.0,
             height: 1.0,
             prompt_prefix: "> ".to_string(),
+            pointer: "● ".to_string(),
+            nerd_font: true,
             prompt_position: PromptPosition::Bottom,
             preview_position: PreviewPosition::Right,
             preview_size: 0.4,
             flex_size: 100,
             border: BorderStyle::Rounded,
+        }
+    }
+}
+
+/// A single item displayed in the Finder results list.
+#[derive(Debug, Clone)]
+pub struct FinderResultItem {
+    pub display: String,
+    /// Optional file path used to resolve the Nerd Font devicon and color.
+    pub path: Option<String>,
+}
+
+impl From<String> for FinderResultItem {
+    fn from(display: String) -> Self {
+        Self {
+            display,
+            path: None,
+        }
+    }
+}
+
+impl From<&str> for FinderResultItem {
+    fn from(display: &str) -> Self {
+        Self {
+            display: display.to_string(),
+            path: None,
         }
     }
 }
@@ -617,7 +647,7 @@ pub enum Overlay {
     Finder {
         title: String,
         prompt: String,
-        results: Vec<String>,
+        results: Vec<FinderResultItem>,
         selected: usize,
         preview_title: String,
         preview_lines: Vec<String>,
@@ -766,6 +796,9 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             } else {
                 0
             };
+            let pointer_width = layout.pointer.chars().count();
+            let unselected_prefix: String = " ".repeat(pointer_width);
+            let max_x = mx + mw.saturating_sub(1);
             for (i, item) in results.iter().skip(scroll).take(visible_rows).enumerate() {
                 let row_y = res_y + 1 + i as u16;
                 let is_sel = scroll + i == *selected;
@@ -775,18 +808,40 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     theme.finder_bg
                 };
                 if is_sel {
-                    for cx in (mx + 1)..(mx + mw.saturating_sub(1)) {
+                    for cx in (mx + 1)..max_x {
                         surface.set(cx, row_y, ' ', st);
                     }
                 }
-                let prefix = if is_sel { "▶ " } else { "  " };
-                surface.put_str(
-                    mx + 1,
-                    row_y,
-                    &format!("{prefix}{item}"),
-                    st,
-                    mx + mw.saturating_sub(1),
-                );
+                let prefix = if is_sel {
+                    layout.pointer.as_str()
+                } else {
+                    unselected_prefix.as_str()
+                };
+                let mut cx = surface.put_str(mx + 1, row_y, prefix, st, max_x);
+                if layout.nerd_font
+                    && let Some(path) = &item.path
+                {
+                    let devicon = if path.ends_with('/') {
+                        icons::directory_icon(path)
+                    } else {
+                        icons::file_icon(path)
+                    };
+                    if cx < max_x {
+                        let icon_style = Style {
+                            fg: devicon.color,
+                            bg: st.bg,
+                            bold: st.bold,
+                            ..Style::default()
+                        };
+                        surface.set(cx, row_y, devicon.glyph, icon_style);
+                        cx += 1;
+                    }
+                    if cx < max_x {
+                        surface.set(cx, row_y, ' ', st);
+                        cx += 1;
+                    }
+                }
+                surface.put_str(cx, row_y, &item.display, st, max_x);
             }
 
             // Preview box (if enabled)
@@ -944,7 +999,10 @@ mod tests {
         let overlay = Overlay::Finder {
             title: "Files".into(),
             prompt: "main".into(),
-            results: vec!["src/main.rs".into()],
+            results: vec![FinderResultItem {
+                display: "src/main.rs".into(),
+                path: Some("src/main.rs".into()),
+            }],
             selected: 0,
             preview_title: "src/main.rs".into(),
             preview_lines: vec!["fn main() {}".into()],
@@ -959,6 +1017,14 @@ mod tests {
         let tl = surface.cell_at(0, 0).unwrap();
         assert_eq!(tl.ch, '╭');
         assert_eq!(tl.style.bg, Color::Rgb { r: 0, g: 0, b: 0 });
+
+        // Selected item uses circle pointer '●' + Rust devicon + filename
+        let rs_icon = icons::file_icon("src/main.rs");
+        assert_eq!(surface.cell_at(1, 1).unwrap().ch, '●');
+        let icon_cell = surface.cell_at(3, 1).unwrap();
+        assert_eq!(icon_cell.ch, rs_icon.glyph);
+        assert_eq!(icon_cell.style.fg, rs_icon.color);
+        assert_eq!(surface.cell_at(5, 1).unwrap().ch, 's');
 
         // Prompt is at bottom (y = 27..30, text on y = 28)
         let prompt_ch = surface.cell_at(2, 28).unwrap();
@@ -979,6 +1045,8 @@ mod tests {
             width: 0.8,
             height: 0.6,
             prompt_prefix: "? ".into(),
+            pointer: "● ".into(),
+            nerd_font: true,
             prompt_position: PromptPosition::Top,
             preview_position: PreviewPosition::None,
             preview_size: 0.0,

@@ -77,6 +77,7 @@ section_z = ["location"]
 width = 1.0                  # 0.1..=1.0 fraction of terminal width
 height = 1.0                 # 0.1..=1.0 fraction of terminal height
 prompt = "> "
+pointer = "● "
 prompt_position = "bottom"   # "bottom" | "top"
 preview_position = "right"   # "right" | "left" | "top" | "bottom" | "none"
 preview_size = 0.4           # 0.0..=0.85 fraction for preview pane
