@@ -12038,15 +12038,33 @@ show_line_numbers = false
 
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let render_screen = |ed: &mut Editor| -> String {
+            let mut surface = Surface::new(100, 24);
+            ed.render(&mut surface);
+            (0..24)
+                .map(|y| {
+                    (0..100)
+                        .map(|x| surface.cell_at(x, y).unwrap().ch)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
 
         // 0. Single-char commands like `:w` never schedule an auto-popup (no flicker on save)
         send_keys(&mut ed, &[key(':'), key('w')]).await;
         assert!(!ed.cmd_suggestions.is_empty());
         assert!(ed.cmd_suggestions_ready_at.is_none());
         assert!(!ed.cmdline_suggestions_visible());
+        let screen_w = render_screen(&mut ed);
+        assert!(
+            !screen_w.contains("Write and quit"),
+            "`:w` must not render completion popup:\n{screen_w}"
+        );
         // Pressing `<Tab>` on `:w` still reveals completions immediately
         send_keys(&mut ed, &[tab]).await;
         assert!(ed.cmdline_suggestions_visible());
+        assert!(render_screen(&mut ed).contains("Write and quit"));
         send_keys(&mut ed, &[esc]).await;
 
         // 1. Typing `:res` computes suggestions, but popup stays hidden until delay elapses
@@ -12056,11 +12074,13 @@ show_line_numbers = false
             !ed.cmdline_suggestions_visible(),
             "cmdline suggestions must wait for cmdline_completion_delay_ms before showing"
         );
+        assert!(!render_screen(&mut ed).contains("restart!"));
 
-        // 2. Once delay elapses, suggestions become visible
+        // 2. Once delay elapses, suggestions become visible and render on screen
         ed.cmd_suggestions_ready_at =
             Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
         assert!(ed.cmdline_suggestions_visible());
+        assert!(render_screen(&mut ed).contains("restart!"));
 
         // 3. Continuing to type while visible updates live without hiding/re-delaying
         send_keys(&mut ed, &[key('t')]).await;
