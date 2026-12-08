@@ -506,7 +506,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         &["ui.cursor", "ui.cursor.secondary"],
         cursor_primary,
     );
-    let selection = resolve(&["ui.selection"], normal.reverse());
+    let selection = if let Some(ps) = entries.get("ui.selection") {
+        ps.apply_over(normal)
+    } else {
+        normal.reverse()
+    };
 
     let statusline = resolve_on_normal(&["ui.statusline"], normal);
     let statusline_mode_normal = resolve(&["ui.statusline.normal"], cursor_primary);
@@ -518,7 +522,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let cmdline = resolve_on_normal(&["ui.cmdline"], normal);
     let float_bg = resolve_on_normal(&["ui.popup"], normal);
     let float_border = resolve_on_normal(&["ui.window"], float_bg);
-    let float_selected = resolve(&["ui.menu.selected"], selection.bold());
+    let float_selected = if let Some(ps) = entries.get("ui.menu.selected") {
+        ps.apply_over(normal)
+    } else {
+        selection.bold()
+    };
 
     let finder_bg = resolve_on_normal(&["ui.popup", "ui.finder.bg"], float_bg);
     let finder_border = resolve_on_normal(&["ui.window", "ui.finder.border"], float_border);
@@ -527,7 +535,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         finder_border.bold(),
     );
     let finder_prompt = resolve_on_normal(&["ui.popup", "ui.finder.bg", "ui.finder.prompt"], finder_bg.bold());
-    let finder_selected = resolve(&["ui.menu.selected", "ui.finder.selected"], float_selected);
+    let finder_selected = if let Some(ps) = entries.get("ui.finder.selected") {
+        ps.apply_over(normal)
+    } else {
+        float_selected
+    };
     let finder_preview = resolve_on_normal(&["ui.popup", "ui.finder.bg", "ui.finder.preview"], finder_bg);
 
     let git_add = resolve_on_normal(&["diff.plus"], normal);
@@ -655,6 +667,19 @@ mod tests {
                 r: 254,
                 g: 128,
                 b: 25
+            }
+        );
+        // Selection & finder_selected must NOT inherit `reverse: true` (which swaps fg/bg to white!)
+        assert!(!theme.selection.reverse);
+        assert!(!theme.float_selected.reverse);
+        assert!(!theme.finder_selected.reverse);
+        assert!(!theme.finder_selected.bold);
+        assert_eq!(
+            theme.finder_selected.bg,
+            Color::Rgb {
+                r: 0x50,
+                g: 0x49,
+                b: 0x45
             }
         );
     }

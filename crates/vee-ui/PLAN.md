@@ -1,13 +1,7 @@
-# Plan: Match `fff.nvim` Finder Visual Style
+# Plan: Fix Leaked `reverse: true` on `selection`, `float_selected`, and `finder_selected`
 
-1. In `crates/vee-finder/src/lib.rs`:
-   - Add `pub frecency: Option<(char, i32)>` to `PickerItem` and populate it in `FffEngine::find_files` using `fff-search`'s `modification_frecency_score`, `access_frecency_score`, and `total_frecency_score()` (`🔥` / `⭐` / `✨` / `•`).
-2. In `crates/vee-ui/src/surface.rs`:
-   - Treat `'\0'` cells as wide-character continuation cells in `Surface::flush` so 2-column emojis (`🔥`, `⭐`, `✨`) never misalign subsequent columns or overwrite borders.
-3. In `crates/vee-ui/src/viewport.rs` and `runtime/themes/gruvbox.toml`:
-   - Style `ui.finder.selected` as `{ fg = "light1", bg = "dark2" }` (subtle warm dark gray, non-bold, matching Gruvbox `Visual` / `fff.nvim`).
-   - Add 1-cell horizontal margin inside the results box border around the selected row bar.
-   - Render `fff.nvim`-style left git status sign bars (`┆` untracked, `┃` modified/staged/renamed, `▁` deleted) blended onto the row background.
-   - Render devicons with seamless `st.bg` background (same `icon_style` on glyph + trailing space), basename bright + parent directory dimmed, and right-of-name frecency score (`🔥25`, `⭐16`) in `constant.numeric` purple.
-   - Default `pointer` to `""` (still configurable in `[finder]`).
-4. Update `crates/vee-editor/src/config.rs`, `crates/vee-editor/src/editor.rs`, `runtime/config.toml`, and unit tests.
+1. In `crates/vee-ui/src/theme.rs` (`build_theme`):
+   - Only use `normal.reverse()` as fallback when `ui.selection` is absent; when `ui.selection` is defined in the theme, apply it over `normal` so `reverse: true` does not leak.
+   - Apply `ui.menu.selected` over `normal` when present (fallback `selection.bold()`).
+   - Apply `ui.finder.selected` over `normal` when present (fallback `float_selected`) so neither `reverse: true` nor `bold: true` leaks into `theme.finder_selected` (which previously swapped `fg`/`bg` making the selected finder row background cream/white `#ebdbb2` while icons rendered dark gray `#504945`).
+2. Add assertions in `theme.rs` unit tests verifying `selection`, `float_selected`, and `finder_selected` all have `reverse == false` and `finder_selected` has the exact `dark2` `#504945` background and `bold == false`.
