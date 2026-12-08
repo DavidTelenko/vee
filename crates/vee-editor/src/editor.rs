@@ -2760,9 +2760,6 @@ impl Editor {
             KeyCode::Char('E') => {
                 self.move_all_cursors(|rope, c| motion::move_word_end(rope, c.head, count, true));
             }
-            KeyCode::Char('s') if self.config.surround.enabled => {
-                self.pending = Pending::SurroundVisual { linewise: false };
-            }
             KeyCode::Char('s') if self.config.hop.enabled => {
                 self.pending = Pending::HopPrefix;
             }
@@ -9103,5 +9100,56 @@ mod tests {
         )
         .await;
         assert_eq!(ed.pending, Pending::None);
+    }
+
+    #[tokio::test]
+    async fn e2e_hop_works_with_default_config_and_surround_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hop_default.txt");
+        std::fs::write(&file, "alpha beta gamma\ndelta epsilon\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        assert!(cfg.hop.enabled);
+        assert!(cfg.surround.enabled);
+
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        // `sd` in Normal mode must activate hop word hints (not be shadowed by SurroundVisual)
+        send_keys(&mut ed, &[key('s'), key('d')]).await;
+        assert!(ed.hop.is_some(), "sd should start hop word session with default config");
+        let label = ed
+            .hop
+            .as_ref()
+            .unwrap()
+            .targets
+            .iter()
+            .find(|t| t.line == 1 && t.col == 6)
+            .expect("epsilon should have a hop target")
+            .label
+            .clone();
+        for ch in label.chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        assert!(ed.hop.is_none());
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (1, 6)
+        );
+
+        // `sf` in Normal mode must enter HopChar1
+        send_keys(&mut ed, &[key('s'), key('f')]).await;
+        assert_eq!(ed.pending, Pending::HopChar1 { for_visual: false });
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // `sl` in Normal mode must activate hop line hints
+        send_keys(&mut ed, &[key('s'), key('l')]).await;
+        assert!(ed.hop.is_some(), "sl should start hop line session");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // `s` in Visual mode must still trigger surround visual (`viws"`)
+        send_keys(&mut ed, &[key('v'), key('i'), key('w'), key('s'), key('"')]).await;
+        assert!(ed.active().text().contains("\"epsilon\""));
     }
 }

@@ -1,9 +1,6 @@
-# Plan: Highlight `cs` Target Delimiters for `nvim-surround`
+# Plan: Fix `hop` Keybinding Conflict with `nvim-surround`
 
-1. In `crates/vee-editor/src/editor.rs`:
-   - Add `find_surround_spans(&self, target: char) -> Vec<vee_core::surround::SurroundSpan>` helper.
-   - Store `spans: Vec<vee_core::surround::SurroundSpan>` inside `Pending::SurroundChangeRepl { spans, linewise }`.
-   - When `Pending::SurroundChangeTarget` receives a target char, compute `spans`; if empty, exit early back to `Pending::None` (matching `nvim-surround`). Otherwise enter `Pending::SurroundChangeRepl { spans, linewise }`.
-   - In `Editor::render()`, while in `Pending::SurroundChangeRepl { spans, .. }`, push `(span.open_start, span.open_end)` and `(span.close_start, span.close_end)` for each span into `ViewportOptions::highlight_ranges` so both delimiters are highlighted while awaiting the replacement char.
-   - Update `apply_surround_change` to take the precomputed `spans` directly.
-2. Add an E2E test verifying `cs` delimiter cells are highlighted with `theme.statusline_mode_visual` before the replacement char, cleared on replacement or `<Esc>`, and skipped when no enclosing pair is found.
+1. In `crates/vee-editor/src/editor.rs` (`handle_normal_key`):
+   - Remove the erroneous `KeyCode::Char('s') if self.config.surround.enabled => { self.pending = Pending::SurroundVisual { linewise: false }; }` arm in Normal mode, which shadowed `KeyCode::Char('s') if self.config.hop.enabled => { self.pending = Pending::HopPrefix; }` when running with default config (without explicit `[keys.normal]` overrides).
+   - Keep `s` -> `Pending::SurroundVisual` only in `handle_visual_key` (Visual mode).
+2. Add an E2E test (`e2e_hop_works_with_default_config_and_surround_enabled`) using `EditorConfig::default()` verifying `sd`, `sf`, `sl`, and `s/` work in Normal mode alongside `nvim-surround`.
