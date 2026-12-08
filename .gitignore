@@ -1,4 +1,5 @@
 /target
+/runtime/parsers
 **/*.rs.bk
 *.swp
 *.swo

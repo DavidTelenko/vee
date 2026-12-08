@@ -1,8 +1,9 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::ops::Range;
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{Result, anyhow};
 use ropey::Rope;
@@ -12,54 +13,152 @@ use tree_sitter::{
 };
 use vee_core::{ByteEdit, HighlightSpan};
 
-const RUST_TEXTOBJECTS: &str = include_str!("../../../runtime/queries/rust/textobjects.scm");
-const PYTHON_TEXTOBJECTS: &str = include_str!("../../../runtime/queries/python/textobjects.scm");
-const JS_TEXTOBJECTS: &str = include_str!("../../../runtime/queries/javascript/textobjects.scm");
-const C_TEXTOBJECTS: &str = include_str!("../../../runtime/queries/c/textobjects.scm");
+/// Default Tree-sitter languages matching the user's Neovim configuration (+ `toml`).
+pub const DEFAULT_LANGUAGES: &[&str] = &[
+    "bash",
+    "c",
+    "c3",
+    "caddy",
+    "comment",
+    "cpp",
+    "css",
+    "diff",
+    "go",
+    "javascript",
+    "jsdoc",
+    "json",
+    "lua",
+    "markdown",
+    "markdown_inline",
+    "nu",
+    "python",
+    "regex",
+    "rust",
+    "sql",
+    "toml",
+    "tsx",
+    "typescript",
+    "typst",
+    "vim",
+    "vimdoc",
+    "yaml",
+    "zig",
+];
 
-fn bundled_nvim_ts_highlight(lang: &str) -> Option<&'static str> {
-    match lang {
-        "rust" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/rust/highlights.scm"
-        )),
-        "python" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/python/highlights.scm"
-        )),
-        "javascript" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/javascript/highlights.scm"
-        )),
-        "typescript" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/typescript/highlights.scm"
-        )),
-        "tsx" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/tsx/highlights.scm"
-        )),
-        "json" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/json/highlights.scm"
-        )),
-        "toml" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/toml/highlights.scm"
-        )),
-        "c" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/c/highlights.scm"
-        )),
-        "bash" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/bash/highlights.scm"
-        )),
-        "ecma" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/ecma/highlights.scm"
-        )),
-        "jsx" => Some(include_str!(
-            "../../../runtime/nvim-treesitter/runtime/queries/jsx/highlights.scm"
-        )),
-        _ => None,
+/// Configuration for `SyntaxRegistry`.
+#[derive(Debug, Clone)]
+pub struct SyntaxConfig {
+    /// Enabled Tree-sitter languages. When empty, any available parser/query is allowed.
+    pub languages: Vec<String>,
+    /// Ordered directories searched for compiled `<lang>.so` (or `.dylib`) parsers.
+    pub parser_dirs: Vec<PathBuf>,
+    /// Ordered directories searched for `<lang>/<query>.scm` files (`nvim-treesitter` format).
+    pub query_dirs: Vec<PathBuf>,
+}
+
+impl Default for SyntaxConfig {
+    fn default() -> Self {
+        Self {
+            languages: DEFAULT_LANGUAGES.iter().map(|s| (*s).to_string()).collect(),
+            parser_dirs: default_parser_dirs(),
+            query_dirs: default_query_dirs(),
+        }
     }
+}
+
+pub fn default_parser_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/share/vee/parsers"));
+    }
+    if let Some(repo_root) = workspace_runtime_root() {
+        dirs.push(repo_root.join("parsers"));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/share/nvim/site/parser"));
+    }
+    dirs
+}
+
+pub fn default_query_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".config/vee/queries"));
+    }
+    if let Some(repo_root) = workspace_runtime_root() {
+        dirs.push(repo_root.join("nvim-treesitter/runtime/queries"));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries"));
+        dirs.push(home.join(".local/share/nvim/lazy/nvim-treesitter-textobjects/queries"));
+    }
+    dirs
+}
+
+fn workspace_runtime_root() -> Option<PathBuf> {
+    // 1. Check relative to current executable (`<prefix>/runtime` or `<repo>/target/.../../../runtime`)
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("runtime");
+            if candidate.join("nvim-treesitter/runtime/queries").is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    // 2. Compile-time workspace path fallback (useful for `cargo test` / dev runs)
+    let manifest_runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    if manifest_runtime.is_dir() {
+        return Some(manifest_runtime);
+    }
+    None
+}
+
+/// Rewrites Neovim-specific `(#set! @cap key @cap2)` directives (e.g. URL metadata in
+/// `markdown_inline`, `typst`, `vimdoc`) to `(#nvim-set! ...)` so `tree-sitter` Rust's
+/// built-in `#set!` validator does not reject capture-valued arguments.
+fn sanitize_nvim_query(src: &str) -> Cow<'_, str> {
+    if !src.contains("(#set! @") {
+        return Cow::Borrowed(src);
+    }
+    Cow::Owned(src.replace("(#set! @", "(#nvim-set! @"))
+}
+
+fn compile_query_from_dirs(
+    lang: &str,
+    filename: &str,
+    language: &Language,
+    query_dirs: &[PathBuf],
+) -> Option<Query> {
+    for start_idx in 0..query_dirs.len() {
+        let slice = &query_dirs[start_idx..];
+        if !slice[0].join(lang).join(filename).is_file() {
+            continue;
+        }
+        if let Some(src) = resolve_inherits(lang, filename, slice, &mut Vec::new()) {
+            let sanitized = sanitize_nvim_query(&src);
+            if let Ok(q) = Query::new(language, &sanitized) {
+                return Some(q);
+            }
+        }
+    }
+    None
+}
+
+fn read_query_file(lang: &str, filename: &str, query_dirs: &[PathBuf]) -> Option<String> {
+    for dir in query_dirs {
+        let p = dir.join(lang).join(filename);
+        if let Ok(content) = std::fs::read_to_string(&p) {
+            return Some(content);
+        }
+    }
+    None
 }
 
 /// Resolves `nvim-treesitter` `; inherits: a,b` header directives recursively.
 fn resolve_inherits(
     lang: &str,
-    override_root: Option<&PathBuf>,
+    filename: &str,
+    query_dirs: &[PathBuf],
     visited: &mut Vec<String>,
 ) -> Option<String> {
     if visited.iter().any(|v| v == lang) {
@@ -67,9 +166,7 @@ fn resolve_inherits(
     }
     visited.push(lang.to_string());
 
-    let raw = override_root
-        .and_then(|r| std::fs::read_to_string(r.join(lang).join("highlights.scm")).ok())
-        .or_else(|| bundled_nvim_ts_highlight(lang).map(String::from))?;
+    let raw = read_query_file(lang, filename, query_dirs)?;
 
     let mut out = String::new();
     if let Some(first_line) = raw.lines().next() {
@@ -78,7 +175,8 @@ fn resolve_inherits(
             for parent in rest.split(',') {
                 let parent = parent.trim().trim_matches(|c| c == '(' || c == ')');
                 if !parent.is_empty() {
-                    if let Some(parent_src) = resolve_inherits(parent, override_root, visited) {
+                    if let Some(parent_src) = resolve_inherits(parent, filename, query_dirs, visited)
+                    {
                         out.push_str(&parent_src);
                         out.push('\n');
                     }
@@ -90,13 +188,80 @@ fn resolve_inherits(
     Some(out)
 }
 
+#[cfg(unix)]
+fn load_compiled_language(lang: &str, parser_dirs: &[PathBuf]) -> Option<(Language, usize)> {
+    let ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let sym_name = format!("tree_sitter_{}", lang.replace('-', "_"));
+    let c_sym = CString::new(sym_name).ok()?;
+
+    for dir in parser_dirs {
+        let path = dir.join(format!("{lang}.{ext}"));
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(loaded) = dlopen_language(&path, &c_sym) {
+            return Some(loaded);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn dlopen_language(path: &Path, c_sym: &CString) -> Option<(Language, usize)> {
+    let c_path = CString::new(path.to_str()?).ok()?;
+    // SAFETY: `c_path` and `c_sym` are valid NUL-terminated strings; we validate the returned
+    // `TSLanguage` pointer and ABI version before constructing `tree_sitter::Language`.
+    unsafe {
+        let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if handle.is_null() {
+            return None;
+        }
+        let sym = libc::dlsym(handle, c_sym.as_ptr());
+        if sym.is_null() {
+            libc::dlclose(handle);
+            return None;
+        }
+        type LangFn = unsafe extern "C" fn() -> *const tree_sitter::ffi::TSLanguage;
+        let func: LangFn = std::mem::transmute(sym);
+        let raw = func();
+        if raw.is_null() {
+            libc::dlclose(handle);
+            return None;
+        }
+        let language = Language::from_raw(raw);
+        let abi = language.abi_version();
+        if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION)
+            .contains(&abi)
+        {
+            libc::dlclose(handle);
+            return None;
+        }
+        Some((language, handle as usize))
+    }
+}
+
 pub struct LanguageGrammar {
-    pub name: &'static str,
+    pub name: String,
     pub language: Language,
     pub highlights_query: Query,
-    pub textobjects_query: Option<Query>,
+    textobjects_query: OnceLock<Option<Query>>,
+    query_dirs: Vec<PathBuf>,
     /// Pre-interned static capture names mapped by capture index for zero-alloc highlighting.
     capture_names_static: Vec<&'static str>,
+}
+
+impl LanguageGrammar {
+    pub fn textobjects_query(&self) -> Option<&Query> {
+        self.textobjects_query
+            .get_or_init(|| {
+                compile_query_from_dirs(&self.name, "textobjects.scm", &self.language, &self.query_dirs)
+            })
+            .as_ref()
+    }
 }
 
 /// Zero-copy Tree-sitter `TextProvider` backed directly by `ropey::Rope` chunks.
@@ -584,12 +749,16 @@ fn resolve_overlapping_spans(mut raw: Vec<(usize, usize, usize, &'static str)>) 
     out
 }
 
-/// Lazy registry of bundled Tree-sitter grammars + `nvim-treesitter` queries
-/// (with optional runtime override from `~/.config/vee/queries/<lang>/`).
-/// Compiling grammars lazily on first use keeps editor startup near-instant.
+/// Lazy registry of dynamically loaded compiled Tree-sitter parsers + `nvim-treesitter` queries.
+/// Loading parsers and compiling queries lazily on first use keeps editor startup near-instant.
 pub struct SyntaxRegistry {
-    override_root: Option<PathBuf>,
+    allowed_languages: Option<HashSet<String>>,
+    configured_languages: Vec<String>,
+    parser_dirs: Vec<PathBuf>,
+    query_dirs: Vec<PathBuf>,
     cache: RwLock<HashMap<String, Arc<LanguageGrammar>>>,
+    /// Keeps `dlopen` handles alive for the lifetime of the registry.
+    _lib_handles: Mutex<Vec<usize>>,
 }
 
 impl Default for SyntaxRegistry {
@@ -600,22 +769,52 @@ impl Default for SyntaxRegistry {
 
 impl SyntaxRegistry {
     pub fn new() -> Self {
-        let override_root = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|h| h.join(".config/vee/queries"));
+        Self::with_config(SyntaxConfig::default())
+    }
+
+    pub fn with_config(cfg: SyntaxConfig) -> Self {
+        let allowed_languages = if cfg.languages.is_empty() {
+            None
+        } else {
+            Some(cfg.languages.iter().cloned().collect())
+        };
+        let mut parser_dirs = cfg.parser_dirs;
+        for d in default_parser_dirs() {
+            if !parser_dirs.contains(&d) {
+                parser_dirs.push(d);
+            }
+        }
+        let mut query_dirs = cfg.query_dirs;
+        for d in default_query_dirs() {
+            if !query_dirs.contains(&d) {
+                query_dirs.push(d);
+            }
+        }
         Self {
-            override_root,
+            allowed_languages,
+            configured_languages: cfg.languages,
+            parser_dirs,
+            query_dirs,
             cache: RwLock::new(HashMap::new()),
+            _lib_handles: Mutex::new(Vec::new()),
         }
     }
 
     pub fn get(&self, lang: &str) -> Option<Arc<LanguageGrammar>> {
+        if let Some(allowed) = &self.allowed_languages
+            && !allowed.contains(lang)
+        {
+            return None;
+        }
         if let Ok(guard) = self.cache.read() {
             if let Some(g) = guard.get(lang) {
                 return Some(g.clone());
             }
         }
-        let compiled = self.compile_language(lang)?;
+        let (compiled, handle) = self.compile_language(lang)?;
+        if let Ok(mut handles) = self._lib_handles.lock() {
+            handles.push(handle);
+        }
         let arc = Arc::new(compiled);
         if let Ok(mut guard) = self.cache.write() {
             guard.insert(lang.to_string(), arc.clone());
@@ -623,76 +822,12 @@ impl SyntaxRegistry {
         Some(arc)
     }
 
-    fn compile_language(&self, lang: &str) -> Option<LanguageGrammar> {
-        let (name, language, default_hl, default_to): (
-            &'static str,
-            Language,
-            &str,
-            Option<&str>,
-        ) = match lang {
-            "rust" => (
-                "rust",
-                tree_sitter_rust::LANGUAGE.into(),
-                tree_sitter_rust::HIGHLIGHTS_QUERY,
-                Some(RUST_TEXTOBJECTS),
-            ),
-            "python" => (
-                "python",
-                tree_sitter_python::LANGUAGE.into(),
-                tree_sitter_python::HIGHLIGHTS_QUERY,
-                Some(PYTHON_TEXTOBJECTS),
-            ),
-            "javascript" => (
-                "javascript",
-                tree_sitter_javascript::LANGUAGE.into(),
-                tree_sitter_javascript::HIGHLIGHT_QUERY,
-                Some(JS_TEXTOBJECTS),
-            ),
-            "typescript" => (
-                "typescript",
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                tree_sitter_typescript::HIGHLIGHTS_QUERY,
-                Some(JS_TEXTOBJECTS),
-            ),
-            "tsx" => (
-                "tsx",
-                tree_sitter_typescript::LANGUAGE_TSX.into(),
-                tree_sitter_typescript::HIGHLIGHTS_QUERY,
-                Some(JS_TEXTOBJECTS),
-            ),
-            "json" => (
-                "json",
-                tree_sitter_json::LANGUAGE.into(),
-                tree_sitter_json::HIGHLIGHTS_QUERY,
-                None,
-            ),
-            "toml" => (
-                "toml",
-                tree_sitter_toml_ng::LANGUAGE.into(),
-                tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
-                None,
-            ),
-            "c" => (
-                "c",
-                tree_sitter_c::LANGUAGE.into(),
-                tree_sitter_c::HIGHLIGHT_QUERY,
-                Some(C_TEXTOBJECTS),
-            ),
-            "bash" => (
-                "bash",
-                tree_sitter_bash::LANGUAGE.into(),
-                tree_sitter_bash::HIGHLIGHT_QUERY,
-                None,
-            ),
-            _ => return None,
-        };
+    fn compile_language(&self, lang: &str) -> Option<(LanguageGrammar, usize)> {
+        let (language, handle) = load_compiled_language(lang, &self.parser_dirs)?;
 
-        let hl_src = resolve_inherits(name, self.override_root.as_ref(), &mut Vec::new())
-            .unwrap_or_else(|| default_hl.to_string());
-
-        let highlights_query = Query::new(&language, &hl_src)
-            .or_else(|_| Query::new(&language, default_hl))
-            .expect("bundled highlight query must compile");
+        let highlights_query =
+            compile_query_from_dirs(lang, "highlights.scm", &language, &self.query_dirs)
+                .or_else(|| Query::new(&language, "").ok())?;
 
         let capture_names_static = highlights_query
             .capture_names()
@@ -700,35 +835,21 @@ impl SyntaxRegistry {
             .map(|c| intern_capture(c))
             .collect();
 
-        let to_src = self
-            .override_root
-            .as_ref()
-            .and_then(|r| std::fs::read_to_string(r.join(name).join("textobjects.scm")).ok())
-            .or_else(|| default_to.map(String::from));
-
-        let textobjects_query = to_src.and_then(|s| Query::new(&language, &s).ok());
-
-        Some(LanguageGrammar {
-            name,
-            language,
-            highlights_query,
-            textobjects_query,
-            capture_names_static,
-        })
+        Some((
+            LanguageGrammar {
+                name: lang.to_string(),
+                language,
+                highlights_query,
+                textobjects_query: OnceLock::new(),
+                query_dirs: self.query_dirs.clone(),
+                capture_names_static,
+            },
+            handle,
+        ))
     }
 
-    pub fn supported_languages(&self) -> Vec<&'static str> {
-        vec![
-            "bash",
-            "c",
-            "javascript",
-            "json",
-            "python",
-            "rust",
-            "toml",
-            "tsx",
-            "typescript",
-        ]
+    pub fn supported_languages(&self) -> Vec<String> {
+        self.configured_languages.clone()
     }
 }
 
@@ -853,7 +974,7 @@ impl SyntaxState {
     ) -> Option<(usize, usize)> {
         let tree = self.tree.as_ref()?;
         let grammar = registry.get(&self.lang)?;
-        let query = grammar.textobjects_query.as_ref()?;
+        let query = grammar.textobjects_query()?;
 
         let end_probe = (byte_pos + 1).min(rope.len_bytes());
         self.query_cursor.set_byte_range(byte_pos..end_probe);
@@ -863,7 +984,7 @@ impl SyntaxState {
         let mut best: Option<(usize, usize)> = None;
         let mut captures = self.query_cursor.captures(query, tree.root_node(), provider);
         while let Some((mat, cap_idx)) = captures.next() {
-            if !eval_general_predicates(&grammar.highlights_query, mat, rope) {
+            if !eval_general_predicates(query, mat, rope) {
                 continue;
             }
             let cap = mat.captures[*cap_idx];
@@ -917,33 +1038,70 @@ mod tests {
     }
 
     #[test]
-    fn all_bundled_languages_compile_with_nvim_treesitter_queries() {
+    fn all_neovim_configured_languages_load_and_highlight() {
         let reg = SyntaxRegistry::new();
         let samples = [
-            ("rust", "pub fn main() { let x = 42; }\n"),
-            ("python", "def hello(x):\n    return x + 1\n"),
-            ("javascript", "const f = (x) => x + 1;\n"),
-            ("typescript", "interface Foo { x: number }\nconst f = (a: Foo) => a.x;\n"),
-            ("tsx", "export const App = () => <div>hello</div>;\n"),
-            ("json", "{\"key\": [1, true, \"val\"]}\n"),
-            ("toml", "[section]\nkey = \"value\"\n"),
-            ("c", "int main(void) { return 0; }\n"),
             ("bash", "echo \"hello $USER\"\n"),
+            ("c", "int main(void) { return 0; }\n"),
+            ("c3", "fn int main() { return 0; }\n"),
+            ("caddy", "example.com {\n    respond \"Hello\"\n}\n"),
+            ("comment", "TODO: fix this bug\n"),
+            ("cpp", "int main() { std::vector<int> v; return 0; }\n"),
+            ("css", "body { color: #ff0000; }\n"),
+            ("diff", "--- a/foo\n+++ b/foo\n@@ -1 +1 @@\n-old\n+new\n"),
+            ("go", "package main\nfunc main() { println(42) }\n"),
+            ("javascript", "const f = (x) => x + 1;\n"),
+            ("jsdoc", "/** @param {string} name */\n"),
+            ("json", "{\"key\": [1, true, \"val\"]}\n"),
+            ("lua", "local function greet(x) return x end\n"),
+            ("markdown", "# Heading\n\nSome **bold** text.\n"),
+            ("markdown_inline", "Some **bold** and `code` text\n"),
+            ("nu", "def main [] { echo \"hi\" }\n"),
+            ("python", "def hello(x):\n    return x + 1\n"),
+            ("regex", "^[a-z]+\\d{2,4}$\n"),
+            ("rust", "pub fn main() { let x = 42; }\n"),
+            ("sql", "SELECT id, name FROM users WHERE active = 1;\n"),
+            ("toml", "[section]\nkey = \"value\"\n"),
+            ("tsx", "export const App = () => <div>hello</div>;\n"),
+            ("typescript", "interface Foo { x: number }\nconst f = (a: Foo) => a.x;\n"),
+            ("typst", "= Heading\n*bold* and $x + 1$\n"),
+            ("vim", "let g:foo = 1\necho g:foo\n"),
+            ("vimdoc", "*my-tag*  Some |link| here.\n"),
+            ("yaml", "name: vee\nversion: 1\n"),
+            ("zig", "pub fn main() void { const x: u32 = 1; _ = x; }\n"),
         ];
+        let mut failures = Vec::new();
         for (lang, src) in samples {
             let rope = Rope::from_str(src);
-            let mut state = SyntaxState::new(lang, &reg)
-                .unwrap_or_else(|e| panic!("failed to init {lang}: {e}"));
+            let mut state = match SyntaxState::new(lang, &reg) {
+                Ok(s) => s,
+                Err(e) => {
+                    failures.push(format!("{lang}: init error {e}"));
+                    continue;
+                }
+            };
             state.parse_full(&rope);
             let spans = state.highlights(&rope, &reg);
-            assert!(
-                !spans.is_empty(),
-                "expected non-empty highlights for {lang}"
-            );
+            if spans.is_empty() {
+                let g = reg.get(lang).unwrap();
+                failures.push(format!(
+                    "{lang}: empty highlights (patterns={})",
+                    g.highlights_query.pattern_count()
+                ));
+            }
         }
+        assert!(failures.is_empty(), "failures: {failures:#?}");
         // Verify `; inherits:` resolved ecma/jsx for tsx
-        let tsx_resolved = resolve_inherits("tsx", None, &mut Vec::new()).unwrap();
+        let tsx_resolved = resolve_inherits("tsx", "highlights.scm", &reg.query_dirs, &mut Vec::new()).unwrap();
         assert!(tsx_resolved.contains("@tag") || tsx_resolved.contains("jsx"));
+
+        // Verify configured languages filter is respected
+        let restricted = SyntaxRegistry::with_config(SyntaxConfig {
+            languages: vec!["rust".into()],
+            ..SyntaxConfig::default()
+        });
+        assert!(restricted.get("rust").is_some());
+        assert!(restricted.get("python").is_none());
     }
 
     #[test]

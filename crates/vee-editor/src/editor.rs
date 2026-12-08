@@ -242,6 +242,7 @@ impl Editor {
         let saved_line_numbers = config.show_line_numbers;
         let saved_signcolumn = config.show_signcolumn;
         let saved_listchars_enabled = config.listchars.enabled;
+        let syntax_cfg = config.treesitter.to_syntax_config();
 
         let mut ed = Self {
             config,
@@ -293,7 +294,7 @@ impl Editor {
             git_hunks: HashMap::new(),
             git_base_cache: HashMap::new(),
             undotree_maps: HashMap::new(),
-            syntax_registry: Arc::new(SyntaxRegistry::new()),
+            syntax_registry: Arc::new(SyntaxRegistry::with_config(syntax_cfg)),
             syntax_states: HashMap::new(),
             syntax_ready_tx,
             syntax_ready_rx,

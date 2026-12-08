@@ -354,6 +354,42 @@ impl ListCharsConfig {
     }
 }
 
+/// Tree-sitter configuration (`[treesitter]` in `config.toml`), matching
+/// `~/.configs/configs/nvim/lua/plugins/core/treesitter.lua`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TreeSitterConfig {
+    /// Enabled Tree-sitter languages (defaults to all languages in the user's Neovim config + `toml`).
+    pub languages: Vec<String>,
+    /// Extra directories searched for compiled `<lang>.so` parsers (searched before built-in defaults).
+    pub parser_dirs: Vec<PathBuf>,
+    /// Extra directories searched for `nvim-treesitter` `<lang>/<query>.scm` files.
+    pub query_dirs: Vec<PathBuf>,
+}
+
+impl Default for TreeSitterConfig {
+    fn default() -> Self {
+        Self {
+            languages: vee_syntax::DEFAULT_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            parser_dirs: Vec::new(),
+            query_dirs: Vec::new(),
+        }
+    }
+}
+
+impl TreeSitterConfig {
+    pub fn to_syntax_config(&self) -> vee_syntax::SyntaxConfig {
+        vee_syntax::SyntaxConfig {
+            languages: self.languages.clone(),
+            parser_dirs: self.parser_dirs.clone(),
+            query_dirs: self.query_dirs.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorConfig {
@@ -399,6 +435,9 @@ pub struct EditorConfig {
     /// Invisible whitespace symbols (`[listchars]`).
     #[serde(default)]
     pub listchars: ListCharsConfig,
+    /// Tree-sitter languages, parser search dirs, and query search dirs (`[treesitter]`).
+    #[serde(default)]
+    pub treesitter: TreeSitterConfig,
 }
 
 impl Default for EditorConfig {
@@ -428,6 +467,7 @@ impl Default for EditorConfig {
             lualine: LualineConfig::default(),
             cursor: CursorShapeConfig::default(),
             listchars: ListCharsConfig::default(),
+            treesitter: TreeSitterConfig::default(),
         }
     }
 }

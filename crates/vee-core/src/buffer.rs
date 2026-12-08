@@ -256,6 +256,11 @@ impl Buffer {
 }
 
 pub fn detect_language_from_path(path: &Path) -> Option<&'static str> {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name == "Caddyfile" || name.starts_with("Caddyfile.") {
+            return Some("caddy");
+        }
+    }
     let ext = path.extension()?.to_str()?;
     match ext {
         "rs" => Some("rust"),
@@ -266,8 +271,21 @@ pub fn detect_language_from_path(path: &Path) -> Option<&'static str> {
         "json" | "jsonc" => Some("json"),
         "toml" => Some("toml"),
         "c" | "h" => Some("c"),
-        "sh" | "bash" | "zsh" => Some("bash"),
+        "c3" | "c3i" | "c3t" => Some("c3"),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some("cpp"),
+        "caddy" => Some("caddy"),
+        "css" => Some("css"),
+        "diff" | "patch" => Some("diff"),
+        "go" => Some("go"),
+        "lua" => Some("lua"),
         "md" | "markdown" => Some("markdown"),
+        "nu" => Some("nu"),
+        "sh" | "bash" | "zsh" => Some("bash"),
+        "sql" => Some("sql"),
+        "typ" => Some("typst"),
+        "vim" => Some("vim"),
+        "yaml" | "yml" => Some("yaml"),
+        "zig" | "zon" => Some("zig"),
         _ => None,
     }
 }
