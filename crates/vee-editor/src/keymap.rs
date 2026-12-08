@@ -90,6 +90,8 @@ pub enum KeyAction {
     HalfPageDown,
     JumpBack,
     JumpForward,
+    BufferPrev,
+    BufferNext,
     OpenFileUnderCursor,
 
     // Insert / Edit helpers
@@ -201,6 +203,8 @@ impl KeyAction {
             "half_page_down" | "page_cursor_half_down" => Self::HalfPageDown,
             "jump_backward" | "jump_back" => Self::JumpBack,
             "jump_forward" => Self::JumpForward,
+            "buffer_prev" | "prev_buffer" => Self::BufferPrev,
+            "buffer_next" | "next_buffer" => Self::BufferNext,
             "open_file_under_cursor" | "goto_file" => Self::OpenFileUnderCursor,
 
             "delete_word_backward" => Self::DeleteWordBackward,

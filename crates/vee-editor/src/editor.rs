@@ -154,9 +154,12 @@ pub struct Editor {
     pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
     pub overlay: Option<Overlay>,
 
-    // Navigation & UI state (Neovim jumplist + Zen mode + viewport height for half-page scroll)
+    // Navigation & UI state (per-buffer jumplist + buffer history + Zen mode + viewport height)
     pub jumplist: Vec<(BufferId, usize)>,
     pub jump_index: usize,
+    pub buffer_history: Vec<BufferId>,
+    pub buffer_history_idx: usize,
+    pub buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>,
     pub zen_mode: bool,
     saved_line_numbers: bool,
     saved_signcolumn: bool,
@@ -248,6 +251,9 @@ impl Editor {
             overlay: None,
             jumplist: Vec::new(),
             jump_index: 0,
+            buffer_history: Vec::new(),
+            buffer_history_idx: 0,
+            buffer_jumplists: HashMap::new(),
             zen_mode: false,
             saved_line_numbers,
             saved_signcolumn,
@@ -301,9 +307,58 @@ impl Editor {
             if let Some(cur) = self.buffers.get(&self.active_buffer) {
                 let pos = cur.cursors.primary().head;
                 self.record_jump(self.active_buffer, pos);
+                if self.buffer_history.is_empty() {
+                    self.buffer_history.push(self.active_buffer);
+                    self.buffer_history_idx = 0;
+                }
+            }
+            if self.buffer_history_idx + 1 < self.buffer_history.len() {
+                self.buffer_history.truncate(self.buffer_history_idx + 1);
+            }
+            if self.buffer_history.last() != Some(&id) {
+                self.buffer_history.push(id);
+                self.buffer_history_idx = self.buffer_history.len() - 1;
             }
             self.previous_buffer = Some(self.active_buffer);
             self.active_buffer = id;
+        }
+    }
+
+    /// Navigate to the previous buffer in history (`Alt+o`) without losing forward history.
+    pub fn buffer_prev(&mut self) {
+        if self.buffer_history.is_empty() {
+            if let Some(prev) = self.previous_buffer {
+                if self.buffers.contains_key(&prev) && prev != self.active_buffer {
+                    self.switch_buffer(prev);
+                }
+            }
+            return;
+        }
+        let mut idx = self.buffer_history_idx;
+        while idx > 0 {
+            idx -= 1;
+            let bid = self.buffer_history[idx];
+            if self.buffers.contains_key(&bid) && bid != self.active_buffer {
+                self.buffer_history_idx = idx;
+                self.previous_buffer = Some(self.active_buffer);
+                self.active_buffer = bid;
+                return;
+            }
+        }
+    }
+
+    /// Navigate to the next buffer in history (`Alt+i`).
+    pub fn buffer_next(&mut self) {
+        let mut idx = self.buffer_history_idx;
+        while idx + 1 < self.buffer_history.len() {
+            idx += 1;
+            let bid = self.buffer_history[idx];
+            if self.buffers.contains_key(&bid) && bid != self.active_buffer {
+                self.buffer_history_idx = idx;
+                self.previous_buffer = Some(self.active_buffer);
+                self.active_buffer = bid;
+                return;
+            }
         }
     }
 
@@ -317,41 +372,56 @@ impl Editor {
         }
     }
 
-    fn jump_back(&mut self) {
-        if self.jumplist.is_empty() {
-            if let Some(prev) = self.previous_buffer {
-                self.switch_buffer(prev);
-            }
-            return;
+    /// Records a jump point in the active buffer's local jumplist (`Ctrl+o` / `Ctrl+i`).
+    fn record_current_point_jump(&mut self) {
+        let bid = self.active_buffer;
+        let pos = self.active().cursors.primary().head;
+        let (list, idx) = self.buffer_jumplists.entry(bid).or_insert_with(|| (Vec::new(), 0));
+        if *idx < list.len() {
+            list.truncate(*idx);
         }
-        if self.jump_index == self.jumplist.len() {
-            let cur_pos = self.active().cursors.primary().head;
-            if self.jumplist.last() != Some(&(self.active_buffer, cur_pos)) {
-                self.jumplist.push((self.active_buffer, cur_pos));
-            }
-        }
-        if self.jump_index > 0 {
-            self.jump_index -= 1;
-            let (bid, pos) = self.jumplist[self.jump_index];
-            if self.buffers.contains_key(&bid) {
-                self.previous_buffer = Some(self.active_buffer);
-                self.active_buffer = bid;
-                let clamped = pos.min(self.active().rope.len_chars());
-                self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
-            }
+        if list.last() != Some(&pos) {
+            list.push(pos);
+            *idx = list.len();
         }
     }
 
-    fn jump_forward(&mut self) {
-        if self.jump_index + 1 < self.jumplist.len() {
-            self.jump_index += 1;
-            let (bid, pos) = self.jumplist[self.jump_index];
-            if self.buffers.contains_key(&bid) {
-                self.previous_buffer = Some(self.active_buffer);
-                self.active_buffer = bid;
-                let clamped = pos.min(self.active().rope.len_chars());
-                self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
+    /// Jump to previous point in the current buffer (`Ctrl+o`).
+    fn jump_back(&mut self) {
+        let bid = self.active_buffer;
+        let cur_pos = self.active().cursors.primary().head;
+        let Some((list, idx)) = self.buffer_jumplists.get_mut(&bid) else {
+            return;
+        };
+        if list.is_empty() {
+            return;
+        }
+        if *idx == list.len() {
+            if list.last() != Some(&cur_pos) {
+                list.push(cur_pos);
+            } else if *idx > 0 {
+                *idx -= 1;
             }
+        }
+        if *idx > 0 {
+            *idx -= 1;
+            let target = list[*idx];
+            let clamped = target.min(self.active().rope.len_chars());
+            self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
+        }
+    }
+
+    /// Jump to next point in the current buffer (`Ctrl+i`).
+    fn jump_forward(&mut self) {
+        let bid = self.active_buffer;
+        let Some((list, idx)) = self.buffer_jumplists.get_mut(&bid) else {
+            return;
+        };
+        if *idx + 1 < list.len() {
+            *idx += 1;
+            let target = list[*idx];
+            let clamped = target.min(self.active().rope.len_chars());
+            self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
         }
     }
 
@@ -1273,6 +1343,8 @@ impl Editor {
                 KeyAction::HalfPageDown => self.half_page_scroll(true, is_visual),
                 KeyAction::JumpBack => self.jump_back(),
                 KeyAction::JumpForward => self.jump_forward(),
+                KeyAction::BufferPrev => self.buffer_prev(),
+                KeyAction::BufferNext => self.buffer_next(),
                 KeyAction::OpenFileUnderCursor => self.open_file_under_cursor().await,
                 KeyAction::DeleteWordBackward => self.delete_word_backward_insert(),
                 KeyAction::DeleteWordForward => self.delete_word_forward_insert(),
@@ -1645,6 +1717,7 @@ impl Editor {
                 self.pending = Pending::None;
                 match key.code {
                     KeyCode::Char('g') => {
+                        self.record_current_point_jump();
                         let line = self.count.take().unwrap_or(1).saturating_sub(1);
                         let max_line = self.active().line_count().saturating_sub(1);
                         let target_line = line.min(max_line);
@@ -1928,11 +2001,10 @@ impl Editor {
                 return;
             }
             match key.code {
-                // Explicitly unmapped in Neovim config (replaced by <A-u>, <A-d>, <A-o>, <A-i>)
-                KeyCode::Char('u')
-                | KeyCode::Char('d')
-                | KeyCode::Char('o')
-                | KeyCode::Char('i') => {}
+                // Explicitly unmapped in Neovim config (replaced by <A-u>, <A-d>)
+                KeyCode::Char('u') | KeyCode::Char('d') => {}
+                KeyCode::Char('o') => self.jump_back(),
+                KeyCode::Char('i') => self.jump_forward(),
                 KeyCode::Char('W') => self.execute_ex_command("q").await,
                 KeyCode::Char('r') => {
                     if !self.active_mut().redo() {
@@ -1965,8 +2037,8 @@ impl Editor {
             match key.code {
                 KeyCode::Char('u') => self.half_page_scroll(false, false),
                 KeyCode::Char('d') => self.half_page_scroll(true, false),
-                KeyCode::Char('o') => self.jump_back(),
-                KeyCode::Char('i') => self.jump_forward(),
+                KeyCode::Char('o') => self.buffer_prev(),
+                KeyCode::Char('i') => self.buffer_next(),
                 KeyCode::Char('r') => {
                     if !self.active_mut().redo() {
                         self.status_message = "Already at newest change".into();
@@ -2204,7 +2276,9 @@ impl Editor {
             KeyCode::Char('s') if self.config.hop.enabled => {
                 self.pending = Pending::HopPrefix;
             }
+            KeyCode::Tab => self.jump_forward(),
             KeyCode::Char('G') => {
+                self.record_current_point_jump();
                 let last_line = self.active().line_count().saturating_sub(1);
                 let target_line = if has_explicit_count {
                     count.saturating_sub(1).min(last_line)
@@ -2221,12 +2295,15 @@ impl Editor {
                 });
             }
             KeyCode::Char('%') => {
+                self.record_current_point_jump();
                 self.move_all_cursors(|rope, c| motion::match_bracket(rope, c.head).unwrap_or(c.head));
             }
             KeyCode::Char('{') => {
+                self.record_current_point_jump();
                 self.move_all_cursors(|rope, c| motion::move_paragraph(rope, c.head, false, count));
             }
             KeyCode::Char('}') => {
+                self.record_current_point_jump();
                 self.move_all_cursors(|rope, c| motion::move_paragraph(rope, c.head, true, count));
             }
             KeyCode::Char('f') => {
@@ -3066,8 +3143,8 @@ impl Editor {
             match key.code {
                 KeyCode::Char('u') => self.half_page_scroll(false, true),
                 KeyCode::Char('d') => self.half_page_scroll(true, true),
-                KeyCode::Char('o') => self.jump_back(),
-                KeyCode::Char('i') => self.jump_forward(),
+                KeyCode::Char('o') => self.buffer_prev(),
+                KeyCode::Char('i') => self.buffer_next(),
                 KeyCode::Char('c') => {
                     if self.active().cursors.is_multi() {
                         self.active_mut().cursors.collapse_to_primary();
@@ -3304,6 +3381,7 @@ impl Editor {
                     motion::line_start_char(rope, l)
                 });
             }
+            KeyCode::Tab => self.jump_forward(),
             KeyCode::Char('G') => {
                 let last = self.active().line_count().saturating_sub(1);
                 let target = if has_explicit_count {
@@ -3544,6 +3622,7 @@ impl Editor {
                 self.apply_linewise_line_ranges(op, line_ranges);
                 return;
             }
+            KeyCode::Tab => self.jump_forward(),
             KeyCode::Char('G') => {
                 self.pending = Pending::None;
                 let buf = self.active();
@@ -5191,6 +5270,7 @@ impl Editor {
 
     /// Half-page scroll (`<A-u>`/`<PageUp>`, `<A-d>`/`<PageDown>`) + center cursor (`zz`).
     fn half_page_scroll(&mut self, down: bool, visual: bool) {
+        self.record_current_point_jump();
         let half = (self.last_viewport_height / 2).max(1);
         if visual {
             self.move_visual_heads(|rope, c| {
@@ -5481,6 +5561,7 @@ impl Editor {
         if self.last_search.is_empty() {
             return;
         }
+        self.record_current_point_jump();
         let matches = motion::find_all_occurrences(&self.active().rope, &self.last_search);
         if matches.is_empty() {
             self.status_message = format!("Pattern not found: {}", self.last_search);
@@ -6222,6 +6303,69 @@ mod tests {
         .await;
         assert_eq!(ed.mode, Mode::Insert);
         assert_eq!(ed.active().text(), "abYcd\neXfgh\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_buffer_navigation_and_in_buffer_jumplist() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("one.txt");
+        let f2 = dir.path().join("two.txt");
+        let f3 = dir.path().join("three.txt");
+        std::fs::write(&f1, "line0\nline1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(&f2, "two\n").unwrap();
+        std::fs::write(&f3, "three\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let b1 = ed.open_path(&f1).await.unwrap();
+        let b2 = ed.open_path(&f2).await.unwrap();
+        let b3 = ed.open_path(&f3).await.unwrap();
+        assert_eq!(ed.active_buffer, b3);
+
+        // Alt+o navigates back through buffers: b3 -> b2 -> b1
+        let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        send_keys(&mut ed, &[alt('o')]).await;
+        assert_eq!(ed.active_buffer, b2);
+        send_keys(&mut ed, &[alt('o')]).await;
+        assert_eq!(ed.active_buffer, b1);
+
+        // Alt+i navigates forward through buffers: b1 -> b2 -> b3
+        send_keys(&mut ed, &[alt('i')]).await;
+        assert_eq!(ed.active_buffer, b2);
+        send_keys(&mut ed, &[alt('i')]).await;
+        assert_eq!(ed.active_buffer, b3);
+
+        // Go back to b1 and test in-buffer point jumplist with Ctrl+o / Ctrl+i
+        send_keys(&mut ed, &[alt('o'), alt('o')]).await;
+        assert_eq!(ed.active_buffer, b1);
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 0);
+
+        // Jump to last line (`G`), then to line 2 (`3gg`)
+        send_keys(&mut ed, &[key('G')]).await;
+        let last_line = ed.active().cursor_line_col(ed.active().cursors.primary().head).0;
+        assert!(last_line >= 4);
+
+        send_keys(&mut ed, &[key('3'), key('g'), key('g')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 2);
+
+        // Ctrl+o jumps back to last_line, then back to line 0 (staying in b1!)
+        send_keys(&mut ed, &[ctrl('o')]).await;
+        assert_eq!(ed.active_buffer, b1);
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, last_line);
+
+        send_keys(&mut ed, &[ctrl('o')]).await;
+        assert_eq!(ed.active_buffer, b1);
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 0);
+
+        // Ctrl+i jumps forward to last_line, then to line 2
+        send_keys(&mut ed, &[ctrl('i')]).await;
+        assert_eq!(ed.active_buffer, b1);
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, last_line);
+
+        send_keys(&mut ed, &[ctrl('i')]).await;
+        assert_eq!(ed.active_buffer, b1);
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 2);
     }
 
     #[tokio::test]
