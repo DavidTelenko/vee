@@ -1,26 +1,18 @@
-# vee-format Plan: Proper Format on Save & Per-Language Formatter Configuration
+# vee-format Plan: Non-Blocking Async Formatting & Fast Diffing
 
 ## Goal
-Implement reliable format-on-save and a `[format]` configuration block mirroring `[lsp]` (Mason `bin_dirs` piggybacking, per-language `[format.formatters.<lang>]` overrides, built-in defaults matching `~/.configs/configs/nvim/lua/plugins/core/conform.lua`, timeouts, working directory, `{path}`/`$FILENAME` placeholder expansion, and LSP fallback).
+Optimize formatting logic and keep the buffer 100% responsive while formatting is running (matching `conform.nvim`'s `format_after_save` and async `:Format` workflow).
 
 ## Changes
-- [x] `crates/vee-format/src/lib.rs`:
-  - Extend `FormatterSpec` with `cwd: Option<PathBuf>` and `timeout_ms: u64` (default `5000`).
-  - Add `FormatterSpec::expand_args(file_path: Option<&Path>) -> Vec<String>` expanding `{path}` / `$FILENAME` placeholders.
-  - Update `run_external_formatter` to set `current_dir` when `cwd` is provided, kill child on timeout via `tokio::time::timeout`, and return descriptive errors without blocking save.
-- [x] `crates/vee-editor/src/config.rs` & `runtime/config.toml`:
-  - Add `FormatterEntryConfig`, `ResolvedFormatter`, and `FormatConfig` (`[format]` + `[format.formatters.<lang>]`) mirroring `LspConfig`:
-    - `enabled: bool`, `on_save: bool` (default `true`), `timeout_ms: u64` (default `5000`), `lsp_fallback: bool` (default `true`), `bin_dirs: Vec<PathBuf>` (default `["~/.local/share/nvim/mason/bin"]`), `formatters: HashMap<String, FormatterEntryConfig>`.
-    - Built-in defaults for `rust`, `lua`, `python`, `javascript`, `typescript`, `tsx`, `json`, `yaml`, `html`, `css`, `markdown`, `svelte`, `bash`, `sh`, `go`, `c`, `cpp`, `toml`, `typst`, `elixir`, `kotlin`, `sql`.
-    - `FormatConfig::resolve_formatter(lang, fallback_langs)` with priority `[format.formatters.<lang>]` -> built-in defaults -> `languages.toml`.
-    - `FormatConfig::should_format_on_save(lang, editor_format_on_save)`.
-  - Default `EditorConfig::format_on_save` to `true`, update `runtime/config.toml` with `[format]` and `[format.formatters.*]` entries.
-- [x] `crates/vee-editor/src/editor.rs`:
-  - Update `format_active_buffer(quiet: bool)` to use `config.format.resolve_formatter`, expand `{path}`, pass `workspace_root` as `cwd`, honor `timeout_ms`, apply minimal diff transaction only when output differs, and fall back to LSP `textDocument/formatting` when `config.format.lsp_fallback` is true.
-  - Update `save_active_buffer` to run format-on-save cleanly before writing, never failing the save if a formatter is missing or errors, and keeping status message informative.
-  - Support `:set format_on_save` / `:set noformat_on_save` / `:set format_on_save!`.
-- [x] Tests & Benchmarks:
-  - Unit tests in `vee-format` for `{path}` arg expansion, `cwd`, and timeout handling.
-  - Unit test in `vee-editor::config` verifying `[format]` resolution from `bin_dirs`, explicit paths, per-language disable/override, and `on_save` overrides.
-  - E2E test in `vee-editor` verifying format-on-save with a custom per-language formatter, undoability of formatting, per-language `on_save = false`, and graceful save when a formatter fails.
-  - Benchmark against Helix with `./scripts/bench-vs-helix.sh`.
+1. **`crates/vee-format/src/lib.rs`**:
+   - Avoid pipe deadlocks on large files (>64KB) in `run_external_formatter_for_path` by writing `stdin` and reading `stdout`/`stderr` concurrently via `tokio::join!`.
+   - Optimize `diff_to_transaction(original, formatted)` with O(N) common-prefix and common-suffix line trimming before invoking `similar::TextDiff::from_lines`, so localized formatting changes on large files only diff the changed hunk.
+   - Add unit tests for >128KB concurrent pipe formatting and common-prefix/suffix minimal diff transactions.
+2. **`crates/vee-editor/src/editor.rs`**:
+   - Add background formatting channel (`format_ready_tx`/`format_ready_rx`), per-buffer monotonic sequence tracking (`format_in_flight: HashMap<BufferId, u64>`), and `apply_tx_to_buffer(id, tx, ...)`.
+   - Make `format_active_buffer` non-blocking: offload external formatter execution, LSP fallback, and `diff_to_transaction` computation onto `tokio::spawn`.
+   - Update `save_active_buffer` to write immediately (sub-ms `:w`) and run `format_after_save` asynchronously; when formatting finishes, apply the minimal diff and re-save if the buffer version hasn't changed, or safely discard if the user edited the buffer while formatting was in flight.
+   - Include `!self.format_in_flight.is_empty()` in `Editor::has_pending_async_work()` for 2ms wakeup in `src/main.rs`, and flush pending format on `:wq`/`:x`.
+3. **Tests & Benchmarks**:
+   - Add `e2e_async_format_keeps_buffer_responsive_and_guards_stale_edits` verifying non-blocking `:Format` and `:w` with a slow formatter, cursor movement during formatting, and stale-edit protection.
+   - Benchmark `diff_to_transaction` (5k-line file) in `editor_bench.rs`, run full workspace tests, and benchmark against Helix (`./scripts/bench-vs-helix.sh`).

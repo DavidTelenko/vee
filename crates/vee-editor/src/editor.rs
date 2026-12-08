@@ -242,6 +242,26 @@ struct HoverReady {
 
 const HOVER_CACHE_CAPACITY: usize = 64;
 
+/// Outcome of a background formatting job (external formatter or LSP fallback).
+enum FormatOutcome {
+    Applied {
+        tx: Transaction,
+        formatter_name: String,
+    },
+    Failed(String),
+    Skipped,
+}
+
+/// Async result delivered from a background formatting task.
+struct FormatReady {
+    seq: u64,
+    buffer_id: BufferId,
+    buffer_version: u64,
+    on_save: bool,
+    save_path: Option<PathBuf>,
+    outcome: FormatOutcome,
+}
+
 pub struct Editor {
     pub config: EditorConfig,
     pub languages: LanguagesConfig,
@@ -345,6 +365,10 @@ pub struct Editor {
     hover_in_flight: Option<u64>,
     hover_ready_tx: mpsc::UnboundedSender<HoverReady>,
     hover_ready_rx: mpsc::UnboundedReceiver<HoverReady>,
+    format_seq: u64,
+    format_in_flight: HashMap<BufferId, u64>,
+    format_ready_tx: mpsc::UnboundedSender<FormatReady>,
+    format_ready_rx: mpsc::UnboundedReceiver<FormatReady>,
 
     // Dot-repeat buffer
     recording_edit: bool,
@@ -361,6 +385,7 @@ impl Editor {
     ) -> Self {
         let (lsp_events_tx, lsp_events_rx) = mpsc::unbounded_channel();
         let (hover_ready_tx, hover_ready_rx) = mpsc::unbounded_channel();
+        let (format_ready_tx, format_ready_rx) = mpsc::unbounded_channel();
         let (syntax_ready_tx, syntax_ready_rx) = mpsc::unbounded_channel();
         let (git_push_tx, git_push_rx) = mpsc::unbounded_channel();
         let git_root = vee_git::find_repo_root(&workspace_root);
@@ -469,6 +494,10 @@ impl Editor {
             hover_in_flight: None,
             hover_ready_tx,
             hover_ready_rx,
+            format_seq: 0,
+            format_in_flight: HashMap::new(),
+            format_ready_tx,
+            format_ready_rx,
             recording_edit: false,
             current_edit_keys: Vec::new(),
             last_edit_keys: Vec::new(),
@@ -1501,10 +1530,107 @@ impl Editor {
         }
     }
 
-    /// Returns `true` when any background async task (hover, git push, etc.) is in flight
+    /// Returns `true` when any background async task (hover, formatting, git push) is in flight
     /// so the main event loop can use a tighter poll interval for near-instant display.
     pub fn has_pending_async_work(&self) -> bool {
-        self.hover_in_flight.is_some() || self.git_push_in_flight.is_some()
+        self.hover_in_flight.is_some()
+            || !self.format_in_flight.is_empty()
+            || self.git_push_in_flight.is_some()
+    }
+
+    /// Waits for any in-flight background formatting job for `id` to complete and applies it.
+    /// Used by `:wq`/`:x` so quitting immediately after save doesn't drop format-on-save.
+    pub async fn flush_pending_format(&mut self, id: BufferId) {
+        while self.format_in_flight.contains_key(&id) {
+            let Some(ready) = self.format_ready_rx.recv().await else {
+                break;
+            };
+            self.handle_format_ready(ready);
+        }
+    }
+
+    fn handle_format_ready(&mut self, ready: FormatReady) {
+        if self.format_in_flight.get(&ready.buffer_id) == Some(&ready.seq) {
+            self.format_in_flight.remove(&ready.buffer_id);
+        } else if self.format_in_flight.contains_key(&ready.buffer_id) {
+            // Superseded by a newer format request on the same buffer.
+            return;
+        }
+
+        match ready.outcome {
+            FormatOutcome::Applied { tx, formatter_name } => {
+                let version_matches = self
+                    .buffers
+                    .get(&ready.buffer_id)
+                    .is_some_and(|b| b.version == ready.buffer_version);
+                if !version_matches {
+                    if !ready.on_save {
+                        self.status_message =
+                            "Format skipped (buffer modified while formatting)".into();
+                    }
+                    return;
+                }
+                if !tx.is_empty() {
+                    self.apply_tx_to_buffer(ready.buffer_id, tx, "format", Assoc::Before);
+                    if self.active_buffer == ready.buffer_id {
+                        self.clamp_normal_cursors();
+                    }
+                    if let Some(target) = ready.save_path {
+                        let text = self
+                            .buffers
+                            .get(&ready.buffer_id)
+                            .map(|b| b.text())
+                            .unwrap_or_default();
+                        match std::fs::write(&target, &text) {
+                            Ok(()) => {
+                                if let Some(b) = self.buffers.get_mut(&ready.buffer_id) {
+                                    b.mark_saved();
+                                    if self.config.undofile
+                                        && b.undo_tree.nodes().len() > 1
+                                        && let Some(undo_dir) = self.config.resolved_undo_dir()
+                                    {
+                                        let undo_path =
+                                            vee_core::undo_file_path_for(&undo_dir, &target);
+                                        let _ = b.undo_tree.save_compressed(&undo_path, &text);
+                                    }
+                                }
+                                if let Ok(meta) = std::fs::metadata(&target)
+                                    && let Ok(mtime) = meta.modified()
+                                {
+                                    self.buffer_mtimes.insert(ready.buffer_id, mtime);
+                                }
+                                self.reload_git_base_and_signs(ready.buffer_id);
+                                if let Some(lang) = self
+                                    .buffers
+                                    .get(&ready.buffer_id)
+                                    .and_then(|b| b.language.clone())
+                                    && let Some(client) = self.lsp_clients.get(&lang)
+                                {
+                                    let _ = client.did_save(&target, Some(&text));
+                                    let _ = client.did_change_watched_files(&target, 2);
+                                }
+                                self.status_message = format!(
+                                    "\"{}\" {}B written (formatted with {formatter_name})",
+                                    target.display(),
+                                    text.len()
+                                );
+                            }
+                            Err(e) => self.status_message = format!("Write error: {e}"),
+                        }
+                    } else if !ready.on_save {
+                        self.status_message = format!("Formatted with {formatter_name}");
+                    }
+                } else if !ready.on_save {
+                    self.status_message = format!("Formatted with {formatter_name}");
+                }
+            }
+            FormatOutcome::Failed(msg) => {
+                if !ready.on_save {
+                    self.status_message = msg;
+                }
+            }
+            FormatOutcome::Skipped => {}
+        }
     }
 
     /// Looks up a cached LSP hover response for `(buffer_id, buffer_version, line, col)`.
@@ -1542,6 +1668,9 @@ impl Editor {
         self.check_external_modifications(false);
         while let Ok(res) = self.git_push_rx.try_recv() {
             self.handle_git_push_result(res);
+        }
+        while let Ok(ready) = self.format_ready_rx.try_recv() {
+            self.handle_format_ready(ready);
         }
         while let Ok(ready) = self.hover_ready_rx.try_recv() {
             if self.hover_in_flight == Some(ready.seq) {
@@ -1635,11 +1764,21 @@ impl Editor {
     /// Applies a `Transaction` to the active buffer and syncs Tree-sitter (zero-copy),
     /// cached Git signs (zero subprocess), and LSP.
     pub(crate) fn apply_tx(&mut self, tx: Transaction, label: &str, assoc: Assoc) {
-        let id = self.active_buffer;
-        let edits = {
-            let buf = self.buffers.get_mut(&id).unwrap();
-            buf.apply_transaction(tx, label, assoc)
+        self.apply_tx_to_buffer(self.active_buffer, tx, label, assoc);
+    }
+
+    /// Applies a `Transaction` to a specific buffer `id` and syncs Tree-sitter, Git signs, and LSP.
+    pub(crate) fn apply_tx_to_buffer(
+        &mut self,
+        id: BufferId,
+        tx: Transaction,
+        label: &str,
+        assoc: Assoc,
+    ) {
+        let Some(buf) = self.buffers.get_mut(&id) else {
+            return;
         };
+        let edits = buf.apply_transaction(tx, label, assoc);
         if edits.is_empty() {
             return;
         }
@@ -6852,7 +6991,9 @@ impl Editor {
             }
             "qa!" | "qall!" => self.should_quit = true,
             "wq" | "x" => {
+                let id = self.active_buffer;
                 self.save_active_buffer(None).await;
+                self.flush_pending_format(id).await;
                 if !self.active().dirty {
                     if self.windows.window_count() > 1 {
                         self.window_close();
@@ -7127,11 +7268,6 @@ impl Editor {
                 if self.config.trim_trailing_whitespace {
                     self.trim_trailing_whitespace_in_active_buffer();
                 }
-                if let Some(lang) = self.active().language.clone()
-                    && self.config.format.should_format_on_save(&lang)
-                {
-                    self.format_active_buffer(true).await;
-                }
                 let target = path_override.map(PathBuf::from).unwrap_or(existing_path);
                 let text = self.active().text();
                 match std::fs::write(&target, &text) {
@@ -7150,14 +7286,21 @@ impl Editor {
                             self.buffer_mtimes.insert(id, mtime);
                         }
                         self.reload_git_base_and_signs(id);
-                        if let Some(lang) = self.active().language.clone() {
-                            if let Some(client) = self.lsp_clients.get(&lang) {
+                        let lang_opt = self.active().language.clone();
+                        if let Some(lang) = &lang_opt {
+                            if let Some(client) = self.lsp_clients.get(lang) {
                                 let _ = client.did_save(&target, Some(&text));
                                 let _ = client.did_change_watched_files(&target, 2);
                             }
                         }
                         self.status_message =
                             format!("\"{}\" {}B written", target.display(), text.len());
+                        // Non-blocking format_after_save: buffer remains 100% responsive while formatting.
+                        if let Some(lang) = lang_opt
+                            && self.config.format.should_format_on_save(&lang)
+                        {
+                            self.dispatch_format_buffer(id, true, Some(target));
+                        }
                     }
                     Err(e) => self.status_message = format!("Write error: {e}"),
                 }
@@ -7185,88 +7328,149 @@ impl Editor {
     }
 
     async fn format_active_buffer(&mut self, on_save: bool) -> bool {
+        self.dispatch_format_buffer(self.active_buffer, on_save, None)
+    }
+
+    /// Dispatches formatting asynchronously on a background `tokio::spawn` task so the editor
+    /// remains 100% responsive while external formatters or LSP formatting run.
+    fn dispatch_format_buffer(
+        &mut self,
+        buf_id: BufferId,
+        on_save: bool,
+        save_path: Option<PathBuf>,
+    ) -> bool {
         if !self.config.format.enabled {
             if !on_save {
                 self.status_message = "Format: disabled in config".into();
             }
             return false;
         }
-        let Some(lang) = self.active().language.clone() else {
+        let Some(buf) = self.buffers.get(&buf_id) else {
+            return false;
+        };
+        let Some(lang) = buf.language.clone() else {
             if !on_save {
                 self.status_message = "Format: unknown language".into();
             }
             return false;
         };
-        let original = self.active().text();
-        let file_path = self.active().kind.file_path().map(PathBuf::from);
-        if let Some(resolved) = self.config.format.resolve_formatter(&lang, &self.languages) {
-            let spec = FormatterSpec {
-                command: resolved.command.to_string_lossy().into_owned(),
-                args: resolved.args,
-                cwd: Some(self.workspace_root.clone()),
-                timeout_ms: resolved.timeout_ms,
-            };
-            match run_external_formatter_for_path(&spec, &original, file_path.as_deref()).await {
-                Ok(formatted) => {
-                    if formatted != original {
-                        let tx = diff_to_transaction(&original, &formatted);
-                        self.apply_tx(tx, "format", Assoc::Before);
-                        self.clamp_normal_cursors();
-                    }
-                    if !on_save {
-                        self.status_message = format!("Formatted with {}", resolved.display_name);
-                    }
-                    return true;
-                }
-                Err(e) => {
-                    if !on_save {
-                        self.status_message = if self.config.format.lsp_fallback {
-                            format!(
-                                "Formatter `{}` failed ({e}), trying LSP...",
-                                resolved.display_name
-                            )
+        let buffer_version = buf.version;
+        let original = buf.text();
+        let file_path = buf.kind.file_path().map(PathBuf::from);
+        let resolved = self
+            .config
+            .format
+            .resolve_formatter(&lang, &self.languages)
+            .map(|r| {
+                let spec = FormatterSpec {
+                    command: r.command.to_string_lossy().into_owned(),
+                    args: r.args,
+                    cwd: Some(self.workspace_root.clone()),
+                    timeout_ms: r.timeout_ms,
+                };
+                (spec, r.display_name)
+            });
+        let lsp_fallback = self.config.format.lsp_fallback;
+        let lsp_client = if lsp_fallback {
+            self.lsp_clients
+                .get(&lang)
+                .filter(|c| c.supports_formatting())
+                .cloned()
+        } else {
+            None
+        };
+        if resolved.is_none() && (lsp_client.is_none() || file_path.is_none()) {
+            return false;
+        }
+
+        let lsp_timeout_ms = self.config.format.timeout_ms.max(100);
+        let tab_size = self.config.tab_size;
+
+        self.format_seq = self.format_seq.wrapping_add(1);
+        let seq = self.format_seq;
+        self.format_in_flight.insert(buf_id, seq);
+        let tx_out = self.format_ready_tx.clone();
+
+        tokio::spawn(async move {
+            let mut ext_err: Option<String> = None;
+            if let Some((spec, display_name)) = resolved {
+                match run_external_formatter_for_path(&spec, &original, file_path.as_deref()).await
+                {
+                    Ok(formatted) => {
+                        let tx = if formatted != original {
+                            diff_to_transaction(&original, &formatted)
                         } else {
-                            format!("Formatter `{}` failed: {e}", resolved.display_name)
+                            Transaction::empty()
                         };
+                        let _ = tx_out.send(FormatReady {
+                            seq,
+                            buffer_id: buf_id,
+                            buffer_version,
+                            on_save,
+                            save_path,
+                            outcome: FormatOutcome::Applied {
+                                tx,
+                                formatter_name: display_name,
+                            },
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        ext_err = Some(format!("Formatter `{display_name}` failed: {e}"));
                     }
                 }
             }
-        }
-        // Fallback to LSP formatting when enabled and supported by the server
-        if self.config.format.lsp_fallback
-            && let (Some(client), Some(path)) = (self.lsp_clients.get(&lang).cloned(), file_path)
-            && client.supports_formatting()
-            && let Ok(Ok(edits)) = tokio::time::timeout(
-                std::time::Duration::from_millis(self.config.format.timeout_ms.max(100)),
-                client.formatting(&path, self.config.tab_size),
-            )
-            .await
-        {
-            let buf = self.active();
-            let changes: Vec<Change> = edits
-                .into_iter()
-                .map(|(sl, sc, el, ec, new_text)| {
-                    let from =
-                        (motion::line_start_char(&buf.rope, sl) + sc).min(buf.rope.len_chars());
-                    let to =
-                        (motion::line_start_char(&buf.rope, el) + ec).min(buf.rope.len_chars());
-                    Change::new(from, to, new_text)
-                })
-                .collect();
-            if !changes.is_empty() {
-                self.apply_tx(
-                    Transaction::from_changes(changes),
-                    "lsp format",
-                    Assoc::Before,
-                );
-                self.clamp_normal_cursors();
+
+            if let (Some(client), Some(path)) = (lsp_client, file_path)
+                && let Ok(Ok(edits)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(lsp_timeout_ms),
+                    client.formatting(&path, tab_size),
+                )
+                .await
+            {
+                let rope = ropey::Rope::from_str(&original);
+                let changes: Vec<Change> = edits
+                    .into_iter()
+                    .map(|(sl, sc, el, ec, new_text)| {
+                        let from =
+                            (motion::line_start_char(&rope, sl) + sc).min(rope.len_chars());
+                        let to = (motion::line_start_char(&rope, el) + ec).min(rope.len_chars());
+                        Change::new(from, to, new_text)
+                    })
+                    .collect();
+                let tx = if changes.is_empty() {
+                    Transaction::empty()
+                } else {
+                    Transaction::from_changes(changes)
+                };
+                let _ = tx_out.send(FormatReady {
+                    seq,
+                    buffer_id: buf_id,
+                    buffer_version,
+                    on_save,
+                    save_path,
+                    outcome: FormatOutcome::Applied {
+                        tx,
+                        formatter_name: "LSP".into(),
+                    },
+                });
+                return;
             }
-            if !on_save {
-                self.status_message = "Formatted with LSP".into();
-            }
-            return true;
-        }
-        false
+
+            let outcome = match ext_err {
+                Some(msg) => FormatOutcome::Failed(msg),
+                None => FormatOutcome::Skipped,
+            };
+            let _ = tx_out.send(FormatReady {
+                seq,
+                buffer_id: buf_id,
+                buffer_version,
+                on_save,
+                save_path,
+                outcome,
+            });
+        });
+        true
     }
 
     // ========================================================================
@@ -12667,9 +12871,11 @@ on_save = false
             false,
         );
 
-        // 1. Python has format_on_save enabled -> `:w` formats buffer AND writes formatted text to disk
+        // 1. Python has format_on_save enabled -> `:w` writes immediately & formats asynchronously
         ed.open_path(&file_py).await.unwrap();
+        let py_id = ed.active_buffer;
         ed.execute_ex_command("w").await;
+        ed.flush_pending_format(py_id).await;
         assert_eq!(ed.active().text(), "HELLO WORLD\n");
         assert_eq!(std::fs::read_to_string(&file_py).unwrap(), "HELLO WORLD\n");
         assert!(!ed.active().dirty);
@@ -12680,9 +12886,12 @@ on_save = false
 
         // 2. Rust has `on_save = false` -> `:w` does NOT format, but manual `:Format` DOES
         ed.open_path(&file_rs).await.unwrap();
+        let rs_id = ed.active_buffer;
         ed.execute_ex_command("w").await;
+        assert!(!ed.has_pending_async_work());
         assert_eq!(ed.active().text(), "fn main() {}\n");
         ed.execute_ex_command("Format").await;
+        ed.flush_pending_format(rs_id).await;
         assert_eq!(ed.active().text(), "FN MAIN() {}\n");
 
         // 3. `:set noformat_on_save` disables save formatting globally
@@ -12691,7 +12900,90 @@ on_save = false
         ed.reload_buffer(ed.active_buffer, true);
         ed.execute_ex_command("set noformat_on_save").await;
         ed.execute_ex_command("w").await;
+        assert!(!ed.has_pending_async_work());
         assert_eq!(ed.active().text(), "lower again\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_async_format_keeps_buffer_responsive_and_guards_stale_edits() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("slow.py");
+        std::fs::write(&file, "hello world\nsecond line\n").unwrap();
+
+        let toml_cfg = r#"
+[editor]
+enable_lsp = false
+undofile = false
+
+[format]
+on_save = true
+lsp_fallback = false
+
+[format.formatters.python]
+command = "sh"
+args = ["-c", "sleep 0.12 && tr a-z A-Z"]
+"#;
+        let cfg = EditorConfig::from_toml_str(toml_cfg).unwrap();
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        let id = ed.active_buffer;
+
+        // 1. `:w` returns immediately (< 50ms) even though the formatter sleeps 120ms!
+        let t0 = std::time::Instant::now();
+        ed.execute_ex_command("w").await;
+        let save_elapsed = t0.elapsed();
+        assert!(
+            save_elapsed < std::time::Duration::from_millis(60),
+            "save blocked on formatter: {save_elapsed:?}"
+        );
+        assert!(ed.has_pending_async_work());
+
+        // 2. While formatting is in flight, the buffer is 100% responsive to cursor movement!
+        send_keys(&mut ed, &[key('l'), key('l'), key('j')]).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 2)
+        );
+        assert_eq!(ed.active().text(), "hello world\nsecond line\n");
+
+        // Wait for async format_after_save to finish and apply via poll_lsp_events
+        ed.flush_pending_format(id).await;
+        assert_eq!(ed.active().text(), "HELLO WORLD\nSECOND LINE\n");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "HELLO WORLD\nSECOND LINE\n"
+        );
+        assert!(!ed.active().dirty);
+
+        // 3. Stale-edit guard: trigger `:Format`, then edit the buffer BEFORE formatter finishes
+        std::fs::write(&file, "hello again\n").unwrap();
+        ed.reload_buffer(id, true);
+        let t1 = std::time::Instant::now();
+        ed.execute_ex_command("Format").await;
+        assert!(t1.elapsed() < std::time::Duration::from_millis(60));
+        assert!(ed.has_pending_async_work());
+
+        // User edits buffer while formatter is running (`iX<Esc>`)
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                key('X'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "Xhello again\n");
+
+        // When the stale format finishes, it MUST NOT clobber the user's new edit!
+        ed.flush_pending_format(id).await;
+        assert_eq!(ed.active().text(), "Xhello again\n");
     }
 
     #[tokio::test]

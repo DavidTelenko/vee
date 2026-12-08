@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use similar::{ChangeTag, TextDiff};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use vee_core::{Change, Transaction};
 
@@ -72,11 +72,40 @@ pub async fn run_external_formatter_for_path(
 
     let input_bytes = input.as_bytes().to_vec();
     let run_fut = async move {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&input_bytes).await;
-            drop(stdin);
-        }
-        child.wait_with_output().await
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        // Drive stdin write and stdout/stderr reads concurrently so large buffers (>64KB pipe
+        // capacity) never deadlock streaming formatters.
+        let write_stdin = async move {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(&input_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let read_stdout = async move {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let read_stderr = async move {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+
+        let (_, stdout, stderr) = tokio::join!(write_stdin, read_stdout, read_stderr);
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
     };
 
     let timeout = Duration::from_millis(spec.timeout_ms.max(100));
@@ -97,13 +126,59 @@ pub async fn run_external_formatter_for_path(
 
 /// Converts a formatted string into a minimal `vee_core::Transaction` against `original`,
 /// preserving cursor positions and recording cleanly in the `UndoTree`.
+///
+/// Uses O(N) common-prefix / common-suffix line trimming before diffing so localized formatting
+/// changes on large files only run `TextDiff` over the modified middle slice.
 pub fn diff_to_transaction(original: &str, formatted: &str) -> Transaction {
     if original == formatted {
         return Transaction::empty();
     }
-    let diff = TextDiff::from_lines(original, formatted);
+
+    // 1. Strip identical leading lines (byte-level scan, advancing char offset)
+    let orig_bytes = original.as_bytes();
+    let fmt_bytes = formatted.as_bytes();
+    let min_len = orig_bytes.len().min(fmt_bytes.len());
+    let mut prefix_byte = 0usize;
+    let mut i = 0usize;
+    while i < min_len && orig_bytes[i] == fmt_bytes[i] {
+        if orig_bytes[i] == b'\n' {
+            prefix_byte = i + 1;
+        }
+        i += 1;
+    }
+
+    // 2. Strip identical trailing lines (staying after `prefix_byte`)
+    let mut orig_end = orig_bytes.len();
+    let mut fmt_end = fmt_bytes.len();
+    let mut suffix_orig_end = orig_end;
+    let mut suffix_fmt_end = fmt_end;
+    while orig_end > prefix_byte
+        && fmt_end > prefix_byte
+        && orig_bytes[orig_end - 1] == fmt_bytes[fmt_end - 1]
+    {
+        orig_end -= 1;
+        fmt_end -= 1;
+        if orig_bytes[orig_end] == b'\n' {
+            suffix_orig_end = orig_end + 1;
+            suffix_fmt_end = fmt_end + 1;
+        }
+    }
+    if suffix_orig_end < prefix_byte {
+        suffix_orig_end = prefix_byte;
+    }
+    if suffix_fmt_end < prefix_byte {
+        suffix_fmt_end = prefix_byte;
+    }
+
+    let orig_mid = &original[prefix_byte..suffix_orig_end];
+    let fmt_mid = &formatted[prefix_byte..suffix_fmt_end];
+    if orig_mid == fmt_mid {
+        return Transaction::empty();
+    }
+
+    let diff = TextDiff::from_lines(orig_mid, fmt_mid);
     let mut changes = Vec::new();
-    let mut char_pos = 0usize;
+    let mut char_pos = original[..prefix_byte].chars().count();
 
     let mut del_start: Option<usize> = None;
     let mut del_end = 0usize;
@@ -177,5 +252,27 @@ mod tests {
         slow.timeout_ms = 100;
         let err = run_external_formatter(&slow, "abc").await.unwrap_err();
         assert!(err.to_string().contains("timed out"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn large_buffer_pipes_concurrently_without_deadlock_and_trims_diff() {
+        // >128KB payload exceeds default 64KB Linux pipe buffer
+        let mut orig = String::with_capacity(200_000);
+        for i in 0..4_000 {
+            orig.push_str(&format!("let line_{i:04} = \"hello world {i}\";\n"));
+        }
+        let spec = FormatterSpec::new("tr", vec!["a-z".to_string(), "A-Z".to_string()]);
+        let formatted = run_external_formatter(&spec, &orig).await.unwrap();
+        assert_eq!(formatted.len(), orig.len());
+        assert!(formatted.starts_with("LET LINE_0000"));
+
+        // Localized single-line edit in a 4,000-line file produces an exact minimal Transaction
+        let mut modified = orig.clone();
+        modified = modified.replacen("hello world 2000", "HELLO WORLD 2000", 1);
+        let tx = diff_to_transaction(&orig, &modified);
+        assert_eq!(tx.changes().len(), 1);
+        let mut buf = Buffer::new(BufferId(2), BufferKind::Scratch("big".into()), &orig);
+        buf.apply_transaction(tx, "format", Assoc::Before);
+        assert_eq!(buf.text(), modified);
     }
 }

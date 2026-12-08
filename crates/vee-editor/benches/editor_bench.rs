@@ -301,10 +301,22 @@ fn bench_lsp_hover(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_format_diff(c: &mut Criterion) {
+    let orig = generate_rust_source(5_000);
+    let formatted = orig.replacen("compute_2500(x: usize, y: usize)", "compute_2500(\n    x: usize,\n    y: usize,\n)", 1);
+    let mut group = c.benchmark_group("vee_editor/format_diff");
+    group.sample_size(50);
+    group.bench_function("diff_to_transaction_5k_lines_localized", |b| {
+        b.iter(|| black_box(vee_format::diff_to_transaction(&orig, &formatted)));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_e2e_keystroke_to_frame,
     bench_finder_cursor_move,
-    bench_lsp_hover
+    bench_lsp_hover,
+    bench_format_diff
 );
 criterion_main!(benches);
