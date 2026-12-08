@@ -181,10 +181,13 @@ impl Surface {
     }
 
     /// Flushes only changed cells to `out` and swaps buffers.
-    /// Elides redundant `MoveTo` escapes for contiguous runs on the same row.
-    pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<()> {
+    /// Elides redundant `MoveTo` escapes for contiguous runs on the same row,
+    /// wraps non-empty updates in DEC synchronized output (`?2026h`/`?2026l`),
+    /// and returns `true` if any cell changed.
+    pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<bool> {
         let mut last_style: Option<Style> = None;
         let mut last_pos: Option<(u16, u16)> = None;
+        let mut any_changed = false;
         let w = self.width as usize;
 
         for y in 0..self.height {
@@ -194,6 +197,12 @@ impl Surface {
                 let cell = self.current[idx];
                 if cell == self.previous[idx] {
                     continue;
+                }
+                if !any_changed {
+                    // Begin Synchronized Update (DEC 2026) + hide cursor during diff flush
+                    out.write_all(b"\x1b[?2026h")?;
+                    queue!(out, cursor::Hide)?;
+                    any_changed = true;
                 }
                 if cell.ch == '\0' {
                     // Continuation cell of a 2-column wide character (e.g. emoji)
@@ -234,8 +243,11 @@ impl Surface {
                 last_pos = Some((x, y));
             }
         }
-        out.flush()?;
-        Ok(())
+        if any_changed {
+            out.write_all(b"\x1b[?2026l")?;
+            out.flush()?;
+        }
+        Ok(any_changed)
     }
 
     pub fn cell_at(&self, x: u16, y: u16) -> Option<Cell> {

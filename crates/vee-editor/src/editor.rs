@@ -7537,6 +7537,8 @@ impl Editor {
         let wrap = self.config.wrap;
         let cfg_scrolloff = self.config.scrolloff;
 
+        let mut visible_ranges: HashMap<BufferId, (usize, usize)> = HashMap::new();
+
         for &(win_id, rect) in &win_rects {
             let text_h = rect.height as usize;
             if text_h == 0 {
@@ -7549,7 +7551,9 @@ impl Editor {
             let is_focused = win_id == active_win_id;
             if is_focused {
                 self.last_viewport_height = text_h;
-                let scrolloff = cfg_scrolloff.min(text_h / 2);
+                // Cap scrolloff to `(text_h - 1) / 2` so top and bottom margins never overlap
+                // (otherwise even/small splits oscillate `scroll_line` by 1 every frame).
+                let scrolloff = cfg_scrolloff.min(text_h.saturating_sub(1) / 2);
                 let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
                 if line < buf.scroll_line + scrolloff {
                     buf.scroll_line = line.saturating_sub(scrolloff);
@@ -7606,13 +7610,37 @@ impl Editor {
                     w.scroll_col = buf.scroll_col;
                 }
             }
+        }
 
-            // Lazily highlight ONLY the visible viewport byte range when version/scroll changed!
-            let key = (buf.version, buf.scroll_line, text_h);
+        // Compute union visible line range per buffer AFTER scroll adjustment.
+        for &(win_id, rect) in &win_rects {
+            let text_h = rect.height as usize;
+            if text_h == 0 {
+                continue;
+            }
+            let buf_id = self.windows.windows[&win_id].buffer;
+            let Some(buf) = self.buffers.get(&buf_id) else {
+                continue;
+            };
+            let start_line = buf.scroll_line.min(buf.rope.len_lines().saturating_sub(1));
+            let end_line = (buf.scroll_line + text_h).min(buf.rope.len_lines());
+            visible_ranges
+                .entry(buf_id)
+                .and_modify(|(s, e)| {
+                    *s = (*s).min(start_line);
+                    *e = (*e).max(end_line);
+                })
+                .or_insert((start_line, end_line));
+        }
+
+        // Lazily highlight the union visible viewport byte range per buffer when version/range changed.
+        for (buf_id, (start_line, end_line)) in visible_ranges {
+            let Some(buf) = self.buffers.get_mut(&buf_id) else {
+                continue;
+            };
+            let key = (buf.version, start_line, end_line);
             if self.highlight_cache.get(&buf_id) != Some(&key) {
                 if let Some(state) = self.syntax_states.get_mut(&buf_id) {
-                    let start_line = buf.scroll_line.min(buf.rope.len_lines().saturating_sub(1));
-                    let end_line = (buf.scroll_line + text_h).min(buf.rope.len_lines());
                     let start_byte = buf.rope.line_to_byte(start_line);
                     let end_byte = if end_line < buf.rope.len_lines() {
                         buf.rope.line_to_byte(end_line)
@@ -9796,5 +9824,74 @@ mod tests {
         // Explicit `"+p` pastes "FROM_BROWSER" from the OS clipboard
         send_keys(&mut ed, &[key('"'), key('+'), key('p')]).await;
         assert!(ed.active().text().contains("FROM_BROWSER"));
+    }
+
+    #[tokio::test]
+    async fn e2e_splits_do_not_flicker_across_consecutive_frames() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("flicker.rs");
+        let content: String = (0..100)
+            .map(|i| format!("pub fn compute_{i}(x: usize, y: usize) -> usize {{ x + y + {i} }}\n"))
+            .collect();
+        std::fs::write(&file, content).unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Fugitive top horizontal split on a 30x80 terminal (top split height = 10, scrolloff = 8)
+        let mut surf = Surface::new(80, 30);
+        let mut sink = Vec::new();
+        send_keys(&mut ed, &[key(' '), key('g'), key('g')]).await;
+        ed.render(&mut surf);
+        assert!(surf.flush(&mut sink).unwrap());
+        for frame in 0..5 {
+            sink.clear();
+            ed.render(&mut surf);
+            assert!(
+                !surf.flush(&mut sink).unwrap(),
+                "Fugitive horizontal split flickered on idle frame {frame}"
+            );
+        }
+
+        // 2. Vertical split with wrapped lines and cursor scrolled down
+        send_keys(&mut ed, &[key(' '), key('g'), key('g')]).await;
+        send_keys(&mut ed, &[ctrl('w'), key('v')]).await;
+        send_keys(&mut ed, &[key('2'), key('0'), key('j')]).await;
+        ed.render(&mut surf);
+        let _ = surf.flush(&mut sink).unwrap();
+        for frame in 0..5 {
+            sink.clear();
+            ed.render(&mut surf);
+            assert!(
+                !surf.flush(&mut sink).unwrap(),
+                "Vertical split flickered on idle frame {frame}"
+            );
+        }
+
+        // 3. Horizontal split on odd-height terminal (31 rows -> uneven split heights 14 & 15)
+        let mut surf31 = Surface::new(80, 31);
+        send_keys(&mut ed, &[ctrl('w'), key('o'), ctrl('w'), key('s')]).await;
+        send_keys(&mut ed, &[key('1'), key('0'), key('j')]).await;
+        ed.render(&mut surf31);
+        let _ = surf31.flush(&mut sink).unwrap();
+        for frame in 0..5 {
+            sink.clear();
+            ed.render(&mut surf31);
+            assert!(
+                !surf31.flush(&mut sink).unwrap(),
+                "Horizontal split flickered on idle frame {frame}"
+            );
+        }
     }
 }

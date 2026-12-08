@@ -58,21 +58,25 @@ async fn main() -> Result<()> {
     let mut surface = Surface::new(w, h);
     let mut out = stdout();
     let mut last_cursor_shape = None;
+    let mut last_cursor_pos: Option<Option<(u16, u16)>> = None;
 
     loop {
         editor.poll_lsp_events();
         let cursor_pos = editor.render(&mut surface);
-        surface.flush(&mut out)?;
+        let did_flush = surface.flush(&mut out)?;
 
         let desired_shape = editor.desired_cursor_shape();
         if last_cursor_shape != Some(desired_shape) {
             execute!(out, desired_shape.to_crossterm())?;
             last_cursor_shape = Some(desired_shape);
         }
-        if let Some((cx, cy)) = cursor_pos {
-            execute!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
-        } else {
-            execute!(out, cursor::Hide)?;
+        if did_flush || last_cursor_pos != Some(cursor_pos) {
+            if let Some((cx, cy)) = cursor_pos {
+                execute!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+            } else {
+                execute!(out, cursor::Hide)?;
+            }
+            last_cursor_pos = Some(cursor_pos);
         }
 
         if editor.should_quit {
