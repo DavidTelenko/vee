@@ -106,6 +106,8 @@ pub struct FinderResultItem {
     pub display: String,
     /// Optional file path used to resolve the Nerd Font devicon and color.
     pub path: Option<String>,
+    /// Optional git status label (e.g. `"modified"`, `"untracked"`, `"staged_new"`, `"deleted"`).
+    pub git_status: Option<String>,
 }
 
 impl From<String> for FinderResultItem {
@@ -113,6 +115,7 @@ impl From<String> for FinderResultItem {
         Self {
             display,
             path: None,
+            git_status: None,
         }
     }
 }
@@ -122,6 +125,7 @@ impl From<&str> for FinderResultItem {
         Self {
             display: display.to_string(),
             path: None,
+            git_status: None,
         }
     }
 }
@@ -863,7 +867,32 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                         cx += 1;
                     }
                 }
-                surface.put_str(cx, row_y, &item.display, st, max_x);
+                let git_badge = item.git_status.as_deref().and_then(|s| match s {
+                    "modified" => Some(('M', theme.git_change.fg)),
+                    "staged_modified" => Some(('M', theme.git_add.fg)),
+                    "staged_new" => Some(('A', theme.git_add.fg)),
+                    "untracked" => Some(('?', theme.git_add.fg)),
+                    "deleted" | "staged_deleted" => Some(('D', theme.git_delete.fg)),
+                    "renamed" => Some(('R', theme.git_change.fg)),
+                    _ => None,
+                });
+                let text_max_x = if git_badge.is_some() {
+                    max_x.saturating_sub(3)
+                } else {
+                    max_x
+                };
+                surface.put_str(cx, row_y, &item.display, st, text_max_x);
+                if let Some((badge_ch, badge_fg)) = git_badge
+                    && max_x >= mx + 3
+                {
+                    let badge_style = Style {
+                        fg: badge_fg,
+                        bg: st.bg,
+                        bold: true,
+                        ..Style::default()
+                    };
+                    surface.set(max_x - 2, row_y, badge_ch, badge_style);
+                }
             }
 
             // Preview box (if enabled)
@@ -1025,10 +1054,12 @@ mod tests {
                 FinderResultItem {
                     display: "src/main.rs".into(),
                     path: Some("src/main.rs".into()),
+                    git_status: Some("modified".into()),
                 },
                 FinderResultItem {
                     display: "Cargo.toml".into(),
                     path: Some("Cargo.toml".into()),
+                    git_status: Some("untracked".into()),
                 },
             ],
             selected: 0,
@@ -1057,6 +1088,14 @@ mod tests {
         let toml_icon = icons::file_icon("Cargo.toml");
         assert_eq!(surface.cell_at(3, 24).unwrap().ch, toml_icon.glyph);
         assert_eq!(surface.cell_at(5, 24).unwrap().ch, 'C');
+
+        // Git status badges right-aligned at max_x - 2 (mw = 72, max_x = 71 -> x = 69)
+        let mod_badge = surface.cell_at(69, 25).unwrap();
+        assert_eq!(mod_badge.ch, 'M');
+        assert_eq!(mod_badge.style.fg, theme.git_change.fg);
+        let untracked_badge = surface.cell_at(69, 24).unwrap();
+        assert_eq!(untracked_badge.ch, '?');
+        assert_eq!(untracked_badge.style.fg, theme.git_add.fg);
 
         // Prompt is at bottom (y = 27..30, text on y = 28)
         let prompt_ch = surface.cell_at(2, 28).unwrap();

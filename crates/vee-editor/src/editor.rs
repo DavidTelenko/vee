@@ -675,6 +675,7 @@ impl Editor {
                         col: None,
                         buffer_id: Some(*id),
                         preview_override: None,
+                        git_status: None,
                     })
                 })
                 .collect(),
@@ -699,6 +700,7 @@ impl Editor {
                             col: Some(d.col),
                             buffer_id: Some(b.id),
                             preview_override: None,
+                            git_status: None,
                         });
                     }
                 }
@@ -718,6 +720,7 @@ impl Editor {
                         col: Some(0),
                         buffer_id: Some(active_id),
                         preview_override: None,
+                        git_status: None,
                     })
                     .collect()
             }
@@ -737,6 +740,7 @@ impl Editor {
                                 col: None,
                                 buffer_id: None,
                                 preview_override: Some(show.lines().map(String::from).collect()),
+                                git_status: None,
                             }
                         })
                         .collect()
@@ -880,6 +884,7 @@ impl Editor {
             .map(|i| vee_ui::FinderResultItem {
                 display: i.display.clone(),
                 path: i.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                git_status: i.git_status.clone(),
             })
             .collect();
         let selected = session.selected;
@@ -5222,6 +5227,7 @@ impl Editor {
                         col: Some(c),
                         buffer_id: None,
                         preview_override: None,
+                        git_status: None,
                     })
                     .collect();
             }
@@ -5251,6 +5257,7 @@ impl Editor {
                         col: Some(0),
                         buffer_id: Some(self.active_buffer),
                         preview_override: None,
+                        git_status: None,
                     })
                     .collect();
             }

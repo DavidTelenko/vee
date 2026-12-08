@@ -82,6 +82,7 @@ pub struct PickerItem {
     pub col: Option<usize>,
     pub buffer_id: Option<BufferId>,
     pub preview_override: Option<Vec<String>>,
+    pub git_status: Option<String>,
 }
 
 /// Persistent pre-indexed finder engine built directly on `fff-search`.
@@ -135,6 +136,10 @@ impl FffEngine {
         self.shared_picker.wait_for_scan(timeout)
     }
 
+    pub fn wait_for_git_status(&self, timeout: Duration) -> bool {
+        self.shared_picker.wait_for_git_status(timeout)
+    }
+
     /// Performs fuzzy + frecency + git-status-boosted file search via `fff-search`.
     pub fn find_files(
         &self,
@@ -170,6 +175,9 @@ impl FffEngine {
             .map(|item| {
                 let rel = item.relative_path(picker);
                 let full = self.root.join(&rel);
+                let git_status = fff_search::git::format_git_status_opt(item.git_status)
+                    .filter(|s| !matches!(*s, "clean" | "ignored"))
+                    .map(str::to_string);
                 PickerItem {
                     display: rel,
                     path: Some(full),
@@ -177,6 +185,7 @@ impl FffEngine {
                     col: None,
                     buffer_id: None,
                     preview_override: None,
+                    git_status,
                 }
             })
             .collect()
@@ -221,6 +230,9 @@ impl FffEngine {
                 let full = self.root.join(&rel);
                 let line_0 = m.line_number.saturating_sub(1) as usize;
                 let snippet = m.line_content.trim();
+                let git_status = fff_search::git::format_git_status_opt(file.git_status)
+                    .filter(|s| !matches!(*s, "clean" | "ignored"))
+                    .map(str::to_string);
                 Some(PickerItem {
                     display: format!("{rel}:{}: {snippet}", m.line_number),
                     path: Some(full),
@@ -228,6 +240,7 @@ impl FffEngine {
                     col: Some(m.col),
                     buffer_id: None,
                     preview_override: None,
+                    git_status,
                 })
             })
             .collect();
