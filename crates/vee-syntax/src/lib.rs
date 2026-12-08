@@ -19,17 +19,39 @@ const C_TEXTOBJECTS: &str = include_str!("../../../runtime/queries/c/textobjects
 
 fn bundled_nvim_ts_highlight(lang: &str) -> Option<&'static str> {
     match lang {
-        "rust" => Some(include_str!("../../../runtime/queries/rust/highlights.scm")),
-        "python" => Some(include_str!("../../../runtime/queries/python/highlights.scm")),
-        "javascript" => Some(include_str!("../../../runtime/queries/javascript/highlights.scm")),
-        "typescript" => Some(include_str!("../../../runtime/queries/typescript/highlights.scm")),
-        "tsx" => Some(include_str!("../../../runtime/queries/tsx/highlights.scm")),
-        "json" => Some(include_str!("../../../runtime/queries/json/highlights.scm")),
-        "toml" => Some(include_str!("../../../runtime/queries/toml/highlights.scm")),
-        "c" => Some(include_str!("../../../runtime/queries/c/highlights.scm")),
-        "bash" => Some(include_str!("../../../runtime/queries/bash/highlights.scm")),
-        "ecma" => Some(include_str!("../../../runtime/queries/ecma/highlights.scm")),
-        "jsx" => Some(include_str!("../../../runtime/queries/jsx/highlights.scm")),
+        "rust" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/rust/highlights.scm"
+        )),
+        "python" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/python/highlights.scm"
+        )),
+        "javascript" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/javascript/highlights.scm"
+        )),
+        "typescript" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/typescript/highlights.scm"
+        )),
+        "tsx" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/tsx/highlights.scm"
+        )),
+        "json" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/json/highlights.scm"
+        )),
+        "toml" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/toml/highlights.scm"
+        )),
+        "c" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/c/highlights.scm"
+        )),
+        "bash" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/bash/highlights.scm"
+        )),
+        "ecma" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/ecma/highlights.scm"
+        )),
+        "jsx" => Some(include_str!(
+            "../../../runtime/nvim-treesitter/runtime/queries/jsx/highlights.scm"
+        )),
         _ => None,
     }
 }

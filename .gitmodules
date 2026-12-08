@@ -1,0 +1,4 @@
+[submodule "runtime/nvim-treesitter"]
+	path = runtime/nvim-treesitter
+	url = https://github.com/nvim-treesitter/nvim-treesitter.git
+	branch = main
