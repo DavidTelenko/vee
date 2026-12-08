@@ -157,7 +157,12 @@ impl Buffer {
         label: impl Into<String>,
         assoc: Assoc,
     ) -> Vec<ByteEdit> {
-        if tx.is_empty() {
+        if tx.is_empty()
+            || tx
+                .changes()
+                .iter()
+                .all(|c| self.rope.slice(c.from..c.to) == c.insert.as_str())
+        {
             return Vec::new();
         }
         let cursors_before = self.cursors.clone();

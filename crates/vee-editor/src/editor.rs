@@ -2322,20 +2322,18 @@ impl Editor {
                 }
             }
             KeyCode::Char('~') => {
-                let changes: Vec<Change> = self
-                    .active()
-                    .cursors
-                    .cursors()
-                    .iter()
-                    .filter_map(|c| {
-                        let rope = &self.active().rope;
-                        let len = rope.len_chars();
+                let mut changes: Vec<Change> = Vec::new();
+                let mut advance_targets: Vec<usize> = Vec::new();
+                {
+                    let rope = &self.active().rope;
+                    let len = rope.len_chars();
+                    for c in self.active().cursors.cursors() {
                         if c.head < len && rope.char(c.head) != '\n' {
                             let line = rope.char_to_line(c.head);
                             let eol = motion::line_last_char(rope, line, true);
                             let end = (c.head + count).min(eol);
-                            let toggled: String = rope
-                                .slice(c.head..end)
+                            let orig = rope.slice(c.head..end);
+                            let toggled: String = orig
                                 .chars()
                                 .map(|ch| {
                                     if ch.is_lowercase() {
@@ -2347,16 +2345,30 @@ impl Editor {
                                     }
                                 })
                                 .collect();
-                            Some(Change::new(c.head, end, toggled))
+                            if orig != toggled.as_str() {
+                                changes.push(Change::new(c.head, end, toggled));
+                            }
+                            advance_targets.push(end);
                         } else {
-                            None
+                            advance_targets.push(c.head);
                         }
-                    })
-                    .collect();
+                    }
+                }
                 if !changes.is_empty() {
                     self.apply_tx(Transaction::from_changes(changes), "toggle case", Assoc::After);
-                    self.clamp_normal_cursors();
+                } else {
+                    for (cursor, target) in self
+                        .active_mut()
+                        .cursors
+                        .cursors_mut()
+                        .iter_mut()
+                        .zip(advance_targets)
+                    {
+                        cursor.anchor = target;
+                        cursor.head = target;
+                    }
                 }
+                self.clamp_normal_cursors();
             }
             KeyCode::Char('r') => self.pending = Pending::ReplaceChar,
             KeyCode::Char('R') => self.mode = Mode::Replace,
@@ -5719,6 +5731,31 @@ mod tests {
         assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
         assert!(!ed.active().dirty);
         assert!(ed.status_message.starts_with("root: "));
+    }
+
+    #[tokio::test]
+    async fn e2e_tilde_noop_does_not_mark_buffer_dirty() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("nums.txt");
+        std::fs::write(&file, "../123 aB\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+        assert!(!ed.active().dirty);
+
+        // Press `~` on `.`, `.`, `/`, `1`, `2`, `3`, ` ` -> nothing changes, buffer stays clean
+        for _ in 0..7 {
+            send_keys(&mut ed, &[key('~')]).await;
+            assert!(!ed.active().dirty, "no-op ~ should not mark buffer dirty");
+        }
+        assert_eq!(ed.active().text(), "../123 aB\n");
+
+        // Now cursor is on `a`; pressing `~` toggles it to `A` and marks dirty
+        send_keys(&mut ed, &[key('~')]).await;
+        assert!(ed.active().dirty);
+        assert_eq!(ed.active().text(), "../123 AB\n");
     }
 
     #[tokio::test]
