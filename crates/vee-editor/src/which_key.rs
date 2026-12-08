@@ -119,6 +119,8 @@ impl Editor {
                     group("g", "Git"),
                     group("r", "Refactor"),
                     group("f", "File"),
+                    group("h", "Grapple"),
+                    item("<leader>", "Open Grapple menu"),
                     if nerd {
                         item_icon("o", "Open parent dir (Oil)", "")
                     } else {
@@ -177,6 +179,13 @@ impl Editor {
                     item("y", "Yank relative path"),
                 ],
             ),
+            Pending::LeaderGrapple => (
+                " <leader>h · +Grapple ".into(),
+                vec![
+                    item("a", "Toggle Grapple tag"),
+                    item("x", "Reset Grapple tags"),
+                ],
+            ),
             Pending::G => (
                 " g · +Go to ".into(),
                 vec![
@@ -226,6 +235,7 @@ impl Editor {
                     item("d", "Next diagnostic"),
                     item("e", "Next error"),
                     item("w", "Next warning"),
+                    item("h", "Next Grapple tag"),
                     item("s", "Multicursor add next"),
                     item("n", "Multicursor skip next"),
                 ],
@@ -237,6 +247,7 @@ impl Editor {
                     item("d", "Prev diagnostic"),
                     item("e", "Prev error"),
                     item("w", "Prev warning"),
+                    item("h", "Prev Grapple tag"),
                     item("s", "Multicursor add prev"),
                     item("n", "Multicursor skip prev"),
                 ],

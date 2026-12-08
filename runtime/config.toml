@@ -234,6 +234,14 @@ delay_ms = 200               # delay before opening popup (ms); 0 = immediate
 preset = "helix"             # "helix" (bottom-right compact popup) | "classic" (bottom columns)
 border = "rounded"           # "rounded" | "plain" | "double" | "none"
 
+# Built-in `grapple.nvim` per-branch quick list (inferred from lua/plugins/menus/grapple.lua)
+[grapple]
+scope = "git_branch"         # "git_branch" | "git" | "cwd" | "global"
+quick_select = "123456789"
+width = 0.95
+height = 0.8
+border = "rounded"
+
 # `lualine.nvim`-style statusline (inferred from ~/.configs/configs/nvim/lua/plugins/core/lualine.lua)
 [lualine]
 enabled = true
@@ -302,6 +310,10 @@ C-S-w = "quit"
 "<leader>u" = "open_undotree"
 "<leader>z" = "toggle_zen_mode"
 "<leader><CR>" = "window_only"
+"<leader><leader>" = "grapple_toggle_tags"
+"<leader>ha" = "grapple_toggle"
+"]h" = "grapple_cycle_next"
+"[h" = "grapple_cycle_prev"
 "<leader>sf" = "find_files"
 "<leader>sg" = "live_grep"
 "<leader>sb" = "find_buffers"

@@ -889,7 +889,18 @@ fn render_statusline(
     }
 }
 
-/// Floating buffer-backed overlays (Telescope finder, LSP hover, completion, oil confirm).
+/// Single row in the Grapple quick-list overlay.
+#[derive(Debug, Clone)]
+pub struct GrappleItem {
+    pub quick_key: Option<char>,
+    pub display_path: String,
+    pub name: Option<String>,
+    pub is_current: bool,
+    pub exists: bool,
+    pub icon: Option<(String, Option<crossterm::style::Color>)>,
+}
+
+/// Floating buffer-backed overlays (Telescope finder, LSP hover, completion, oil confirm, grapple).
 #[derive(Debug, Clone)]
 pub enum Overlay {
     /// Telescope / fff-style 3-pane floating modal (Prompt + Results + Preview).
@@ -921,6 +932,16 @@ pub enum Overlay {
     Confirm {
         title: String,
         lines: Vec<String>,
+    },
+    /// `grapple.nvim` per-branch quick list menu.
+    Grapple {
+        title: String,
+        footer: String,
+        items: Vec<GrappleItem>,
+        selected: usize,
+        width: f32,
+        height: f32,
+        border: BorderStyle,
     },
 }
 
@@ -1324,6 +1345,143 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     format!("{label}  {detail}")
                 };
                 surface.put_str(x0 + 1, row_y, &text, st, x0 + box_w - 1);
+            }
+        }
+        Overlay::Grapple {
+            title,
+            footer,
+            items,
+            selected,
+            width,
+            height,
+            border,
+        } => {
+            let w_frac = width.clamp(0.2, 1.0);
+            let h_frac = height.clamp(0.2, 1.0);
+            let box_w = ((w as f32 * w_frac).round() as u16).max(32).min(w);
+            let box_h = ((h as f32 * h_frac).round() as u16).max(6).min(h);
+            let x0 = (w.saturating_sub(box_w)) / 2;
+            let y0 = (h.saturating_sub(box_h)) / 2;
+
+            surface.draw_box_styled(
+                x0,
+                y0,
+                box_w,
+                box_h,
+                title,
+                theme.float_bg,
+                theme.float_border,
+                theme.float_border,
+                *border,
+            );
+            let inner_x = x0 + 2;
+            let max_x = x0 + box_w.saturating_sub(2);
+            let vis = box_h.saturating_sub(3) as usize; // top border, bottom border, footer row
+            if items.is_empty() {
+                let empty_style = Style {
+                    fg: theme.line_nr.fg,
+                    bg: theme.float_bg.bg,
+                    ..Style::default()
+                };
+                surface.put_str(
+                    inner_x,
+                    y0 + 1,
+                    "(empty quick list — press <leader>ha to tag a file)",
+                    empty_style,
+                    max_x,
+                );
+            } else {
+                let scroll = if vis > 0 && *selected >= vis {
+                    *selected - vis + 1
+                } else {
+                    0
+                };
+                for (i, item) in items.iter().skip(scroll).take(vis).enumerate() {
+                    let row_y = y0 + 1 + i as u16;
+                    let is_sel = scroll + i == *selected;
+                    let row_st = if is_sel {
+                        theme.float_selected
+                    } else {
+                        theme.float_bg
+                    };
+                    // Fill full row background so highlight spans the width
+                    for cx in (x0 + 1)..(x0 + box_w.saturating_sub(1)) {
+                        surface.set(cx, row_y, ' ', row_st);
+                    }
+                    let mut x = inner_x;
+                    // Quick-select badge `[1]`
+                    let key_badge = match item.quick_key {
+                        Some(k) => format!("[{k}] "),
+                        None => "    ".to_string(),
+                    };
+                    let key_st = Style {
+                        fg: theme.line_nr_active.fg,
+                        bg: row_st.bg,
+                        bold: true,
+                        ..Style::default()
+                    };
+                    x = surface.put_str(x, row_y, &key_badge, key_st, max_x);
+
+                    // Current buffer marker
+                    let marker = if item.is_current { "● " } else { "  " };
+                    let marker_st = Style {
+                        fg: theme.git_add.fg,
+                        bg: row_st.bg,
+                        bold: item.is_current,
+                        ..Style::default()
+                    };
+                    x = surface.put_str(x, row_y, marker, marker_st, max_x);
+
+                    // Optional devicon
+                    if let Some((icon_str, icon_color)) = &item.icon {
+                        let icon_st = Style {
+                            fg: icon_color.unwrap_or(row_st.fg),
+                            bg: row_st.bg,
+                            ..Style::default()
+                        };
+                        x = surface.put_str(x, row_y, icon_str, icon_st, max_x);
+                        x = surface.put_str(x, row_y, " ", row_st, max_x);
+                    }
+
+                    // File path
+                    let path_st = if !item.exists {
+                        Style {
+                            fg: theme.diag_error.fg,
+                            bg: row_st.bg,
+                            ..Style::default()
+                        }
+                    } else {
+                        row_st
+                    };
+                    x = surface.put_str(x, row_y, &item.display_path, path_st, max_x);
+
+                    if let Some(name) = &item.name {
+                        let name_st = Style {
+                            fg: theme.line_nr_active.fg,
+                            bg: row_st.bg,
+                            ..Style::default()
+                        };
+                        x = surface.put_str(x, row_y, &format!("  [{name}]"), name_st, max_x);
+                    }
+                    if !item.exists {
+                        let miss_st = Style {
+                            fg: theme.diag_error.fg,
+                            bg: row_st.bg,
+                            ..Style::default()
+                        };
+                        let _ = surface.put_str(x, row_y, "  [missing]", miss_st, max_x);
+                    }
+                }
+            }
+            // Footer hint line inside the bottom of the box
+            if box_h >= 4 {
+                let foot_y = y0 + box_h - 2;
+                let foot_st = Style {
+                    fg: theme.line_nr.fg,
+                    bg: theme.float_bg.bg,
+                    ..Style::default()
+                };
+                surface.put_str(inner_x, foot_y, footer, foot_st, max_x);
             }
         }
     }

@@ -19,13 +19,15 @@ use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{
-    HopHint, Overlay, Rect, Surface, Theme, ViewportOptions, render_buffer_in_rect,
-    render_overlay, render_split_separator, render_statusline_and_cmdline, render_which_key,
+    BorderStyle, GrappleItem, HopHint, Overlay, Rect, Surface, Theme, ViewportOptions,
+    render_buffer_in_rect, render_overlay, render_split_separator, render_statusline_and_cmdline,
+    render_which_key,
 };
 
 use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
 use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
 use crate::fugitive::FugitivePrefix;
+use crate::grapple::{GrappleStore, GrappleTag, resolve_scope};
 use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
 use crate::window::{FocusDir, SplitDirection, SplitPlacement, WindowTree};
 
@@ -90,6 +92,7 @@ pub enum Pending {
     LeaderGit,
     LeaderRefactor,
     LeaderFile,
+    LeaderGrapple,
     BracketNext,
     BracketPrev,
     FugitivePrefix(FugitivePrefix),
@@ -150,6 +153,12 @@ pub struct FinderSession {
     pub grep_regex_error: Option<String>,
     pub preview_cache: HashMap<PreviewCacheKey, CachedPreviewData>,
     pub preview_syntax_states: HashMap<String, SyntaxState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GrappleSession {
+    pub selected: usize,
+    pub pending_g: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +254,8 @@ pub struct Editor {
     pub fff: Option<FffEngine>,
     pub finder: Option<FinderSession>,
     pub hop: Option<HopSession>,
+    pub grapple_menu: Option<GrappleSession>,
+    grapple_store: Option<GrappleStore>,
 
     pub lsp_clients: HashMap<String, Arc<LspClient>>,
     lsp_spawning: std::collections::HashSet<String>,
@@ -355,6 +366,8 @@ impl Editor {
             fff,
             finder: None,
             hop: None,
+            grapple_menu: None,
+            grapple_store: None,
             lsp_clients: HashMap::new(),
             lsp_spawning: std::collections::HashSet::new(),
             lsp_opened_docs: std::collections::HashSet::new(),
@@ -1526,6 +1539,12 @@ impl Editor {
             return;
         }
 
+        // 2b. Active Grapple quick-list menu
+        if self.grapple_menu.is_some() {
+            self.handle_grapple_key(key).await;
+            return;
+        }
+
         // 3. Active Popup overlay (Esc/q/Alt+o dismisses)
         if matches!(self.overlay, Some(Overlay::Popup { .. }))
             && (matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
@@ -2023,6 +2042,11 @@ impl Editor {
                 KeyAction::FormatBuffer => {
                     self.format_active_buffer(false).await;
                 }
+                KeyAction::GrappleToggle => self.grapple_toggle(),
+                KeyAction::GrappleToggleTags => self.grapple_toggle_menu(),
+                KeyAction::GrappleCycleNext => self.grapple_cycle(true).await,
+                KeyAction::GrappleCyclePrev => self.grapple_cycle(false).await,
+                KeyAction::GrappleReset => self.grapple_reset(),
                 KeyAction::ReplaceWord => {
                     let word = {
                         let buf = self.active();
@@ -2672,6 +2696,10 @@ impl Editor {
                     KeyCode::Char('r') => self.pending = Pending::LeaderRefactor,
                     // File / buffer prefix: `<leader>f...`
                     KeyCode::Char('f') => self.pending = Pending::LeaderFile,
+                    // Grapple prefix: `<leader>h...` (`<leader>ha` toggle tag)
+                    KeyCode::Char('h') => self.pending = Pending::LeaderGrapple,
+                    // Grapple tags menu: `<leader><leader>`
+                    KeyCode::Char(c) if c == self.config.leader => self.grapple_toggle_menu(),
                     // Multicursor delete primary cursor: `<leader>x`
                     KeyCode::Char('x') if self.active().cursors.is_multi() => {
                         self.active_mut().cursors.remove_primary();
@@ -2756,6 +2784,15 @@ impl Editor {
                 }
                 return;
             }
+            Pending::LeaderGrapple => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('a') => self.grapple_toggle(),
+                    KeyCode::Char('x') => self.grapple_reset(),
+                    _ => {}
+                }
+                return;
+            }
             Pending::BracketNext => {
                 self.pending = Pending::None;
                 match key.code {
@@ -2763,6 +2800,7 @@ impl Editor {
                     KeyCode::Char('d') => self.jump_diagnostic(true, None),
                     KeyCode::Char('e') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Error)),
                     KeyCode::Char('w') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning)),
+                    KeyCode::Char('h') => self.grapple_cycle(true).await,
                     KeyCode::Char('s') => self.multicursor_add_occurrence(true),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
                     _ => {}
@@ -2776,6 +2814,7 @@ impl Editor {
                     KeyCode::Char('d') => self.jump_diagnostic(false, None),
                     KeyCode::Char('e') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Error)),
                     KeyCode::Char('w') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning)),
+                    KeyCode::Char('h') => self.grapple_cycle(false).await,
                     KeyCode::Char('s') => self.multicursor_add_occurrence(false),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
                     _ => {}
@@ -6442,6 +6481,9 @@ impl Editor {
             "Format" | "format" => {
                 self.format_active_buffer(false).await;
             }
+            "Grapple" | "grapple" => {
+                self.execute_grapple_ex_command(arg).await;
+            }
             "FindFiles" => self.open_finder(PickerKind::FindFiles),
             "LiveGrep" => self.open_finder(PickerKind::LiveGrep),
             "Buffers" => self.open_finder(PickerKind::Buffers),
@@ -8218,6 +8260,394 @@ impl Editor {
         }
 
         cmdline_cursor.or(cursor_pos)
+    }
+
+    // ========================================================================
+    // Grapple (`grapple.nvim`) per-branch quick list
+    // ========================================================================
+
+    fn ensure_grapple_store(&mut self) -> &mut GrappleStore {
+        let resolved = resolve_scope(&self.config.grapple.scope, &self.workspace_root);
+        let needs_reload = self
+            .grapple_store
+            .as_ref()
+            .is_none_or(|s| s.scope.id != resolved.id);
+        if needs_reload {
+            let dir = self.config.resolved_grapple_dir();
+            self.grapple_store = Some(GrappleStore::load(resolved, dir));
+        }
+        self.grapple_store.as_mut().unwrap()
+    }
+
+    fn active_file_path_and_cursor(&self) -> Option<(PathBuf, (usize, usize))> {
+        let buf = self.active();
+        let path = buf.kind.file_path()?.to_path_buf();
+        let (line0, col) = buf.cursor_line_col(buf.cursors.primary().head);
+        Some((path, (line0 + 1, col)))
+    }
+
+    /// Toggles the active file buffer in the current branch's Grapple quick list (`<leader>ha`).
+    pub fn grapple_toggle(&mut self) {
+        let Some((path, cursor)) = self.active_file_path_and_cursor() else {
+            self.status_message = "Grapple: active buffer is not a file".into();
+            return;
+        };
+        let (added, label, count) = {
+            let store = self.ensure_grapple_store();
+            let added = store.toggle(&path, Some(cursor));
+            (added, store.scope.label.clone(), store.tags.len())
+        };
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        self.status_message = if added {
+            format!("Grapple [{label}]: tagged {fname} ({count} total)")
+        } else {
+            format!("Grapple [{label}]: untagged {fname} ({count} total)")
+        };
+        if self.grapple_menu.is_some() {
+            self.refresh_grapple_overlay();
+        }
+    }
+
+    /// Clears all tags in the current branch's Grapple quick list.
+    pub fn grapple_reset(&mut self) {
+        let label = {
+            let store = self.ensure_grapple_store();
+            store.reset();
+            store.scope.label.clone()
+        };
+        self.status_message = format!("Grapple [{label}]: cleared all tags");
+        if self.grapple_menu.is_some() {
+            self.refresh_grapple_overlay();
+        }
+    }
+
+    /// Opens or closes the interactive Grapple quick-list menu (`<leader><leader>`).
+    pub fn grapple_toggle_menu(&mut self) {
+        if self.grapple_menu.is_some() {
+            self.grapple_menu = None;
+            self.overlay = None;
+            return;
+        }
+        // Update stored cursor for current buffer if tagged, and pre-select it in the menu
+        let active_info = self.active_file_path_and_cursor();
+        let initial_selected = {
+            let store = self.ensure_grapple_store();
+            if let Some((ref path, (line1, col))) = active_info {
+                store.update_cursor(path, line1, col);
+                store.find_index(path).unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        self.grapple_menu = Some(GrappleSession {
+            selected: initial_selected,
+            pending_g: false,
+        });
+        self.refresh_grapple_overlay();
+    }
+
+    fn refresh_grapple_overlay(&mut self) {
+        let active_path = self.active().kind.file_path().map(PathBuf::from);
+        let quick_chars: Vec<char> = self.config.grapple.quick_select.chars().collect();
+        let nerd = self.config.nerd_font;
+        let width = self.config.grapple.width;
+        let height = self.config.grapple.height;
+        let border = BorderStyle::parse(&self.config.grapple.border);
+
+        let (title, items, len) = {
+            let store = self.ensure_grapple_store();
+            let title = format!(" Grapple ({}) ", store.scope.label);
+            let items: Vec<GrappleItem> = store
+                .tags
+                .iter()
+                .enumerate()
+                .map(|(idx, tag)| {
+                    let display_path = store.display_path(tag);
+                    let is_current = active_path
+                        .as_deref()
+                        .is_some_and(|p| paths_match(p, &tag.path));
+                    let exists = tag.path.exists();
+                    let icon = if nerd {
+                        let fname = tag
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&display_path);
+                        let dev = vee_ui::icons::file_icon(fname);
+                        Some((dev.glyph.to_string(), Some(dev.color)))
+                    } else {
+                        None
+                    };
+                    GrappleItem {
+                        quick_key: quick_chars.get(idx).copied(),
+                        display_path,
+                        name: tag.name.clone(),
+                        is_current,
+                        exists,
+                        icon,
+                    }
+                })
+                .collect();
+            let len = items.len();
+            (title, items, len)
+        };
+
+        let selected = if let Some(sess) = self.grapple_menu.as_mut() {
+            if len == 0 {
+                sess.selected = 0;
+            } else if sess.selected >= len {
+                sess.selected = len - 1;
+            }
+            sess.selected
+        } else {
+            0
+        };
+
+        self.overlay = Some(Overlay::Grapple {
+            title,
+            footer: "<CR> open · 1-9 quick · d remove · J/K reorder · <C-v>/<C-h> split · q/<Esc> close"
+                .to_string(),
+            items,
+            selected,
+            width,
+            height,
+            border,
+        });
+    }
+
+    async fn grapple_open_tag(&mut self, tag: GrappleTag, split: Option<SplitDirection>) {
+        // Save current file's cursor before leaving if it is tagged
+        if let Some((cur_path, (line1, col))) = self.active_file_path_and_cursor() {
+            let store = self.ensure_grapple_store();
+            store.update_cursor(&cur_path, line1, col);
+        }
+        if let Some(dir) = split {
+            self.window_split(dir, SplitPlacement::After, None);
+        }
+        match self.open_path(&tag.path).await {
+            Ok(_) => {
+                if let Some((line1, col)) = tag.cursor {
+                    let buf = self.active_mut();
+                    let line0 = line1
+                        .saturating_sub(1)
+                        .min(buf.line_count().saturating_sub(1));
+                    let line_start = motion::line_start_char(&buf.rope, line0);
+                    let line_end = motion::line_last_char(&buf.rope, line0, false);
+                    let pos = (line_start + col).min(line_end).min(buf.rope.len_chars());
+                    buf.cursors = CursorSet::single(Cursor::point(pos));
+                }
+            }
+            Err(e) => {
+                self.status_message = format!("Grapple: failed to open {}: {e}", tag.path.display());
+            }
+        }
+    }
+
+    /// Cycles to the next (`next == true`, `]h`) or previous (`next == false`, `[h`) Grapple tag.
+    pub async fn grapple_cycle(&mut self, next: bool) {
+        let cur_path = self.active().kind.file_path().map(PathBuf::from);
+        let target = {
+            let store = self.ensure_grapple_store();
+            store.cycle(next, cur_path.as_deref()).cloned()
+        };
+        if let Some(tag) = target {
+            self.grapple_open_tag(tag, None).await;
+        } else {
+            self.status_message = "Grapple: quick list is empty".into();
+        }
+    }
+
+    async fn handle_grapple_key(&mut self, key: KeyEvent) {
+        let Some(sess) = self.grapple_menu.as_mut() else {
+            return;
+        };
+        if sess.pending_g {
+            sess.pending_g = false;
+            if key.code == KeyCode::Char('g') && key.modifiers.is_empty() {
+                sess.selected = 0;
+                self.refresh_grapple_overlay();
+            }
+            return;
+        }
+
+        // Quick-select keys (default `1`..`9`) jump immediately
+        if key.modifiers.is_empty()
+            && let KeyCode::Char(c) = key.code
+            && let Some(idx) = self.config.grapple.quick_select.chars().position(|q| q == c)
+        {
+            let tag = {
+                let store = self.ensure_grapple_store();
+                store.tags.get(idx).cloned()
+            };
+            if let Some(tag) = tag {
+                self.grapple_menu = None;
+                self.overlay = None;
+                self.grapple_open_tag(tag, None).await;
+                return;
+            }
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.grapple_menu = None;
+                self.overlay = None;
+            }
+            KeyCode::Char('j') | KeyCode::Down
+                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let len = self.ensure_grapple_store().tags.len();
+                if len > 0
+                    && let Some(s) = self.grapple_menu.as_mut()
+                {
+                    s.selected = (s.selected + 1).min(len - 1);
+                }
+                self.refresh_grapple_overlay();
+            }
+            KeyCode::Char('k') | KeyCode::Up
+                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                if let Some(s) = self.grapple_menu.as_mut() {
+                    s.selected = s.selected.saturating_sub(1);
+                }
+                self.refresh_grapple_overlay();
+            }
+            KeyCode::Char('g') if key.modifiers.is_empty() => {
+                if let Some(s) = self.grapple_menu.as_mut() {
+                    s.pending_g = true;
+                }
+            }
+            KeyCode::Char('G') => {
+                let len = self.ensure_grapple_store().tags.len();
+                if let Some(s) = self.grapple_menu.as_mut() {
+                    s.selected = len.saturating_sub(1);
+                }
+                self.refresh_grapple_overlay();
+            }
+            KeyCode::Enter => {
+                let idx = self.grapple_menu.as_ref().map_or(0, |s| s.selected);
+                let tag = self.ensure_grapple_store().tags.get(idx).cloned();
+                self.grapple_menu = None;
+                self.overlay = None;
+                if let Some(tag) = tag {
+                    self.grapple_open_tag(tag, None).await;
+                }
+            }
+            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let idx = self.grapple_menu.as_ref().map_or(0, |s| s.selected);
+                let tag = self.ensure_grapple_store().tags.get(idx).cloned();
+                self.grapple_menu = None;
+                self.overlay = None;
+                if let Some(tag) = tag {
+                    self.grapple_open_tag(tag, Some(SplitDirection::Vertical)).await;
+                }
+            }
+            KeyCode::Char('h' | 's') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let idx = self.grapple_menu.as_ref().map_or(0, |s| s.selected);
+                let tag = self.ensure_grapple_store().tags.get(idx).cloned();
+                self.grapple_menu = None;
+                self.overlay = None;
+                if let Some(tag) = tag {
+                    self.grapple_open_tag(tag, Some(SplitDirection::Horizontal))
+                        .await;
+                }
+            }
+            KeyCode::Char('d' | 'x') | KeyCode::Delete => {
+                let idx = self.grapple_menu.as_ref().map_or(0, |s| s.selected);
+                let _ = self.ensure_grapple_store().remove_at(idx);
+                self.refresh_grapple_overlay();
+            }
+            KeyCode::Char('J')
+            | KeyCode::Char('j')
+                if key.code == KeyCode::Char('J')
+                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let idx = self.grapple_menu.as_ref().map_or(0, |s| s.selected);
+                if let Some(new_idx) = self.ensure_grapple_store().move_tag(idx, 1)
+                    && let Some(s) = self.grapple_menu.as_mut()
+                {
+                    s.selected = new_idx;
+                }
+                self.refresh_grapple_overlay();
+            }
+            KeyCode::Char('K')
+            | KeyCode::Char('k')
+                if key.code == KeyCode::Char('K')
+                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let idx = self.grapple_menu.as_ref().map_or(0, |s| s.selected);
+                if let Some(new_idx) = self.ensure_grapple_store().move_tag(idx, -1)
+                    && let Some(s) = self.grapple_menu.as_mut()
+                {
+                    s.selected = new_idx;
+                }
+                self.refresh_grapple_overlay();
+            }
+            KeyCode::Char('c') if key.modifiers.is_empty() => {
+                self.grapple_reset();
+            }
+            _ => {}
+        }
+    }
+
+    async fn execute_grapple_ex_command(&mut self, arg: &str) {
+        let mut parts = arg.split_whitespace();
+        let sub = parts.next().unwrap_or("toggle");
+        match sub {
+            "toggle" => self.grapple_toggle(),
+            "tag" => {
+                let name = parts.next().map(String::from);
+                if let Some((path, cursor)) = self.active_file_path_and_cursor() {
+                    let store = self.ensure_grapple_store();
+                    store.tag(&path, name.clone(), Some(cursor));
+                    let label = store.scope.label.clone();
+                    self.status_message = format!("Grapple [{label}]: tagged {}", path.display());
+                } else {
+                    self.status_message = "Grapple: active buffer is not a file".into();
+                }
+            }
+            "untag" => {
+                if let Some((path, _)) = self.active_file_path_and_cursor() {
+                    let removed = self.ensure_grapple_store().untag(&path);
+                    self.status_message = if removed {
+                        format!("Grapple: untagged {}", path.display())
+                    } else {
+                        "Grapple: file is not tagged".into()
+                    };
+                }
+            }
+            "toggle_tags" | "open_tags" | "tags" => self.grapple_toggle_menu(),
+            "cycle_tags" | "cycle" => {
+                let dir = parts.next().unwrap_or("next");
+                let next = !matches!(dir, "prev" | "previous" | "backward");
+                self.grapple_cycle(next).await;
+            }
+            "select" => {
+                let Some(key) = parts.next() else {
+                    self.status_message = "Usage: :Grapple select <index|name>".into();
+                    return;
+                };
+                let tag = {
+                    let store = self.ensure_grapple_store();
+                    if let Ok(idx) = key.parse::<usize>() {
+                        store.select_index(idx).cloned()
+                    } else {
+                        store.select_name(key).cloned()
+                    }
+                };
+                if let Some(tag) = tag {
+                    self.grapple_open_tag(tag, None).await;
+                } else {
+                    self.status_message = format!("Grapple: no tag matching `{key}`");
+                }
+            }
+            "reset" | "clear" => self.grapple_reset(),
+            other => {
+                self.status_message = format!("Unknown Grapple subcommand: {other}");
+            }
+        }
     }
 }
 
@@ -10960,5 +11390,92 @@ on_save = false
         ed.execute_ex_command("set noformat_on_save").await;
         ed.execute_ex_command("w").await;
         assert_eq!(ed.active().text(), "lower again\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_grapple_quick_list_per_branch_and_menu() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let grapple_dir = dir.path().join("grapple-store");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+
+        git(&["init", "-b", "main"]);
+        let f1 = repo.join("one.txt");
+        let f2 = repo.join("two.txt");
+        let f3 = repo.join("three.txt");
+        std::fs::write(&f1, "line1\nline2\nline3\n").unwrap();
+        std::fs::write(&f2, "two-a\ntwo-b\n").unwrap();
+        std::fs::write(&f3, "three-a\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.undofile = false;
+        cfg.grapple.save_path = Some(grapple_dir.clone());
+
+        let mut ed = Editor::new(repo.clone(), cfg.clone(), LanguagesConfig::default(), false);
+
+        // 1. Tag one.txt on line 2 via `<leader>ha`
+        ed.open_path(&f1).await.unwrap();
+        send_keys(&mut ed, &[key('j'), key(' '), key('h'), key('a')]).await;
+        assert!(ed.status_message.contains("tagged one.txt"));
+
+        // 2. Tag two.txt via `<leader>ha`
+        ed.open_path(&f2).await.unwrap();
+        send_keys(&mut ed, &[key(' '), key('h'), key('a')]).await;
+        assert!(ed.status_message.contains("tagged two.txt"));
+
+        // 3. Cycle tags with `]h` and `[h` (restores line 2 cursor on one.txt!)
+        send_keys(&mut ed, &[key(']'), key('h')]).await;
+        assert_eq!(ed.active().kind.file_path(), Some(f1.as_path()));
+        let (line, _) = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head);
+        assert_eq!(line, 1, "should restore saved 0-based line 1 cursor");
+
+        send_keys(&mut ed, &[key('['), key('h')]).await;
+        assert_eq!(ed.active().kind.file_path(), Some(f2.as_path()));
+
+        // 4. Open Grapple menu with `<leader><leader>`, verify overlay renders, quick-select `1`
+        send_keys(&mut ed, &[key(' '), key(' ')]).await;
+        assert!(ed.grapple_menu.is_some());
+        assert!(matches!(ed.overlay, Some(Overlay::Grapple { .. })));
+        let mut surf = Surface::new(100, 30);
+        ed.render(&mut surf);
+
+        // Quick-select `1` jumps to one.txt and closes the menu
+        send_keys(&mut ed, &[key('1')]).await;
+        assert!(ed.grapple_menu.is_none());
+        assert_eq!(ed.active().kind.file_path(), Some(f1.as_path()));
+
+        // 5. Switch git branch to `feature` -> separate empty quick list!
+        git(&["checkout", "-b", "feature"]);
+        ed.open_path(&f3).await.unwrap();
+        ed.execute_ex_command("Grapple toggle").await;
+        assert!(ed.status_message.contains("[feature]"));
+        assert!(ed.status_message.contains("1 total"));
+
+        // 6. Switch back to `main` in a fresh Editor -> main's 2 tags are still persisted!
+        git(&["checkout", "main"]);
+        let mut ed2 = Editor::new(repo.clone(), cfg, LanguagesConfig::default(), false);
+        ed2.execute_ex_command("Grapple select 2").await;
+        assert_eq!(
+            std::fs::canonicalize(ed2.active().kind.file_path().unwrap()).unwrap(),
+            std::fs::canonicalize(&f2).unwrap()
+        );
     }
 }

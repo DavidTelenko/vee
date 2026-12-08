@@ -510,6 +510,39 @@ impl Default for WhichKeyConfig {
     }
 }
 
+/// `grapple.nvim` per-branch quick list configuration (`[grapple]` in `config.toml`),
+/// matching `~/.configs/configs/nvim/lua/plugins/menus/grapple.lua`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrappleConfig {
+    /// Scope used to partition quick lists (`"git_branch"` | `"git"` | `"cwd"` | `"global"`).
+    pub scope: String,
+    /// Quick-select keys shown and bound in the Grapple menu (default `"123456789"`).
+    pub quick_select: String,
+    /// Popup width fraction (`0.2..=1.0`, matching `win_opts.width = 0.95`).
+    pub width: f32,
+    /// Popup height fraction (`0.2..=1.0`, matching `win_opts.height = 0.8`).
+    pub height: f32,
+    /// Popup border style (`"rounded"` | `"plain"` | `"double"` | `"none"`).
+    pub border: String,
+    /// Optional custom save directory (defaults to `~/.local/share/vee/grapple`).
+    #[serde(default)]
+    pub save_path: Option<PathBuf>,
+}
+
+impl Default for GrappleConfig {
+    fn default() -> Self {
+        Self {
+            scope: "git_branch".to_string(),
+            quick_select: "123456789".to_string(),
+            width: 0.95,
+            height: 0.8,
+            border: "rounded".to_string(),
+            save_path: None,
+        }
+    }
+}
+
 /// LSP configuration (`[lsp]` in `config.toml`), piggybacking off Neovim's Mason binaries by default
 /// (`~/.local/share/nvim/mason/bin`) while letting users override binary paths per language.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -894,6 +927,9 @@ pub struct EditorConfig {
     /// `which-key.nvim` live keybinding guide popup (`[which_key]`).
     #[serde(default)]
     pub which_key: WhichKeyConfig,
+    /// `grapple.nvim` per-branch quick list (`[grapple]`).
+    #[serde(default)]
+    pub grapple: GrappleConfig,
 }
 
 impl Default for EditorConfig {
@@ -931,6 +967,7 @@ impl Default for EditorConfig {
             lsp: LspConfig::default(),
             format: FormatConfig::default(),
             which_key: WhichKeyConfig::default(),
+            grapple: GrappleConfig::default(),
         }
     }
 }
@@ -1004,6 +1041,13 @@ impl EditorConfig {
             return Some(expand_tilde(dir));
         }
         state_dir().map(|d| d.join("undo"))
+    }
+
+    pub fn resolved_grapple_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.grapple.save_path {
+            return Some(expand_tilde(dir));
+        }
+        data_dir().map(|d| d.join("grapple"))
     }
 }
 
@@ -1116,6 +1160,17 @@ pub fn state_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .map(|h| h.join(".local/state/vee"))
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("vee"));
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".local/share/vee"))
 }
 
 pub fn themes_dir() -> Option<PathBuf> {
