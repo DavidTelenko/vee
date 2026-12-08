@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use vee_core::{Diagnostic, DiagnosticSeverity};
 pub enum LspEvent {
     Diagnostics {
         path: PathBuf,
+        version: Option<i64>,
         diagnostics: Vec<Diagnostic>,
     },
     ClientReady {
@@ -35,6 +36,7 @@ type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
 pub struct LspClient {
     pub language: String,
     next_id: AtomicI64,
+    save_include_text: AtomicBool,
     outbound_tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
 }
@@ -101,25 +103,50 @@ impl LspClient {
 
         // Reader task
         let pending_reader = pending.clone();
+        let outbound_reply = outbound_tx.clone();
         tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             loop {
                 let Ok(Some(msg)) = read_lsp_message(&mut buf_reader).await else {
                     break;
                 };
-                if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
-                    if msg.get("method").is_none() {
+                let has_method = msg.get("method").and_then(|v| v.as_str());
+                let raw_id = msg.get("id");
+                if let (Some(id_val), None) = (raw_id, has_method) {
+                    if let Some(id) = id_val.as_i64() {
                         if let Some(tx) = pending_reader.lock().await.remove(&id) {
                             if let Some(err) = msg.get("error") {
                                 let _ = tx.send(Err(anyhow!("LSP error: {err}")));
                             } else {
-                                let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                                let _ =
+                                    tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                             }
                         }
-                        continue;
                     }
+                    continue;
                 }
-                if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+                if let (Some(id_val), Some(method)) = (raw_id, has_method) {
+                    // Server-to-client request: respond so the server never stalls.
+                    let result = match method {
+                        "workspace/configuration" => {
+                            let count = msg
+                                .get("params")
+                                .and_then(|p| p.get("items"))
+                                .and_then(|i| i.as_array())
+                                .map_or(0, |a| a.len());
+                            Value::Array(vec![Value::Null; count])
+                        }
+                        _ => Value::Null,
+                    };
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": result,
+                    });
+                    let _ = outbound_reply.send(reply.to_string());
+                    continue;
+                }
+                if let Some(method) = has_method {
                     handle_notification(method, msg.get("params"), &events_tx);
                 }
             }
@@ -128,6 +155,7 @@ impl LspClient {
         Self {
             language: language.into(),
             next_id: AtomicI64::new(1),
+            save_include_text: AtomicBool::new(false),
             outbound_tx,
             pending,
         }
@@ -171,15 +199,32 @@ impl LspClient {
                     "processId": std::process::id(),
                     "rootUri": root_uri,
                     "capabilities": {
+                        "workspace": {
+                            "didChangeWatchedFiles": { "dynamicRegistration": true }
+                        },
                         "textDocument": {
+                            "synchronization": {
+                                "dynamicRegistration": false,
+                                "willSave": false,
+                                "willSaveWaitUntil": false,
+                                "didSave": true
+                            },
                             "hover": { "contentFormat": ["markdown", "plaintext"] },
                             "completion": { "completionItem": { "snippetSupport": false } },
-                            "publishDiagnostics": {}
+                            "publishDiagnostics": { "versionSupport": true }
                         }
                     }
                 }),
             )
             .await?;
+        let include_text = res
+            .get("capabilities")
+            .and_then(|c| c.get("textDocumentSync"))
+            .and_then(|sync| sync.get("save"))
+            .and_then(|save| save.get("includeText"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.save_include_text.store(include_text, Ordering::Relaxed);
         self.notify("initialized", json!({}))?;
         Ok(res)
     }
@@ -210,11 +255,28 @@ impl LspClient {
         )
     }
 
-    pub fn did_save(&self, path: &Path) -> Result<()> {
+    pub fn did_save(&self, path: &Path, text: Option<&str>) -> Result<()> {
+        let uri = path_to_uri(path)?;
+        let params = if self.save_include_text.load(Ordering::Relaxed) {
+            if let Some(t) = text {
+                json!({ "textDocument": { "uri": uri }, "text": t })
+            } else {
+                json!({ "textDocument": { "uri": uri } })
+            }
+        } else {
+            json!({ "textDocument": { "uri": uri } })
+        };
+        self.notify("textDocument/didSave", params)
+    }
+
+    /// Notifies the language server of a watched-file change (`1` = Created, `2` = Changed, `3` = Deleted).
+    pub fn did_change_watched_files(&self, path: &Path, change_type: u8) -> Result<()> {
         let uri = path_to_uri(path)?;
         self.notify(
-            "textDocument/didSave",
-            json!({ "textDocument": { "uri": uri } }),
+            "workspace/didChangeWatchedFiles",
+            json!({
+                "changes": [{ "uri": uri, "type": change_type }]
+            }),
         )
     }
 
@@ -479,8 +541,10 @@ fn handle_notification(
                     });
                 }
             }
+            let version = p.get("version").and_then(|v| v.as_i64());
             let _ = events_tx.send(LspEvent::Diagnostics {
                 path,
+                version,
                 diagnostics: diags,
             });
         }
@@ -588,11 +652,155 @@ mod tests {
 
         let ev = rx.recv().await.unwrap();
         match ev {
-            LspEvent::Diagnostics { diagnostics, .. } => {
+            LspEvent::Diagnostics {
+                diagnostics,
+                version,
+                ..
+            } => {
+                assert_eq!(version, None);
                 assert_eq!(diagnostics.len(), 1);
                 assert_eq!(diagnostics[0].message, "unused variable");
             }
             _ => panic!("expected diagnostics event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_lsp_did_save_clears_diagnostics_and_replies_to_server_requests() {
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            let mut got_config_reply = false;
+            while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
+                if msg.get("method").is_none() && msg.get("id") == Some(&json!(99)) {
+                    assert_eq!(msg.get("result"), Some(&json!([null, null])));
+                    got_config_reply = true;
+                    continue;
+                }
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").and_then(|v| v.as_i64());
+                match method {
+                    "initialize" => {
+                        let did_save_cap = msg["params"]["capabilities"]["textDocument"]
+                            ["synchronization"]["didSave"]
+                            .as_bool();
+                        assert_eq!(did_save_cap, Some(true));
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "capabilities": {
+                                    "textDocumentSync": {
+                                        "openClose": true,
+                                        "change": 1,
+                                        "save": { "includeText": true }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "initialized" => {
+                        // Send a server->client workspace/configuration request
+                        let req = json!({
+                            "jsonrpc": "2.0",
+                            "id": 99,
+                            "method": "workspace/configuration",
+                            "params": { "items": [{ "section": "rust-analyzer" }, { "section": "check" }] }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", req.len(), req);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "textDocument/didOpen" => {
+                        let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap();
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics",
+                            "params": {
+                                "uri": uri,
+                                "version": 0,
+                                "diagnostics": [{
+                                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                                    "severity": 1,
+                                    "message": "expected `;`"
+                                }]
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", notif.len(), notif);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "textDocument/didSave" => {
+                        assert!(got_config_reply, "client should reply to server requests");
+                        assert_eq!(
+                            msg["params"]["text"].as_str(),
+                            Some("fn main() {}\n"),
+                            "didSave should include text when server sets includeText: true"
+                        );
+                        let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap();
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics",
+                            "params": {
+                                "uri": uri,
+                                "version": 1,
+                                "diagnostics": []
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", notif.len(), notif);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = LspClient::from_streams("rust", c_write, c_read, tx);
+        client.initialize(Path::new("/tmp")).await.unwrap();
+        client
+            .did_open(Path::new("/tmp/fix.rs"), "rust", 0, "fn main() {")
+            .unwrap();
+
+        match rx.recv().await.unwrap() {
+            LspEvent::Diagnostics {
+                diagnostics,
+                version,
+                ..
+            } => {
+                assert_eq!(version, Some(0));
+                assert_eq!(diagnostics.len(), 1);
+            }
+            _ => panic!("expected initial error diagnostic"),
+        }
+
+        client
+            .did_change(Path::new("/tmp/fix.rs"), 1, "fn main() {}\n")
+            .unwrap();
+        client
+            .did_save(Path::new("/tmp/fix.rs"), Some("fn main() {}\n"))
+            .unwrap();
+        client
+            .did_change_watched_files(Path::new("/tmp/fix.rs"), 2)
+            .unwrap();
+
+        match rx.recv().await.unwrap() {
+            LspEvent::Diagnostics {
+                diagnostics,
+                version,
+                ..
+            } => {
+                assert_eq!(version, Some(1));
+                assert!(diagnostics.is_empty(), "diagnostics should clear on save");
+            }
+            _ => panic!("expected cleared diagnostics after save"),
         }
     }
 }

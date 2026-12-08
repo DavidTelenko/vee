@@ -248,6 +248,7 @@ pub struct Editor {
 
     pub lsp_clients: HashMap<String, Arc<LspClient>>,
     lsp_spawning: std::collections::HashSet<String>,
+    lsp_opened_docs: std::collections::HashSet<(String, PathBuf)>,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
     pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,
     pub completion_items: Option<(Vec<(String, String)>, usize)>,
@@ -356,6 +357,7 @@ impl Editor {
             hop: None,
             lsp_clients: HashMap::new(),
             lsp_spawning: std::collections::HashSet::new(),
+            lsp_opened_docs: std::collections::HashSet::new(),
             lsp_events_tx,
             lsp_events_rx,
             completion_items: None,
@@ -608,11 +610,11 @@ impl Editor {
             return self.open_oil(path, true);
         }
 
-        let abs = if path.is_absolute() {
+        let abs = normalize_lexical_path(&if path.is_absolute() {
             path.to_path_buf()
         } else {
             self.workspace_root.join(path)
-        };
+        });
 
         // Reuse already open buffer if present (and reload if changed on disk while clean)
         if let Some((&id, _)) = self
@@ -1284,7 +1286,9 @@ impl Editor {
         };
 
         if let Some(client) = self.lsp_clients.get(&lang) {
-            let _ = client.did_open(&path, &lang, buf.version as i32, &buf.text());
+            if self.lsp_opened_docs.insert((lang.clone(), path.clone())) {
+                let _ = client.did_open(&path, &lang, buf.version as i32, &buf.text());
+            }
             return;
         }
 
@@ -1298,13 +1302,10 @@ impl Editor {
             let args = resolved.args;
             let root = self.workspace_root.clone();
             let tx = self.lsp_events_tx.clone();
-            let text = buf.text();
-            let version = buf.version as i32;
             tokio::spawn(async move {
                 match LspClient::spawn(lang.clone(), &cmd, &args, &root, tx.clone()).await {
                     Ok(client) => {
                         let client = Arc::new(client);
-                        let _ = client.did_open(&path, &lang, version, &text);
                         let _ = tx.send(LspEvent::ClientReady {
                             language: lang,
                             client,
@@ -1387,20 +1388,41 @@ impl Editor {
         }
         while let Ok(ev) = self.lsp_events_rx.try_recv() {
             match ev {
-                LspEvent::Diagnostics { path, diagnostics } => {
+                LspEvent::Diagnostics {
+                    path,
+                    version,
+                    diagnostics,
+                } => {
                     for b in self.buffers.values_mut() {
-                        if b.kind.file_path() == Some(path.as_path()) {
+                        if let Some(buf_path) = b.kind.file_path()
+                            && paths_match(buf_path, &path)
+                        {
+                            if let Some(diag_ver) = version
+                                && diag_ver < b.version as i64
+                            {
+                                continue;
+                            }
                             b.diagnostics = diagnostics.clone();
                         }
                     }
                 }
                 LspEvent::ClientReady { language, client } => {
                     self.lsp_spawning.remove(&language);
-                    // Send didOpen for any open buffers of this language.
+                    // Send didOpen once for any open buffers of this language (with latest text & version).
                     for b in self.buffers.values() {
                         if b.language.as_deref() == Some(language.as_str()) {
                             if let Some(path) = b.kind.file_path() {
-                                let _ = client.did_open(path, &language, b.version as i32, &b.text());
+                                if self
+                                    .lsp_opened_docs
+                                    .insert((language.clone(), path.to_path_buf()))
+                                {
+                                    let _ = client.did_open(
+                                        path,
+                                        &language,
+                                        b.version as i32,
+                                        &b.text(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -3619,6 +3641,7 @@ impl Editor {
                             self.status_message =
                                 format!("Undotree: jumped buffer to node #{}", node_id.0);
                         }
+                        self.resync_buffer_after_undo(target_id);
                     }
                 }
                 true
@@ -6578,7 +6601,8 @@ impl Editor {
                         self.reload_git_base_and_signs(id);
                         if let Some(lang) = self.active().language.clone() {
                             if let Some(client) = self.lsp_clients.get(&lang) {
-                                let _ = client.did_save(&target);
+                                let _ = client.did_save(&target, Some(&text));
+                                let _ = client.did_change_watched_files(&target, 2);
                             }
                         }
                         self.status_message =
@@ -7750,12 +7774,26 @@ impl Editor {
 
     fn resync_after_undo(&mut self) {
         let id = self.active_buffer;
+        self.resync_buffer_after_undo(id);
+    }
+
+    fn resync_buffer_after_undo(&mut self, id: BufferId) {
         if let Some(state) = self.syntax_states.get_mut(&id) {
             let buf = self.buffers.get(&id).unwrap();
             state.parse_full(&buf.rope);
         }
         self.highlight_cache.remove(&id);
         self.refresh_git_signs(id);
+        self.notify_lsp_did_change(id);
+    }
+
+    fn notify_lsp_did_change(&self, id: BufferId) {
+        if let Some(buf) = self.buffers.get(&id)
+            && let (Some(lang), Some(path)) = (&buf.language, buf.kind.file_path())
+            && let Some(client) = self.lsp_clients.get(lang)
+        {
+            let _ = client.did_change(path, buf.version as i32, &buf.text());
+        }
     }
 
     fn start_edit_recording(&mut self, first_key: KeyEvent) {
@@ -8117,6 +8155,35 @@ fn delete_last_word_in_string(s: &mut String) {
         {
             s.pop();
         }
+    }
+}
+
+/// Lexically normalizes `.` and `..` path components without requiring the path to exist on disk.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Returns true if two paths refer to the same file (fast equality check with canonicalize fallback).
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => normalize_lexical_path(a) == normalize_lexical_path(b),
     }
 }
 
@@ -10459,5 +10526,204 @@ mod tests {
         .await;
         assert_eq!(ed.mode, Mode::Normal);
         assert_eq!(ed.active().text(), "x  y\nz\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_lsp_diagnostics_clear_on_save_and_undo() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        // Open via relative `./lib.rs` to also exercise path normalization
+        ed.open_path("./lib.rs").await.unwrap();
+
+        // Wire an in-process mock LSP server that checks whether the saved document contains "ERR".
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            let mut latest_text = String::new();
+            let mut latest_ver: i64 = 0;
+
+            async fn read_msg<R: tokio::io::AsyncRead + Unpin>(
+                r: &mut BufReader<R>,
+            ) -> Option<serde_json::Value> {
+                let mut len = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).await.ok()? == 0 {
+                        return None;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                        len = rest.trim().parse::<usize>().ok();
+                    }
+                }
+                let mut buf = vec![0u8; len?];
+                r.read_exact(&mut buf).await.ok()?;
+                serde_json::from_slice(&buf).ok()
+            }
+
+            while let Some(msg) = read_msg(&mut reader).await {
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").and_then(|v| v.as_i64());
+                match method {
+                    "initialize" => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "capabilities": {
+                                    "textDocumentSync": {
+                                        "openClose": true,
+                                        "change": 1,
+                                        "save": { "includeText": true }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "textDocument/didOpen" => {
+                        latest_text = msg["params"]["textDocument"]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        latest_ver = msg["params"]["textDocument"]["version"]
+                            .as_i64()
+                            .unwrap_or(0);
+                    }
+                    "textDocument/didChange" => {
+                        latest_text = msg["params"]["contentChanges"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        latest_ver = msg["params"]["textDocument"]["version"]
+                            .as_i64()
+                            .unwrap_or(0);
+                    }
+                    "textDocument/didSave" => {
+                        let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap();
+                        let text = msg["params"]
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&latest_text);
+                        let diags = if text.contains("ERR") {
+                            serde_json::json!([{
+                                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                                "severity": 1,
+                                "message": "syntax error: ERR"
+                            }])
+                        } else {
+                            serde_json::json!([])
+                        };
+                        let notif = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics",
+                            "params": {
+                                "uri": uri,
+                                "version": latest_ver,
+                                "diagnostics": diags
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", notif.len(), notif);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = Arc::new(LspClient::from_streams(
+            "rust",
+            c_write,
+            c_read,
+            ed.lsp_events_tx.clone(),
+        ));
+        client.initialize(dir.path()).await.unwrap();
+        let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+            language: "rust".into(),
+            client,
+        });
+        ed.poll_lsp_events();
+
+        // 1. Introduce an error and save -> server reports 1 error diagnostic
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                key('E'),
+                key('R'),
+                key('R'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        ed.execute_ex_command("w").await;
+        for _ in 0..40 {
+            ed.poll_lsp_events();
+            if !ed.active().diagnostics.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(ed.active().diagnostics.len(), 1);
+        assert_eq!(ed.active().diagnostics[0].message, "syntax error: ERR");
+
+        // 2. Fix the error via `u` (undo) and save -> resync_after_undo must send didChange,
+        //    and didSave must clear diagnostics to empty!
+        send_keys(&mut ed, &[key('u')]).await;
+        ed.execute_ex_command("w").await;
+        for _ in 0..40 {
+            ed.poll_lsp_events();
+            if ed.active().diagnostics.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            ed.active().diagnostics.is_empty(),
+            "diagnostics should be cleared after fixing via undo and saving"
+        );
+
+        // 3. Stale versioned diagnostic from an older buffer version must be ignored
+        let stale_ver = (ed.active().version as i64) - 1;
+        let _ = ed.lsp_events_tx.send(LspEvent::Diagnostics {
+            path: file.clone(),
+            version: Some(stale_ver),
+            diagnostics: vec![vee_core::Diagnostic {
+                line: 0,
+                col: 0,
+                end_line: 0,
+                end_col: 3,
+                severity: DiagnosticSeverity::Error,
+                message: "stale error".into(),
+                source: None,
+            }],
+        });
+        ed.poll_lsp_events();
+        assert!(
+            ed.active().diagnostics.is_empty(),
+            "stale versioned diagnostics must not overwrite newer buffer state"
+        );
     }
 }
