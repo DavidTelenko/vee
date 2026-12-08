@@ -1,7 +1,10 @@
-# Plan: Support Ctrl+Backspace (and Ctrl+H / Ctrl+W / Ctrl+U) in FFF Search Entry
+# Plan: Add Regex (and Fuzzy) Grep Mode to FFF Live Grep
 
-1. In `crates/vee-editor/src/editor.rs` (`handle_finder_key`):
-   - Handle `(CONTROL, Backspace)`, `(CONTROL, Char('h'))`, `(CONTROL, Char('w'))`, and `(ALT, Backspace)` by deleting the previous word backward from the finder prompt buffer.
-   - Handle `(CONTROL, Char('u'))` to clear the prompt and `(CONTROL, Char('c'))` to close the finder.
-   - Guard `KeyCode::Char(c)` so `CONTROL`/`ALT` combinations do not insert stray characters into the search entry.
-2. Add an E2E unit test verifying `Ctrl+Backspace`, `Ctrl+H`, `Ctrl+W`, and `Ctrl+U` in the finder prompt.
+1. In `crates/vee-finder/src/lib.rs`:
+   - Add `FinderGrepMode { Plain, Regex, Fuzzy }` with `.cycle()` (`Plain -> Regex -> Fuzzy -> Plain`) and `.label()`.
+   - Add `FffEngine::live_grep_with_mode(&self, query_str, mode, limit) -> (Vec<PickerItem>, Option<String>)` passing `fff_search::GrepMode` in `GrepSearchOptions` and returning `regex_fallback_error` (mirroring `fff.nvim`).
+2. In `crates/vee-editor/src/editor.rs`:
+   - Track `grep_mode: FinderGrepMode` and `grep_regex_error: Option<String>` in `FinderSession`.
+   - Bind `<S-Tab>` (`KeyCode::BackTab`) in `handle_finder_key` (matching `fff.nvim`'s `cycle_grep_modes = '<S-Tab>'`) to cycle grep modes in LiveGrep and refresh results.
+   - Display active grep mode (and any regex fallback error) in the LiveGrep overlay title.
+3. Add unit tests in `vee-finder` and `vee-editor` verifying regex matching, invalid-regex fallback, and `<S-Tab>` cycling.

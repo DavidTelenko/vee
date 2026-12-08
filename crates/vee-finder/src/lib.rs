@@ -4,13 +4,48 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use fff_search::file_picker::FilePicker;
 use fff_search::frecency::FrecencyTracker;
-use fff_search::grep::GrepSearchOptions;
+use fff_search::grep::{GrepMode, GrepSearchOptions};
 use fff_search::query_tracker::QueryTracker;
 use fff_search::{
     FFFMode, FilePickerOptions, FuzzySearchOptions, PaginationArgs, QueryParser, SharedFilePicker,
     SharedFrecency, SharedQueryTracker,
 };
 use vee_core::BufferId;
+
+/// Live grep mode cycling order matching `fff.nvim` (`plain` -> `regex` -> `fuzzy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FinderGrepMode {
+    #[default]
+    Plain,
+    Regex,
+    Fuzzy,
+}
+
+impl FinderGrepMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Plain => Self::Regex,
+            Self::Regex => Self::Fuzzy,
+            Self::Fuzzy => Self::Plain,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Regex => "regex",
+            Self::Fuzzy => "fuzzy",
+        }
+    }
+
+    fn to_fff(self) -> GrepMode {
+        match self {
+            Self::Plain => GrepMode::PlainText,
+            Self::Regex => GrepMode::Regex,
+            Self::Fuzzy => GrepMode::Fuzzy,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
@@ -147,27 +182,37 @@ impl FffEngine {
             .collect()
     }
 
-    /// Performs SIMD-accelerated live grep across indexed files via `fff-search`.
-    pub fn live_grep(&self, query_str: &str, limit: usize) -> Vec<PickerItem> {
+    /// Performs SIMD-accelerated live grep across indexed files via `fff-search`
+    /// using the selected [`FinderGrepMode`] (`Plain`, `Regex`, or `Fuzzy`).
+    /// Returns `(matches, regex_fallback_error)`.
+    pub fn live_grep_with_mode(
+        &self,
+        query_str: &str,
+        mode: FinderGrepMode,
+        limit: usize,
+    ) -> (Vec<PickerItem>, Option<String>) {
         if query_str.trim().is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let Ok(picker_guard) = self.shared_picker.read() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let Some(picker) = picker_guard.as_ref() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
 
         let parser = QueryParser::default();
         let query = parser.parse(query_str);
         let opts = GrepSearchOptions {
             max_matches_per_file: 10,
+            mode: mode.to_fff(),
             ..Default::default()
         };
 
         let res = picker.grep(&query, &opts);
-        res.matches
+        let fallback_err = res.regex_fallback_error.clone();
+        let items = res
+            .matches
             .into_iter()
             .take(limit)
             .filter_map(|m| {
@@ -185,7 +230,14 @@ impl FffEngine {
                     preview_override: None,
                 })
             })
-            .collect()
+            .collect();
+        (items, fallback_err)
+    }
+
+    /// Performs SIMD-accelerated plain-text live grep across indexed files via `fff-search`.
+    pub fn live_grep(&self, query_str: &str, limit: usize) -> Vec<PickerItem> {
+        self.live_grep_with_mode(query_str, FinderGrepMode::Plain, limit)
+            .0
     }
 
     /// Records file access into LMDB frecency tracker so frequently opened files rank higher.
@@ -374,5 +426,13 @@ mod tests {
 
         let grep = engine.live_grep("magic_needle", 20);
         assert!(grep.iter().any(|m| m.display.contains("beta.rs")));
+
+        // Plain mode treats `beta_\w+_needle` literally (0 matches), while Regex mode matches `beta.rs`!
+        let (plain_re, _) = engine.live_grep_with_mode(r"beta_\w+_needle", FinderGrepMode::Plain, 20);
+        assert!(plain_re.is_empty());
+        let (regex_re, err) =
+            engine.live_grep_with_mode(r"beta_\w+_needle", FinderGrepMode::Regex, 20);
+        assert!(err.is_none());
+        assert!(regex_re.iter().any(|m| m.display.contains("beta.rs")));
     }
 }

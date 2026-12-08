@@ -10,7 +10,9 @@ use vee_core::{
     Assoc, Buffer, BufferId, BufferKind, Change, Cursor, CursorSet, DiagnosticSeverity,
     HighlightSpan, RegisterBank, RegisterContent, Transaction, UndoNodeId,
 };
-use vee_finder::{FffEngine, PickerItem, PickerKind, filter_items, load_preview_data};
+use vee_finder::{
+    FffEngine, FinderGrepMode, PickerItem, PickerKind, filter_items, load_preview_data,
+};
 use vee_format::{diff_to_transaction, run_external_formatter};
 use vee_git::{CommitOptions, GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent};
@@ -116,6 +118,8 @@ pub struct FinderSession {
     pub all_items: Vec<PickerItem>,
     pub filtered: Vec<PickerItem>,
     pub selected: usize,
+    pub grep_mode: FinderGrepMode,
+    pub grep_regex_error: Option<String>,
     pub cached_preview_key: Option<(Option<PathBuf>, Option<usize>, String)>,
     pub cached_preview: Option<(
         String,
@@ -751,6 +755,8 @@ impl Editor {
             all_items,
             filtered: Vec::new(),
             selected: 0,
+            grep_mode: FinderGrepMode::Plain,
+            grep_regex_error: None,
             cached_preview_key: None,
             cached_preview: None,
             preview_syntax_states: HashMap::new(),
@@ -778,8 +784,12 @@ impl Editor {
             }
             PickerKind::LiveGrep => {
                 if let Some(fff) = &self.fff {
-                    fff.live_grep(&query, 100)
+                    let (items, regex_err) =
+                        fff.live_grep_with_mode(&query, session.grep_mode, 100);
+                    session.grep_regex_error = regex_err;
+                    items
                 } else {
+                    session.grep_regex_error = None;
                     Vec::new()
                 }
             }
@@ -851,7 +861,19 @@ impl Editor {
             };
         let preview_text = preview_lines.join("\n");
 
-        let title = session.kind.title().to_string();
+        let title = if session.kind == PickerKind::LiveGrep {
+            if let Some(err) = &session.grep_regex_error {
+                format!(
+                    "Grep [{} | fallback: {}] (S-Tab: mode)",
+                    session.grep_mode.label(),
+                    err
+                )
+            } else {
+                format!("Grep [{}] (S-Tab: mode)", session.grep_mode.label())
+            }
+        } else {
+            session.kind.title().to_string()
+        };
         let results_display: Vec<String> =
             session.filtered.iter().map(|i| i.display.clone()).collect();
         let selected = session.selected;
@@ -1622,6 +1644,15 @@ impl Editor {
             (_, KeyCode::Esc) | (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
                 self.finder = None;
                 self.overlay = None;
+            }
+            // `<S-Tab>` (and `<A-r>`) cycles grep mode: plain -> regex -> fuzzy (fff.nvim `cycle_grep_modes`)
+            (_, KeyCode::BackTab) | (KeyModifiers::ALT, KeyCode::Char('r')) => {
+                if let Some(s) = &mut self.finder
+                    && s.kind == PickerKind::LiveGrep
+                {
+                    s.grep_mode = s.grep_mode.cycle();
+                    self.update_finder_results();
+                }
             }
             (KeyModifiers::CONTROL, KeyCode::Char('n')) | (_, KeyCode::Down) => {
                 if let Some(s) = &mut self.finder {
@@ -6734,6 +6765,30 @@ mod tests {
             ed.active().text(),
             "let a   = 1\nlet bb  = 2\nlet ccc = 3\n"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_fff_live_grep_cycles_regex_mode_with_shift_tab() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_finder(PickerKind::LiveGrep);
+
+        let title = |ed: &Editor| match &ed.overlay {
+            Some(Overlay::Finder { title, .. }) => title.clone(),
+            _ => panic!("expected Finder overlay"),
+        };
+        assert!(title(&ed).contains("[plain]"));
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)]).await;
+        assert!(title(&ed).contains("[regex]"));
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)]).await;
+        assert!(title(&ed).contains("[fuzzy]"));
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)]).await;
+        assert!(title(&ed).contains("[plain]"));
     }
 
     #[tokio::test]
