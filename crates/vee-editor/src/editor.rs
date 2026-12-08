@@ -4956,14 +4956,56 @@ impl Editor {
                 "list" => self.config.listchars.enabled = true,
                 "nolist" => self.config.listchars.enabled = false,
                 "list!" => self.config.listchars.enabled = !self.config.listchars.enabled,
+                "trim" | "trim_trailing_whitespace" => {
+                    self.config.trim_trailing_whitespace = true;
+                }
+                "notrim" | "notrim_trailing_whitespace" => {
+                    self.config.trim_trailing_whitespace = false;
+                }
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
+            "trim" | "TrimWhitespace" => {
+                let removed = self.trim_trailing_whitespace_in_active_buffer();
+                self.status_message = format!("Trimmed trailing whitespace on {removed} line(s)");
+            }
             _ => {
                 if !self.execute_fugitive_ex_command(cmd, arg).await {
                     self.status_message = format!("Not an editor command: {cmd}");
                 }
             }
         }
+    }
+
+    /// Removes trailing spaces and tabs from every line in the active buffer as one undoable transaction.
+    /// Returns the number of lines modified.
+    pub fn trim_trailing_whitespace_in_active_buffer(&mut self) -> usize {
+        let buf = self.active();
+        let total = buf.line_count();
+        let mut changes = Vec::new();
+        for l in 0..total {
+            let line_start = buf.rope.line_to_char(l);
+            let slice = buf.rope.line(l);
+            let mut end = slice.len_chars();
+            while end > 0 && matches!(slice.char(end - 1), '\n' | '\r') {
+                end -= 1;
+            }
+            let content_end = end;
+            while end > 0 && matches!(slice.char(end - 1), ' ' | '\t') {
+                end -= 1;
+            }
+            if end < content_end {
+                changes.push(Change::new(line_start + end, line_start + content_end, ""));
+            }
+        }
+        let count = changes.len();
+        if !changes.is_empty() {
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                "trim trailing whitespace",
+                Assoc::Before,
+            );
+        }
+        count
     }
 
     pub(crate) async fn save_active_buffer(&mut self, path_override: Option<&str>) {
@@ -5005,6 +5047,9 @@ impl Editor {
                 }
             }
             BufferKind::File(existing_path) => {
+                if self.config.trim_trailing_whitespace {
+                    self.trim_trailing_whitespace_in_active_buffer();
+                }
                 if self.config.format_on_save {
                     self.format_active_buffer().await;
                 }
@@ -5034,6 +5079,9 @@ impl Editor {
             }
             BufferKind::Scratch(_) => {
                 if let Some(p) = path_override {
+                    if self.config.trim_trailing_whitespace {
+                        self.trim_trailing_whitespace_in_active_buffer();
+                    }
                     let target = PathBuf::from(p);
                     let text = self.active().text();
                     if let Ok(()) = std::fs::write(&target, &text) {
@@ -7422,5 +7470,35 @@ mod tests {
         // `k` again moves to col 12 ('c')
         send_keys(&mut ed, &[key('k')]).await;
         assert_eq!(ed.active().cursors.primary().head, 12);
+    }
+
+    #[tokio::test]
+    async fn e2e_trim_trailing_whitespace_on_save() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("trailing.txt");
+        std::fs::write(&file, "hello   \nworld\t \n  indented  \n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Disabled by default -> :w preserves trailing whitespace
+        ed.execute_ex_command("w").await;
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "hello   \nworld\t \n  indented  \n"
+        );
+
+        // Enable -> :w strips trailing spaces/tabs while preserving leading indentation
+        ed.execute_ex_command("set trim").await;
+        ed.execute_ex_command("w").await;
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "hello\nworld\n  indented\n"
+        );
     }
 }

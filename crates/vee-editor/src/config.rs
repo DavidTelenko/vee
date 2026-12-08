@@ -307,6 +307,7 @@ struct EditorOverrides {
     tab_size: Option<usize>,
     leader: Option<char>,
     format_on_save: Option<bool>,
+    trim_trailing_whitespace: Option<bool>,
     enable_lsp: Option<bool>,
     wrap: Option<bool>,
 }
@@ -359,6 +360,7 @@ pub struct EditorConfig {
     pub tab_size: usize,
     pub leader: char,
     pub format_on_save: bool,
+    pub trim_trailing_whitespace: bool,
     pub enable_lsp: bool,
     pub wrap: bool,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
@@ -402,6 +404,7 @@ impl Default for EditorConfig {
             tab_size: 4,
             leader: ' ',
             format_on_save: false,
+            trim_trailing_whitespace: false,
             enable_lsp: true,
             wrap: false,
             editor: None,
@@ -445,6 +448,9 @@ impl EditorConfig {
             }
             if let Some(v) = ov.format_on_save {
                 cfg.format_on_save = v;
+            }
+            if let Some(v) = ov.trim_trailing_whitespace {
+                cfg.trim_trailing_whitespace = v;
             }
             if let Some(v) = ov.enable_lsp {
                 cfg.enable_lsp = v;
