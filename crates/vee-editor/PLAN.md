@@ -1,8 +1,8 @@
-# Plan: Hide Invisible Symbol Highlight in Zen Mode
+# Plan: Preserve Cursor Column on `j`/`k` Movement
 
-1. In `crates/vee-editor/src/config.rs` and `runtime/config.toml`:
-   - Add `show_listchars: bool` (default `false`) to `ZenConfig`.
+1. Root cause: horizontal motions (`w`, `W`, `b`, `B`, `e`, `E`, `f`/`F`/`t`/`T`/`;`/`,`, `%`, `MoveLeft`/`MoveRight`/`MoveWordForward`, etc.) did not clear `Cursor::sticky_col`. After pressing `j`/`k` at column 0 (`sticky_col = Some(0)`), moving horizontally with `w`/`e`/`f`/etc. left `sticky_col = Some(0)` stale, causing the next `j`/`k` to snap the cursor back to column 0.
 2. In `crates/vee-editor/src/editor.rs`:
-   - Track `saved_listchars_enabled: bool` on `Editor`.
-   - In `toggle_zen_mode()`, save `config.listchars.enabled` and set it to `config.zen.show_listchars` (`false` by default) when entering zen mode, and restore `saved_listchars_enabled` when exiting zen mode.
-3. Add an E2E render test verifying space/tab/trail invisible symbols are hidden while zen mode is ON and shown when zen mode is OFF.
+   - Clear `c.sticky_col = None` inside `move_all_cursors` and `move_visual_heads` by default so no horizontal motion or jump can leave a stale `sticky_col`.
+   - Add `move_all_cursors_keep_sticky` and `move_visual_heads_keep_sticky` and use them exclusively for vertical motions (`j`/`k`/`Up`/`Down`, `MoveUp`/`MoveDown`, `gg`, `G`, `half_page_scroll`).
+   - Clear `sticky_col` on direct cursor head updates (`multicursor_skip_occurrence`, `x` advance).
+3. Add E2E tests verifying `j -> w -> j -> k` preserves the current column (including across shorter/empty lines) instead of resetting to column 0.

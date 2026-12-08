@@ -1412,7 +1412,7 @@ impl Editor {
                 KeyAction::MoveUp => {
                     let wrap_w = self.active_wrap_width();
                     if is_visual {
-                        self.move_visual_heads(|rope, c| {
+                        self.move_visual_heads_keep_sticky(|rope, c| {
                             if let Some(w) = wrap_w {
                                 motion::move_up_wrapped(rope, c.head, 1, &mut c.sticky_col, w, false)
                             } else {
@@ -1420,7 +1420,7 @@ impl Editor {
                             }
                         });
                     } else {
-                        self.move_all_cursors(|rope, c| {
+                        self.move_all_cursors_keep_sticky(|rope, c| {
                             if let Some(w) = wrap_w {
                                 motion::move_up_wrapped(rope, c.head, 1, &mut c.sticky_col, w, is_insert)
                             } else {
@@ -1432,7 +1432,7 @@ impl Editor {
                 KeyAction::MoveDown => {
                     let wrap_w = self.active_wrap_width();
                     if is_visual {
-                        self.move_visual_heads(|rope, c| {
+                        self.move_visual_heads_keep_sticky(|rope, c| {
                             if let Some(w) = wrap_w {
                                 motion::move_down_wrapped(rope, c.head, 1, &mut c.sticky_col, w, false)
                             } else {
@@ -1440,7 +1440,7 @@ impl Editor {
                             }
                         });
                     } else {
-                        self.move_all_cursors(|rope, c| {
+                        self.move_all_cursors_keep_sticky(|rope, c| {
                             if let Some(w) = wrap_w {
                                 motion::move_down_wrapped(rope, c.head, 1, &mut c.sticky_col, w, is_insert)
                             } else {
@@ -2007,7 +2007,7 @@ impl Editor {
                         let line = self.count.take().unwrap_or(1).saturating_sub(1);
                         let max_line = self.active().line_count().saturating_sub(1);
                         let target_line = line.min(max_line);
-                        self.move_all_cursors(|rope, c| {
+                        self.move_all_cursors_keep_sticky(|rope, c| {
                             let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
                             let cur_col = c.head - rope.line_to_char(cur_line);
                             let col = *c.sticky_col.get_or_insert(cur_col);
@@ -2498,7 +2498,7 @@ impl Editor {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 let wrap_w = self.active_wrap_width();
-                self.move_all_cursors(|rope, c| {
+                self.move_all_cursors_keep_sticky(|rope, c| {
                     if let Some(w) = wrap_w {
                         motion::move_down_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
                     } else {
@@ -2508,7 +2508,7 @@ impl Editor {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 let wrap_w = self.active_wrap_width();
-                self.move_all_cursors(|rope, c| {
+                self.move_all_cursors_keep_sticky(|rope, c| {
                     if let Some(w) = wrap_w {
                         motion::move_up_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
                     } else {
@@ -2605,7 +2605,7 @@ impl Editor {
                 } else {
                     last_line
                 };
-                self.move_all_cursors(|rope, c| {
+                self.move_all_cursors_keep_sticky(|rope, c| {
                     let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
                     let cur_col = c.head - rope.line_to_char(cur_line);
                     let col = *c.sticky_col.get_or_insert(cur_col);
@@ -2846,6 +2846,7 @@ impl Editor {
                     {
                         cursor.anchor = target;
                         cursor.head = target;
+                        cursor.sticky_col = None;
                     }
                 }
                 self.clamp_normal_cursors();
@@ -3135,7 +3136,7 @@ impl Editor {
                 }
                 KeyCode::Char('k') => {
                     let wrap_w = self.active_wrap_width();
-                    self.move_all_cursors(|rope, c| {
+                    self.move_all_cursors_keep_sticky(|rope, c| {
                         if let Some(w) = wrap_w {
                             motion::move_up_wrapped(rope, c.head, 1, &mut c.sticky_col, w, true)
                         } else {
@@ -3146,7 +3147,7 @@ impl Editor {
                 }
                 KeyCode::Char('j') => {
                     let wrap_w = self.active_wrap_width();
-                    self.move_all_cursors(|rope, c| {
+                    self.move_all_cursors_keep_sticky(|rope, c| {
                         if let Some(w) = wrap_w {
                             motion::move_down_wrapped(rope, c.head, 1, &mut c.sticky_col, w, true)
                         } else {
@@ -3200,7 +3201,7 @@ impl Editor {
             }
             (_, KeyCode::Up) => {
                 let wrap_w = self.active_wrap_width();
-                self.move_all_cursors(|rope, c| {
+                self.move_all_cursors_keep_sticky(|rope, c| {
                     if let Some(w) = wrap_w {
                         motion::move_up_wrapped(rope, c.head, 1, &mut c.sticky_col, w, true)
                     } else {
@@ -3210,7 +3211,7 @@ impl Editor {
             }
             (_, KeyCode::Down) => {
                 let wrap_w = self.active_wrap_width();
-                self.move_all_cursors(|rope, c| {
+                self.move_all_cursors_keep_sticky(|rope, c| {
                     if let Some(w) = wrap_w {
                         motion::move_down_wrapped(rope, c.head, 1, &mut c.sticky_col, w, true)
                     } else {
@@ -3587,7 +3588,7 @@ impl Editor {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 let wrap_w = self.active_wrap_width();
-                self.move_visual_heads(|rope, c| {
+                self.move_visual_heads_keep_sticky(|rope, c| {
                     if let Some(w) = wrap_w {
                         motion::move_down_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
                     } else {
@@ -3597,7 +3598,7 @@ impl Editor {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 let wrap_w = self.active_wrap_width();
-                self.move_visual_heads(|rope, c| {
+                self.move_visual_heads_keep_sticky(|rope, c| {
                     if let Some(w) = wrap_w {
                         motion::move_up_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
                     } else {
@@ -4684,6 +4685,7 @@ impl Editor {
                 p.anchor = ns;
                 p.head = ns;
             }
+            p.sticky_col = None;
             let pref = *self.active().cursors.primary();
             self.active_mut().cursors.normalize(pref);
         }
@@ -5895,7 +5897,7 @@ impl Editor {
         self.record_current_point_jump();
         let half = (self.last_viewport_height / 2).max(1);
         if visual {
-            self.move_visual_heads(|rope, c| {
+            self.move_visual_heads_keep_sticky(|rope, c| {
                 if down {
                     motion::move_down(rope, c.head, half, &mut c.sticky_col, false)
                 } else {
@@ -5903,7 +5905,7 @@ impl Editor {
                 }
             });
         } else {
-            self.move_all_cursors(|rope, c| {
+            self.move_all_cursors_keep_sticky(|rope, c| {
                 if down {
                     motion::move_down(rope, c.head, half, &mut c.sticky_col, false)
                 } else {
@@ -6174,12 +6176,38 @@ impl Editor {
             let new_head = f(&buf.rope, c);
             c.head = new_head;
             c.anchor = new_head;
+            c.sticky_col = None;
+        }
+        let p = *buf.cursors.primary();
+        buf.cursors.normalize(p);
+    }
+
+    fn move_all_cursors_keep_sticky<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&ropey::Rope, &mut Cursor) -> usize,
+    {
+        let buf = self.active_mut();
+        for c in buf.cursors.cursors_mut() {
+            let new_head = f(&buf.rope, c);
+            c.head = new_head;
+            c.anchor = new_head;
         }
         let p = *buf.cursors.primary();
         buf.cursors.normalize(p);
     }
 
     fn move_visual_heads<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&ropey::Rope, &mut Cursor) -> usize,
+    {
+        let buf = self.active_mut();
+        for c in buf.cursors.cursors_mut() {
+            c.head = f(&buf.rope, c);
+            c.sticky_col = None;
+        }
+    }
+
+    fn move_visual_heads_keep_sticky<F>(&mut self, mut f: F)
     where
         F: FnMut(&ropey::Rope, &mut Cursor) -> usize,
     {
@@ -8012,6 +8040,75 @@ mod tests {
         assert!(
             row0_off.contains('·'),
             "non-zen mode should show listchars: {row0_off:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_jk_preserves_column_after_horizontal_motions() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("cols.txt");
+        std::fs::write(
+            &file,
+            "alpha beta gamma\n0123456789abcdef\nshort\n0123456789abcdef\n",
+        )
+        .unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Press `j` at col 0 (sets sticky_col = Some(0)), then `w` (moves to col 6? actually on line 1 `0123456789abcdef` let's use line 0 -> j -> k -> w -> j)
+        // Start line 0 col 0, press `j` then `k` (sticky_col becomes Some(0)), then `w` to col 6 (`beta`),
+        // then `j` -> must stay at col 6, NOT snap back to col 0!
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        let (l0, c0) = ed.active().cursor_line_col(ed.active().cursors.primary().head);
+        assert_eq!((l0, c0), (0, 6));
+
+        // Move down to line 1 -> must stay at col 6
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (1, 6)
+        );
+
+        // Move down across shorter line ("short", len 5 -> col 4), then down again -> restores col 6!
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (3, 6)
+        );
+
+        // Move back up to line 1 -> still col 6!
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (1, 6)
         );
     }
 }
