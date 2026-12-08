@@ -679,11 +679,37 @@ impl Editor {
         Ok(out)
     }
 
+    /// Returns `true` when Ex command-line suggestions should be displayed
+    /// (i.e. in `:` mode, non-empty, and `cmdline_completion_delay_ms` has elapsed).
+    pub fn cmdline_suggestions_visible(&self) -> bool {
+        if self.mode != Mode::Command(CmdKind::Ex) || self.cmd_suggestions.is_empty() {
+            return false;
+        }
+        match self.cmd_suggestions_ready_at {
+            Some(ready_at) => std::time::Instant::now() >= ready_at,
+            None => true,
+        }
+    }
+
+    fn schedule_cmdline_suggestions_visibility(&mut self, was_visible: bool, immediate: bool) {
+        if self.cmd_suggestions.is_empty() {
+            self.cmd_suggestions_ready_at = None;
+        } else if immediate || was_visible || self.config.cmdline_completion_delay_ms == 0 {
+            self.cmd_suggestions_ready_at = Some(std::time::Instant::now());
+        } else {
+            self.cmd_suggestions_ready_at = Some(
+                std::time::Instant::now()
+                    + std::time::Duration::from_millis(self.config.cmdline_completion_delay_ms),
+            );
+        }
+    }
+
     /// Clears active Ex command-line suggestions.
     pub(crate) fn clear_cmdline_suggestions(&mut self) {
         self.cmd_suggestions.clear();
         self.cmd_suggestion_idx = None;
         self.cmd_suggestion_base.clear();
+        self.cmd_suggestions_ready_at = None;
     }
 
     /// Invalidates cached git aliases and refs (e.g. after running a git command or `:reload`).
@@ -739,18 +765,20 @@ impl Editor {
             return;
         }
 
+        let was_visible = self.cmdline_suggestions_visible();
         let input = self.cmd_input.clone();
         let trimmed_start = input.trim_start();
 
         if trimmed_start.is_empty() && !allow_empty {
             self.cmd_suggestions.clear();
             self.cmd_suggestion_idx = None;
+            self.cmd_suggestions_ready_at = None;
             return;
         }
 
         // 1. `:Git ...` / `:G ...` passthrough keeps its dedicated Git completer
         if let Some(after_git) = strip_git_cmd_prefix(trimmed_start) {
-            self.update_git_cmdline_suggestions(after_git);
+            self.update_git_cmdline_suggestions(after_git, was_visible, allow_empty);
             return;
         }
 
@@ -891,12 +919,19 @@ impl Editor {
         self.cmd_suggestions = suggestions.into_iter().map(|(_, s)| s).collect();
         self.cmd_suggestion_idx = None;
         self.cmd_suggestion_base = self.cmd_input.clone();
+        self.schedule_cmdline_suggestions_visibility(was_visible, allow_empty);
     }
 
-    fn update_git_cmdline_suggestions(&mut self, after_git: &str) {
+    fn update_git_cmdline_suggestions(
+        &mut self,
+        after_git: &str,
+        was_visible: bool,
+        immediate: bool,
+    ) {
         let Ok(root) = self.resolve_git_root() else {
             self.cmd_suggestions.clear();
             self.cmd_suggestion_idx = None;
+            self.cmd_suggestions_ready_at = None;
             return;
         };
 
@@ -1009,6 +1044,7 @@ impl Editor {
         self.cmd_suggestions = suggestions.into_iter().map(|(_, s)| s).collect();
         self.cmd_suggestion_idx = None;
         self.cmd_suggestion_base = self.cmd_input.clone();
+        self.schedule_cmdline_suggestions_visibility(was_visible, immediate);
     }
 
     /// Cycles Ex command-line auto-suggestions (`<Tab>`/`<C-n>` forward, `<S-Tab>`/`<C-p>` backward)
@@ -1020,6 +1056,8 @@ impl Editor {
         if self.cmd_suggestions.is_empty() {
             return false;
         }
+        // Explicit completion cycling reveals the suggestion popup immediately.
+        self.cmd_suggestions_ready_at = Some(std::time::Instant::now());
         let len = self.cmd_suggestions.len();
         let next_idx = match self.cmd_suggestion_idx {
             None => {

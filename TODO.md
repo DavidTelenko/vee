@@ -12,6 +12,6 @@
 ## Tasks
 
 - [x] Implement oil support for symlinks `->` see reference implementation.
-- [ ] Add delay for : command completions.
+- [x] Add delay for : command completions.
 - [ ] Live config reload does not seem to properly reinitialize editor. Same can be said about :restart.
 - [ ] Remove `G<commands>` commands, use only `Git <command>` commands.

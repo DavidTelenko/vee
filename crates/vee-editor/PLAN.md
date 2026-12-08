@@ -1,20 +1,12 @@
-# vee-editor Plan: Ex Command Autocompletion
+# Plan: Delay for `:` Command Completions
 
-## Goal
-Extend the existing Ex command-line suggestion popup (`CmdSuggestion` + `<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>`/`<Up>`/`<Down>`) from `:Git`-only completion to full Ex command and argument autocompletion.
-
-## Changes
-- [x] `crates/vee-editor/src/fugitive.rs` & `crates/vee-editor/src/editor.rs`:
-  - Add static catalogs of all Ex commands (`EX_COMMANDS`), `:set` options (`SET_OPTIONS`), `:Grapple` subcommands, and `:lsp` subcommands with concise descriptions.
-  - Extend `update_cmdline_suggestions` to dispatch:
-    - `:Git` / `:G` (with space) -> existing Git subcommand/alias/ref/file/flag completer.
-    - First token (command name, no space) -> fuzzy/prefix-ranked Ex commands (case-insensitive, prioritizing exact prefix matches).
-    - `:set <arg>` -> option completion (`ic`, `ignorecase`, `scs`, `smartcase`, `wrap`, `nu`, `rnu`, `list`, `undofile`, `clipboard=...`, `format_on_save`, etc.).
-    - `:theme` / `:colorscheme` / `:colo` -> built-in + user theme names from `themes_dir()`.
-    - `:Grapple` / `:grapple` -> Grapple subcommands.
-    - `:lsp` -> `restart`.
-    - File/dir commands (`:e`, `:edit`, `:w`, `:write`, `:sp`, `:vs`, `:Oil`, `:restart`, etc.) -> fast directory-scoped filesystem path completion (directories with trailing `/`, hidden files shown when prefix starts with `.`).
-  - Allow `<Tab>` / `<S-Tab>` / `<C-n>` / `<C-p>` on empty `:` cmdline to populate and cycle all Ex commands.
-- [x] Tests & Benchmarks:
-  - Add E2E tests for command name completion (`:res<Tab>` -> `:restart`), `:set` option completion, `:theme` completion, filesystem path completion (`:e sub/<Tab>`), and verifying `:Git` completion remains intact.
-  - Run `cargo test --workspace` and `./scripts/bench-vs-helix.sh`.
+1. Add `cmdline_completion_delay_ms: u64` (default `200`, matching `which_key.delay_ms`) to `EditorConfig` and `EditorOverrides` in `crates/vee-editor/src/config.rs` so it can be configured under `[editor]` in `config.toml` (including `0` for instant popup).
+2. Add `cmd_suggestions_ready_at: Option<Instant>` to `Editor` and a helper `Editor::cmdline_suggestions_visible(&self) -> bool` in `crates/vee-editor/src/editor.rs`.
+3. Update `clear_cmdline_suggestions`, `update_cmdline_suggestions_inner`, `update_git_cmdline_suggestions`, `apply_cmdline_suggestion`, and `<C-y>` in `crates/vee-editor/src/fugitive.rs` and `crates/vee-editor/src/editor.rs`:
+   - While the popup is hidden, typing/deleting in `:` mode debounces the popup by `cmdline_completion_delay_ms` so fast commands like `:wq<CR>` don't flash completions.
+   - Once the popup is already visible, subsequent keystrokes update it live without flickering away.
+   - Explicit triggers (`<Tab>`, `<S-Tab>`, `<C-n>`, `<C-p>`, `<C-y>`) reveal suggestions immediately.
+   - Clearing/exiting cmdline resets `cmd_suggestions_ready_at = None`.
+4. Gate `render_cmdline_suggestions` in `Editor::render` on `self.cmdline_suggestions_visible()`.
+5. Add an E2E test verifying debounce delay, visibility after delay, live filtering once visible, and immediate reveal on `<Tab>` / `delay_ms = 0`.
+6. Run workspace tests, clippy, and Helix benchmark, then commit with co-author.

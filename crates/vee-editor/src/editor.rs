@@ -284,6 +284,8 @@ pub struct Editor {
     pub cmd_suggestions: Vec<CmdSuggestion>,
     pub cmd_suggestion_idx: Option<usize>,
     pub(crate) cmd_suggestion_base: String,
+    /// Earliest instant at which `cmd_suggestions` should be rendered (debounce delay).
+    pub cmd_suggestions_ready_at: Option<std::time::Instant>,
     pub last_search: String,
     pub last_search_forward: bool,
     pub last_find_char: Option<(char, bool, bool)>,
@@ -432,6 +434,7 @@ impl Editor {
             cmd_suggestions: Vec::new(),
             cmd_suggestion_idx: None,
             cmd_suggestion_base: String::new(),
+            cmd_suggestions_ready_at: None,
             last_search: String::new(),
             last_search_forward: true,
             last_find_char: None,
@@ -6966,7 +6969,7 @@ impl Editor {
             } else if key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'))
             {
-                self.update_cmdline_suggestions();
+                self.update_cmdline_suggestions_inner(true);
                 return;
             }
         }
@@ -9332,7 +9335,7 @@ impl Editor {
             render_which_key(surface, &wk, &self.theme, bottom_chrome);
         }
 
-        if self.mode == Mode::Command(CmdKind::Ex) && !self.cmd_suggestions.is_empty() {
+        if self.cmdline_suggestions_visible() {
             render_cmdline_suggestions(
                 surface,
                 &self.cmd_suggestions,
@@ -11839,6 +11842,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_cmdline_completion_delay_and_immediate_tab_reveal() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        assert_eq!(cfg.cmdline_completion_delay_ms, 200);
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+
+        // 1. Typing `:res` computes suggestions, but popup stays hidden until delay elapses
+        send_keys(&mut ed, &[key(':'), key('r'), key('e'), key('s')]).await;
+        assert!(!ed.cmd_suggestions.is_empty());
+        assert!(
+            !ed.cmdline_suggestions_visible(),
+            "cmdline suggestions must wait for cmdline_completion_delay_ms before showing"
+        );
+
+        // 2. Once delay elapses, suggestions become visible
+        ed.cmd_suggestions_ready_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        assert!(ed.cmdline_suggestions_visible());
+
+        // 3. Continuing to type while visible updates live without hiding/re-delaying
+        send_keys(&mut ed, &[key('t')]).await;
+        assert!(ed.cmdline_suggestions_visible());
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "restart"));
+
+        // 4. Esc clears suggestions and timer
+        send_keys(&mut ed, &[esc]).await;
+        assert!(!ed.cmdline_suggestions_visible());
+        assert!(ed.cmd_suggestions_ready_at.is_none());
+
+        // 5. Pressing <Tab> before delay elapses immediately reveals suggestions
+        send_keys(&mut ed, &[key(':'), key('t'), key('h')]).await;
+        assert!(!ed.cmdline_suggestions_visible());
+        send_keys(&mut ed, &[tab]).await;
+        assert!(ed.cmdline_suggestions_visible());
+        assert_eq!(ed.cmd_input, "theme");
+        send_keys(&mut ed, &[esc]).await;
+    }
+
+    #[tokio::test]
     async fn e2e_hide_cmdline_replaces_lualine_on_colon() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("cmdline.txt");
@@ -13745,7 +13801,9 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.cmd_suggestions
         );
 
-        // Render suggestions popup and verify it shows `auto-commit`
+        // Render suggestions popup after delay elapses and verify it shows `auto-commit`
+        ed.cmd_suggestions_ready_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
         let mut surface = Surface::new(100, 24);
         ed.render(&mut surface);
         let rendered: String = (0..24)

@@ -316,6 +316,7 @@ struct EditorOverrides {
     highlight_yank: Option<bool>,
     highlight_yank_timeout_ms: Option<u64>,
     hide_cmdline: Option<bool>,
+    cmdline_completion_delay_ms: Option<u64>,
     clipboard: Option<String>,
     undofile: Option<bool>,
     undodir: Option<PathBuf>,
@@ -878,6 +879,8 @@ pub struct EditorConfig {
     pub highlight_yank: bool,
     pub highlight_yank_timeout_ms: u64,
     pub hide_cmdline: bool,
+    /// Debounce delay in milliseconds before showing `:` Ex command completion popup (0 = instant).
+    pub cmdline_completion_delay_ms: u64,
     /// System clipboard sync mode (`"unnamedplus"` | `"unnamed"` | `"none"`).
     /// Defaults to `"unnamedplus"` matching `~/.configs/configs/nvim/lua/configs/options.lua`.
     pub clipboard: String,
@@ -954,6 +957,7 @@ impl Default for EditorConfig {
             highlight_yank: true,
             highlight_yank_timeout_ms: 200,
             hide_cmdline: true,
+            cmdline_completion_delay_ms: 200,
             clipboard: "unnamedplus".to_string(),
             undofile: true,
             undodir: None,
@@ -1019,6 +1023,9 @@ impl EditorConfig {
             }
             if let Some(v) = ov.hide_cmdline {
                 self.hide_cmdline = v;
+            }
+            if let Some(v) = ov.cmdline_completion_delay_ms {
+                self.cmdline_completion_delay_ms = v;
             }
             if let Some(v) = ov.clipboard {
                 self.clipboard = v;
