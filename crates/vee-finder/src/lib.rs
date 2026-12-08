@@ -233,37 +233,125 @@ pub fn filter_items(items: &[PickerItem], query: &str) -> Vec<PickerItem> {
 }
 
 /// Loads preview lines for a `PickerItem`, returning `(title, lines, highlight_row_idx)`.
-pub fn load_preview(item: &PickerItem, max_lines: usize) -> (String, Vec<String>, Option<usize>) {
+/// Structured preview payload returned by [`load_preview_data`].
+#[derive(Debug, Clone)]
+pub struct PreviewData {
+    pub title: String,
+    /// Raw source lines (without line-number prefixes) for clean Tree-sitter highlighting.
+    pub lines: Vec<String>,
+    /// 0-based line index of `lines[0]` in the file, or `None` for non-file/override previews.
+    pub start_line: Option<usize>,
+    /// 0-based index into `lines` to highlight as the matched line.
+    pub highlight_line: Option<usize>,
+}
+
+/// Loads a bounded preview window for a [`PickerItem`] using streaming `BufReader` I/O
+/// so large files never need to be read past `start + max_lines`.
+pub fn load_preview_data(item: &PickerItem, max_lines: usize) -> PreviewData {
     if let Some(lines) = &item.preview_override {
-        return (
-            item.display.clone(),
-            lines.iter().take(max_lines).cloned().collect(),
-            None,
-        );
+        return PreviewData {
+            title: item.display.clone(),
+            lines: lines.iter().take(max_lines).cloned().collect(),
+            start_line: None,
+            highlight_line: None,
+        };
     }
     let Some(path) = &item.path else {
-        return (item.display.clone(), Vec::new(), None);
+        return PreviewData {
+            title: item.display.clone(),
+            lines: Vec::new(),
+            start_line: None,
+            highlight_line: None,
+        };
     };
     let title = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
 
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return (title, vec!["(binary or unreadable file)".to_string()], None);
+    let Ok(file) = std::fs::File::open(path) else {
+        return PreviewData {
+            title,
+            lines: vec!["(binary or unreadable file)".to_string()],
+            start_line: None,
+            highlight_line: None,
+        };
     };
-    let all_lines: Vec<&str> = content.lines().collect();
+
+    use std::io::{BufRead, BufReader};
     let target = item.line.unwrap_or(0);
     let half = max_lines / 2;
     let start = target.saturating_sub(half);
-    let end = (start + max_lines).min(all_lines.len());
-    let lines: Vec<String> = all_lines[start..end]
-        .iter()
-        .enumerate()
-        .map(|(i, l)| format!("{:>4} │ {l}", start + i + 1))
-        .collect();
+    let end = start + max_lines;
+
+    let mut reader = BufReader::with_capacity(8192, file);
+    let mut lines = Vec::with_capacity(max_lines);
+    let mut raw_buf = Vec::with_capacity(256);
+    let mut line_idx = 0usize;
+
+    while line_idx < end {
+        raw_buf.clear();
+        match reader.read_until(b'\n', &mut raw_buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line_idx == 0 && raw_buf.contains(&0) {
+                    return PreviewData {
+                        title,
+                        lines: vec!["(binary file)".to_string()],
+                        start_line: None,
+                        highlight_line: None,
+                    };
+                }
+                if line_idx >= start {
+                    while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
+                        raw_buf.pop();
+                    }
+                    match std::str::from_utf8(&raw_buf) {
+                        Ok(s) => lines.push(s.to_string()),
+                        Err(_) => {
+                            return PreviewData {
+                                title,
+                                lines: vec!["(binary or unreadable file)".to_string()],
+                                start_line: None,
+                                highlight_line: None,
+                            };
+                        }
+                    }
+                }
+                line_idx += 1;
+            }
+            Err(_) => {
+                return PreviewData {
+                    title,
+                    lines: vec!["(binary or unreadable file)".to_string()],
+                    start_line: None,
+                    highlight_line: None,
+                };
+            }
+        }
+    }
+
     let hl = item.line.map(|l| l.saturating_sub(start));
-    (title, lines, hl)
+    PreviewData {
+        title,
+        lines,
+        start_line: Some(start),
+        highlight_line: hl,
+    }
+}
+
+pub fn load_preview(item: &PickerItem, max_lines: usize) -> (String, Vec<String>, Option<usize>) {
+    let data = load_preview_data(item, max_lines);
+    let formatted = if let Some(start) = data.start_line {
+        data.lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| format!("{:>4} │ {l}", start + i + 1))
+            .collect()
+    } else {
+        data.lines
+    };
+    (data.title, formatted, data.highlight_line)
 }
 
 #[cfg(test)]

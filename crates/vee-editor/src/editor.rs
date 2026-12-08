@@ -8,9 +8,9 @@ use tokio::sync::mpsc;
 use vee_core::motion;
 use vee_core::{
     Assoc, Buffer, BufferId, BufferKind, Change, Cursor, CursorSet, DiagnosticSeverity,
-    RegisterBank, RegisterContent, Transaction, UndoNodeId,
+    HighlightSpan, RegisterBank, RegisterContent, Transaction, UndoNodeId,
 };
-use vee_finder::{FffEngine, PickerItem, PickerKind, filter_items, load_preview};
+use vee_finder::{FffEngine, PickerItem, PickerKind, filter_items, load_preview_data};
 use vee_format::{diff_to_transaction, run_external_formatter};
 use vee_git::{CommitOptions, GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent};
@@ -116,6 +116,15 @@ pub struct FinderSession {
     pub all_items: Vec<PickerItem>,
     pub filtered: Vec<PickerItem>,
     pub selected: usize,
+    pub cached_preview_key: Option<(Option<PathBuf>, Option<usize>, String)>,
+    pub cached_preview: Option<(
+        String,
+        Vec<String>,
+        Option<usize>,
+        Option<usize>,
+        Vec<HighlightSpan>,
+    )>,
+    pub preview_syntax_states: HashMap<String, SyntaxState>,
 }
 
 pub struct Editor {
@@ -577,6 +586,9 @@ impl Editor {
             all_items,
             filtered: Vec::new(),
             selected: 0,
+            cached_preview_key: None,
+            cached_preview: None,
+            preview_syntax_states: HashMap::new(),
         });
         self.update_finder_results();
     }
@@ -622,11 +634,56 @@ impl Editor {
             .join("\n");
         let results_id = session.results_buf;
         let preview_id = session.preview_buf;
-        let (preview_title, preview_lines, preview_hl) = session
-            .filtered
-            .get(session.selected)
-            .map(|item| load_preview(item, 40))
-            .unwrap_or_else(|| ("Preview".to_string(), Vec::new(), None));
+        let selected_item = session.filtered.get(session.selected);
+        let preview_key = selected_item.map(|it| (it.path.clone(), it.line, it.display.clone()));
+
+        let (preview_title, preview_lines, preview_start_line, preview_hl, preview_highlights) =
+            if preview_key.is_some() && preview_key == session.cached_preview_key {
+                session
+                    .cached_preview
+                    .clone()
+                    .unwrap_or_else(|| ("Preview".to_string(), Vec::new(), None, None, Vec::new()))
+            } else if let Some(item) = selected_item {
+                let data = load_preview_data(item, 50);
+                let preview_text = data.lines.join("\n");
+                let highlights = if let Some(path) = &item.path {
+                    if let Some(lang) = vee_core::buffer::detect_language_from_path(path) {
+                        let rope = ropey::Rope::from_str(&preview_text);
+                        let state = match session.preview_syntax_states.entry(lang.to_string()) {
+                            std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                SyntaxState::new(lang, &self.syntax_registry)
+                                    .ok()
+                                    .map(|st| e.insert(st))
+                            }
+                        };
+                        if let Some(st) = state {
+                            st.parse_full(&rope);
+                            st.highlights_in_range(&rope, &self.syntax_registry, 0..rope.len_bytes())
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let tuple = (
+                    data.title,
+                    data.lines,
+                    data.start_line,
+                    data.highlight_line,
+                    highlights,
+                );
+                session.cached_preview_key = preview_key;
+                session.cached_preview = Some(tuple.clone());
+                tuple
+            } else {
+                session.cached_preview_key = None;
+                session.cached_preview = None;
+                ("Preview".to_string(), Vec::new(), None, None, Vec::new())
+            };
         let preview_text = preview_lines.join("\n");
 
         let title = session.kind.title().to_string();
@@ -639,6 +696,7 @@ impl Editor {
         }
         if let Some(pb) = self.buffers.get_mut(&preview_id) {
             pb.set_virtual_content(&preview_text);
+            pb.highlights = preview_highlights.clone();
         }
 
         self.overlay = Some(Overlay::Finder {
@@ -648,7 +706,9 @@ impl Editor {
             selected,
             preview_title,
             preview_lines,
+            preview_start_line,
             preview_highlight_line: preview_hl,
+            preview_highlights,
             layout: self.config.finder.to_layout(),
         });
     }
@@ -5778,6 +5838,56 @@ mod tests {
         // `dw` deletes only `camel`, leaving `Case_snake_word`
         send_keys(&mut ed, &[key('d'), key('w')]).await;
         assert_eq!(ed.active().text(), "Case_snake_word\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_finder_preview_has_syntax_highlighting_and_fast_large_file_preview() {
+        let dir = tempdir().unwrap();
+        let big_file = dir.path().join("big.rs");
+        let mut content = String::with_capacity(50_000 * 50);
+        for i in 0..50_000 {
+            content.push_str(&format!("pub fn func_{i}(x: usize) -> usize {{ x + {i} }}\n"));
+        }
+        std::fs::write(&big_file, &content).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&big_file).await.unwrap();
+
+        // Measure opening buffers picker filtered to `big.rs`
+        let t0 = std::time::Instant::now();
+        ed.open_finder_with_query(PickerKind::Buffers, "big.rs");
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Second refresh with same selected item hits preview cache
+        let t1 = std::time::Instant::now();
+        ed.update_finder_results();
+        let cached_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        match &ed.overlay {
+            Some(Overlay::Finder {
+                preview_lines,
+                preview_highlights,
+                preview_start_line,
+                ..
+            }) => {
+                assert_eq!(preview_lines.len(), 50);
+                assert_eq!(*preview_start_line, Some(0));
+                assert!(
+                    !preview_highlights.is_empty(),
+                    "expected Tree-sitter syntax highlights in finder preview"
+                );
+                assert!(
+                    preview_highlights.iter().any(|h| h.capture.starts_with("keyword")),
+                    "expected Rust keyword highlight in preview"
+                );
+            }
+            other => panic!("expected Finder overlay, got {other:?}"),
+        }
+        // Even in debug builds on a 50k-line file, bounded streaming preview + 50-line parse is fast
+        assert!(first_ms < 250.0, "preview load+highlight took {first_ms:.2}ms");
+        assert!(cached_ms < 20.0, "cached preview refresh took {cached_ms:.2}ms");
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind};
+use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind, HighlightSpan};
 
 use crate::icons;
 use crate::lualine::{LualineOptions, render_lualine};
@@ -573,7 +573,9 @@ pub enum Overlay {
         selected: usize,
         preview_title: String,
         preview_lines: Vec<String>,
+        preview_start_line: Option<usize>,
         preview_highlight_line: Option<usize>,
+        preview_highlights: Vec<HighlightSpan>,
         layout: FinderLayout,
     },
     /// Floating text popup (LSP hover, git hunk preview, oil help).
@@ -610,7 +612,9 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             selected,
             preview_title,
             preview_lines,
+            preview_start_line,
             preview_highlight_line,
+            preview_highlights,
             layout,
         } => {
             let w_frac = layout.width.clamp(0.1, 1.0);
@@ -751,14 +755,60 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     layout.border,
                 );
                 let prev_rows = ph.saturating_sub(2) as usize;
+                let max_x = px + pw.saturating_sub(1);
+                let mut byte_offset = 0usize;
+                let mut span_idx = 0usize;
                 for (i, line) in preview_lines.iter().take(prev_rows).enumerate() {
                     let row_y = py + 1 + i as u16;
-                    let st = if *preview_highlight_line == Some(i) {
+                    let is_selected_line = *preview_highlight_line == Some(i);
+                    let base_style = if is_selected_line {
                         theme.finder_selected
                     } else {
                         theme.finder_preview
                     };
-                    surface.put_str(px + 2, row_y, line, st, px + pw.saturating_sub(1));
+                    if is_selected_line {
+                        for fx in (px + 1)..max_x {
+                            surface.set(fx, row_y, ' ', base_style);
+                        }
+                    }
+
+                    let mut cx = px + 2;
+                    if let Some(start_line) = preview_start_line {
+                        let gutter = format!("{:>4} │ ", start_line + i + 1);
+                        let mut g_style = theme.line_nr;
+                        g_style.bg = base_style.bg;
+                        cx = surface.put_str(cx, row_y, &gutter, g_style, max_x);
+                    }
+
+                    if preview_highlights.is_empty() {
+                        surface.put_str(cx, row_y, line, base_style, max_x);
+                    } else {
+                        for (rel_b, ch) in line.char_indices() {
+                            if cx >= max_x {
+                                break;
+                            }
+                            let abs_b = byte_offset + rel_b;
+                            while span_idx < preview_highlights.len()
+                                && preview_highlights[span_idx].end_byte <= abs_b
+                            {
+                                span_idx += 1;
+                            }
+                            let mut st = base_style;
+                            if span_idx < preview_highlights.len()
+                                && preview_highlights[span_idx].start_byte <= abs_b
+                                && abs_b < preview_highlights[span_idx].end_byte
+                            {
+                                let hl = theme.style_for_capture(&preview_highlights[span_idx].capture);
+                                st.fg = hl.fg;
+                                st.bold = hl.bold;
+                                st.underline = hl.underline;
+                            }
+                            let display_ch = if ch == '\t' { ' ' } else { ch };
+                            surface.set(cx, row_y, display_ch, st);
+                            cx += 1;
+                        }
+                    }
+                    byte_offset += line.len() + 1;
                 }
             }
         }
@@ -850,7 +900,9 @@ mod tests {
             selected: 0,
             preview_title: "src/main.rs".into(),
             preview_lines: vec!["fn main() {}".into()],
+            preview_start_line: Some(0),
             preview_highlight_line: None,
+            preview_highlights: vec![],
             layout: FinderLayout::default(),
         };
         render_overlay(&mut surface, &overlay, &theme);
@@ -892,7 +944,9 @@ mod tests {
             selected: 0,
             preview_title: String::new(),
             preview_lines: vec![],
+            preview_start_line: None,
             preview_highlight_line: None,
+            preview_highlights: vec![],
             layout,
         };
         render_overlay(&mut surface, &overlay, &theme);
