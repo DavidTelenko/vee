@@ -641,6 +641,191 @@ impl LspConfig {
     }
 }
 
+/// Single formatter entry under `[format.formatters.<lang>]` in `config.toml`,
+/// mirroring `[lsp.servers.<lang>]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormatterEntryConfig {
+    /// Binary name (resolved via `format.bin_dirs` then `PATH`) or explicit path (supports `~/...`).
+    pub command: String,
+    /// Arguments passed to the formatter. Supports `{path}` and `$FILENAME` placeholders.
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional per-language override of `format.on_save` / `editor.format_on_save`.
+    #[serde(default)]
+    pub on_save: Option<bool>,
+    /// Optional per-language timeout override in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Resolved formatter ready to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFormatter {
+    pub command: PathBuf,
+    pub display_name: String,
+    pub args: Vec<String>,
+    pub timeout_ms: u64,
+    pub on_save: Option<bool>,
+}
+
+/// Formatter configuration (`[format]` in `config.toml`), mirroring `[lsp]` and piggybacking off
+/// Neovim's Mason binaries (`~/.local/share/nvim/mason/bin`) by default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FormatConfig {
+    /// Master switch for external + LSP formatting.
+    pub enabled: bool,
+    /// Format buffers automatically before writing on `:w` (combined with `editor.format_on_save`).
+    pub on_save: bool,
+    /// Default timeout in milliseconds for external formatters.
+    pub timeout_ms: u64,
+    /// Fall back to LSP `textDocument/formatting` if no external formatter is configured or it fails.
+    pub lsp_fallback: bool,
+    /// Directories searched for formatter binaries before falling back to `PATH` (supports `~/...`).
+    /// Defaults to `["~/.local/share/nvim/mason/bin"]`.
+    pub bin_dirs: Vec<PathBuf>,
+    /// Per-language overrides under `[format.formatters.<lang>]`. Merged on top of built-in defaults.
+    pub formatters: HashMap<String, FormatterEntryConfig>,
+}
+
+impl Default for FormatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            on_save: true,
+            timeout_ms: 5_000,
+            lsp_fallback: true,
+            bin_dirs: vec![PathBuf::from("~/.local/share/nvim/mason/bin")],
+            formatters: HashMap::new(),
+        }
+    }
+}
+
+impl FormatConfig {
+    /// Built-in default formatter definitions matching `~/.configs/configs/nvim/lua/plugins/core/conform.lua`.
+    pub fn default_formatters() -> HashMap<String, FormatterEntryConfig> {
+        let mut f = HashMap::new();
+        let mut add = |lang: &str, cmd: &str, args: &[&str]| {
+            f.insert(
+                lang.to_string(),
+                FormatterEntryConfig {
+                    command: cmd.to_string(),
+                    args: args.iter().map(|a| (*a).to_string()).collect(),
+                    enabled: true,
+                    on_save: None,
+                    timeout_ms: None,
+                },
+            );
+        };
+        add("rust", "rustfmt", &["--edition", "2024"]);
+        add("lua", "stylua", &["--stdin-filepath", "{path}", "-"]);
+        add("python", "black", &["-q", "--stdin-filename", "{path}", "-"]);
+        add("javascript", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("typescript", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("tsx", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("jsx", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("json", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("yaml", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("html", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("css", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("markdown", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("svelte", "oxfmt", &["--stdin-filepath", "{path}"]);
+        add("bash", "shfmt", &[]);
+        add("sh", "shfmt", &[]);
+        add("go", "gofmt", &[]);
+        add("c", "clang-format", &["--assume-filename={path}"]);
+        add("cpp", "clang-format", &["--assume-filename={path}"]);
+        add("toml", "taplo", &["format", "-"]);
+        add("typst", "prettypst", &[]);
+        add("elixir", "mix", &["format", "-"]);
+        add("kotlin", "ktlint", &["--format", "--stdin"]);
+        add("sql", "sqruff", &["fix", "-"]);
+        f
+    }
+
+    /// Resolves a binary name or explicit path against `bin_dirs` (with `~` expansion) and `PATH`.
+    pub fn resolve_binary(&self, command: &str) -> PathBuf {
+        let expanded = expand_tilde(Path::new(command));
+        if expanded.is_absolute() || command.contains('/') || command.contains('\\') {
+            return expanded;
+        }
+        for dir in &self.bin_dirs {
+            let candidate = expand_tilde(dir).join(command);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from(command)
+    }
+
+    /// Returns whether format-on-save should run for `lang`.
+    pub fn should_format_on_save(&self, lang: &str, editor_format_on_save: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(user_spec) = self.formatters.get(lang) {
+            if !user_spec.enabled {
+                return false;
+            }
+            if let Some(override_on_save) = user_spec.on_save {
+                return override_on_save;
+            }
+        }
+        editor_format_on_save && self.on_save
+    }
+
+    /// Resolves the external formatter configuration and executable path for `lang`.
+    /// Priority: `[format.formatters.<lang>]` in `config.toml` -> built-in Mason defaults -> `languages.toml`.
+    pub fn resolve_formatter(
+        &self,
+        lang: &str,
+        fallback_langs: &LanguagesConfig,
+    ) -> Option<ResolvedFormatter> {
+        if !self.enabled {
+            return None;
+        }
+        let spec = if let Some(user_spec) = self.formatters.get(lang) {
+            if !user_spec.enabled || user_spec.command.trim().is_empty() {
+                return None;
+            }
+            user_spec.clone()
+        } else if let Some(default_spec) = Self::default_formatters().remove(lang) {
+            default_spec
+        } else if let Some(entry) = fallback_langs.languages.get(lang) {
+            let cmd = entry.formatter_command.as_ref()?;
+            if cmd.trim().is_empty() {
+                return None;
+            }
+            FormatterEntryConfig {
+                command: cmd.clone(),
+                args: entry.formatter_args.clone(),
+                enabled: true,
+                on_save: None,
+                timeout_ms: None,
+            }
+        } else {
+            return None;
+        };
+
+        let resolved_cmd = self.resolve_binary(&spec.command);
+        let display_name = resolved_cmd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&spec.command)
+            .to_string();
+
+        Some(ResolvedFormatter {
+            command: resolved_cmd,
+            display_name,
+            args: spec.args,
+            timeout_ms: spec.timeout_ms.unwrap_or(self.timeout_ms),
+            on_save: spec.on_save,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorConfig {
@@ -703,6 +888,9 @@ pub struct EditorConfig {
     /// LSP server binary paths & Mason piggyback settings (`[lsp]`).
     #[serde(default)]
     pub lsp: LspConfig,
+    /// Per-language formatter configuration & format-on-save settings (`[format]`).
+    #[serde(default)]
+    pub format: FormatConfig,
     /// `which-key.nvim` live keybinding guide popup (`[which_key]`).
     #[serde(default)]
     pub which_key: WhichKeyConfig,
@@ -719,7 +907,7 @@ impl Default for EditorConfig {
             scrolloff: 8,
             tab_size: 4,
             leader: ' ',
-            format_on_save: false,
+            format_on_save: true,
             trim_trailing_whitespace: true,
             enable_lsp: true,
             wrap: true,
@@ -741,6 +929,7 @@ impl Default for EditorConfig {
             treesitter: TreeSitterConfig::default(),
             surround: SurroundConfig::default(),
             lsp: LspConfig::default(),
+            format: FormatConfig::default(),
             which_key: WhichKeyConfig::default(),
         }
     }
@@ -908,10 +1097,7 @@ impl LanguagesConfig {
     pub fn formatter_for(&self, lang: &str) -> Option<FormatterSpec> {
         let entry = self.languages.get(lang)?;
         let cmd = entry.formatter_command.as_ref()?;
-        Some(FormatterSpec {
-            command: cmd.clone(),
-            args: entry.formatter_args.clone(),
-        })
+        Some(FormatterSpec::new(cmd.clone(), entry.formatter_args.clone()))
     }
 }
 
@@ -1021,5 +1207,67 @@ enabled = false
         );
         assert!(cfg.lsp.servers.contains_key("rust"));
         assert!(cfg.lsp.servers.contains_key("lua"));
+        assert!(cfg.format.enabled);
+        assert!(cfg.format.on_save);
+        assert!(cfg.format.formatters.contains_key("rust"));
+        assert!(cfg.format.formatters.contains_key("lua"));
+    }
+
+    #[test]
+    fn format_config_resolves_from_bin_dirs_explicit_paths_and_on_save_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_stylua = dir.path().join("stylua");
+        std::fs::write(&fake_stylua, "#!/bin/sh\n").unwrap();
+
+        let toml_str = format!(
+            r#"
+[editor]
+format_on_save = true
+
+[format]
+on_save = true
+timeout_ms = 3000
+lsp_fallback = true
+bin_dirs = ["{}"]
+
+[format.formatters.python]
+command = "/opt/custom/bin/ruff"
+args = ["format", "--stdin-filename", "{{path}}", "-"]
+timeout_ms = 8000
+
+[format.formatters.bash]
+command = "shfmt"
+enabled = false
+
+[format.formatters.rust]
+command = "rustfmt"
+on_save = false
+"#,
+            dir.path().display()
+        );
+
+        let cfg = EditorConfig::from_toml_str(&toml_str).unwrap();
+        let langs = LanguagesConfig::default();
+
+        // Default formatter (lua -> stylua) resolved from bin_dirs (Mason piggyback)
+        let lua = cfg.format.resolve_formatter("lua", &langs).unwrap();
+        assert_eq!(lua.command, fake_stylua);
+        assert_eq!(lua.display_name, "stylua");
+        assert_eq!(lua.timeout_ms, 3000);
+        assert!(cfg.format.should_format_on_save("lua", cfg.format_on_save));
+
+        // Explicit custom path + custom timeout
+        let py = cfg.format.resolve_formatter("python", &langs).unwrap();
+        assert_eq!(py.command, PathBuf::from("/opt/custom/bin/ruff"));
+        assert_eq!(py.timeout_ms, 8000);
+        assert!(cfg.format.should_format_on_save("python", cfg.format_on_save));
+
+        // Disabled formatter returns None and skips format_on_save
+        assert!(cfg.format.resolve_formatter("bash", &langs).is_none());
+        assert!(!cfg.format.should_format_on_save("bash", cfg.format_on_save));
+
+        // Per-language on_save = false disables save formatting while keeping manual :Format working
+        assert!(cfg.format.resolve_formatter("rust", &langs).is_some());
+        assert!(!cfg.format.should_format_on_save("rust", cfg.format_on_save));
     }
 }

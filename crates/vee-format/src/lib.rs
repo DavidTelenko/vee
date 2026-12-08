@@ -1,4 +1,6 @@
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use similar::{ChangeTag, TextDiff};
@@ -6,29 +8,83 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use vee_core::{Change, Transaction};
 
-/// External formatter specification (e.g., `rustfmt`, `prettier`, `ruff format`, `clang-format`).
+/// External formatter specification (e.g., `rustfmt`, `oxfmt`, `stylua`, `black`, `clang-format`).
 #[derive(Debug, Clone)]
 pub struct FormatterSpec {
     pub command: String,
     pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub timeout_ms: u64,
+}
+
+impl FormatterSpec {
+    pub fn new(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            command: command.into(),
+            args,
+            cwd: None,
+            timeout_ms: 5_000,
+        }
+    }
+
+    /// Expands `{path}` and `$FILENAME` placeholders in `args` using `file_path`.
+    pub fn expanded_args(&self, file_path: Option<&Path>) -> Vec<String> {
+        let path_str = file_path
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.args
+            .iter()
+            .map(|arg| {
+                arg.replace("{path}", &path_str)
+                    .replace("$FILENAME", &path_str)
+            })
+            .collect()
+    }
 }
 
 /// Runs an external formatter by piping `input` on stdin and capturing formatted stdout.
 pub async fn run_external_formatter(spec: &FormatterSpec, input: &str) -> Result<String> {
-    let mut child = Command::new(&spec.command)
-        .args(&spec.args)
+    run_external_formatter_for_path(spec, input, None).await
+}
+
+/// Runs an external formatter with `{path}`/`$FILENAME` expansion, optional `cwd`, and timeout.
+pub async fn run_external_formatter_for_path(
+    spec: &FormatterSpec,
+    input: &str,
+    file_path: Option<&Path>,
+) -> Result<String> {
+    let args = spec.expanded_args(file_path);
+    let mut cmd = Command::new(&spec.command);
+    cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = &spec.cwd
+        && cwd.is_dir()
+    {
+        cmd.current_dir(cwd);
+    }
+
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning formatter `{}`", spec.command))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).await?;
-        drop(stdin);
-    }
+    let input_bytes = input.as_bytes().to_vec();
+    let run_fut = async move {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&input_bytes).await;
+            drop(stdin);
+        }
+        child.wait_with_output().await
+    };
 
-    let out = child.wait_with_output().await?;
+    let timeout = Duration::from_millis(spec.timeout_ms.max(100));
+    let out = tokio::time::timeout(timeout, run_fut)
+        .await
+        .map_err(|_| anyhow!("formatter `{}` timed out after {}ms", spec.command, spec.timeout_ms))?
+        .with_context(|| format!("waiting for formatter `{}`", spec.command))?;
+
     if !out.status.success() {
         return Err(anyhow!(
             "formatter `{}` failed: {}",
@@ -97,10 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn external_formatter_produces_undoable_transaction() {
-        let spec = FormatterSpec {
-            command: "tr".to_string(),
-            args: vec!["a-z".to_string(), "A-Z".to_string()],
-        };
+        let spec = FormatterSpec::new("tr", vec!["a-z".to_string(), "A-Z".to_string()]);
         let mut buf = Buffer::new(BufferId(1), BufferKind::Scratch("fmt".into()), "hello\nworld\n");
         let formatted = run_external_formatter(&spec, &buf.text()).await.unwrap();
         let tx = diff_to_transaction(&buf.text(), &formatted);
@@ -109,5 +162,20 @@ mod tests {
 
         buf.undo();
         assert_eq!(buf.text(), "hello\nworld\n");
+    }
+
+    #[tokio::test]
+    async fn formatter_expands_path_placeholders_and_enforces_timeout() {
+        let spec = FormatterSpec::new(
+            "stylua",
+            vec!["--stdin-filepath".into(), "{path}".into(), "$FILENAME".into()],
+        );
+        let args = spec.expanded_args(Some(Path::new("/tmp/foo.lua")));
+        assert_eq!(args, vec!["--stdin-filepath", "/tmp/foo.lua", "/tmp/foo.lua"]);
+
+        let mut slow = FormatterSpec::new("sleep", vec!["2".into()]);
+        slow.timeout_ms = 100;
+        let err = run_external_formatter(&slow, "abc").await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "got: {err}");
     }
 }

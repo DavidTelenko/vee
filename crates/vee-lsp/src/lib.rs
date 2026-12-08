@@ -37,6 +37,7 @@ pub struct LspClient {
     pub language: String,
     next_id: AtomicI64,
     save_include_text: AtomicBool,
+    document_formatting_provider: AtomicBool,
     outbound_tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
 }
@@ -156,6 +157,7 @@ impl LspClient {
             language: language.into(),
             next_id: AtomicI64::new(1),
             save_include_text: AtomicBool::new(false),
+            document_formatting_provider: AtomicBool::new(false),
             outbound_tx,
             pending,
         }
@@ -225,8 +227,19 @@ impl LspClient {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         self.save_include_text.store(include_text, Ordering::Relaxed);
+        let fmt_provider = res
+            .get("capabilities")
+            .and_then(|c| c.get("documentFormattingProvider"))
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        self.document_formatting_provider
+            .store(fmt_provider, Ordering::Relaxed);
         self.notify("initialized", json!({}))?;
         Ok(res)
+    }
+
+    /// Returns whether the server advertised `documentFormattingProvider` during `initialize`.
+    pub fn supports_formatting(&self) -> bool {
+        self.document_formatting_provider.load(Ordering::Relaxed)
     }
 
     pub fn did_open(&self, path: &Path, language_id: &str, version: i32, text: &str) -> Result<()> {

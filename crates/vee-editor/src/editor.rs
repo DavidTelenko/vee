@@ -13,7 +13,7 @@ use vee_core::{
 use vee_finder::{
     FffEngine, FinderGrepMode, PickerItem, PickerKind, filter_items, load_preview_data,
 };
-use vee_format::{diff_to_transaction, run_external_formatter};
+use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_path};
 use vee_git::{CommitOptions, GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
@@ -2020,7 +2020,9 @@ impl Editor {
                 KeyAction::LspGotoDefinition => self.lsp_goto_definition().await,
                 KeyAction::LspReferences => self.lsp_references().await,
                 KeyAction::LspHover => self.lsp_hover().await,
-                KeyAction::FormatBuffer => self.format_active_buffer().await,
+                KeyAction::FormatBuffer => {
+                    self.format_active_buffer(false).await;
+                }
                 KeyAction::ReplaceWord => {
                     let word = {
                         let buf = self.active();
@@ -2510,7 +2512,9 @@ impl Editor {
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     // Neovim multicursor `gV` -> restore previously cleared cursors
                     KeyCode::Char('V') => self.multicursor_restore(),
-                    KeyCode::Char('q') => self.format_active_buffer().await,
+                    KeyCode::Char('q') => {
+                        self.format_active_buffer(false).await;
+                    }
                     KeyCode::Char('.') => {
                         if let BufferKind::Oil(dir) = self.active().kind.clone() {
                             let show = !self
@@ -2723,7 +2727,9 @@ impl Editor {
             Pending::LeaderRefactor => {
                 self.pending = Pending::None;
                 match key.code {
-                    KeyCode::Char('f') => self.format_active_buffer().await,
+                    KeyCode::Char('f') => {
+                        self.format_active_buffer(false).await;
+                    }
                     KeyCode::Char('r') => {
                         let word = {
                             let buf = self.active();
@@ -6433,7 +6439,9 @@ impl Editor {
                     self.status_message = format!("oil error: {e}");
                 }
             }
-            "Format" | "format" => self.format_active_buffer().await,
+            "Format" | "format" => {
+                self.format_active_buffer(false).await;
+            }
             "FindFiles" => self.open_finder(PickerKind::FindFiles),
             "LiveGrep" => self.open_finder(PickerKind::LiveGrep),
             "Buffers" => self.open_finder(PickerKind::Buffers),
@@ -6509,6 +6517,19 @@ impl Editor {
                 "undofile" => self.config.undofile = true,
                 "noundofile" => self.config.undofile = false,
                 "undofile!" => self.config.undofile = !self.config.undofile,
+                "format_on_save" | "fos" => {
+                    self.config.format_on_save = true;
+                    self.config.format.on_save = true;
+                }
+                "noformat_on_save" | "nofos" => {
+                    self.config.format_on_save = false;
+                    self.config.format.on_save = false;
+                }
+                "format_on_save!" | "fos!" => {
+                    let next = !(self.config.format_on_save && self.config.format.on_save);
+                    self.config.format_on_save = next;
+                    self.config.format.on_save = next;
+                }
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
             "trim" | "TrimWhitespace" => {
@@ -6597,8 +6618,13 @@ impl Editor {
                 if self.config.trim_trailing_whitespace {
                     self.trim_trailing_whitespace_in_active_buffer();
                 }
-                if self.config.format_on_save {
-                    self.format_active_buffer().await;
+                if let Some(lang) = self.active().language.clone()
+                    && self
+                        .config
+                        .format
+                        .should_format_on_save(&lang, self.config.format_on_save)
+                {
+                    self.format_active_buffer(true).await;
                 }
                 let target = path_override
                     .map(PathBuf::from)
@@ -6654,46 +6680,87 @@ impl Editor {
         }
     }
 
-    async fn format_active_buffer(&mut self) {
+    async fn format_active_buffer(&mut self, on_save: bool) -> bool {
+        if !self.config.format.enabled {
+            if !on_save {
+                self.status_message = "Format: disabled in config".into();
+            }
+            return false;
+        }
         let Some(lang) = self.active().language.clone() else {
-            self.status_message = "Format: unknown language".into();
-            return;
+            if !on_save {
+                self.status_message = "Format: unknown language".into();
+            }
+            return false;
         };
         let original = self.active().text();
-        if let Some(spec) = self.languages.formatter_for(&lang) {
-            match run_external_formatter(&spec, &original).await {
+        let file_path = self.active().kind.file_path().map(PathBuf::from);
+        if let Some(resolved) = self
+            .config
+            .format
+            .resolve_formatter(&lang, &self.languages)
+        {
+            let spec = FormatterSpec {
+                command: resolved.command.to_string_lossy().into_owned(),
+                args: resolved.args,
+                cwd: Some(self.workspace_root.clone()),
+                timeout_ms: resolved.timeout_ms,
+            };
+            match run_external_formatter_for_path(&spec, &original, file_path.as_deref()).await {
                 Ok(formatted) => {
-                    let tx = diff_to_transaction(&original, &formatted);
-                    self.apply_tx(tx, "format", Assoc::Before);
-                    self.status_message = format!("Formatted with {}", spec.command);
-                    return;
+                    if formatted != original {
+                        let tx = diff_to_transaction(&original, &formatted);
+                        self.apply_tx(tx, "format", Assoc::Before);
+                    }
+                    if !on_save {
+                        self.status_message = format!("Formatted with {}", resolved.display_name);
+                    }
+                    return true;
                 }
                 Err(e) => {
-                    self.status_message = format!("External formatter failed ({e}), trying LSP...");
+                    if !on_save {
+                        self.status_message = if self.config.format.lsp_fallback {
+                            format!(
+                                "Formatter `{}` failed ({e}), trying LSP...",
+                                resolved.display_name
+                            )
+                        } else {
+                            format!("Formatter `{}` failed: {e}", resolved.display_name)
+                        };
+                    }
                 }
             }
         }
-        // Fallback to LSP formatting
-        if let (Some(client), Some(path)) = (
-            self.lsp_clients.get(&lang).cloned(),
-            self.active().kind.file_path().map(PathBuf::from),
-        ) {
-            if let Ok(edits) = client.formatting(&path, self.config.tab_size).await {
-                let buf = self.active();
-                let changes: Vec<Change> = edits
-                    .into_iter()
-                    .map(|(sl, sc, el, ec, new_text)| {
-                        let from = (motion::line_start_char(&buf.rope, sl) + sc)
-                            .min(buf.rope.len_chars());
-                        let to = (motion::line_start_char(&buf.rope, el) + ec)
-                            .min(buf.rope.len_chars());
-                        Change::new(from, to, new_text)
-                    })
-                    .collect();
+        // Fallback to LSP formatting when enabled and supported by the server
+        if self.config.format.lsp_fallback
+            && let (Some(client), Some(path)) = (self.lsp_clients.get(&lang).cloned(), file_path)
+            && client.supports_formatting()
+            && let Ok(Ok(edits)) = tokio::time::timeout(
+                std::time::Duration::from_millis(self.config.format.timeout_ms.max(100)),
+                client.formatting(&path, self.config.tab_size),
+            )
+            .await
+        {
+            let buf = self.active();
+            let changes: Vec<Change> = edits
+                .into_iter()
+                .map(|(sl, sc, el, ec, new_text)| {
+                    let from = (motion::line_start_char(&buf.rope, sl) + sc)
+                        .min(buf.rope.len_chars());
+                    let to = (motion::line_start_char(&buf.rope, el) + ec)
+                        .min(buf.rope.len_chars());
+                    Change::new(from, to, new_text)
+                })
+                .collect();
+            if !changes.is_empty() {
                 self.apply_tx(Transaction::from_changes(changes), "lsp format", Assoc::Before);
+            }
+            if !on_save {
                 self.status_message = "Formatted with LSP".into();
             }
+            return true;
         }
+        false
     }
 
     // ========================================================================
@@ -10831,5 +10898,67 @@ mod tests {
             send_keys(&mut ed, &[key('u')]).await;
             assert_eq!(ed.active().text(), "externally modified\n");
         }
+    }
+
+    #[tokio::test]
+    async fn e2e_format_on_save_and_per_language_config() {
+        let dir = tempdir().unwrap();
+        let file_py = dir.path().join("demo.py");
+        std::fs::write(&file_py, "hello world\n").unwrap();
+        let file_rs = dir.path().join("skip.rs");
+        std::fs::write(&file_rs, "fn main() {}\n").unwrap();
+
+        let toml_cfg = r#"
+[editor]
+enable_lsp = false
+format_on_save = true
+undofile = false
+
+[format]
+on_save = true
+lsp_fallback = false
+
+[format.formatters.python]
+command = "tr"
+args = ["a-z", "A-Z"]
+
+[format.formatters.rust]
+command = "tr"
+args = ["a-z", "A-Z"]
+on_save = false
+"#;
+        let cfg = EditorConfig::from_toml_str(toml_cfg).unwrap();
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // 1. Python has format_on_save enabled -> `:w` formats buffer AND writes formatted text to disk
+        ed.open_path(&file_py).await.unwrap();
+        ed.execute_ex_command("w").await;
+        assert_eq!(ed.active().text(), "HELLO WORLD\n");
+        assert_eq!(std::fs::read_to_string(&file_py).unwrap(), "HELLO WORLD\n");
+        assert!(!ed.active().dirty);
+
+        // Formatting is a single undoable transaction
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "hello world\n");
+
+        // 2. Rust has `on_save = false` -> `:w` does NOT format, but manual `:Format` DOES
+        ed.open_path(&file_rs).await.unwrap();
+        ed.execute_ex_command("w").await;
+        assert_eq!(ed.active().text(), "fn main() {}\n");
+        ed.execute_ex_command("Format").await;
+        assert_eq!(ed.active().text(), "FN MAIN() {}\n");
+
+        // 3. `:set noformat_on_save` disables save formatting globally
+        ed.open_path(&file_py).await.unwrap();
+        std::fs::write(&file_py, "lower again\n").unwrap();
+        ed.reload_buffer(ed.active_buffer, true);
+        ed.execute_ex_command("set noformat_on_save").await;
+        ed.execute_ex_command("w").await;
+        assert_eq!(ed.active().text(), "lower again\n");
     }
 }
