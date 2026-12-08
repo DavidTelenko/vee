@@ -303,6 +303,9 @@ impl Editor {
     // =========================================================================
 
     pub(crate) async fn handle_fugitive_normal_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
         let id = self.active_buffer;
         let line = self
             .active()
@@ -1335,6 +1338,9 @@ impl Editor {
     // =========================================================================
 
     pub(crate) async fn handle_fugitive_aux_normal_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
         let id = self.active_buffer;
         let kind = self.active().kind.clone();
         let line = self

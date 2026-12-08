@@ -307,6 +307,8 @@ impl Editor {
 
         let scratch_id = ed.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
         ed.active_buffer = scratch_id;
+        ed.buffer_history = vec![scratch_id];
+        ed.buffer_history_idx = 0;
         let start_zen = ed.config.zen.start_enabled;
         if start_zen {
             ed.toggle_zen_mode();
@@ -1162,9 +1164,10 @@ impl Editor {
             return;
         }
 
-        // 3. Active Popup overlay (Esc/q dismisses)
+        // 3. Active Popup overlay (Esc/q/Alt+o dismisses)
         if matches!(self.overlay, Some(Overlay::Popup { .. }))
-            && matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+            && (matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+                || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('o')))
         {
             self.overlay = None;
             return;
@@ -1703,7 +1706,9 @@ impl Editor {
 
     async fn handle_finder_key(&mut self, key: KeyEvent) {
         match (key.modifiers, key.code) {
-            (_, KeyCode::Esc) | (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
+            (_, KeyCode::Esc)
+            | (KeyModifiers::CONTROL, KeyCode::Char('c'))
+            | (KeyModifiers::ALT, KeyCode::Char('o')) => {
                 self.finder = None;
                 self.overlay = None;
             }
@@ -1827,6 +1832,22 @@ impl Editor {
     }
 
     async fn handle_normal_key(&mut self, key: KeyEvent) {
+        // Unified buffer history (`Alt+o` / `Alt+i`) works identically across ALL buffer types
+        // ("Everything is a buffer": files, oil, git status/diff/blame/log/grep/object, undotree).
+        if matches!(self.pending, Pending::None) && key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('o') => {
+                    self.buffer_prev();
+                    return;
+                }
+                KeyCode::Char('i') => {
+                    self.buffer_next();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let kind = self.active().kind.clone();
 
         // Buffer-local keymaps for Oil, GitStatus, Fugitive aux buffers, UndoTree
@@ -5836,6 +5857,8 @@ impl Editor {
         self.highlight_cache.clear();
         let scratch = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
         self.active_buffer = scratch;
+        self.buffer_history = vec![scratch];
+        self.buffer_history_idx = 0;
         self.previous_buffer = None;
         self.status_message = "Closed all buffers".into();
     }
@@ -7774,5 +7797,55 @@ mod tests {
             .map(|x| surface_after.cell_at(x, 4).unwrap().ch)
             .collect();
         assert!(bottom_row_after.contains("cmdline.txt"));
+    }
+
+    #[tokio::test]
+    async fn e2e_unified_buffer_history_across_all_buffer_types() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("alpha.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        // Initialize a git repo so GitStatus buffer can open
+        let _ = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["init", "-q"])
+            .status();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        let file_id = ed.open_path(&file).await.unwrap();
+        let oil_id = ed.open_oil(dir.path(), true).unwrap();
+        let undo_id = ed.open_undotree();
+        let git_id = ed.open_git_status().unwrap();
+
+        // Open finder on top, press Alt+o -> closes finder, back on GitStatus
+        ed.open_finder(PickerKind::Buffers);
+        assert!(ed.finder.is_some());
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)]).await;
+        assert!(ed.finder.is_none());
+        assert_eq!(ed.active_buffer, git_id);
+
+        // Press Alt+o from GitStatus -> UndoTree -> Oil -> File
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)]).await;
+        assert_eq!(ed.active_buffer, undo_id);
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)]).await;
+        assert_eq!(ed.active_buffer, oil_id);
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)]).await;
+        assert_eq!(ed.active_buffer, file_id);
+
+        // Press Alt+i forward: File -> Oil -> UndoTree -> GitStatus
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)]).await;
+        assert_eq!(ed.active_buffer, oil_id);
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)]).await;
+        assert_eq!(ed.active_buffer, undo_id);
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)]).await;
+        assert_eq!(ed.active_buffer, git_id);
     }
 }
