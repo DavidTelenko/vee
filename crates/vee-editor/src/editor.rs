@@ -2708,6 +2708,18 @@ impl Editor {
                     self.lsp_trigger_completion().await;
                     return;
                 }
+                KeyCode::Left => {
+                    self.move_all_cursors(|rope, c| {
+                        motion::move_word_backward(rope, c.head, 1, false)
+                    });
+                    return;
+                }
+                KeyCode::Right => {
+                    self.move_all_cursors(|rope, c| {
+                        motion::move_word_forward(rope, c.head, 1, false)
+                    });
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2770,6 +2782,34 @@ impl Editor {
                 self.overlay = None;
                 // Neovim convention: leaving Insert mode steps cursor 1 left if not at line start
                 self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
+            }
+            (_, KeyCode::Left) => {
+                self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
+            }
+            (_, KeyCode::Right) => {
+                self.move_all_cursors(|rope, c| motion::move_right(rope, c.head, 1, true));
+            }
+            (_, KeyCode::Up) => {
+                self.move_all_cursors(|rope, c| {
+                    motion::move_up(rope, c.head, 1, &mut c.sticky_col, true)
+                });
+            }
+            (_, KeyCode::Down) => {
+                self.move_all_cursors(|rope, c| {
+                    motion::move_down(rope, c.head, 1, &mut c.sticky_col, true)
+                });
+            }
+            (_, KeyCode::Home) => {
+                self.move_all_cursors(|rope, c| {
+                    let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                    motion::line_start_char(rope, line)
+                });
+            }
+            (_, KeyCode::End) => {
+                self.move_all_cursors(|rope, c| {
+                    let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                    motion::line_last_char(rope, line, true)
+                });
             }
             (_, KeyCode::Enter) => {
                 self.insert_text_at_all_cursors("\n");
@@ -6153,6 +6193,35 @@ mod tests {
         let pos2 = ed.render(&mut surface);
         assert_eq!(ed.active().scroll_col, 0);
         assert!(pos2.is_some());
+    }
+
+    #[tokio::test]
+    async fn e2e_insert_mode_arrow_navigation() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("arrows.txt");
+        std::fs::write(&file, "abcd\nefgh\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                key('X'),
+                KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                key('Y'),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Insert);
+        assert_eq!(ed.active().text(), "abYcd\neXfgh\n");
     }
 
     #[tokio::test]
