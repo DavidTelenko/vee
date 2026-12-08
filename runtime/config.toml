@@ -14,6 +14,7 @@ tab_size = 4
 leader = " "
 format_on_save = false
 enable_lsp = true
+wrap = false
 
 # Per-mode terminal cursor shapes (like Neovim `guicursor`: "block" | "bar" | "underline" | "blinking_bar" ...)
 [cursor]

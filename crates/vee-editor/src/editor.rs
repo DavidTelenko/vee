@@ -4394,6 +4394,17 @@ impl Editor {
                 "nonu" | "nonumber" => self.config.show_line_numbers = false,
                 "rnu" | "relativenumber" => self.config.relative_line_numbers = true,
                 "nornu" | "norelativenumber" => self.config.relative_line_numbers = false,
+                "wrap" => {
+                    self.config.wrap = true;
+                    self.active_mut().scroll_col = 0;
+                }
+                "nowrap" => self.config.wrap = false,
+                "wrap!" => {
+                    self.config.wrap = !self.config.wrap;
+                    if self.config.wrap {
+                        self.active_mut().scroll_col = 0;
+                    }
+                }
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
             _ => {
@@ -5644,6 +5655,7 @@ impl Editor {
             is_visual: matches!(self.mode, Mode::Visual | Mode::VisualBlock),
             is_visual_line: self.mode == Mode::VisualLine,
             is_insert: self.mode == Mode::Insert,
+            wrap: self.config.wrap,
             cursor_is_block: self.desired_cursor_shape().is_block(),
             git_branch: self.git_branch.clone(),
             status_message: self.status_message.clone(),
@@ -6047,6 +6059,21 @@ mod tests {
         ed.active_mut().cursors = CursorSet::single(Cursor::point(tick_pos));
         send_keys(&mut ed, &[key('v'), key('i'), key('j')]).await;
         assert_eq!(ed.visual_primary_selection_text(), "tick");
+    }
+
+    #[tokio::test]
+    async fn e2e_set_wrap_and_nowrap_ex_commands() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        assert!(!ed.config.wrap);
+        ed.execute_ex_command("set wrap").await;
+        assert!(ed.config.wrap);
+        ed.execute_ex_command("set nowrap").await;
+        assert!(!ed.config.wrap);
+        ed.execute_ex_command("set wrap!").await;
+        assert!(ed.config.wrap);
     }
 
     #[tokio::test]

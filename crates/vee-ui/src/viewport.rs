@@ -96,6 +96,8 @@ pub struct ViewportOptions {
     pub is_visual: bool,
     pub is_visual_line: bool,
     pub is_insert: bool,
+    /// Soft-wrap long lines across visual rows (`:set wrap`).
+    pub wrap: bool,
     /// When `true`, paint the primary cursor cell with `theme.cursor_primary` block highlight.
     /// When `false` (e.g. Insert mode bar/line cursor), rely on the terminal's hardware cursor shape.
     pub cursor_is_block: bool,
@@ -120,6 +122,7 @@ impl Default for ViewportOptions {
             is_visual: false,
             is_visual_line: false,
             is_insert: false,
+            wrap: false,
             cursor_is_block: true,
             git_branch: None,
             status_message: String::new(),
@@ -220,12 +223,17 @@ pub fn render_buffer(
     let primary_idx = buf.cursors.primary_index();
     let mut cursor_idx = cursors.partition_point(|c| c.head < first_vis_char);
 
-    for row in 0..text_height {
-        let line_idx = buf.scroll_line + row;
-        let y = row as u16;
+    let wrap = opts.wrap && !is_oil && gutter_w < w;
+    let mut screen_row = 0usize;
+    let mut line_idx = buf.scroll_line;
+
+    while screen_row < text_height {
+        let mut y = screen_row as u16;
 
         if line_idx >= total_lines {
             surface.set(0, y, '~', theme.line_nr);
+            screen_row += 1;
+            line_idx += 1;
             continue;
         }
 
@@ -331,6 +339,7 @@ pub fn render_buffer(
                 line_idx >= sl && line_idx <= el
             });
 
+        let mut line_clipped_bottom = false;
         for ch in line_slice.chars() {
             if ch == '\n' || ch == '\r' {
                 break;
@@ -350,7 +359,21 @@ pub fn render_buffer(
                 char_offset += 1;
                 continue;
             }
-            if visible_col >= buf.scroll_col && x < w {
+            if wrap && x >= w {
+                screen_row += 1;
+                if screen_row >= text_height {
+                    line_clipped_bottom = true;
+                    break;
+                }
+                y = screen_row as u16;
+                x = gutter_w;
+            }
+            let in_view = if wrap {
+                x < w
+            } else {
+                visible_col >= buf.scroll_col && x < w
+            };
+            if in_view {
                 // Advance highlight sweep pointer in O(1) amortized time
                 while span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
                     span_idx += 1;
@@ -423,47 +446,60 @@ pub fn render_buffer(
         }
 
         // Render cursors positioned at end-of-line (e.g., empty line or Insert mode EOL)
-        let eol_char = line_start_char + char_offset;
-        while cursor_idx < cursors.len() && cursors[cursor_idx].head < eol_char {
-            cursor_idx += 1;
-        }
-        if cursor_idx < cursors.len() && cursors[cursor_idx].head == eol_char && x < w {
-            if cursor_idx == primary_idx {
-                if opts.cursor_is_block {
-                    surface.set(x, y, ' ', theme.cursor_primary);
-                }
-                primary_screen_pos = Some((x, y));
-            } else {
-                surface.set(x, y, ' ', theme.cursor_secondary);
+        if !line_clipped_bottom {
+            let eol_char = line_start_char + char_offset;
+            while cursor_idx < cursors.len() && cursors[cursor_idx].head < eol_char {
+                cursor_idx += 1;
             }
-        } else if let Some(is_prim) = concealed_cursor_is_primary.take()
-            && x < w
-        {
-            if is_prim {
-                if opts.cursor_is_block {
-                    surface.set(x, y, ' ', theme.cursor_primary);
+            if cursor_idx < cursors.len() && cursors[cursor_idx].head == eol_char {
+                if wrap && x >= w {
+                    if screen_row + 1 < text_height {
+                        screen_row += 1;
+                        y = screen_row as u16;
+                        x = gutter_w;
+                    }
                 }
-                primary_screen_pos = Some((x, y));
-            } else {
-                surface.set(x, y, ' ', theme.cursor_secondary);
+                if x < w {
+                    if cursor_idx == primary_idx {
+                        if opts.cursor_is_block {
+                            surface.set(x, y, ' ', theme.cursor_primary);
+                        }
+                        primary_screen_pos = Some((x, y));
+                    } else {
+                        surface.set(x, y, ' ', theme.cursor_secondary);
+                    }
+                }
+            } else if let Some(is_prim) = concealed_cursor_is_primary.take()
+                && x < w
+            {
+                if is_prim {
+                    if opts.cursor_is_block {
+                        surface.set(x, y, ' ', theme.cursor_primary);
+                    }
+                    primary_screen_pos = Some((x, y));
+                } else {
+                    surface.set(x, y, ' ', theme.cursor_secondary);
+                }
             }
-        }
 
-        // Inline virtual diagnostic text at end of line
-        if !buf.diagnostics.is_empty() {
-            if let Some(diag) = buf.diagnostics.iter().find(|d| d.line == line_idx) {
-                if x + 4 < w {
-                    let st = match diag.severity {
-                        DiagnosticSeverity::Error => theme.diag_error,
-                        DiagnosticSeverity::Warning => theme.diag_warn,
-                        DiagnosticSeverity::Info => theme.diag_info,
-                        DiagnosticSeverity::Hint => theme.diag_hint,
-                    };
-                    let msg = format!("  ■ {}", diag.message);
-                    surface.put_str(x + 1, y, &msg, st, w);
+            // Inline virtual diagnostic text at end of line
+            if !buf.diagnostics.is_empty() {
+                if let Some(diag) = buf.diagnostics.iter().find(|d| d.line == line_idx) {
+                    if x + 4 < w {
+                        let st = match diag.severity {
+                            DiagnosticSeverity::Error => theme.diag_error,
+                            DiagnosticSeverity::Warning => theme.diag_warn,
+                            DiagnosticSeverity::Info => theme.diag_info,
+                            DiagnosticSeverity::Hint => theme.diag_hint,
+                        };
+                        let msg = format!("  ■ {}", diag.message);
+                        surface.put_str(x + 1, y, &msg, st, w);
+                    }
                 }
             }
+            screen_row += 1;
         }
+        line_idx += 1;
     }
 
     // 3b. Render `hop.nvim` jump hint overlays
@@ -967,6 +1003,37 @@ mod tests {
         assert_eq!(surface.cell_at(10, 6).unwrap().ch, '╔');
         // Prompt at top -> y = 7, prefix '?' at x = 12
         assert_eq!(surface.cell_at(12, 7).unwrap().ch, '?');
+    }
+
+    #[test]
+    fn render_buffer_wraps_long_lines_when_wrap_enabled() {
+        use vee_core::{Buffer, BufferId, BufferKind, Cursor, CursorSet};
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Scratch("wrap".into()),
+            "0123456789abcdefghij\nnext\n",
+        );
+        // Place cursor on 'c' (col 12)
+        buf.cursors = CursorSet::single(Cursor::point(12));
+
+        let mut surface = Surface::new(12, 8);
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = true; // gutter_w = 2, text_w = 10
+        opts.wrap = true;
+
+        let cursor_pos = render_buffer(&mut surface, &buf, &theme, &opts);
+        // Row 0: "0123456789" at x=2..12
+        assert_eq!(surface.cell_at(2, 0).unwrap().ch, '0');
+        assert_eq!(surface.cell_at(11, 0).unwrap().ch, '9');
+        // Row 1 (wrapped continuation): "abcdefghij" at x=2..12
+        assert_eq!(surface.cell_at(2, 1).unwrap().ch, 'a');
+        assert_eq!(surface.cell_at(4, 1).unwrap().ch, 'c');
+        // Row 2: "next"
+        assert_eq!(surface.cell_at(2, 2).unwrap().ch, 'n');
+        // Cursor on 'c' is at (x=4, y=1)
+        assert_eq!(cursor_pos, Some((4, 1)));
     }
 
     #[test]

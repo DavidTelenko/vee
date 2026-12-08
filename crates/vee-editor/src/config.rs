@@ -295,6 +295,7 @@ struct EditorOverrides {
     leader: Option<char>,
     format_on_save: Option<bool>,
     enable_lsp: Option<bool>,
+    wrap: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +311,7 @@ pub struct EditorConfig {
     pub leader: char,
     pub format_on_save: bool,
     pub enable_lsp: bool,
+    pub wrap: bool,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
     #[serde(default, skip_serializing)]
     editor: Option<EditorOverrides>,
@@ -349,6 +351,7 @@ impl Default for EditorConfig {
             leader: ' ',
             format_on_save: false,
             enable_lsp: true,
+            wrap: false,
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
@@ -392,6 +395,9 @@ impl EditorConfig {
             }
             if let Some(v) = ov.enable_lsp {
                 cfg.enable_lsp = v;
+            }
+            if let Some(v) = ov.wrap {
+                cfg.wrap = v;
             }
         }
         Ok(cfg)

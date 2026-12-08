@@ -1,6 +1,9 @@
-# Plan: Configurable Insert-Mode Line Cursor (Neovim `guicursor`-style)
+# Plan: Implement Buffer Line Wrapping (`:set wrap` / `:set nowrap`)
 
-1. Add `CursorShape` (`Block`, `Bar`, `Underline`, `BlinkingBlock`, `BlinkingBar`, `BlinkingUnderline`) and `CursorShapeConfig` (`[cursor]` in `config.toml`) to `crates/vee-editor/src/config.rs`, defaulting to `normal = "block"`, `insert = "bar"`, `visual = "block"`, `replace = "underline"`, `command = "bar"`.
-2. Add `cursor_is_block: bool` to `ViewportOptions` in `crates/vee-ui/src/viewport.rs` so that when the active mode uses a bar/underline terminal cursor (e.g. Insert mode), the primary cursor cell is NOT painted as a solid block (while secondary multicursors remain highlighted).
-3. Add `Editor::desired_cursor_shape(&self) -> CursorShape` in `crates/vee-editor/src/editor.rs`, and update `crates/vee-editor/src/main.rs` to apply `crossterm::cursor::SetCursorStyle`, `MoveTo`, and `Show` for the active cursor (and restore `DefaultUserShape` on exit).
-4. Document `[cursor]` in `runtime/config.toml` and add unit tests for cursor shape parsing and insert-mode rendering.
+1. Add `wrap: bool` (default `false`) to `EditorConfig` / `EditorOverrides` in `crates/vee-editor/src/config.rs` and `runtime/config.toml`.
+2. Add `:set wrap`, `:set nowrap`, and `:set wrap!` in `crates/vee-editor/src/editor.rs`.
+3. Add `wrap: bool` to `ViewportOptions` in `crates/vee-ui/src/viewport.rs` (disabled for Oil buffers per `oil.lua`), and update `render_buffer` to track `screen_row` independently from `line_idx`:
+   - When `wrap == false`, keep exact 1-row-per-line fast path.
+   - When `wrap == true`, wrap characters across continuation rows at `x >= w` (with blank gutter on continuation rows), keeping syntax highlighting, visual selection, multi-cursor rendering, and `primary_screen_pos` accurate.
+4. Ensure vertical scrolling in `Editor::render` accounts for wrapped visual row heights so the primary cursor stays visible.
+5. Add unit tests verifying wrapped rendering across multiple visual rows and `:set wrap` / `:set nowrap`.
