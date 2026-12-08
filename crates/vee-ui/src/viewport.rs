@@ -1,7 +1,77 @@
 use vee_core::{Buffer, DiagnosticSeverity, GitSignKind};
 
-use crate::surface::Surface;
+use crate::surface::{BorderStyle, Surface};
 use crate::theme::Theme;
+
+/// Where the finder prompt box is placed relative to the results list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptPosition {
+    #[default]
+    Bottom,
+    Top,
+}
+
+impl PromptPosition {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top" => Self::Top,
+            _ => Self::Bottom,
+        }
+    }
+}
+
+/// Where the finder preview pane is placed relative to the prompt + results pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewPosition {
+    #[default]
+    Right,
+    Left,
+    Top,
+    Bottom,
+    None,
+}
+
+impl PreviewPosition {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Self::Left,
+            "top" => Self::Top,
+            "bottom" => Self::Bottom,
+            "none" | "off" | "hidden" => Self::None,
+            _ => Self::Right,
+        }
+    }
+}
+
+/// Configurable layout & appearance for the floating Finder overlay.
+/// Defaults replicate `~/.configs/configs/nvim` (`fff.lua` + `telescope.lua`):
+/// full-screen (1.0 x 1.0), prompt at bottom, preview on right (40%), rounded borders, flex @ 100 cols.
+#[derive(Debug, Clone)]
+pub struct FinderLayout {
+    pub width: f32,
+    pub height: f32,
+    pub prompt_prefix: String,
+    pub prompt_position: PromptPosition,
+    pub preview_position: PreviewPosition,
+    pub preview_size: f32,
+    pub flex_size: u16,
+    pub border: BorderStyle,
+}
+
+impl Default for FinderLayout {
+    fn default() -> Self {
+        Self {
+            width: 1.0,
+            height: 1.0,
+            prompt_prefix: "> ".to_string(),
+            prompt_position: PromptPosition::Bottom,
+            preview_position: PreviewPosition::Right,
+            preview_size: 0.4,
+            flex_size: 100,
+            border: BorderStyle::Rounded,
+        }
+    }
+}
 
 /// Render options for the main single-viewport buffer display.
 #[derive(Debug, Clone)]
@@ -310,7 +380,7 @@ fn render_statusline(
 /// Floating buffer-backed overlays (Telescope finder, LSP hover, completion, oil confirm).
 #[derive(Debug, Clone)]
 pub enum Overlay {
-    /// Telescope-style 3-pane floating modal (Prompt + Results + Preview).
+    /// Telescope / fff-style 3-pane floating modal (Prompt + Results + Preview).
     Finder {
         title: String,
         prompt: String,
@@ -319,6 +389,7 @@ pub enum Overlay {
         preview_title: String,
         preview_lines: Vec<String>,
         preview_highlight_line: Option<usize>,
+        layout: FinderLayout,
     },
     /// Floating text popup (LSP hover, git hunk preview, oil help).
     Popup {
@@ -355,36 +426,102 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             preview_title,
             preview_lines,
             preview_highlight_line,
+            layout,
         } => {
-            let box_w = (w * 9 / 10).max(20).min(w.saturating_sub(2));
-            let box_h = (h * 4 / 5).max(10).min(h.saturating_sub(2));
-            let x0 = (w - box_w) / 2;
-            let y0 = (h - box_h) / 2;
+            let w_frac = layout.width.clamp(0.1, 1.0);
+            let h_frac = layout.height.clamp(0.1, 1.0);
+            let box_w = ((w as f32 * w_frac).round() as u16).max(20).min(w);
+            let box_h = ((h as f32 * h_frac).round() as u16).max(8).min(h);
+            let x0 = (w.saturating_sub(box_w)) / 2;
+            let y0 = (h.saturating_sub(box_h)) / 2;
 
-            let left_w = box_w / 2;
-            let right_w = box_w - left_w;
+            // Effective preview position (respects `flex_size` like fff.lua)
+            let eff_preview = match layout.preview_position {
+                PreviewPosition::Right | PreviewPosition::Left
+                    if layout.flex_size > 0 && box_w < layout.flex_size =>
+                {
+                    if box_h >= 12 {
+                        PreviewPosition::Top
+                    } else {
+                        PreviewPosition::None
+                    }
+                }
+                other => other,
+            };
 
-            // Left top: Prompt box (height 3)
-            surface.draw_box(x0, y0, left_w, 3, title, theme.float_bg, theme.float_border);
+            let p_frac = layout.preview_size.clamp(0.0, 0.85);
+            // Compute (main_rect, optional preview_rect) as (x, y, w, h)
+            let (main_rect, prev_rect) = match eff_preview {
+                PreviewPosition::None => ((x0, y0, box_w, box_h), None),
+                PreviewPosition::Right => {
+                    let pw = ((box_w as f32 * p_frac).round() as u16)
+                        .max(10)
+                        .min(box_w.saturating_sub(10));
+                    let mw = box_w.saturating_sub(pw);
+                    ((x0, y0, mw, box_h), Some((x0 + mw, y0, pw, box_h)))
+                }
+                PreviewPosition::Left => {
+                    let pw = ((box_w as f32 * p_frac).round() as u16)
+                        .max(10)
+                        .min(box_w.saturating_sub(10));
+                    let mw = box_w.saturating_sub(pw);
+                    ((x0 + pw, y0, mw, box_h), Some((x0, y0, pw, box_h)))
+                }
+                PreviewPosition::Top => {
+                    let ph = ((box_h as f32 * p_frac).round() as u16)
+                        .max(4)
+                        .min(box_h.saturating_sub(6));
+                    let mh = box_h.saturating_sub(ph);
+                    ((x0, y0 + ph, box_w, mh), Some((x0, y0, box_w, ph)))
+                }
+                PreviewPosition::Bottom => {
+                    let ph = ((box_h as f32 * p_frac).round() as u16)
+                        .max(4)
+                        .min(box_h.saturating_sub(6));
+                    let mh = box_h.saturating_sub(ph);
+                    ((x0, y0, box_w, mh), Some((x0, y0 + mh, box_w, ph)))
+                }
+            };
+
+            let (mx, my, mw, mh) = main_rect;
+            let prompt_h: u16 = 3;
+            let res_h = mh.saturating_sub(prompt_h);
+            let (prompt_y, res_y) = match layout.prompt_position {
+                PromptPosition::Top => (my, my + prompt_h),
+                PromptPosition::Bottom => (my + res_h, my),
+            };
+
+            // Prompt box
+            surface.draw_box_styled(
+                mx,
+                prompt_y,
+                mw,
+                prompt_h,
+                title,
+                theme.finder_bg,
+                theme.finder_border,
+                theme.finder_title,
+                layout.border,
+            );
             surface.put_str(
-                x0 + 2,
-                y0 + 1,
-                &format!("> {prompt}"),
-                theme.float_bg.bold(),
-                x0 + left_w - 1,
+                mx + 2,
+                prompt_y + 1,
+                &format!("{}{prompt}", layout.prompt_prefix),
+                theme.finder_prompt,
+                mx + mw.saturating_sub(1),
             );
 
-            // Left bottom: Results box
-            let res_y = y0 + 3;
-            let res_h = box_h.saturating_sub(3);
-            surface.draw_box(
-                x0,
+            // Results box
+            surface.draw_box_styled(
+                mx,
                 res_y,
-                left_w,
+                mw,
                 res_h,
                 &format!("Results ({})", results.len()),
-                theme.float_bg,
-                theme.float_border,
+                theme.finder_bg,
+                theme.finder_border,
+                theme.finder_title,
+                layout.border,
             );
             let visible_rows = res_h.saturating_sub(2) as usize;
             let scroll = if *selected >= visible_rows {
@@ -396,39 +533,48 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                 let row_y = res_y + 1 + i as u16;
                 let is_sel = scroll + i == *selected;
                 let st = if is_sel {
-                    theme.float_selected
+                    theme.finder_selected
                 } else {
-                    theme.float_bg
+                    theme.finder_bg
                 };
                 if is_sel {
-                    for cx in (x0 + 1)..(x0 + left_w - 1) {
+                    for cx in (mx + 1)..(mx + mw.saturating_sub(1)) {
                         surface.set(cx, row_y, ' ', st);
                     }
                 }
                 let prefix = if is_sel { "▶ " } else { "  " };
-                surface.put_str(x0 + 1, row_y, &format!("{prefix}{item}"), st, x0 + left_w - 1);
+                surface.put_str(
+                    mx + 1,
+                    row_y,
+                    &format!("{prefix}{item}"),
+                    st,
+                    mx + mw.saturating_sub(1),
+                );
             }
 
-            // Right: Preview box
-            let px = x0 + left_w;
-            surface.draw_box(
-                px,
-                y0,
-                right_w,
-                box_h,
-                preview_title,
-                theme.float_bg,
-                theme.float_border,
-            );
-            let prev_rows = box_h.saturating_sub(2) as usize;
-            for (i, line) in preview_lines.iter().take(prev_rows).enumerate() {
-                let row_y = y0 + 1 + i as u16;
-                let st = if *preview_highlight_line == Some(i) {
-                    theme.float_selected
-                } else {
-                    theme.float_bg
-                };
-                surface.put_str(px + 2, row_y, line, st, px + right_w - 1);
+            // Preview box (if enabled)
+            if let Some((px, py, pw, ph)) = prev_rect {
+                surface.draw_box_styled(
+                    px,
+                    py,
+                    pw,
+                    ph,
+                    preview_title,
+                    theme.finder_preview,
+                    theme.finder_border,
+                    theme.finder_title,
+                    layout.border,
+                );
+                let prev_rows = ph.saturating_sub(2) as usize;
+                for (i, line) in preview_lines.iter().take(prev_rows).enumerate() {
+                    let row_y = py + 1 + i as u16;
+                    let st = if *preview_highlight_line == Some(i) {
+                        theme.finder_selected
+                    } else {
+                        theme.finder_preview
+                    };
+                    surface.put_str(px + 2, row_y, line, st, px + pw.saturating_sub(1));
+                }
             }
         }
         Overlay::Popup { title, lines } | Overlay::Confirm { title, lines } => {
@@ -500,5 +646,75 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                 surface.put_str(x0 + 1, row_y, &text, st, x0 + box_w - 1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::style::Color;
+
+    #[test]
+    fn finder_default_layout_has_black_bg_bottom_prompt_and_right_preview() {
+        let mut surface = Surface::new(120, 30);
+        let theme = Theme::gruvbox();
+        let overlay = Overlay::Finder {
+            title: "Files".into(),
+            prompt: "main".into(),
+            results: vec!["src/main.rs".into()],
+            selected: 0,
+            preview_title: "src/main.rs".into(),
+            preview_lines: vec!["fn main() {}".into()],
+            preview_highlight_line: None,
+            layout: FinderLayout::default(),
+        };
+        render_overlay(&mut surface, &overlay, &theme);
+
+        // Full-screen (1.0 x 1.0): top-left corner at (0, 0) has rounded border on pure black bg
+        let tl = surface.cell_at(0, 0).unwrap();
+        assert_eq!(tl.ch, '╭');
+        assert_eq!(tl.style.bg, Color::Rgb { r: 0, g: 0, b: 0 });
+
+        // Prompt is at bottom (y = 27..30, text on y = 28)
+        let prompt_ch = surface.cell_at(2, 28).unwrap();
+        assert_eq!(prompt_ch.ch, '>');
+        assert_eq!(prompt_ch.style.bg, Color::Rgb { r: 0, g: 0, b: 0 });
+
+        // Preview is on right 40% (pw = 48, starts at x = 72)
+        let prev_tl = surface.cell_at(72, 0).unwrap();
+        assert_eq!(prev_tl.ch, '╭');
+        assert_eq!(prev_tl.style.bg, Color::Rgb { r: 0, g: 0, b: 0 });
+    }
+
+    #[test]
+    fn finder_custom_layout_top_prompt_double_border_no_preview() {
+        let mut surface = Surface::new(100, 30);
+        let theme = Theme::gruvbox();
+        let layout = FinderLayout {
+            width: 0.8,
+            height: 0.6,
+            prompt_prefix: "? ".into(),
+            prompt_position: PromptPosition::Top,
+            preview_position: PreviewPosition::None,
+            preview_size: 0.0,
+            flex_size: 0,
+            border: BorderStyle::Double,
+        };
+        let overlay = Overlay::Finder {
+            title: "Search".into(),
+            prompt: "abc".into(),
+            results: vec!["one".into()],
+            selected: 0,
+            preview_title: String::new(),
+            preview_lines: vec![],
+            preview_highlight_line: None,
+            layout,
+        };
+        render_overlay(&mut surface, &overlay, &theme);
+
+        // 80x18 centered in 100x30 -> x0 = 10, y0 = 6
+        assert_eq!(surface.cell_at(10, 6).unwrap().ch, '╔');
+        // Prompt at top -> y = 7, prefix '?' at x = 12
+        assert_eq!(surface.cell_at(12, 7).unwrap().ch, '?');
     }
 }

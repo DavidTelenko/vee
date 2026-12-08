@@ -110,9 +110,13 @@ impl OilView {
     }
 
     /// Renders the directory listing into editable buffer text.
-    /// Format: `/001 dirname/` or `/002 filename` (stable IDs allow copy/rename/move/delete).
+    /// Format: `../` at top (when parent exists), then `/001 dirname/` or `/002 filename`
+    /// (stable IDs allow copy/rename/move/delete).
     pub fn render_buffer_text(&self) -> String {
         let mut out = String::new();
+        if self.dir.parent().is_some() {
+            out.push_str("../\n");
+        }
         for e in &self.entries {
             let suffix = if e.kind == EntryKind::Dir { "/" } else { "" };
             out.push_str(&format!("/{:03} {}{}\n", e.id, e.name, suffix));
@@ -120,7 +124,7 @@ impl OilView {
         out
     }
 
-    /// Resolves the path of the entry on `line_idx` (for `<CR>`).
+    /// Resolves the path of the entry on `line_idx` (for `<CR>` / `l`).
     pub fn path_at_line(&self, buffer_text: &str, line_idx: usize) -> Option<(PathBuf, EntryKind)> {
         let line = buffer_text.lines().nth(line_idx)?.trim();
         if line.is_empty() {
@@ -130,6 +134,10 @@ impl OilView {
         let clean = name.trim_end_matches('/');
         if clean.is_empty() {
             return None;
+        }
+        if clean == ".." {
+            let parent = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
+            return Some((parent, EntryKind::Dir));
         }
         let path = self.dir.join(clean);
         let kind = if path.is_dir() || is_dir_syntax {
@@ -152,7 +160,7 @@ impl OilView {
             }
             let (maybe_id, name, is_dir) = parse_oil_line(line);
             let clean = name.trim_end_matches('/').to_string();
-            if clean.is_empty() {
+            if clean.is_empty() || clean == ".." || clean == "." {
                 continue;
             }
             if let Some(id) = maybe_id {
@@ -357,5 +365,28 @@ nested/fresh.rs
         assert!(!dir.path().join("drop.txt").exists());
         assert!(dir.path().join("newdir").is_dir());
         assert!(dir.path().join("nested/fresh.rs").is_file());
+    }
+
+    #[test]
+    fn oil_parent_directory_entry_navigation_and_safety() {
+        let parent = tempdir().unwrap();
+        let child = parent.path().join("sub");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("file.txt"), "hi").unwrap();
+
+        let view = OilView::open(&child, false).unwrap();
+        let text = view.render_buffer_text();
+        assert!(text.starts_with("../\n"));
+        assert!(text.contains("/001 file.txt"));
+
+        // Selecting line 0 (`../`) resolves to the canonicalized parent directory
+        let (target, kind) = view.path_at_line(&text, 0).unwrap();
+        assert_eq!(kind, EntryKind::Dir);
+        assert_eq!(target, parent.path().canonicalize().unwrap());
+
+        // Planning operations with `../` present or removed produces zero ops
+        assert!(view.plan_operations(&text).is_empty());
+        let without_dotdot = text.strip_prefix("../\n").unwrap();
+        assert!(view.plan_operations(without_dotdot).is_empty());
     }
 }

@@ -124,6 +124,34 @@ impl CursorSet {
         self.normalize(cursor);
     }
 
+    /// Selects the previous cursor in the set as primary (wraps around).
+    pub fn select_prev_primary(&mut self) {
+        if self.cursors.len() > 1 {
+            self.primary = if self.primary == 0 {
+                self.cursors.len() - 1
+            } else {
+                self.primary - 1
+            };
+        }
+    }
+
+    /// Selects the next cursor in the set as primary (wraps around).
+    pub fn select_next_primary(&mut self) {
+        if self.cursors.len() > 1 {
+            self.primary = (self.primary + 1) % self.cursors.len();
+        }
+    }
+
+    /// Removes the primary cursor when multiple cursors exist.
+    pub fn remove_primary(&mut self) {
+        if self.cursors.len() > 1 {
+            self.cursors.remove(self.primary);
+            if self.primary >= self.cursors.len() {
+                self.primary = self.cursors.len() - 1;
+            }
+        }
+    }
+
     /// Collapses back to the single primary cursor.
     pub fn collapse_to_primary(&mut self) {
         let mut p = *self.primary();

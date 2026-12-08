@@ -19,6 +19,7 @@ use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{Overlay, Surface, Theme, ViewportOptions, render_buffer, render_overlay};
 
 use crate::config::{EditorConfig, LanguagesConfig};
+use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdKind {
@@ -64,13 +65,16 @@ pub enum Pending {
     None,
     Operator(Operator),
     OperatorTextObj(Operator, bool), // inner = true
+    VisualTextObj(bool),             // inner = true
     G,
     FindChar { forward: bool, till: bool },
     ReplaceChar,
     Register,
     Leader,
-    LeaderFinder,
-    LeaderHunk,
+    LeaderSearch,
+    LeaderGit,
+    LeaderRefactor,
+    LeaderFile,
     BracketNext,
     BracketPrev,
     FugitiveC,
@@ -110,7 +114,17 @@ pub struct Editor {
     pub status_message: String,
     pub should_quit: bool,
     pub theme: Theme,
+    pub keymaps: Keymaps,
+    pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
     pub overlay: Option<Overlay>,
+
+    // Navigation & UI state (Neovim jumplist + Zen mode + viewport height for half-page scroll)
+    pub jumplist: Vec<(BufferId, usize)>,
+    pub jump_index: usize,
+    pub zen_mode: bool,
+    saved_line_numbers: bool,
+    saved_signcolumn: bool,
+    last_viewport_height: usize,
 
     // Subsystem state
     pub oil_views: HashMap<BufferId, OilView>,
@@ -165,6 +179,11 @@ impl Editor {
             None
         };
 
+        let theme = crate::config::load_theme(&config.theme);
+        let keymaps = config.keys.compile(config.leader);
+        let saved_line_numbers = config.show_line_numbers;
+        let saved_signcolumn = config.show_signcolumn;
+
         let mut ed = Self {
             config,
             languages,
@@ -185,8 +204,16 @@ impl Editor {
             last_find_char: None,
             status_message: String::new(),
             should_quit: false,
-            theme: Theme::default(),
+            theme,
+            keymaps,
+            pending_custom_keys: Vec::new(),
             overlay: None,
+            jumplist: Vec::new(),
+            jump_index: 0,
+            zen_mode: false,
+            saved_line_numbers,
+            saved_signcolumn,
+            last_viewport_height: 30,
             oil_views: HashMap::new(),
             pending_oil_ops: None,
             git_root,
@@ -227,8 +254,60 @@ impl Editor {
 
     pub fn switch_buffer(&mut self, id: BufferId) {
         if self.buffers.contains_key(&id) && self.active_buffer != id {
+            if let Some(cur) = self.buffers.get(&self.active_buffer) {
+                let pos = cur.cursors.primary().head;
+                self.record_jump(self.active_buffer, pos);
+            }
             self.previous_buffer = Some(self.active_buffer);
             self.active_buffer = id;
+        }
+    }
+
+    fn record_jump(&mut self, buf_id: BufferId, pos: usize) {
+        if self.jump_index < self.jumplist.len() {
+            self.jumplist.truncate(self.jump_index);
+        }
+        if self.jumplist.last() != Some(&(buf_id, pos)) {
+            self.jumplist.push((buf_id, pos));
+            self.jump_index = self.jumplist.len();
+        }
+    }
+
+    fn jump_back(&mut self) {
+        if self.jumplist.is_empty() {
+            if let Some(prev) = self.previous_buffer {
+                self.switch_buffer(prev);
+            }
+            return;
+        }
+        if self.jump_index == self.jumplist.len() {
+            let cur_pos = self.active().cursors.primary().head;
+            if self.jumplist.last() != Some(&(self.active_buffer, cur_pos)) {
+                self.jumplist.push((self.active_buffer, cur_pos));
+            }
+        }
+        if self.jump_index > 0 {
+            self.jump_index -= 1;
+            let (bid, pos) = self.jumplist[self.jump_index];
+            if self.buffers.contains_key(&bid) {
+                self.previous_buffer = Some(self.active_buffer);
+                self.active_buffer = bid;
+                let clamped = pos.min(self.active().rope.len_chars());
+                self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
+            }
+        }
+    }
+
+    fn jump_forward(&mut self) {
+        if self.jump_index + 1 < self.jumplist.len() {
+            self.jump_index += 1;
+            let (bid, pos) = self.jumplist[self.jump_index];
+            if self.buffers.contains_key(&bid) {
+                self.previous_buffer = Some(self.active_buffer);
+                self.active_buffer = bid;
+                let clamped = pos.min(self.active().rope.len_chars());
+                self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
+            }
         }
     }
 
@@ -244,7 +323,7 @@ impl Editor {
     pub async fn open_path(&mut self, path: impl AsRef<Path>) -> Result<BufferId> {
         let path = path.as_ref();
         if path.is_dir() {
-            return self.open_oil(path, false);
+            return self.open_oil(path, true);
         }
 
         let abs = if path.is_absolute() {
@@ -293,7 +372,10 @@ impl Editor {
         let id = self.create_buffer(BufferKind::Oil(dir_path), &text);
         self.oil_views.insert(id, view);
         self.switch_buffer(id);
-        self.status_message = format!("oil: {} (g.=hidden, -=parent, :w=apply)", self.active().kind.display_name());
+        self.status_message = format!(
+            "oil: {} (l/<CR>=open, h/-=parent, _=cwd, g.=hidden, :w=apply)",
+            self.active().kind.display_name()
+        );
         Ok(id)
     }
 
@@ -333,7 +415,11 @@ impl Editor {
 
     /// Opens the Telescope-style built-in finder overlay backed by unified buffers.
     pub fn open_finder(&mut self, kind: PickerKind) {
-        let prompt_buf = self.create_buffer(BufferKind::FinderPrompt, "");
+        self.open_finder_with_query(kind, "");
+    }
+
+    pub fn open_finder_with_query(&mut self, kind: PickerKind, initial_query: &str) {
+        let prompt_buf = self.create_buffer(BufferKind::FinderPrompt, initial_query);
         let results_buf = self.create_buffer(BufferKind::FinderResults, "");
         let preview_buf = self.create_buffer(BufferKind::FinderPreview, "");
 
@@ -361,10 +447,14 @@ impl Editor {
                     })
                 })
                 .collect(),
-            PickerKind::Diagnostics => {
+            PickerKind::Diagnostics | PickerKind::Errors => {
+                let errors_only = kind == PickerKind::Errors;
                 let mut items = Vec::new();
                 for b in self.buffers.values() {
                     for d in &b.diagnostics {
+                        if errors_only && d.severity != DiagnosticSeverity::Error {
+                            continue;
+                        }
                         items.push(PickerItem {
                             display: format!(
                                 "{}:{}: {:?}: {}",
@@ -382,6 +472,23 @@ impl Editor {
                     }
                 }
                 items
+            }
+            PickerKind::CurrentBuffer => {
+                let active_id = self.active_buffer;
+                let buf = self.active();
+                let path = buf.kind.file_path().map(PathBuf::from);
+                buf.text()
+                    .lines()
+                    .enumerate()
+                    .map(|(idx, line)| PickerItem {
+                        display: format!("{:>4}: {}", idx + 1, line),
+                        path: path.clone(),
+                        line: Some(idx),
+                        col: Some(0),
+                        buffer_id: Some(active_id),
+                        preview_override: None,
+                    })
+                    .collect()
             }
             PickerKind::GitCommits => {
                 if let Some(root) = &self.git_root {
@@ -489,6 +596,7 @@ impl Editor {
             preview_title,
             preview_lines,
             preview_highlight_line: preview_hl,
+            layout: self.config.finder.to_layout(),
         });
     }
 
@@ -751,6 +859,39 @@ impl Editor {
             self.current_edit_keys.push(key);
         }
 
+        // Check user-configured TOML keybindings ([keys.<mode>]) before built-in dispatch
+        if self.pending == Pending::None
+            && self.count.is_none()
+            && self.active_register.is_none()
+            && self.has_custom_keymaps_for_current_mode()
+        {
+            let combo = KeyCombo::from_event(key);
+            self.pending_custom_keys.push((combo, key));
+            let combos: Vec<KeyCombo> = self.pending_custom_keys.iter().map(|(c, _)| *c).collect();
+            match self.lookup_custom_keymap(&combos) {
+                LookupResult::Matched(action) => {
+                    self.pending_custom_keys.clear();
+                    self.execute_key_action(action).await;
+                    return;
+                }
+                LookupResult::Pending => {
+                    return;
+                }
+                LookupResult::NoMatch => {
+                    let buffered: Vec<KeyEvent> =
+                        self.pending_custom_keys.drain(..).map(|(_, ev)| ev).collect();
+                    for ev in buffered {
+                        self.dispatch_builtin_key(ev).await;
+                    }
+                    return;
+                }
+            }
+        }
+
+        self.dispatch_builtin_key(key).await;
+    }
+
+    async fn dispatch_builtin_key(&mut self, key: KeyEvent) {
         match self.mode {
             Mode::Normal => self.handle_normal_key(key).await,
             Mode::Insert => self.handle_insert_key(key).await,
@@ -758,6 +899,355 @@ impl Editor {
             Mode::Replace => self.handle_replace_key(key),
             Mode::Command(kind) => self.handle_command_key(key, kind).await,
         }
+    }
+
+    fn has_custom_keymaps_for_current_mode(&self) -> bool {
+        match self.mode {
+            Mode::Normal => {
+                !self.keymaps.normal.is_empty()
+                    || (matches!(self.active().kind, BufferKind::Oil(_))
+                        && !self.keymaps.oil.is_empty())
+            }
+            Mode::Insert => !self.keymaps.insert.is_empty(),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => !self.keymaps.visual.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn lookup_custom_keymap(&self, seq: &[KeyCombo]) -> LookupResult {
+        match self.mode {
+            Mode::Normal => {
+                if matches!(self.active().kind, BufferKind::Oil(_)) && !self.keymaps.oil.is_empty()
+                {
+                    let res = self.keymaps.oil.lookup(seq);
+                    if res != LookupResult::NoMatch {
+                        return res;
+                    }
+                }
+                self.keymaps.normal.lookup(seq)
+            }
+            Mode::Insert => self.keymaps.insert.lookup(seq),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.keymaps.visual.lookup(seq),
+            _ => LookupResult::NoMatch,
+        }
+    }
+
+    fn execute_key_action<'a>(
+        &'a mut self,
+        action: KeyAction,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+        Box::pin(async move {
+            let is_visual = matches!(
+                self.mode,
+                Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+            );
+            let is_insert = self.mode == Mode::Insert;
+            match action {
+                KeyAction::NoOp => {}
+                KeyAction::ExCommand(cmd) => self.execute_ex_command(&cmd).await,
+                KeyAction::Sequence(actions) => {
+                    for act in actions {
+                        self.execute_key_action(act).await;
+                    }
+                }
+                KeyAction::NormalMode => {
+                    if self.mode == Mode::Insert {
+                        self.mode = Mode::Normal;
+                        self.finish_edit_recording();
+                        self.completion_items = None;
+                        self.overlay = None;
+                        self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
+                    } else {
+                        self.mode = Mode::Normal;
+                        self.active_mut().cursors.collapse_selections();
+                    }
+                }
+                KeyAction::SaveIfModified => {
+                    if self.active().dirty {
+                        self.save_active_buffer(None).await;
+                    }
+                }
+                KeyAction::Quit => self.execute_ex_command("q").await,
+                KeyAction::Undo => {
+                    if !self.active_mut().undo() {
+                        self.status_message = "Already at oldest change".into();
+                    } else {
+                        self.resync_after_undo();
+                    }
+                }
+                KeyAction::Redo => {
+                    if !self.active_mut().redo() {
+                        self.status_message = "Already at newest change".into();
+                    } else {
+                        self.resync_after_undo();
+                    }
+                }
+                KeyAction::MoveLeft => {
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| motion::move_left(rope, c.head, 1));
+                    } else {
+                        self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
+                    }
+                }
+                KeyAction::MoveRight => {
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| motion::move_right(rope, c.head, 1, false));
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::move_right(rope, c.head, 1, is_insert)
+                        });
+                    }
+                }
+                KeyAction::MoveUp => {
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            motion::move_up(rope, c.head, 1, &mut c.sticky_col, false)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::move_up(rope, c.head, 1, &mut c.sticky_col, is_insert)
+                        });
+                    }
+                }
+                KeyAction::MoveDown => {
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            motion::move_down(rope, c.head, 1, &mut c.sticky_col, false)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::move_down(rope, c.head, 1, &mut c.sticky_col, is_insert)
+                        });
+                    }
+                }
+                KeyAction::MoveWordForward => {
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            motion::move_word_forward(rope, c.head, 1, false)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::move_word_forward(rope, c.head, 1, false)
+                        });
+                    }
+                }
+                KeyAction::MoveWordBackward => {
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            motion::move_word_backward(rope, c.head, 1, false)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::move_word_backward(rope, c.head, 1, false)
+                        });
+                    }
+                }
+                KeyAction::GotoLineStart => {
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                        motion::line_start_char(rope, l)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::GotoFirstNonBlank => {
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                        motion::line_first_non_blank(rope, l)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::GotoLineEnd => {
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                        motion::line_last_char(rope, l, is_insert)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::MatchBracket => {
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        motion::match_bracket(rope, c.head).unwrap_or(c.head)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::HalfPageUp => self.half_page_scroll(false, is_visual),
+                KeyAction::HalfPageDown => self.half_page_scroll(true, is_visual),
+                KeyAction::JumpBack => self.jump_back(),
+                KeyAction::JumpForward => self.jump_forward(),
+                KeyAction::OpenFileUnderCursor => self.open_file_under_cursor().await,
+                KeyAction::DeleteWordBackward => self.delete_word_backward_insert(),
+                KeyAction::DeleteWordForward => self.delete_word_forward_insert(),
+                KeyAction::VisualPasteNoYank => self.visual_paste_no_yank(),
+                KeyAction::OpenOil => self.open_oil_parent_of_active(),
+                KeyAction::OilSelect => {
+                    let id = self.active_buffer;
+                    let line = self
+                        .active()
+                        .cursor_line_col(self.active().cursors.primary().head)
+                        .0;
+                    let text = self.active().text();
+                    if let Some((path, kind)) = self
+                        .oil_views
+                        .get(&id)
+                        .and_then(|v| v.path_at_line(&text, line))
+                    {
+                        if kind == EntryKind::Dir {
+                            let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                            let _ = self.open_oil(&path, show);
+                        } else {
+                            let _ = self.open_path(&path).await;
+                        }
+                    }
+                }
+                KeyAction::OilParent => self.open_oil_parent_of_active(),
+                KeyAction::OilOpenCwd => {
+                    let show = self
+                        .oil_views
+                        .get(&self.active_buffer)
+                        .map(|v| v.show_hidden)
+                        .unwrap_or(true);
+                    let root = self.workspace_root.clone();
+                    let _ = self.open_oil(&root, show);
+                }
+                KeyAction::OilRefresh => {
+                    if let BufferKind::Oil(dir) = self.active().kind.clone() {
+                        let show = self
+                            .oil_views
+                            .get(&self.active_buffer)
+                            .map(|v| v.show_hidden)
+                            .unwrap_or(true);
+                        let _ = self.open_oil(&dir, show);
+                    }
+                }
+                KeyAction::OilClose => {
+                    if let Some(prev) = self.previous_buffer {
+                        self.switch_buffer(prev);
+                    }
+                }
+                KeyAction::OilToggleHidden => {
+                    if let BufferKind::Oil(dir) = self.active().kind.clone() {
+                        let show = !self
+                            .oil_views
+                            .get(&self.active_buffer)
+                            .map(|v| v.show_hidden)
+                            .unwrap_or(true);
+                        let _ = self.open_oil(&dir, show);
+                    }
+                }
+                KeyAction::OilHelp => self.show_oil_help(),
+                KeyAction::FindFiles => self.open_finder(PickerKind::FindFiles),
+                KeyAction::LiveGrep => self.open_finder(PickerKind::LiveGrep),
+                KeyAction::LiveGrepSelection => {
+                    let sel = self.visual_primary_selection_text();
+                    self.mode = Mode::Normal;
+                    self.active_mut().cursors.collapse_selections();
+                    self.open_finder_with_query(PickerKind::LiveGrep, &sel);
+                }
+                KeyAction::FindBuffers => self.open_finder(PickerKind::Buffers),
+                KeyAction::FindDiagnostics => self.open_finder(PickerKind::Diagnostics),
+                KeyAction::FindErrors => self.open_finder(PickerKind::Errors),
+                KeyAction::FindDocumentSymbols => self.lsp_document_symbols().await,
+                KeyAction::FindGitCommits => self.open_finder(PickerKind::GitCommits),
+                KeyAction::FindCurrentBuffer => self.open_finder(PickerKind::CurrentBuffer),
+                KeyAction::ToggleGitStatus => {
+                    if matches!(self.active().kind, BufferKind::GitStatus(_)) {
+                        if let Some(prev) = self.previous_buffer {
+                            self.switch_buffer(prev);
+                        }
+                    } else if let Err(e) = self.open_git_status() {
+                        self.status_message = format!("Git error: {e}");
+                    }
+                }
+                KeyAction::ToggleGitDiff => {
+                    if matches!(self.active().kind, BufferKind::GitDiff { .. }) {
+                        if let Some(prev) = self.previous_buffer {
+                            self.switch_buffer(prev);
+                        }
+                    } else {
+                        self.execute_ex_command("Gdiff").await;
+                    }
+                }
+                KeyAction::GitPreviewHunk => self.git_preview_current_hunk(),
+                KeyAction::GitStageHunk => self.git_stage_current_hunk(),
+                KeyAction::GitResetHunk => self.git_reset_current_hunk(),
+                KeyAction::GitBlameLine => self.git_blame_current_line(),
+                KeyAction::GitBlameFile => self.execute_ex_command("Gblame").await,
+                KeyAction::NextGitHunk => self.jump_git_hunk(true),
+                KeyAction::PrevGitHunk => self.jump_git_hunk(false),
+                KeyAction::LspGotoDefinition => self.lsp_goto_definition().await,
+                KeyAction::LspReferences => self.lsp_references().await,
+                KeyAction::LspHover => self.lsp_hover().await,
+                KeyAction::FormatBuffer => self.format_active_buffer().await,
+                KeyAction::ReplaceWord => {
+                    let word = {
+                        let buf = self.active();
+                        motion::word_range_at(&buf.rope, buf.cursors.primary().head, false)
+                            .map(|(s, e)| buf.rope.slice(s..e).to_string())
+                            .unwrap_or_default()
+                    };
+                    self.cmd_input = format!("%s/{word}/");
+                    self.mode = Mode::Command(CmdKind::Ex);
+                }
+                KeyAction::ReplaceSelection => {
+                    let sel = self.visual_primary_selection_text();
+                    self.mode = Mode::Normal;
+                    self.active_mut().cursors.collapse_selections();
+                    self.cmd_input = format!("%s/{sel}/");
+                    self.mode = Mode::Command(CmdKind::Ex);
+                }
+                KeyAction::NextDiagnostic => self.jump_diagnostic(true, None),
+                KeyAction::PrevDiagnostic => self.jump_diagnostic(false, None),
+                KeyAction::NextError => self.jump_diagnostic(true, Some(DiagnosticSeverity::Error)),
+                KeyAction::PrevError => self.jump_diagnostic(false, Some(DiagnosticSeverity::Error)),
+                KeyAction::NextWarning => {
+                    self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning))
+                }
+                KeyAction::PrevWarning => {
+                    self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning))
+                }
+                KeyAction::MulticursorAddNext => self.multicursor_add_occurrence(true),
+                KeyAction::MulticursorAddPrev => self.multicursor_add_occurrence(false),
+                KeyAction::MulticursorSkipNext => self.multicursor_skip_occurrence(true),
+                KeyAction::MulticursorSkipPrev => self.multicursor_skip_occurrence(false),
+                KeyAction::MulticursorAddAll => self.multicursor_add_all_occurrences(),
+                KeyAction::MulticursorToggle => {
+                    if self.active().cursors.is_multi() {
+                        self.active_mut().cursors.collapse_to_primary();
+                    } else {
+                        self.multicursor_add_occurrence(true);
+                    }
+                }
+                KeyAction::MulticursorAddAbove => self.multicursor_add_vertical(-1),
+                KeyAction::MulticursorAddBelow => self.multicursor_add_vertical(1),
+                KeyAction::MulticursorPrevPrimary => self.active_mut().cursors.select_prev_primary(),
+                KeyAction::MulticursorNextPrimary => self.active_mut().cursors.select_next_primary(),
+                KeyAction::MulticursorDeletePrimary => self.active_mut().cursors.remove_primary(),
+                KeyAction::OpenUndotree => {
+                    self.open_undotree();
+                }
+                KeyAction::ToggleZenMode => self.toggle_zen_mode(),
+                KeyAction::CloseAllBuffers => self.close_all_buffers(),
+                KeyAction::YankRelativePath => self.yank_relative_path(),
+            }
+        })
     }
 
     async fn handle_finder_key(&mut self, key: KeyEvent) {
@@ -919,17 +1409,34 @@ impl Editor {
                             self.resync_after_undo();
                         }
                     }
+                    // Neovim `gm` -> `%` (matching bracket)
+                    KeyCode::Char('m') => {
+                        self.move_all_cursors(|rope, c| {
+                            motion::match_bracket(rope, c.head).unwrap_or(c.head)
+                        });
+                    }
+                    // Neovim `gd` -> Definition, `gR` -> References, `gf` -> open file under cursor
                     KeyCode::Char('d') => self.lsp_goto_definition().await,
-                    KeyCode::Char('r') => self.lsp_references().await,
+                    KeyCode::Char('R') | KeyCode::Char('r') => self.lsp_references().await,
+                    KeyCode::Char('f') => self.open_file_under_cursor().await,
+                    // Neovim multicursor `gA` -> match all occurrences of word under cursor
+                    KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     KeyCode::Char('q') => self.format_active_buffer().await,
+                    // Neovim `gh/gj/gk/gl` -> window navigation (single-viewport no-op)
+                    KeyCode::Char('h') | KeyCode::Char('j') | KeyCode::Char('k') | KeyCode::Char('l') => {}
                     KeyCode::Char('.') => {
                         if let BufferKind::Oil(dir) = self.active().kind.clone() {
                             let show = !self
                                 .oil_views
                                 .get(&self.active_buffer)
                                 .map(|v| v.show_hidden)
-                                .unwrap_or(false);
+                                .unwrap_or(true);
                             let _ = self.open_oil(&dir, show);
+                        }
+                    }
+                    KeyCode::Char('?') => {
+                        if matches!(self.active().kind, BufferKind::Oil(_)) {
+                            self.show_oil_help();
                         }
                     }
                     _ => {}
@@ -947,44 +1454,113 @@ impl Editor {
                 }
                 return;
             }
+            Pending::VisualTextObj(_) => {
+                self.pending = Pending::None;
+                return;
+            }
             Pending::Leader => {
                 self.pending = Pending::None;
                 match key.code {
-                    KeyCode::Char('f') => self.pending = Pending::LeaderFinder,
-                    KeyCode::Char('h') => self.pending = Pending::LeaderHunk,
+                    // Oil: `<leader>o` opens parent directory of current file (or workspace root)
+                    KeyCode::Char('o') => self.open_oil_parent_of_active(),
+                    // Undotree: `<leader>u`
                     KeyCode::Char('u') => {
                         self.open_undotree();
                     }
-                    KeyCode::Char('g') => {
-                        let _ = self.open_git_status();
+                    // Zen mode: `<leader>z`
+                    KeyCode::Char('z') => self.toggle_zen_mode(),
+                    // Search prefix: `<leader>s...` (fff + telescope)
+                    KeyCode::Char('s') => self.pending = Pending::LeaderSearch,
+                    // Git prefix: `<leader>g...` (fugitive + diffview + gitsigns)
+                    KeyCode::Char('g') => self.pending = Pending::LeaderGit,
+                    // Refactor / format / replace prefix: `<leader>r...`
+                    KeyCode::Char('r') => self.pending = Pending::LeaderRefactor,
+                    // File / buffer prefix: `<leader>f...`
+                    KeyCode::Char('f') => self.pending = Pending::LeaderFile,
+                    // Multicursor delete primary cursor: `<leader>x`
+                    KeyCode::Char('x') if self.active().cursors.is_multi() => {
+                        self.active_mut().cursors.remove_primary();
+                        self.status_message = format!("{} cursors active", self.active().cursors.len());
                     }
+                    // Focus current buffer: `<leader><CR>` (`:only`)
+                    KeyCode::Enter => {
+                        self.status_message = "Focused current buffer".into();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Pending::LeaderSearch => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('f') | KeyCode::Char('o') => self.open_finder(PickerKind::FindFiles),
+                    KeyCode::Char('g') | KeyCode::Char('G') => self.open_finder(PickerKind::LiveGrep),
                     KeyCode::Char('b') => self.open_finder(PickerKind::Buffers),
                     KeyCode::Char('d') => self.open_finder(PickerKind::Diagnostics),
+                    KeyCode::Char('e') => self.open_finder(PickerKind::Errors),
                     KeyCode::Char('s') => self.lsp_document_symbols().await,
                     KeyCode::Char('c') => self.open_finder(PickerKind::GitCommits),
+                    KeyCode::Char('/') => self.open_finder(PickerKind::CurrentBuffer),
                     _ => {}
                 }
                 return;
             }
-            Pending::LeaderFinder => {
+            Pending::LeaderGit => {
                 self.pending = Pending::None;
                 match key.code {
-                    KeyCode::Char('f') => self.open_finder(PickerKind::FindFiles),
-                    KeyCode::Char('g') => self.open_finder(PickerKind::LiveGrep),
-                    KeyCode::Char('b') => self.open_finder(PickerKind::Buffers),
-                    KeyCode::Char('d') => self.open_finder(PickerKind::Diagnostics),
-                    KeyCode::Char('s') => self.lsp_document_symbols().await,
-                    _ => {}
-                }
-                return;
-            }
-            Pending::LeaderHunk => {
-                self.pending = Pending::None;
-                match key.code {
+                    KeyCode::Char('g') => {
+                        if matches!(self.active().kind, BufferKind::GitStatus(_)) {
+                            if let Some(prev) = self.previous_buffer {
+                                self.switch_buffer(prev);
+                            }
+                        } else if let Err(e) = self.open_git_status() {
+                            self.status_message = format!("Git error: {e}");
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if matches!(self.active().kind, BufferKind::GitDiff { .. }) {
+                            if let Some(prev) = self.previous_buffer {
+                                self.switch_buffer(prev);
+                            }
+                        } else {
+                            self.execute_ex_command("Gdiff").await;
+                        }
+                    }
+                    KeyCode::Char('p') => self.git_preview_current_hunk(),
                     KeyCode::Char('s') => self.git_stage_current_hunk(),
                     KeyCode::Char('r') => self.git_reset_current_hunk(),
-                    KeyCode::Char('p') => self.git_preview_current_hunk(),
                     KeyCode::Char('b') => self.git_blame_current_line(),
+                    KeyCode::Char('B') => self.execute_ex_command("Gblame").await,
+                    _ => {}
+                }
+                return;
+            }
+            Pending::LeaderRefactor => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('f') => self.format_active_buffer().await,
+                    KeyCode::Char('r') => {
+                        let word = {
+                            let buf = self.active();
+                            motion::word_range_at(&buf.rope, buf.cursors.primary().head, false)
+                                .map(|(s, e)| buf.rope.slice(s..e).to_string())
+                                .unwrap_or_default()
+                        };
+                        self.cmd_input = format!("%s/{word}/");
+                        self.mode = Mode::Command(CmdKind::Ex);
+                    }
+                    KeyCode::Char('n') => {
+                        self.status_message = "LSP rename: use :%s/old/new/g or <leader>rr".into();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Pending::LeaderFile => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('x') => self.close_all_buffers(),
+                    KeyCode::Char('y') => self.yank_relative_path(),
                     _ => {}
                 }
                 return;
@@ -993,7 +1569,11 @@ impl Editor {
                 self.pending = Pending::None;
                 match key.code {
                     KeyCode::Char('c') => self.jump_git_hunk(true),
-                    KeyCode::Char('d') => self.jump_diagnostic(true),
+                    KeyCode::Char('d') => self.jump_diagnostic(true, None),
+                    KeyCode::Char('e') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Error)),
+                    KeyCode::Char('w') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning)),
+                    KeyCode::Char('s') => self.multicursor_add_occurrence(true),
+                    KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
                     _ => {}
                 }
                 return;
@@ -1002,7 +1582,11 @@ impl Editor {
                 self.pending = Pending::None;
                 match key.code {
                     KeyCode::Char('c') => self.jump_git_hunk(false),
-                    KeyCode::Char('d') => self.jump_diagnostic(false),
+                    KeyCode::Char('d') => self.jump_diagnostic(false, None),
+                    KeyCode::Char('e') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Error)),
+                    KeyCode::Char('w') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning)),
+                    KeyCode::Char('s') => self.multicursor_add_occurrence(false),
+                    KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
                     _ => {}
                 }
                 return;
@@ -1029,9 +1613,27 @@ impl Editor {
             }
         }
 
-        // Control-key shortcuts (including Simultaneous Multicursor!)
+        // Unmapped keys from Neovim config (`<F1>` -> NOP)
+        if key.code == KeyCode::F(1) {
+            return;
+        }
+
+        // Control-key shortcuts (follows ~/.configs/configs/nvim/lua/configs/keymaps.lua 1:1)
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            // `<C-S-w>` -> `:q`
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+            {
+                self.execute_ex_command("q").await;
+                return;
+            }
             match key.code {
+                // Explicitly unmapped in Neovim config (replaced by <A-u>, <A-d>, <A-o>, <A-i>)
+                KeyCode::Char('u')
+                | KeyCode::Char('d')
+                | KeyCode::Char('o')
+                | KeyCode::Char('i') => {}
+                KeyCode::Char('W') => self.execute_ex_command("q").await,
                 KeyCode::Char('r') => {
                     if !self.active_mut().redo() {
                         self.status_message = "Already at newest change".into();
@@ -1048,34 +1650,73 @@ impl Editor {
                         c.anchor = c.head;
                     }
                 }
-                KeyCode::Char('o') | KeyCode::Char('^') => {
+                KeyCode::Char('^') => {
                     if let Some(prev) = self.previous_buffer {
                         self.switch_buffer(prev);
                     }
-                }
-                KeyCode::Char('d') => {
-                    self.move_all_cursors(|rope, c| {
-                        motion::move_down(rope, c.head, 15, &mut c.sticky_col, false)
-                    });
-                }
-                KeyCode::Char('u') => {
-                    self.move_all_cursors(|rope, c| {
-                        motion::move_up(rope, c.head, 15, &mut c.sticky_col, false)
-                    });
                 }
                 _ => {}
             }
             return;
         }
 
-        // Alt-j / Alt-k also add multicursors vertically
+        // Alt-key shortcuts (system-wide remapped keys from Neovim keymaps.lua)
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
+                KeyCode::Char('u') => self.half_page_scroll(false, false),
+                KeyCode::Char('d') => self.half_page_scroll(true, false),
+                KeyCode::Char('o') => self.jump_back(),
+                KeyCode::Char('i') => self.jump_forward(),
+                KeyCode::Char('r') => {
+                    if !self.active_mut().redo() {
+                        self.status_message = "Already at newest change".into();
+                    } else {
+                        self.resync_after_undo();
+                    }
+                }
+                KeyCode::Char('s') => {
+                    if self.active().dirty {
+                        self.save_active_buffer(None).await;
+                    } else {
+                        self.status_message = "No changes to save".into();
+                    }
+                }
+                KeyCode::Char('c') => {
+                    if self.active().cursors.is_multi() {
+                        self.active_mut().cursors.collapse_to_primary();
+                        self.status_message.clear();
+                    } else {
+                        self.multicursor_add_occurrence(true);
+                    }
+                }
                 KeyCode::Char('j') => self.multicursor_add_vertical(1),
                 KeyCode::Char('k') => self.multicursor_add_vertical(-1),
                 _ => {}
             }
             return;
+        }
+
+        // Multicursor keymap layer (mirrors multicursor.nvim layer_map when multiple cursors exist)
+        if self.active().cursors.is_multi() {
+            match key.code {
+                KeyCode::Up => {
+                    self.multicursor_add_vertical(-1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.multicursor_add_vertical(1);
+                    return;
+                }
+                KeyCode::Left => {
+                    self.active_mut().cursors.select_prev_primary();
+                    return;
+                }
+                KeyCode::Right => {
+                    self.active_mut().cursors.select_next_primary();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // Leader key
@@ -1122,18 +1763,32 @@ impl Editor {
                     motion::line_start_char(rope, line)
                 });
             }
-            KeyCode::Char('^') => {
+            // PageUp / PageDown -> half-page scroll + center (Neovim keymaps.lua)
+            KeyCode::PageUp => self.half_page_scroll(false, false),
+            KeyCode::PageDown => self.half_page_scroll(true, false),
+
+            // Neovim `H` -> `_` (first non-blank), `L` -> `$` (end of line)
+            KeyCode::Char('H') | KeyCode::Char('^') => {
                 self.move_all_cursors(|rope, c| {
                     c.sticky_col = None;
                     let line = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_first_non_blank(rope, line)
                 });
             }
-            KeyCode::Char('$') => {
+            KeyCode::Char('L') | KeyCode::Char('$') => {
                 self.move_all_cursors(|rope, c| {
                     c.sticky_col = None;
                     let line = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_last_char(rope, line, false)
+                });
+            }
+            // Neovim `_` -> `-` (move up `count` lines to first non-blank)
+            KeyCode::Char('_') => {
+                self.move_all_cursors(|rope, c| {
+                    c.sticky_col = None;
+                    let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                    let target = line.saturating_sub(count);
+                    motion::line_first_non_blank(rope, target)
                 });
             }
             KeyCode::Char('w') => {
@@ -1367,16 +2022,8 @@ impl Editor {
             KeyCode::Char('*') => self.search_word_under_cursor(true),
             KeyCode::Char('#') => self.search_word_under_cursor(false),
 
-            // `oil.nvim` `-`: open parent directory!
-            KeyCode::Char('-') => {
-                let target_dir = match &self.active().kind {
-                    BufferKind::File(p) => p.parent().map(PathBuf::from),
-                    BufferKind::Oil(d) => d.parent().map(PathBuf::from),
-                    _ => Some(self.workspace_root.clone()),
-                }
-                .unwrap_or_else(|| self.workspace_root.clone());
-                let _ = self.open_oil(&target_dir, false);
-            }
+            // `-`: open parent directory in oil (also `<leader>o` in Neovim config)
+            KeyCode::Char('-') => self.open_oil_parent_of_active(),
 
             // LSP Hover `K`
             KeyCode::Char('K') => self.lsp_hover().await,
@@ -1387,8 +2034,33 @@ impl Editor {
 
     async fn handle_oil_normal_key(&mut self, key: KeyEvent) -> bool {
         let id = self.active_buffer;
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                // `<C-l>` refreshes oil directory (oil.lua)
+                KeyCode::Char('l') => {
+                    if let BufferKind::Oil(dir) = self.active().kind.clone() {
+                        let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                        let _ = self.open_oil(&dir, show);
+                        self.status_message = "oil: refreshed".into();
+                    }
+                    return true;
+                }
+                // `<C-c>` closes oil buffer (oil.lua)
+                KeyCode::Char('c') => {
+                    if let Some(prev) = self.previous_buffer {
+                        self.switch_buffer(prev);
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if !key.modifiers.is_empty() {
+            return false;
+        }
         match key.code {
-            KeyCode::Enter => {
+            // `<CR>` and `l` open entry (oil.lua)
+            KeyCode::Enter | KeyCode::Char('l') => {
                 let line = self.active().cursor_line_col(self.active().cursors.primary().head).0;
                 let text = self.active().text();
                 let target = self
@@ -1397,7 +2069,7 @@ impl Editor {
                     .and_then(|v| v.path_at_line(&text, line));
                 if let Some((path, kind)) = target {
                     if kind == EntryKind::Dir {
-                        let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(false);
+                        let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
                         let _ = self.open_oil(&path, show);
                     } else {
                         let _ = self.open_path(&path).await;
@@ -1405,20 +2077,44 @@ impl Editor {
                 }
                 true
             }
+            // `h` and `-` open parent directory (oil.lua)
+            KeyCode::Char('h') | KeyCode::Char('-') => {
+                if let BufferKind::Oil(dir) = self.active().kind.clone() {
+                    if let Some(parent) = dir.parent() {
+                        let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                        let _ = self.open_oil(parent, show);
+                    }
+                }
+                true
+            }
+            // `_` opens workspace root / cwd (oil.lua)
+            KeyCode::Char('_') => {
+                let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                let root = self.workspace_root.clone();
+                let _ = self.open_oil(&root, show);
+                true
+            }
             KeyCode::Char('?') => {
-                self.overlay = Some(Overlay::Popup {
-                    title: "oil.nvim Help".into(),
-                    lines: vec![
-                        "<CR>  Open file or directory".into(),
-                        "-     Open parent directory".into(),
-                        "g.    Toggle hidden files".into(),
-                        ":w    Preview & apply FS changes (create/rename/copy/move/delete)".into(),
-                    ],
-                });
+                self.show_oil_help();
                 true
             }
             _ => false,
         }
+    }
+
+    fn show_oil_help(&mut self) {
+        self.overlay = Some(Overlay::Popup {
+            title: "oil.nvim Help".into(),
+            lines: vec![
+                "<CR> / l  Open file or directory (including ../)".into(),
+                "h / -     Open parent directory".into(),
+                "_         Open workspace cwd".into(),
+                "g.        Toggle hidden files".into(),
+                "<C-l>     Refresh directory".into(),
+                "<C-c>     Close oil".into(),
+                ":w        Preview & apply FS changes (create/rename/copy/move/delete)".into(),
+            ],
+        });
     }
 
     async fn handle_fugitive_normal_key(&mut self, key: KeyEvent) -> bool {
@@ -1570,6 +2266,93 @@ impl Editor {
     }
 
     async fn handle_insert_key(&mut self, key: KeyEvent) {
+        // Unmapped in Neovim config (`<F1>`, `<C-k>`, `<C-j>`)
+        if key.code == KeyCode::F(1) {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+            {
+                self.mode = Mode::Normal;
+                self.execute_ex_command("q").await;
+                return;
+            }
+            match key.code {
+                KeyCode::Char('k') | KeyCode::Char('j') => return,
+                KeyCode::Char('W') => {
+                    self.mode = Mode::Normal;
+                    self.execute_ex_command("q").await;
+                    return;
+                }
+                // `<C-h>` / `<C-BS>` -> delete word backward (keymaps.lua)
+                KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Backspace => {
+                    self.delete_word_backward_insert();
+                    return;
+                }
+                // `<C-d>` -> delete word forward (keymaps.lua)
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.delete_word_forward_insert();
+                    return;
+                }
+                KeyCode::Char(' ') => {
+                    self.lsp_trigger_completion().await;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                // Insert-mode navigation (keymaps.lua)
+                KeyCode::Char('h') => {
+                    self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
+                    return;
+                }
+                KeyCode::Char('l') => {
+                    self.move_all_cursors(|rope, c| motion::move_right(rope, c.head, 1, true));
+                    return;
+                }
+                KeyCode::Char('k') => {
+                    self.move_all_cursors(|rope, c| {
+                        motion::move_up(rope, c.head, 1, &mut c.sticky_col, true)
+                    });
+                    return;
+                }
+                KeyCode::Char('j') => {
+                    self.move_all_cursors(|rope, c| {
+                        motion::move_down(rope, c.head, 1, &mut c.sticky_col, true)
+                    });
+                    return;
+                }
+                KeyCode::Char('b') => {
+                    self.move_all_cursors(|rope, c| {
+                        motion::move_word_backward(rope, c.head, 1, false)
+                    });
+                    return;
+                }
+                KeyCode::Char('w') => {
+                    self.move_all_cursors(|rope, c| {
+                        motion::move_word_forward(rope, c.head, 1, false)
+                    });
+                    return;
+                }
+                // `<A-BS>` -> delete word backward
+                KeyCode::Backspace => {
+                    self.delete_word_backward_insert();
+                    return;
+                }
+                // `<A-s>` -> save (noa update)
+                KeyCode::Char('s') => {
+                    if self.active().dirty {
+                        self.save_active_buffer(None).await;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match (key.modifiers, key.code) {
             (_, KeyCode::Esc) => {
                 self.mode = Mode::Normal;
@@ -1578,9 +2361,6 @@ impl Editor {
                 self.overlay = None;
                 // Neovim convention: leaving Insert mode steps cursor 1 left if not at line start
                 self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char(' ')) => {
-                self.lsp_trigger_completion().await;
             }
             (_, KeyCode::Enter) => {
                 self.insert_text_at_all_cursors("\n");
@@ -1649,15 +2429,165 @@ impl Editor {
     }
 
     fn handle_visual_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::F(1) {
+            return;
+        }
+
+        // Pending multi-key visual sequences (`]s`, `[s`, `]n`, `[n`, `gA`, `<leader>s`, `<leader>rr`, `i`/`a` textobjs)
+        match self.pending.clone() {
+            Pending::None => {}
+            Pending::VisualTextObj(inner) => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(obj) = key.code {
+                    self.select_visual_text_object(inner, obj);
+                }
+                return;
+            }
+            Pending::BracketNext => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('s') => self.multicursor_add_occurrence(true),
+                    KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
+                    KeyCode::Char('c') => self.jump_git_hunk(true),
+                    KeyCode::Char('d') => self.jump_diagnostic(true, None),
+                    KeyCode::Char('e') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Error)),
+                    KeyCode::Char('w') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning)),
+                    _ => {}
+                }
+                return;
+            }
+            Pending::BracketPrev => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('s') => self.multicursor_add_occurrence(false),
+                    KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
+                    KeyCode::Char('c') => self.jump_git_hunk(false),
+                    KeyCode::Char('d') => self.jump_diagnostic(false, None),
+                    KeyCode::Char('e') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Error)),
+                    KeyCode::Char('w') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning)),
+                    _ => {}
+                }
+                return;
+            }
+            Pending::G => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
+                    KeyCode::Char('m') => {
+                        self.move_visual_heads(|rope, c| {
+                            motion::match_bracket(rope, c.head).unwrap_or(c.head)
+                        });
+                    }
+                    KeyCode::Char('g') => {
+                        self.move_visual_heads(|rope, _| motion::line_start_char(rope, 0));
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Pending::Leader => {
+                self.pending = Pending::None;
+                match key.code {
+                    // Visual `<leader>s`: live grep with current visual selection (fff.lua)
+                    KeyCode::Char('s') => {
+                        let sel = self.visual_primary_selection_text();
+                        self.mode = Mode::Normal;
+                        self.active_mut().cursors.collapse_selections();
+                        self.open_finder_with_query(PickerKind::LiveGrep, &sel);
+                    }
+                    KeyCode::Char('r') => self.pending = Pending::LeaderRefactor,
+                    KeyCode::Char('g') => self.pending = Pending::LeaderGit,
+                    KeyCode::Char('x') if self.active().cursors.is_multi() => {
+                        self.active_mut().cursors.remove_primary();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Pending::LeaderRefactor => {
+                self.pending = Pending::None;
+                if key.code == KeyCode::Char('r') {
+                    let sel = self.visual_primary_selection_text();
+                    self.mode = Mode::Normal;
+                    self.active_mut().cursors.collapse_selections();
+                    self.cmd_input = format!("%s/{sel}/");
+                    self.mode = Mode::Command(CmdKind::Ex);
+                }
+                return;
+            }
+            Pending::LeaderGit => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('s') => self.git_stage_current_hunk(),
+                    KeyCode::Char('r') => self.git_reset_current_hunk(),
+                    _ => {}
+                }
+                return;
+            }
+            _ => {
+                self.pending = Pending::None;
+            }
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
             self.multicursor_add_next_occurrence();
             return;
         }
+
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('u') => self.half_page_scroll(false, true),
+                KeyCode::Char('d') => self.half_page_scroll(true, true),
+                KeyCode::Char('o') => self.jump_back(),
+                KeyCode::Char('i') => self.jump_forward(),
+                KeyCode::Char('c') => {
+                    if self.active().cursors.is_multi() {
+                        self.active_mut().cursors.collapse_to_primary();
+                    } else {
+                        self.multicursor_add_occurrence(true);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Leader key in visual mode
+        if key.code == KeyCode::Char(self.config.leader) && key.modifiers.is_empty() {
+            self.pending = Pending::Leader;
+            return;
+        }
+
+        // Multicursor layer in visual mode
+        if self.active().cursors.is_multi() {
+            match key.code {
+                KeyCode::Up => {
+                    self.multicursor_add_vertical(-1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.multicursor_add_vertical(1);
+                    return;
+                }
+                KeyCode::Left => {
+                    self.active_mut().cursors.select_prev_primary();
+                    return;
+                }
+                KeyCode::Right => {
+                    self.active_mut().cursors.select_next_primary();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
                 self.active_mut().cursors.collapse_selections();
             }
+            KeyCode::PageUp => self.half_page_scroll(false, true),
+            KeyCode::PageDown => self.half_page_scroll(true, true),
             KeyCode::Char('h') | KeyCode::Left => {
                 self.move_visual_heads(|rope, c| motion::move_left(rope, c.head, 1));
             }
@@ -1677,16 +2607,28 @@ impl Editor {
             KeyCode::Char('w') => {
                 self.move_visual_heads(|rope, c| motion::move_word_forward(rope, c.head, 1, false));
             }
+            KeyCode::Char('W') => {
+                self.move_visual_heads(|rope, c| motion::move_word_forward(rope, c.head, 1, true));
+            }
             KeyCode::Char('b') => {
                 self.move_visual_heads(|rope, c| motion::move_word_backward(rope, c.head, 1, false));
+            }
+            KeyCode::Char('B') => {
+                self.move_visual_heads(|rope, c| motion::move_word_backward(rope, c.head, 1, true));
             }
             KeyCode::Char('e') => {
                 self.move_visual_heads(|rope, c| motion::move_word_end(rope, c.head, 1, false));
             }
-            KeyCode::Char('$') => {
+            KeyCode::Char('L') | KeyCode::Char('$') => {
                 self.move_visual_heads(|rope, c| {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_last_char(rope, l, false)
+                });
+            }
+            KeyCode::Char('H') | KeyCode::Char('^') => {
+                self.move_visual_heads(|rope, c| {
+                    let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                    motion::line_first_non_blank(rope, l)
                 });
             }
             KeyCode::Char('0') => {
@@ -1694,6 +2636,23 @@ impl Editor {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_start_char(rope, l)
                 });
+            }
+            KeyCode::Char('G') => {
+                let last = self.active().line_count().saturating_sub(1);
+                self.move_visual_heads(|rope, _| motion::line_start_char(rope, last));
+            }
+            KeyCode::Char('%') => {
+                self.move_visual_heads(|rope, c| motion::match_bracket(rope, c.head).unwrap_or(c.head));
+            }
+            // Visual text objects `i` / `a`
+            KeyCode::Char('i') => self.pending = Pending::VisualTextObj(true),
+            KeyCode::Char('a') => self.pending = Pending::VisualTextObj(false),
+            KeyCode::Char('g') => self.pending = Pending::G,
+            KeyCode::Char(']') => self.pending = Pending::BracketNext,
+            KeyCode::Char('[') => self.pending = Pending::BracketPrev,
+            // Visual `p` -> paste WITHOUT overwriting unnamed register (keymaps.lua: `map('v', 'p', 'P')`)
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                self.visual_paste_no_yank();
             }
             // Visual-Block simultaneous multi-cursor `I` / `A`!
             KeyCode::Char('I') if self.mode == Mode::VisualBlock => {
@@ -1831,9 +2790,13 @@ impl Editor {
                     (motion::move_word_end(&buf.rope, start, count, false) + 1).min(len)
                 }
                 KeyCode::Char('b') => motion::move_word_backward(&buf.rope, start, count, false),
-                KeyCode::Char('$') => {
+                KeyCode::Char('L') | KeyCode::Char('$') => {
                     let l = buf.rope.char_to_line(start);
                     motion::line_last_char(&buf.rope, l, true)
+                }
+                KeyCode::Char('H') | KeyCode::Char('^') => {
+                    let l = buf.rope.char_to_line(start);
+                    motion::line_first_non_blank(&buf.rope, l)
                 }
                 KeyCode::Char('0') => {
                     let l = buf.rope.char_to_line(start);
@@ -2019,8 +2982,12 @@ impl Editor {
         self.apply_tx(Transaction::from_changes(changes), "join lines", Assoc::Before);
     }
 
-    /// Simultaneous Multicursor `<C-n>`: selects word under primary cursor & adds next occurrence.
+    /// Simultaneous Multicursor `<C-n>` / `]s` / `[s`: selects word under primary cursor & adds next/prev occurrence.
     pub fn multicursor_add_next_occurrence(&mut self) {
+        self.multicursor_add_occurrence(true);
+    }
+
+    pub fn multicursor_add_occurrence(&mut self, forward: bool) {
         let buf = self.active();
         let primary = *buf.cursors.primary();
         let (start, end) = if !primary.is_collapsed() {
@@ -2036,17 +3003,103 @@ impl Editor {
         if matches.is_empty() {
             return;
         }
-        // Find next occurrence not yet covered by an existing cursor
         let existing_starts: Vec<usize> = buf.cursors.cursors().iter().map(|c| c.range().0).collect();
-        let next = matches
-            .iter()
-            .find(|&&(ms, _)| ms > start && !existing_starts.contains(&ms))
-            .or_else(|| matches.iter().find(|&&(ms, _)| !existing_starts.contains(&ms)));
+        let next = if forward {
+            matches
+                .iter()
+                .find(|&&(ms, _)| ms > start && !existing_starts.contains(&ms))
+                .or_else(|| matches.iter().find(|&&(ms, _)| !existing_starts.contains(&ms)))
+        } else {
+            matches
+                .iter()
+                .rev()
+                .find(|&&(ms, _)| ms < start && !existing_starts.contains(&ms))
+                .or_else(|| matches.iter().rev().find(|&&(ms, _)| !existing_starts.contains(&ms)))
+        };
 
-        if let Some(&(ns, _ne)) = next {
-            self.active_mut().cursors.add_cursor(Cursor::point(ns));
+        if let Some(&(ns, ne)) = next {
+            let new_cursor = if !primary.is_collapsed() && ne > ns {
+                Cursor::selection(ns, ne - 1)
+            } else {
+                Cursor::point(ns)
+            };
+            self.active_mut().cursors.add_cursor(new_cursor);
             self.status_message = format!("{} cursors active", self.active().cursors.len());
         }
+    }
+
+    /// `]n` / `[n` (multicursor.nvim `matchSkipCursor`): moves the primary cursor to the next/prev match without keeping the old one.
+    pub fn multicursor_skip_occurrence(&mut self, forward: bool) {
+        let buf = self.active();
+        let primary = *buf.cursors.primary();
+        let (start, end) = if !primary.is_collapsed() {
+            let (s, e) = primary.range();
+            (s, (e + 1).min(buf.rope.len_chars()))
+        } else if let Some(r) = motion::word_range_at(&buf.rope, primary.head, false) {
+            r
+        } else {
+            return;
+        };
+        let needle = buf.rope.slice(start..end).to_string();
+        let matches = motion::find_all_occurrences(&buf.rope, &needle);
+        if matches.len() <= 1 {
+            return;
+        }
+        let next = if forward {
+            matches
+                .iter()
+                .find(|&&(ms, _)| ms > start)
+                .or_else(|| matches.first())
+        } else {
+            matches
+                .iter()
+                .rev()
+                .find(|&&(ms, _)| ms < start)
+                .or_else(|| matches.last())
+        };
+        if let Some(&(ns, ne)) = next {
+            let p = self.active_mut().cursors.primary_mut();
+            if !primary.is_collapsed() && ne > ns {
+                p.anchor = ns;
+                p.head = ne - 1;
+            } else {
+                p.anchor = ns;
+                p.head = ns;
+            }
+            let pref = *self.active().cursors.primary();
+            self.active_mut().cursors.normalize(pref);
+        }
+    }
+
+    /// `gA` (multicursor.nvim `matchAllAddCursors`): adds cursors at ALL occurrences of word/selection.
+    pub fn multicursor_add_all_occurrences(&mut self) {
+        let buf = self.active();
+        let primary = *buf.cursors.primary();
+        let (start, end) = if !primary.is_collapsed() {
+            let (s, e) = primary.range();
+            (s, (e + 1).min(buf.rope.len_chars()))
+        } else if let Some(r) = motion::word_range_at(&buf.rope, primary.head, false) {
+            r
+        } else {
+            return;
+        };
+        let needle = buf.rope.slice(start..end).to_string();
+        let matches = motion::find_all_occurrences(&buf.rope, &needle);
+        if matches.is_empty() {
+            return;
+        }
+        let cursors: Vec<Cursor> = matches
+            .iter()
+            .map(|&(ms, me)| {
+                if !primary.is_collapsed() && me > ms {
+                    Cursor::selection(ms, me - 1)
+                } else {
+                    Cursor::point(ms)
+                }
+            })
+            .collect();
+        self.active_mut().cursors = CursorSet::from_cursors(cursors, 0);
+        self.status_message = format!("{} cursors active", self.active().cursors.len());
     }
 
     /// Simultaneous Multicursor vertical add (`<C-Down>` / `<C-Up>` or `<M-j>` / `<M-k>`).
@@ -2066,6 +3119,23 @@ impl Editor {
     }
 
     async fn handle_command_key(&mut self, key: KeyEvent, kind: CmdKind) {
+        // `<C-h>` / `<C-BS>` / `<A-BS>` delete word backward in cmdline (keymaps.lua)
+        if (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Backspace | KeyCode::Char('w')))
+            || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Backspace)
+        {
+            while self.cmd_input.ends_with(' ') {
+                self.cmd_input.pop();
+            }
+            while let Some(ch) = self.cmd_input.chars().last() {
+                if ch.is_whitespace() || ch == '/' {
+                    break;
+                }
+                self.cmd_input.pop();
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.cmd_input.clear();
@@ -2098,18 +3168,29 @@ impl Editor {
         }
     }
 
-    /// Executes Neovim Ex commands (`:w`, `:q`, `:Oil`, `:Undotree`, `:Git`, `:Format`, etc.).
+    /// Executes Neovim Ex commands (`:w`, `:q`, `:Oil`, `:Undotree`, `:Git`, `:Format`, `:theme`, etc.).
     pub async fn execute_ex_command(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
         }
+        // Handle `:%s/pat/rep/g` global substitution (used by `<leader>rr`)
+        if let Some(rest) = trimmed.strip_prefix("%s/") {
+            self.execute_substitute(rest);
+            return;
+        }
+
         let mut parts = trimmed.splitn(2, ' ');
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
 
         match cmd {
             "w" | "write" => self.save_active_buffer(if arg.is_empty() { None } else { Some(arg) }).await,
+            "update" => {
+                if self.active().dirty {
+                    self.save_active_buffer(None).await;
+                }
+            }
             "q" | "quit" => {
                 if self.active().dirty {
                     self.status_message = "No write since last change (add ! to override)".into();
@@ -2133,16 +3214,49 @@ impl Editor {
             }
             "bn" | "bnext" => self.cycle_buffer(1),
             "bp" | "bprev" => self.cycle_buffer(-1),
+            "%bd" => self.close_all_buffers(),
+            "only" => self.status_message = "Focused current buffer".into(),
+            "theme" | "colorscheme" | "colo" => {
+                if arg.is_empty() {
+                    self.status_message = format!(
+                        "theme: {} (built-in: {})",
+                        self.theme.name,
+                        Theme::builtin_names().join(", ")
+                    );
+                } else {
+                    let dir = crate::config::themes_dir();
+                    match Theme::load(arg, dir.as_deref()) {
+                        Ok(t) => {
+                            self.config.theme = arg.to_string();
+                            self.theme = t;
+                            self.status_message = format!("theme: {arg}");
+                        }
+                        Err(e) => self.status_message = format!("theme error: {e}"),
+                    }
+                }
+            }
+            "reload" | "config-reload" => {
+                let (cfg, langs) = crate::config::load_config();
+                self.theme = crate::config::load_theme(&cfg.theme);
+                self.keymaps = cfg.keys.compile(cfg.leader);
+                self.config = cfg;
+                self.languages = langs;
+                self.status_message = format!("Reloaded config (theme: {})", self.theme.name);
+            }
             "Undotree" | "undotree" => {
                 self.open_undotree();
             }
             "Oil" | "oil" => {
                 let dir = if arg.is_empty() {
-                    self.workspace_root.clone()
+                    self.active()
+                        .kind
+                        .file_path()
+                        .and_then(|p| p.parent().map(PathBuf::from))
+                        .unwrap_or_else(|| self.workspace_root.clone())
                 } else {
                     PathBuf::from(arg)
                 };
-                if let Err(e) = self.open_oil(&dir, false) {
+                if let Err(e) = self.open_oil(&dir, true) {
                     self.status_message = format!("oil error: {e}");
                 }
             }
@@ -2516,12 +3630,18 @@ impl Editor {
         }
     }
 
-    fn jump_diagnostic(&mut self, forward: bool) {
+    fn jump_diagnostic(&mut self, forward: bool, severity_filter: Option<DiagnosticSeverity>) {
         let cur_line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
             .0;
-        let diags = &self.active().diagnostics;
+        let diags: Vec<_> = self
+            .active()
+            .diagnostics
+            .iter()
+            .filter(|d| severity_filter.is_none_or(|s| d.severity == s))
+            .cloned()
+            .collect();
         let target = if forward {
             diags
                 .iter()
@@ -2687,6 +3807,290 @@ impl Editor {
     // Helpers
     // ========================================================================
 
+    fn open_oil_parent_of_active(&mut self) {
+        let target_dir = match &self.active().kind {
+            BufferKind::File(p) => p.parent().map(PathBuf::from),
+            BufferKind::Oil(d) => d.parent().map(PathBuf::from),
+            _ => Some(self.workspace_root.clone()),
+        }
+        .unwrap_or_else(|| self.workspace_root.clone());
+        let _ = self.open_oil(&target_dir, true);
+    }
+
+    fn toggle_zen_mode(&mut self) {
+        self.zen_mode = !self.zen_mode;
+        if self.zen_mode {
+            self.saved_line_numbers = self.config.show_line_numbers;
+            self.saved_signcolumn = self.config.show_signcolumn;
+            self.config.show_line_numbers = false;
+            self.config.show_signcolumn = false;
+            self.status_message = "Zen mode: ON".into();
+        } else {
+            self.config.show_line_numbers = self.saved_line_numbers;
+            self.config.show_signcolumn = self.saved_signcolumn;
+            self.status_message = "Zen mode: OFF".into();
+        }
+    }
+
+    /// Half-page scroll (`<A-u>`/`<PageUp>`, `<A-d>`/`<PageDown>`) + center cursor (`zz`).
+    fn half_page_scroll(&mut self, down: bool, visual: bool) {
+        let half = (self.last_viewport_height / 2).max(1);
+        if visual {
+            self.move_visual_heads(|rope, c| {
+                if down {
+                    motion::move_down(rope, c.head, half, &mut c.sticky_col, false)
+                } else {
+                    motion::move_up(rope, c.head, half, &mut c.sticky_col, false)
+                }
+            });
+        } else {
+            self.move_all_cursors(|rope, c| {
+                if down {
+                    motion::move_down(rope, c.head, half, &mut c.sticky_col, false)
+                } else {
+                    motion::move_up(rope, c.head, half, &mut c.sticky_col, false)
+                }
+            });
+        }
+        // Center primary cursor in viewport (`zz`)
+        let vh = self.last_viewport_height;
+        let buf = self.active_mut();
+        let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
+        buf.scroll_line = line.saturating_sub(vh / 2);
+    }
+
+    fn close_all_buffers(&mut self) {
+        self.buffers.clear();
+        self.buffer_order.clear();
+        self.oil_views.clear();
+        self.git_status_views.clear();
+        self.undotree_maps.clear();
+        self.syntax_states.clear();
+        self.highlight_cache.clear();
+        let scratch = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
+        self.active_buffer = scratch;
+        self.previous_buffer = None;
+        self.status_message = "Closed all buffers".into();
+    }
+
+    fn yank_relative_path(&mut self) {
+        let rel = match self.active().kind.file_path() {
+            Some(p) => p
+                .strip_prefix(&self.workspace_root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned(),
+            None => self.active().kind.display_name(),
+        };
+        let content = RegisterContent::charwise(rel.clone());
+        self.registers.set_yank(Some('+'), content.clone());
+        self.registers.set_yank(None, content);
+        self.status_message = format!("Yanked path: {rel}");
+    }
+
+    async fn open_file_under_cursor(&mut self) {
+        let candidate = {
+            let buf = self.active();
+            let pos = buf.cursors.primary().head.min(buf.rope.len_chars());
+            let line_idx = buf.rope.char_to_line(pos);
+            let line_start = buf.rope.line_to_char(line_idx);
+            let line_str = buf.rope.line(line_idx).to_string();
+            let col = pos.saturating_sub(line_start);
+            let chars: Vec<char> = line_str.chars().collect();
+            let is_path_ch = |c: char| {
+                c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~')
+            };
+            if col < chars.len() && is_path_ch(chars[col]) {
+                let mut s = col;
+                while s > 0 && is_path_ch(chars[s - 1]) {
+                    s -= 1;
+                }
+                let mut e = col;
+                while e < chars.len() && is_path_ch(chars[e]) {
+                    e += 1;
+                }
+                Some(chars[s..e].iter().collect::<String>())
+            } else {
+                None
+            }
+        };
+        if let Some(raw) = candidate {
+            let base = self
+                .active()
+                .kind
+                .file_path()
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .unwrap_or_else(|| self.workspace_root.clone());
+            let target = if Path::new(&raw).is_absolute() {
+                PathBuf::from(&raw)
+            } else if base.join(&raw).exists() {
+                base.join(&raw)
+            } else {
+                self.workspace_root.join(&raw)
+            };
+            if target.exists() {
+                let _ = self.open_path(&target).await;
+            } else {
+                self.status_message = format!("File not found: {raw}");
+            }
+        }
+    }
+
+    fn delete_word_backward_insert(&mut self) {
+        let buf = self.active();
+        let changes: Vec<Change> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                if c.head == 0 {
+                    return None;
+                }
+                let prev = motion::move_word_backward(&buf.rope, c.head, 1, false);
+                if prev < c.head {
+                    Some(Change::delete(prev, c.head))
+                } else {
+                    Some(Change::delete(c.head - 1, c.head))
+                }
+            })
+            .collect();
+        self.apply_tx(Transaction::from_changes(changes), "delete word back", Assoc::Before);
+    }
+
+    fn delete_word_forward_insert(&mut self) {
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let changes: Vec<Change> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                if c.head >= len {
+                    return None;
+                }
+                let next = motion::move_word_forward(&buf.rope, c.head, 1, false);
+                if next > c.head {
+                    Some(Change::delete(c.head, next))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.apply_tx(Transaction::from_changes(changes), "delete word forward", Assoc::Before);
+    }
+
+    fn visual_primary_selection_text(&self) -> String {
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let (s, e) = buf.cursors.primary().range();
+        let end = (e + 1).min(len);
+        if s < end {
+            buf.rope.slice(s..end).to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Visual `p` (keymaps.lua `map('v', 'p', 'P')`): replaces selection with register content
+    /// WITHOUT overwriting the unnamed register with the deleted text.
+    fn visual_paste_no_yank(&mut self) {
+        let reg = self.active_register.take();
+        let Some(content) = self.registers.get(reg).cloned() else {
+            self.mode = Mode::Normal;
+            self.active_mut().cursors.collapse_selections();
+            return;
+        };
+        let is_line = self.mode == Mode::VisualLine;
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let changes: Vec<Change> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| {
+                let (s, e) = c.range();
+                let (rs, re) = if is_line {
+                    let sl = buf.rope.char_to_line(s.min(len));
+                    let el = buf.rope.char_to_line(e.min(len));
+                    let start = buf.rope.line_to_char(sl);
+                    let end = if el + 1 < buf.rope.len_lines() {
+                        buf.rope.line_to_char(el + 1)
+                    } else {
+                        len
+                    };
+                    (start, end)
+                } else {
+                    (s, (e + 1).min(len))
+                };
+                Change::new(rs, re, content.text.clone())
+            })
+            .collect();
+        self.apply_tx(Transaction::from_changes(changes), "visual paste", Assoc::After);
+        self.active_mut().cursors.collapse_selections();
+        self.mode = Mode::Normal;
+    }
+
+    fn select_visual_text_object(&mut self, inner: bool, obj: char) {
+        let id = self.active_buffer;
+        let buf = &self.buffers[&id];
+        let mut new_cursors = Vec::new();
+        for c in buf.cursors.cursors() {
+            let ts_capture = match (obj, inner) {
+                ('f', false) => Some("function.outer"),
+                ('f', true) => Some("function.inner"),
+                ('c', false) => Some("class.outer"),
+                ('c', true) => Some("class.inner"),
+                ('a', false) => Some("parameter.outer"),
+                ('a', true) => Some("parameter.inner"),
+                _ => None,
+            };
+            let range = if let Some(cap) = ts_capture {
+                self.syntax_states.get_mut(&id).and_then(|st| {
+                    let byte_pos = buf.rope.char_to_byte(c.head.min(buf.rope.len_chars()));
+                    let (sb, eb) = st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
+                    Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
+                })
+            } else {
+                motion::text_object_range(&buf.rope, c.head, inner, obj)
+            };
+            if let Some((s, e)) = range {
+                if e > s {
+                    new_cursors.push(Cursor::selection(s, e - 1));
+                } else {
+                    new_cursors.push(*c);
+                }
+            } else {
+                new_cursors.push(*c);
+            }
+        }
+        if !new_cursors.is_empty() {
+            let primary = self.active().cursors.primary_index();
+            self.active_mut().cursors = CursorSet::from_cursors(new_cursors, primary);
+        }
+    }
+
+    fn execute_substitute(&mut self, rest: &str) {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() < 2 {
+            self.status_message = "Usage: :%s/pattern/replacement/g".into();
+            return;
+        }
+        let pat = parts[0];
+        let rep = parts[1];
+        if pat.is_empty() {
+            return;
+        }
+        let orig = self.active().text();
+        let replaced = orig.replace(pat, rep);
+        if replaced == orig {
+            self.status_message = format!("Pattern not found: {pat}");
+            return;
+        }
+        let tx = diff_to_transaction(&orig, &replaced);
+        self.apply_tx(tx, "substitute", Assoc::Before);
+        self.status_message = format!("Replaced '{pat}' -> '{rep}'");
+    }
+
     fn take_count(&mut self) -> usize {
         self.count.take().unwrap_or(1).max(1)
     }
@@ -2806,18 +4210,20 @@ impl Editor {
         }
     }
 
-    /// Ensures the viewport scroll follows the primary cursor, refreshes viewport-only
-    /// Tree-sitter highlights if needed, then renders to `surface`.
+    /// Ensures the viewport scroll follows the primary cursor (respecting `scrolloff`),
+    /// refreshes viewport-only Tree-sitter highlights if needed, then renders to `surface`.
     pub fn render(&mut self, surface: &mut Surface) -> Option<(u16, u16)> {
         let text_h = surface.height.saturating_sub(2) as usize;
         let id = self.active_buffer;
         if text_h > 0 {
+            self.last_viewport_height = text_h;
+            let scrolloff = self.config.scrolloff.min(text_h / 2);
             let buf = self.buffers.get_mut(&id).unwrap();
             let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
-            if line < buf.scroll_line {
-                buf.scroll_line = line;
-            } else if line >= buf.scroll_line + text_h {
-                buf.scroll_line = line - text_h + 1;
+            if line < buf.scroll_line + scrolloff {
+                buf.scroll_line = line.saturating_sub(scrolloff);
+            } else if line + scrolloff >= buf.scroll_line + text_h {
+                buf.scroll_line = (line + scrolloff + 1).saturating_sub(text_h);
             }
 
             // Lazily highlight ONLY the visible viewport byte range when version/scroll changed!
@@ -2991,5 +4397,154 @@ mod tests {
         // Move inside `fn one()` and delete `daf` (delete around function via Tree-sitter!)
         send_keys(&mut ed, &[key('j'), key('d'), key('a'), key('f')]).await;
         assert_eq!(ed.active().text().trim(), "fn two() {}");
+    }
+
+    fn alt(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+
+    #[tokio::test]
+    async fn e2e_neovim_keybindings_and_themes() {
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("child");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("demo.txt");
+        std::fs::write(&file, "    hello (world) foo\nfoo bar foo").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+
+        // Default theme is gruvbox with pure black background (#000000)
+        assert_eq!(ed.theme.name, "gruvbox");
+        assert_eq!(
+            ed.theme.normal.bg,
+            crossterm::style::Color::Rgb { r: 0, g: 0, b: 0 }
+        );
+
+        // Live theme switching via :theme
+        ed.execute_ex_command("theme gruvbox-transparent").await;
+        assert_eq!(ed.theme.normal.bg, crossterm::style::Color::Reset);
+        ed.execute_ex_command("theme gruvbox").await;
+        assert_eq!(
+            ed.theme.normal.bg,
+            crossterm::style::Color::Rgb { r: 0, g: 0, b: 0 }
+        );
+
+        ed.open_path(&file).await.unwrap();
+
+        // `H` jumps to first non-blank ('h' at col 4), `L` jumps to EOL
+        send_keys(&mut ed, &[key('H')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 4));
+        send_keys(&mut ed, &[key('L')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 20));
+
+        // `gm` jumps to matching bracket
+        send_keys(&mut ed, &[key('0'), key('f'), key('('), key('g'), key('m')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 16));
+
+        // `<C-d>` is explicitly unmapped in Neovim config (cursor stays on line 0)
+        send_keys(&mut ed, &[ctrl('d')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 0);
+
+        // `<A-d>` scrolls down half-page (moves to line 1)
+        send_keys(&mut ed, &[alt('d')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 1);
+
+        // `gA` adds cursors on ALL occurrences of "foo" (3 total)
+        send_keys(&mut ed, &[key('0'), key('g'), key('A')]).await;
+        assert_eq!(ed.active().cursors.len(), 3);
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().cursors.len(), 1);
+
+        // Visual `p` pastes without overwriting unnamed register
+        send_keys(&mut ed, &[key('G'), key('0'), key('y'), key('i'), key('w')]).await; // yank "foo" on last line
+        send_keys(&mut ed, &[key('w'), key('v'), key('i'), key('w'), key('p')]).await; // replace "bar" with "foo"
+        assert!(ed.active().text().contains("foo foo foo"));
+        // Unnamed register still holds "foo" (not "bar")!
+        assert_eq!(ed.registers.get(None).unwrap().text, "foo");
+
+        // `<leader>o` opens Oil in `child/` with `../` at line 0; pressing `l` on `../` navigates to parent!
+        send_keys(&mut ed, &[key(' '), key('o')]).await;
+        assert!(matches!(ed.active().kind, BufferKind::Oil(_)));
+        assert!(ed.active().text().starts_with("../\n"));
+        send_keys(&mut ed, &[key('l')]).await;
+        if let BufferKind::Oil(p) = &ed.active().kind {
+            assert_eq!(*p, dir.path().canonicalize().unwrap());
+        } else {
+            panic!("expected Oil buffer after navigating to ../");
+        }
+
+        // `<leader>z` toggles Zen mode
+        assert!(ed.config.show_line_numbers);
+        send_keys(&mut ed, &[key(' '), key('z')]).await;
+        assert!(!ed.config.show_line_numbers);
+        send_keys(&mut ed, &[key(' '), key('z')]).await;
+        assert!(ed.config.show_line_numbers);
+    }
+
+    #[tokio::test]
+    async fn e2e_toml_configurable_theme_and_keybindings() {
+        let dir = tempdir().unwrap();
+        let toml_cfg = r#"
+            theme = "gruvbox-transparent"
+
+            [editor]
+            scrolloff = 12
+            enable_lsp = false
+
+            [finder]
+            width = 0.85
+            height = 0.75
+            prompt = ">> "
+            prompt_position = "top"
+            preview_position = "left"
+            preview_size = 0.5
+            border = "double"
+
+            [keys.normal]
+            "<leader>td" = ":theme default"
+            "Q" = ["move_down", "goto_line_end"]
+            "L" = "no_op"
+
+            [keys.insert]
+            "jk" = "normal_mode"
+        "#;
+        let cfg = EditorConfig::from_toml_str(toml_cfg).unwrap();
+        assert_eq!(cfg.scrolloff, 12);
+        assert_eq!(cfg.theme, "gruvbox-transparent");
+        let layout = cfg.finder.to_layout();
+        assert!((layout.width - 0.85).abs() < 1e-5);
+        assert_eq!(layout.prompt_prefix, ">> ");
+        assert_eq!(layout.prompt_position, vee_ui::PromptPosition::Top);
+        assert_eq!(layout.preview_position, vee_ui::PreviewPosition::Left);
+        assert_eq!(layout.border, vee_ui::BorderStyle::Double);
+
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        assert_eq!(ed.theme.normal.bg, crossterm::style::Color::Reset);
+
+        let id = ed.create_buffer(BufferKind::Scratch("cfg".into()), "first line\nsecond line");
+        ed.switch_buffer(id);
+
+        // User overrode `L` -> `no_op` (cursor stays at col 0)
+        send_keys(&mut ed, &[key('L')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 0));
+
+        // User bound `Q` -> macro ["move_down", "goto_line_end"]
+        send_keys(&mut ed, &[key('Q')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 10));
+
+        // User bound `<leader>td` -> `:theme default`
+        send_keys(&mut ed, &[key(' '), key('t'), key('d')]).await;
+        assert_eq!(ed.theme.name, "default");
+
+        // Built-in `<leader>z` still works via fallback even though `<leader>td` is in custom trie!
+        send_keys(&mut ed, &[key(' '), key('z')]).await;
+        assert!(!ed.config.show_line_numbers);
+
+        // Insert mode `jk` -> `normal_mode`, while `ja` inserts "ja" cleanly!
+        send_keys(&mut ed, &[key('i'), key('j'), key('a'), key('j'), key('k')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert!(ed.active().text().contains("ja"));
     }
 }

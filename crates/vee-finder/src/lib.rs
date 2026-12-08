@@ -18,8 +18,10 @@ pub enum PickerKind {
     LiveGrep,
     Buffers,
     Diagnostics,
+    Errors,
     LspSymbols,
     GitCommits,
+    CurrentBuffer,
 }
 
 impl PickerKind {
@@ -29,8 +31,10 @@ impl PickerKind {
             PickerKind::LiveGrep => "Live Grep (fff)",
             PickerKind::Buffers => "Buffers",
             PickerKind::Diagnostics => "Diagnostics",
+            PickerKind::Errors => "Errors",
             PickerKind::LspSymbols => "LSP Symbols",
             PickerKind::GitCommits => "Git Commits",
+            PickerKind::CurrentBuffer => "Current Buffer",
         }
     }
 }

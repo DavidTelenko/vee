@@ -2138,6 +2138,8 @@ dependencies = [
  "anyhow",
  "criterion",
  "crossterm",
+ "serde",
+ "toml",
  "unicode-width",
  "vee-core",
 ]

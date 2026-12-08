@@ -1,0 +1,119 @@
+# vee reference configuration (~/.config/vee/config.toml)
+# Theme files live in ~/.config/vee/themes/<name>.toml (Helix TOML format).
+# Built-in themes: "gruvbox" (pure black #000000 bg), "gruvbox-transparent", "default"
+
+theme = "gruvbox"
+
+[editor]
+show_line_numbers = true
+relative_line_numbers = true
+show_signcolumn = true
+scrolloff = 8
+tab_size = 4
+leader = " "
+format_on_save = false
+enable_lsp = true
+
+# Finder popup layout & looks (replicates fff.lua + telescope.lua from Neovim).
+# Colors are themed via ui.finder.bg / ui.finder.border / ui.finder.title /
+# ui.finder.prompt / ui.finder.selected / ui.finder.preview in your theme TOML.
+[finder]
+width = 1.0                  # 0.1..=1.0 fraction of terminal width
+height = 1.0                 # 0.1..=1.0 fraction of terminal height
+prompt = "> "
+prompt_position = "bottom"   # "bottom" | "top"
+preview_position = "right"   # "right" | "left" | "top" | "bottom" | "none"
+preview_size = 0.4           # 0.0..=0.85 fraction for preview pane
+flex_size = 100              # stack preview vertically when width < flex_size (0 to disable)
+border = "rounded"           # "rounded" | "plain" | "double" | "none"
+
+# User keybindings merge on top of the built-in Neovim 1:1 defaults.
+# Supports both Helix notation (C-d, A-u, C-S-w, space, ret) and
+# Neovim notation (<C-d>, <A-u>, <C-S-w>, <leader>sf, <CR>).
+# Values can be:
+#   - a named action ("open_oil", "find_files", "no_op", ...)
+#   - an Ex command (":w", ":theme gruvbox-transparent", ":reload")
+#   - a macro array ([":w", ":q"])
+#   - a nested prefix table ([keys.normal.g])
+
+[keys.normal]
+H = "goto_first_nonwhitespace"
+L = "goto_line_end"
+C-u = "no_op"
+C-d = "no_op"
+C-o = "no_op"
+C-i = "no_op"
+A-u = "half_page_up"
+A-d = "half_page_down"
+A-o = "jump_backward"
+A-i = "jump_forward"
+A-r = "redo"
+A-s = "save_if_modified"
+C-S-w = "quit"
+"<leader>o" = "open_oil"
+"<leader>u" = "open_undotree"
+"<leader>z" = "toggle_zen_mode"
+"<leader>sf" = "find_files"
+"<leader>sg" = "live_grep"
+"<leader>sb" = "find_buffers"
+"<leader>sd" = "find_diagnostics"
+"<leader>se" = "find_errors"
+"<leader>ss" = "find_document_symbols"
+"<leader>sc" = "find_git_commits"
+"<leader>s/" = "find_current_buffer"
+"<leader>gg" = "toggle_git_status"
+"<leader>gd" = "toggle_git_diff"
+"<leader>gp" = "git_preview_hunk"
+"<leader>gs" = "git_stage_hunk"
+"<leader>gr" = "git_reset_hunk"
+"<leader>gb" = "git_blame_line"
+"<leader>gB" = "git_blame_file"
+"<leader>rf" = "format_buffer"
+"<leader>rr" = "replace_word"
+"<leader>fx" = "close_all_buffers"
+"<leader>fy" = "yank_relative_path"
+"]s" = "multicursor_add_next"
+"[s" = "multicursor_add_prev"
+"]n" = "multicursor_skip_next"
+"[n" = "multicursor_skip_prev"
+"]c" = "next_git_hunk"
+"[c" = "prev_git_hunk"
+"]d" = "next_diagnostic"
+"[d" = "prev_diagnostic"
+"]e" = "next_error"
+"[e" = "prev_error"
+"]w" = "next_warning"
+"[w" = "prev_warning"
+
+[keys.normal.g]
+m = "match_brackets"
+d = "lsp_goto_definition"
+R = "lsp_references"
+f = "open_file_under_cursor"
+A = "multicursor_add_all"
+
+[keys.insert]
+C-k = "no_op"
+C-j = "no_op"
+A-h = "move_left"
+A-j = "move_down"
+A-k = "move_up"
+A-l = "move_right"
+A-b = "move_word_backward"
+A-w = "move_word_forward"
+C-h = "delete_word_backward"
+C-d = "delete_word_forward"
+A-s = "save_if_modified"
+C-S-w = "quit"
+
+[keys.visual]
+p = "visual_paste_no_yank"
+"<leader>s" = "live_grep_selection"
+"<leader>rr" = "replace_selection"
+
+[keys.oil]
+l = "oil_select"
+h = "oil_parent"
+_ = "oil_open_cwd"
+C-l = "oil_refresh"
+C-c = "oil_close"

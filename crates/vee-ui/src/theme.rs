@@ -1,4 +1,13 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow};
 use crossterm::style::Color;
+
+const BUILTIN_GRUVBOX: &str = include_str!("../../../runtime/themes/gruvbox.toml");
+const BUILTIN_GRUVBOX_TRANSPARENT: &str =
+    include_str!("../../../runtime/themes/gruvbox-transparent.toml");
+const BUILTIN_DEFAULT: &str = include_str!("../../../runtime/themes/default.toml");
 
 /// Styling attributes for a single terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,15 +24,11 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             fg: Color::Rgb {
-                r: 212,
-                g: 216,
-                b: 224,
+                r: 235,
+                g: 219,
+                b: 178,
             },
-            bg: Color::Rgb {
-                r: 22,
-                g: 24,
-                b: 30,
-            },
+            bg: Color::Rgb { r: 0, g: 0, b: 0 },
             bold: false,
             italic: false,
             underline: false,
@@ -52,11 +57,87 @@ impl Style {
         self.italic = true;
         self
     }
+
+    pub fn underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+
+    pub fn reverse(mut self) -> Self {
+        self.reverse = true;
+        self
+    }
 }
 
-/// Built-in Neovim-inspired dark theme (TokyoNight / Catppuccin-style).
+/// Partial style parsed from a Helix-compatible TOML theme entry.
+#[derive(Debug, Clone, Default)]
+struct PartialStyle {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    reverse: Option<bool>,
+    reset_bg: bool,
+}
+
+impl PartialStyle {
+    fn apply_over(&self, base: Style) -> Style {
+        let mut s = base;
+        if let Some(fg) = self.fg {
+            s.fg = fg;
+        }
+        if self.reset_bg {
+            s.bg = Color::Reset;
+        } else if let Some(bg) = self.bg {
+            s.bg = bg;
+        }
+        if let Some(b) = self.bold {
+            s.bold = b;
+        }
+        if let Some(i) = self.italic {
+            s.italic = i;
+        }
+        if let Some(u) = self.underline {
+            s.underline = u;
+        }
+        if let Some(r) = self.reverse {
+            s.reverse = r;
+        }
+        s
+    }
+
+    fn merge(&mut self, child: PartialStyle) {
+        if child.reset_bg {
+            self.bg = Some(Color::Reset);
+            self.reset_bg = true;
+        }
+        if let Some(fg) = child.fg {
+            self.fg = Some(fg);
+        }
+        if let Some(bg) = child.bg {
+            self.bg = Some(bg);
+            self.reset_bg = false;
+        }
+        if let Some(b) = child.bold {
+            self.bold = Some(b);
+        }
+        if let Some(i) = child.italic {
+            self.italic = Some(i);
+        }
+        if let Some(u) = child.underline {
+            self.underline = Some(u);
+        }
+        if let Some(r) = child.reverse {
+            self.reverse = Some(r);
+        }
+    }
+}
+
+/// Resolved editor theme supporting Helix-style TOML files, inheritance, and palettes.
 #[derive(Debug, Clone)]
 pub struct Theme {
+    pub name: String,
     pub normal: Style,
     pub line_nr: Style,
     pub line_nr_active: Style,
@@ -73,6 +154,12 @@ pub struct Theme {
     pub float_bg: Style,
     pub float_border: Style,
     pub float_selected: Style,
+    pub finder_bg: Style,
+    pub finder_border: Style,
+    pub finder_title: Style,
+    pub finder_prompt: Style,
+    pub finder_selected: Style,
+    pub finder_preview: Style,
     pub git_add: Style,
     pub git_change: Style,
     pub git_delete: Style,
@@ -80,229 +167,466 @@ pub struct Theme {
     pub diag_warn: Style,
     pub diag_info: Style,
     pub diag_hint: Style,
+    pub scopes: HashMap<String, Style>,
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        let bg = Color::Rgb {
-            r: 22,
-            g: 24,
-            b: 30,
-        };
-        let fg = Color::Rgb {
-            r: 212,
-            g: 216,
-            b: 224,
-        };
-        let float_bg_color = Color::Rgb {
-            r: 30,
-            g: 33,
-            b: 42,
-        };
-        let normal = Style::default().fg(fg).bg(bg);
-        Self {
-            normal,
-            line_nr: normal.fg(Color::Rgb {
-                r: 92,
-                g: 99,
-                b: 112,
-            }),
-            line_nr_active: normal
-                .fg(Color::Rgb {
-                    r: 229,
-                    g: 192,
-                    b: 123,
-                })
-                .bold(),
-            cursor_primary: Style::default()
-                .fg(bg)
-                .bg(Color::Rgb {
-                    r: 122,
-                    g: 162,
-                    b: 247,
-                })
-                .bold(),
-            cursor_secondary: Style::default()
-                .fg(bg)
-                .bg(Color::Rgb {
-                    r: 187,
-                    g: 154,
-                    b: 247,
-                })
-                .bold(),
-            selection: normal.bg(Color::Rgb {
-                r: 51,
-                g: 70,
-                b: 124,
-            }),
-            statusline: Style::default()
-                .fg(fg)
-                .bg(Color::Rgb {
-                    r: 36,
-                    g: 40,
-                    b: 54,
-                }),
-            statusline_mode_normal: Style::default()
-                .fg(bg)
-                .bg(Color::Rgb {
-                    r: 122,
-                    g: 162,
-                    b: 247,
-                })
-                .bold(),
-            statusline_mode_insert: Style::default()
-                .fg(bg)
-                .bg(Color::Rgb {
-                    r: 158,
-                    g: 206,
-                    b: 106,
-                })
-                .bold(),
-            statusline_mode_visual: Style::default()
-                .fg(bg)
-                .bg(Color::Rgb {
-                    r: 187,
-                    g: 154,
-                    b: 247,
-                })
-                .bold(),
-            statusline_mode_command: Style::default()
-                .fg(bg)
-                .bg(Color::Rgb {
-                    r: 224,
-                    g: 175,
-                    b: 104,
-                })
-                .bold(),
-            statusline_mode_replace: Style::default()
-                .fg(bg)
-                .bg(Color::Rgb {
-                    r: 247,
-                    g: 118,
-                    b: 142,
-                })
-                .bold(),
-            cmdline: normal,
-            float_bg: Style::default().fg(fg).bg(float_bg_color),
-            float_border: Style::default()
-                .fg(Color::Rgb {
-                    r: 122,
-                    g: 162,
-                    b: 247,
-                })
-                .bg(float_bg_color),
-            float_selected: Style::default()
-                .fg(fg)
-                .bg(Color::Rgb {
-                    r: 55,
-                    g: 68,
-                    b: 102,
-                })
-                .bold(),
-            git_add: normal.fg(Color::Rgb {
-                r: 158,
-                g: 206,
-                b: 106,
-            }),
-            git_change: normal.fg(Color::Rgb {
-                r: 224,
-                g: 175,
-                b: 104,
-            }),
-            git_delete: normal.fg(Color::Rgb {
-                r: 247,
-                g: 118,
-                b: 142,
-            }),
-            diag_error: normal
-                .fg(Color::Rgb {
-                    r: 247,
-                    g: 118,
-                    b: 142,
-                })
-                .bold(),
-            diag_warn: normal
-                .fg(Color::Rgb {
-                    r: 224,
-                    g: 175,
-                    b: 104,
-                })
-                .bold(),
-            diag_info: normal.fg(Color::Rgb {
-                r: 125,
-                g: 207,
-                b: 255,
-            }),
-            diag_hint: normal.fg(Color::Rgb {
-                r: 115,
-                g: 218,
-                b: 202,
-            }),
-        }
+        Self::gruvbox()
     }
 }
 
 impl Theme {
-    /// Maps a Tree-sitter / `nvim-treesitter` capture name to a `Style`.
+    /// Built-in Gruvbox Dark theme with pure black (`#000000`) background (Neovim preference).
+    pub fn gruvbox() -> Self {
+        Self::from_toml("gruvbox", BUILTIN_GRUVBOX, None)
+            .expect("built-in gruvbox.toml must be valid")
+    }
+
+    /// Built-in Gruvbox theme with transparent (`Color::Reset`) background.
+    pub fn gruvbox_transparent() -> Self {
+        Self::from_toml("gruvbox-transparent", BUILTIN_GRUVBOX_TRANSPARENT, None)
+            .expect("built-in gruvbox-transparent.toml must be valid")
+    }
+
+    /// Built-in TokyoNight-inspired dark theme.
+    pub fn tokyonight() -> Self {
+        Self::from_toml("default", BUILTIN_DEFAULT, None)
+            .expect("built-in default.toml must be valid")
+    }
+
+    /// Lists built-in theme names.
+    pub fn builtin_names() -> &'static [&'static str] {
+        &["gruvbox", "gruvbox-transparent", "default", "tokyonight"]
+    }
+
+    /// Loads a theme by name: searches `themes_dir/<name>.toml` first, then built-in themes.
+    pub fn load(name: &str, themes_dir: Option<&Path>) -> Result<Self> {
+        let mut raw_entries: HashMap<String, PartialStyle> = HashMap::new();
+        let mut palette: HashMap<String, Color> = HashMap::new();
+        load_chain(name, themes_dir, 0, &mut palette, &mut raw_entries)?;
+        Ok(build_theme(name, &raw_entries))
+    }
+
+    /// Parses a Helix-compatible TOML theme string (supporting `inherits` and `[palette]`).
+    pub fn from_toml(name: &str, toml_str: &str, themes_dir: Option<&Path>) -> Result<Self> {
+        let mut raw_entries: HashMap<String, PartialStyle> = HashMap::new();
+        let mut palette: HashMap<String, Color> = HashMap::new();
+        parse_toml_into(toml_str, themes_dir, 0, &mut palette, &mut raw_entries)?;
+        Ok(build_theme(name, &raw_entries))
+    }
+
+    /// Maps a Tree-sitter / `nvim-treesitter` / Helix capture name to a `Style`.
     pub fn style_for_capture(&self, capture: &str) -> Style {
-        let base = self.normal;
-        let root = capture.split('.').next().unwrap_or(capture);
-        match root {
-            "keyword" | "repeat" | "conditional" | "include" | "exception" => base
-                .fg(Color::Rgb {
-                    r: 187,
-                    g: 154,
-                    b: 247,
-                })
-                .italic(),
-            "function" | "method" => base.fg(Color::Rgb {
-                r: 122,
-                g: 162,
-                b: 247,
-            }),
-            "type" | "constructor" | "namespace" | "module" => base.fg(Color::Rgb {
-                r: 42,
-                g: 195,
-                b: 222,
-            }),
-            "string" | "character" => base.fg(Color::Rgb {
-                r: 158,
-                g: 206,
-                b: 106,
-            }),
-            "number" | "float" | "boolean" | "constant" => base.fg(Color::Rgb {
-                r: 255,
-                g: 158,
-                b: 100,
-            }),
-            "comment" => base
-                .fg(Color::Rgb {
-                    r: 86,
-                    g: 95,
-                    b: 137,
-                })
-                .italic(),
-            "operator" | "punctuation" => base.fg(Color::Rgb {
-                r: 137,
-                g: 221,
-                b: 255,
-            }),
-            "property" | "field" | "attribute" => base.fg(Color::Rgb {
-                r: 115,
-                g: 218,
-                b: 202,
-            }),
-            "variable" | "parameter" => base.fg(Color::Rgb {
-                r: 224,
-                g: 175,
-                b: 104,
-            }),
-            "tag" | "label" => base.fg(Color::Rgb {
-                r: 247,
-                g: 118,
-                b: 142,
-            }),
-            _ => base,
+        // 1. Walk dot-separated hierarchy (e.g. "keyword.control.repeat" -> "keyword.control" -> "keyword")
+        let mut cur = capture;
+        loop {
+            if let Some(style) = self.scopes.get(cur) {
+                return *style;
+            }
+            match cur.rsplit_once('.') {
+                Some((parent, _)) => cur = parent,
+                None => break,
+            }
         }
+
+        // 2. Map nvim-treesitter capture names to Helix equivalents
+        let root = capture.split('.').next().unwrap_or(capture);
+        let fallback_scopes: &[&str] = match root {
+            "repeat" | "conditional" | "exception" => &["keyword.control", "keyword"],
+            "include" => &["keyword.control.import", "keyword"],
+            "method" => &["function.method", "function"],
+            "number" | "float" => &["constant.numeric", "constant"],
+            "boolean" => &["constant.builtin", "constant"],
+            "character" => &["constant.character", "string"],
+            "field" | "property" => &["variable.other.member", "property"],
+            "parameter" => &["variable.parameter", "variable"],
+            "module" => &["namespace"],
+            _ => &[],
+        };
+        for scope in fallback_scopes {
+            if let Some(style) = self.scopes.get(*scope) {
+                return *style;
+            }
+        }
+
+        self.normal
+    }
+}
+
+fn builtin_toml(name: &str) -> Option<&'static str> {
+    match name {
+        "gruvbox" => Some(BUILTIN_GRUVBOX),
+        "gruvbox-transparent" => Some(BUILTIN_GRUVBOX_TRANSPARENT),
+        "default" | "tokyonight" => Some(BUILTIN_DEFAULT),
+        _ => None,
+    }
+}
+
+fn load_chain(
+    name: &str,
+    themes_dir: Option<&Path>,
+    depth: usize,
+    palette: &mut HashMap<String, Color>,
+    entries: &mut HashMap<String, PartialStyle>,
+) -> Result<()> {
+    if depth > 8 {
+        return Err(anyhow!("theme inheritance depth exceeded for '{name}'"));
+    }
+
+    if let Some(dir) = themes_dir {
+        let candidate = dir.join(format!("{name}.toml"));
+        if candidate.is_file() {
+            let content = std::fs::read_to_string(&candidate)
+                .with_context(|| format!("reading theme {}", candidate.display()))?;
+            return parse_toml_into(&content, themes_dir, depth, palette, entries);
+        }
+    }
+
+    if let Some(builtin) = builtin_toml(name) {
+        return parse_toml_into(builtin, themes_dir, depth, palette, entries);
+    }
+
+    Err(anyhow!("theme '{name}' not found"))
+}
+
+fn parse_toml_into(
+    toml_str: &str,
+    themes_dir: Option<&Path>,
+    depth: usize,
+    palette: &mut HashMap<String, Color>,
+    entries: &mut HashMap<String, PartialStyle>,
+) -> Result<()> {
+    let table: toml::Table = toml::from_str(toml_str).context("parsing theme TOML")?;
+
+    // 1. Resolve parent theme first if `inherits` is present
+    if let Some(parent_name) = table.get("inherits").and_then(|v| v.as_str()) {
+        load_chain(parent_name, themes_dir, depth + 1, palette, entries)?;
+    }
+
+    // 2. Merge `[palette]` colors (child overrides parent palette entries)
+    if let Some(pal_tbl) = table.get("palette").and_then(|v| v.as_table()) {
+        for (k, v) in pal_tbl {
+            if let Some(s) = v.as_str() {
+                if let Some(c) = parse_color(s, palette) {
+                    palette.insert(k.clone(), c);
+                }
+            }
+        }
+    }
+
+    // 3. Parse all scope entries
+    for (key, val) in &table {
+        if key == "inherits" || key == "palette" {
+            continue;
+        }
+        if let Some(ps) = parse_style_value(val, palette) {
+            entries
+                .entry(key.clone())
+                .and_modify(|existing| existing.merge(ps.clone()))
+                .or_insert(ps);
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_style_value(val: &toml::Value, palette: &HashMap<String, Color>) -> Option<PartialStyle> {
+    match val {
+        toml::Value::String(s) => {
+            let fg = parse_color(s, palette)?;
+            Some(PartialStyle {
+                fg: Some(fg),
+                ..Default::default()
+            })
+        }
+        toml::Value::Table(tbl) => {
+            if tbl.is_empty() {
+                // Helix convention: `"ui.background" = {}` resets background (transparent)
+                return Some(PartialStyle {
+                    reset_bg: true,
+                    ..Default::default()
+                });
+            }
+            let mut ps = PartialStyle::default();
+            if let Some(fg_str) = tbl.get("fg").and_then(|v| v.as_str()) {
+                ps.fg = parse_color(fg_str, palette);
+            }
+            if let Some(bg_str) = tbl.get("bg").and_then(|v| v.as_str()) {
+                ps.bg = parse_color(bg_str, palette);
+            }
+            if let Some(mods) = tbl.get("modifiers").and_then(|v| v.as_array()) {
+                for m in mods {
+                    if let Some(ms) = m.as_str() {
+                        match ms {
+                            "bold" => ps.bold = Some(true),
+                            "italic" => ps.italic = Some(true),
+                            "underlined" | "underline" => ps.underline = Some(true),
+                            "reversed" | "reverse" => ps.reverse = Some(true),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if tbl.get("underline").is_some() {
+                ps.underline = Some(true);
+            }
+            Some(ps)
+        }
+        _ => None,
+    }
+}
+
+fn parse_color(s: &str, palette: &HashMap<String, Color>) -> Option<Color> {
+    let trimmed = s.trim();
+    if let Some(&c) = palette.get(trimmed) {
+        return Some(c);
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(Color::Rgb { r, g, b });
+        }
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "default" | "none" | "reset" => Some(Color::Reset),
+        "black" => Some(Color::Black),
+        "red" => Some(Color::DarkRed),
+        "green" => Some(Color::DarkGreen),
+        "yellow" => Some(Color::DarkYellow),
+        "blue" => Some(Color::DarkBlue),
+        "magenta" => Some(Color::DarkMagenta),
+        "cyan" => Some(Color::DarkCyan),
+        "gray" | "grey" => Some(Color::Grey),
+        "light-red" => Some(Color::Red),
+        "light-green" => Some(Color::Green),
+        "light-yellow" => Some(Color::Yellow),
+        "light-blue" => Some(Color::Blue),
+        "light-magenta" => Some(Color::Magenta),
+        "light-cyan" => Some(Color::Cyan),
+        "white" => Some(Color::White),
+        _ => None,
+    }
+}
+
+fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
+    let mut normal = Style::default();
+    if let Some(bg_entry) = entries.get("ui.background") {
+        normal = bg_entry.apply_over(normal);
+    }
+    if let Some(text_entry) = entries.get("ui.text") {
+        // Apply ui.text fg/modifiers, but if ui.background explicitly reset bg, keep Color::Reset
+        let reset_bg = entries.get("ui.background").is_some_and(|e| e.reset_bg);
+        let mut applied = text_entry.apply_over(normal);
+        if reset_bg {
+            applied.bg = Color::Reset;
+        }
+        normal = applied;
+    }
+
+    let bg_is_reset = normal.bg == Color::Reset;
+    let resolve = |keys: &[&str], fallback: Style| -> Style {
+        let mut st = fallback;
+        for k in keys {
+            if let Some(ps) = entries.get(*k) {
+                st = ps.apply_over(st);
+            }
+        }
+        st
+    };
+    let resolve_on_normal = |keys: &[&str], fallback: Style| -> Style {
+        let mut st = resolve(keys, fallback);
+        if bg_is_reset {
+            // If parent theme had explicit bg matching normal, reset when ui.background = {}
+            let explicitly_has_distinct_bg = keys.iter().any(|k| {
+                entries
+                    .get(*k)
+                    .and_then(|ps| ps.bg)
+                    .is_some_and(|c| c != Color::Rgb { r: 0, g: 0, b: 0 } && c != Color::Reset)
+            });
+            if !explicitly_has_distinct_bg {
+                st.bg = Color::Reset;
+            }
+        }
+        st
+    };
+
+    let line_nr = resolve_on_normal(&["ui.linenr"], normal);
+    let line_nr_active = resolve_on_normal(&["ui.linenr", "ui.linenr.selected"], line_nr.bold());
+    let cursor_primary = resolve(
+        &["ui.cursor", "ui.cursor.primary"],
+        Style::default().fg(normal.bg).bg(normal.fg).bold(),
+    );
+    let cursor_secondary = resolve(
+        &["ui.cursor", "ui.cursor.secondary"],
+        cursor_primary,
+    );
+    let selection = resolve(&["ui.selection"], normal.reverse());
+
+    let statusline = resolve_on_normal(&["ui.statusline"], normal);
+    let statusline_mode_normal = resolve(&["ui.statusline.normal"], cursor_primary);
+    let statusline_mode_insert = resolve(&["ui.statusline.insert"], cursor_primary);
+    let statusline_mode_visual = resolve(&["ui.statusline.select"], cursor_primary);
+    let statusline_mode_command = resolve(&["ui.statusline.command"], cursor_primary);
+    let statusline_mode_replace = resolve(&["ui.statusline.replace"], cursor_primary);
+
+    let cmdline = resolve_on_normal(&["ui.cmdline"], normal);
+    let float_bg = resolve_on_normal(&["ui.popup"], normal);
+    let float_border = resolve_on_normal(&["ui.window"], float_bg);
+    let float_selected = resolve(&["ui.menu.selected"], selection.bold());
+
+    let finder_bg = resolve_on_normal(&["ui.popup", "ui.finder.bg"], float_bg);
+    let finder_border = resolve_on_normal(&["ui.window", "ui.finder.border"], float_border);
+    let finder_title = resolve_on_normal(
+        &["ui.window", "ui.finder.border", "ui.finder.title"],
+        finder_border.bold(),
+    );
+    let finder_prompt = resolve_on_normal(&["ui.popup", "ui.finder.bg", "ui.finder.prompt"], finder_bg.bold());
+    let finder_selected = resolve(&["ui.menu.selected", "ui.finder.selected"], float_selected);
+    let finder_preview = resolve_on_normal(&["ui.popup", "ui.finder.bg", "ui.finder.preview"], finder_bg);
+
+    let git_add = resolve_on_normal(&["diff.plus"], normal);
+    let git_change = resolve_on_normal(&["diff.delta"], normal);
+    let git_delete = resolve_on_normal(&["diff.minus"], normal);
+
+    let diag_error = resolve_on_normal(&["error", "diagnostic.error"], normal.bold());
+    let diag_warn = resolve_on_normal(&["warning", "diagnostic.warning"], normal.bold());
+    let diag_info = resolve_on_normal(&["info", "diagnostic.info"], normal);
+    let diag_hint = resolve_on_normal(&["hint", "diagnostic.hint"], normal);
+
+    // Populate syntax scopes
+    let mut scopes = HashMap::new();
+    for (k, ps) in entries {
+        if !k.starts_with("ui.") {
+            let mut st = ps.apply_over(normal);
+            if ps.bg.is_none() && !ps.reset_bg {
+                st.bg = normal.bg;
+            }
+            scopes.insert(k.clone(), st);
+        }
+    }
+
+    Theme {
+        name: name.to_string(),
+        normal,
+        line_nr,
+        line_nr_active,
+        cursor_primary,
+        cursor_secondary,
+        selection,
+        statusline,
+        statusline_mode_normal,
+        statusline_mode_insert,
+        statusline_mode_visual,
+        statusline_mode_command,
+        statusline_mode_replace,
+        cmdline,
+        float_bg,
+        float_border,
+        float_selected,
+        finder_bg,
+        finder_border,
+        finder_title,
+        finder_prompt,
+        finder_selected,
+        finder_preview,
+        git_add,
+        git_change,
+        git_delete,
+        diag_error,
+        diag_warn,
+        diag_info,
+        diag_hint,
+        scopes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gruvbox_has_black_background_and_no_italics() {
+        let theme = Theme::gruvbox();
+        assert_eq!(theme.name, "gruvbox");
+        assert_eq!(theme.normal.bg, Color::Rgb { r: 0, g: 0, b: 0 });
+        assert_eq!(
+            theme.normal.fg,
+            Color::Rgb {
+                r: 235,
+                g: 219,
+                b: 178
+            }
+        );
+        // No italics for comments or keywords (matching Neovim gruvbox.lua)
+        assert!(!theme.style_for_capture("comment").italic);
+        assert!(!theme.style_for_capture("keyword").italic);
+        assert!(!theme.style_for_capture("string").italic);
+        // Delimiters are bright orange (#fe8019)
+        assert_eq!(
+            theme.style_for_capture("punctuation.delimiter").fg,
+            Color::Rgb {
+                r: 254,
+                g: 128,
+                b: 25
+            }
+        );
+    }
+
+    #[test]
+    fn helix_style_inheritance_and_transparent_bg() {
+        let theme = Theme::gruvbox_transparent();
+        assert_eq!(theme.normal.bg, Color::Reset);
+        // Inherits foreground and syntax scopes from gruvbox
+        assert_eq!(
+            theme.normal.fg,
+            Color::Rgb {
+                r: 235,
+                g: 219,
+                b: 178
+            }
+        );
+        assert_eq!(
+            theme.style_for_capture("keyword.control.repeat").fg,
+            Color::Rgb {
+                r: 251,
+                g: 73,
+                b: 52
+            }
+        );
+        assert_eq!(theme.style_for_capture("keyword").bg, Color::Reset);
+    }
+
+    #[test]
+    fn custom_user_theme_file_overrides_and_inherits() {
+        let dir = std::env::temp_dir().join("vee_theme_test_custom");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("my-gruvbox.toml"),
+            r##"
+inherits = "gruvbox"
+"keyword" = { fg = "custom_pink", modifiers = ["bold"] }
+
+[palette]
+custom_pink = "#ff00ff"
+"##,
+        )
+        .unwrap();
+
+        let theme = Theme::load("my-gruvbox", Some(&dir)).unwrap();
+        assert_eq!(theme.normal.bg, Color::Rgb { r: 0, g: 0, b: 0 });
+        let kw = theme.style_for_capture("keyword");
+        assert_eq!(
+            kw.fg,
+            Color::Rgb {
+                r: 255,
+                g: 0,
+                b: 255
+            }
+        );
+        assert!(kw.bold);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

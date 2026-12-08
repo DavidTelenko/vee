@@ -1,0 +1,606 @@
+use std::collections::HashMap;
+
+use anyhow::{Result, anyhow};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde::{Deserialize, Serialize};
+
+/// Normalized key combination usable as a `HashMap` key in `KeyTrie`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyCombo {
+    pub code: KeyCode,
+    pub modifiers: KeyModifiers,
+}
+
+impl KeyCombo {
+    pub fn new(code: KeyCode, modifiers: KeyModifiers) -> Self {
+        Self::normalize(code, modifiers)
+    }
+
+    pub fn from_event(ev: KeyEvent) -> Self {
+        Self::normalize(ev.code, ev.modifiers)
+    }
+
+    fn normalize(code: KeyCode, mut modifiers: KeyModifiers) -> Self {
+        match code {
+            KeyCode::Char(c) => {
+                // For plain shifted characters (e.g. 'L', '$', 'G', '?'), terminals vary on
+                // whether KeyModifiers::SHIFT is set. Strip SHIFT when no Ctrl/Alt is held.
+                if !modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT)
+                {
+                    modifiers.remove(KeyModifiers::SHIFT);
+                    Self {
+                        code: KeyCode::Char(c),
+                        modifiers,
+                    }
+                } else if modifiers.contains(KeyModifiers::CONTROL)
+                    && c.is_ascii_uppercase()
+                {
+                    // Normalize Ctrl+'W' and Ctrl+Shift+'w' to the same KeyCombo
+                    modifiers.insert(KeyModifiers::SHIFT);
+                    Self {
+                        code: KeyCode::Char(c.to_ascii_lowercase()),
+                        modifiers,
+                    }
+                } else {
+                    Self {
+                        code: KeyCode::Char(c),
+                        modifiers,
+                    }
+                }
+            }
+            _ => Self { code, modifiers },
+        }
+    }
+}
+
+/// Action bound to a key sequence in `config.toml` under `[keys.<mode>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyAction {
+    NoOp,
+    ExCommand(String),
+    Sequence(Vec<KeyAction>),
+
+    // Mode / basic actions
+    NormalMode,
+    SaveIfModified,
+    Quit,
+    Undo,
+    Redo,
+
+    // Motions & Jumps
+    MoveLeft,
+    MoveRight,
+    MoveUp,
+    MoveDown,
+    MoveWordForward,
+    MoveWordBackward,
+    GotoLineStart,
+    GotoFirstNonBlank,
+    GotoLineEnd,
+    MatchBracket,
+    HalfPageUp,
+    HalfPageDown,
+    JumpBack,
+    JumpForward,
+    OpenFileUnderCursor,
+
+    // Insert / Edit helpers
+    DeleteWordBackward,
+    DeleteWordForward,
+    VisualPasteNoYank,
+
+    // Oil
+    OpenOil,
+    OilSelect,
+    OilParent,
+    OilOpenCwd,
+    OilRefresh,
+    OilClose,
+    OilToggleHidden,
+    OilHelp,
+
+    // Finder / Search
+    FindFiles,
+    LiveGrep,
+    LiveGrepSelection,
+    FindBuffers,
+    FindDiagnostics,
+    FindErrors,
+    FindDocumentSymbols,
+    FindGitCommits,
+    FindCurrentBuffer,
+
+    // Git
+    ToggleGitStatus,
+    ToggleGitDiff,
+    GitPreviewHunk,
+    GitStageHunk,
+    GitResetHunk,
+    GitBlameLine,
+    GitBlameFile,
+    NextGitHunk,
+    PrevGitHunk,
+
+    // LSP / Diagnostics / Format / Refactor
+    LspGotoDefinition,
+    LspReferences,
+    LspHover,
+    FormatBuffer,
+    ReplaceWord,
+    ReplaceSelection,
+    NextDiagnostic,
+    PrevDiagnostic,
+    NextError,
+    PrevError,
+    NextWarning,
+    PrevWarning,
+
+    // Multicursor
+    MulticursorAddNext,
+    MulticursorAddPrev,
+    MulticursorSkipNext,
+    MulticursorSkipPrev,
+    MulticursorAddAll,
+    MulticursorToggle,
+    MulticursorAddAbove,
+    MulticursorAddBelow,
+    MulticursorPrevPrimary,
+    MulticursorNextPrimary,
+    MulticursorDeletePrimary,
+
+    // Buffers & UI
+    OpenUndotree,
+    ToggleZenMode,
+    CloseAllBuffers,
+    YankRelativePath,
+}
+
+impl KeyAction {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim();
+        if let Some(cmd) = s.strip_prefix(':') {
+            return Ok(Self::ExCommand(cmd.trim().to_string()));
+        }
+        let lower = s.to_ascii_lowercase();
+        let action = match lower.as_str() {
+            "no_op" | "nop" | "<nop>" | "none" => Self::NoOp,
+            "normal_mode" => Self::NormalMode,
+            "save" | "update" | "save_if_modified" => Self::SaveIfModified,
+            "quit" => Self::Quit,
+            "undo" => Self::Undo,
+            "redo" => Self::Redo,
+
+            "move_left" | "move_char_left" => Self::MoveLeft,
+            "move_right" | "move_char_right" => Self::MoveRight,
+            "move_up" | "move_line_up" => Self::MoveUp,
+            "move_down" | "move_line_down" => Self::MoveDown,
+            "move_word_forward" | "move_next_word_start" => Self::MoveWordForward,
+            "move_word_backward" | "move_prev_word_start" => Self::MoveWordBackward,
+            "goto_line_start" => Self::GotoLineStart,
+            "goto_first_nonwhitespace" | "goto_first_non_blank" => Self::GotoFirstNonBlank,
+            "goto_line_end" => Self::GotoLineEnd,
+            "match_brackets" | "match_bracket" => Self::MatchBracket,
+            "half_page_up" | "page_cursor_half_up" => Self::HalfPageUp,
+            "half_page_down" | "page_cursor_half_down" => Self::HalfPageDown,
+            "jump_backward" | "jump_back" => Self::JumpBack,
+            "jump_forward" => Self::JumpForward,
+            "open_file_under_cursor" | "goto_file" => Self::OpenFileUnderCursor,
+
+            "delete_word_backward" => Self::DeleteWordBackward,
+            "delete_word_forward" => Self::DeleteWordForward,
+            "visual_paste_no_yank" | "replace_selections_with_clipboard" => Self::VisualPasteNoYank,
+
+            "open_oil" | "oil" => Self::OpenOil,
+            "oil_select" => Self::OilSelect,
+            "oil_parent" => Self::OilParent,
+            "oil_open_cwd" => Self::OilOpenCwd,
+            "oil_refresh" => Self::OilRefresh,
+            "oil_close" => Self::OilClose,
+            "oil_toggle_hidden" => Self::OilToggleHidden,
+            "oil_help" => Self::OilHelp,
+
+            "find_files" | "file_picker" => Self::FindFiles,
+            "live_grep" | "global_search" => Self::LiveGrep,
+            "live_grep_selection" => Self::LiveGrepSelection,
+            "find_buffers" | "buffer_picker" => Self::FindBuffers,
+            "find_diagnostics" | "diagnostics_picker" => Self::FindDiagnostics,
+            "find_errors" => Self::FindErrors,
+            "find_document_symbols" | "symbol_picker" => Self::FindDocumentSymbols,
+            "find_git_commits" => Self::FindGitCommits,
+            "find_current_buffer" => Self::FindCurrentBuffer,
+
+            "toggle_git_status" | "git_status" => Self::ToggleGitStatus,
+            "toggle_git_diff" | "git_diff" => Self::ToggleGitDiff,
+            "git_preview_hunk" => Self::GitPreviewHunk,
+            "git_stage_hunk" => Self::GitStageHunk,
+            "git_reset_hunk" => Self::GitResetHunk,
+            "git_blame_line" => Self::GitBlameLine,
+            "git_blame_file" => Self::GitBlameFile,
+            "next_git_hunk" | "goto_next_change" => Self::NextGitHunk,
+            "prev_git_hunk" | "goto_prev_change" => Self::PrevGitHunk,
+
+            "lsp_goto_definition" | "goto_definition" => Self::LspGotoDefinition,
+            "lsp_references" | "goto_reference" => Self::LspReferences,
+            "lsp_hover" | "hover" => Self::LspHover,
+            "format_buffer" | "format" => Self::FormatBuffer,
+            "replace_word" => Self::ReplaceWord,
+            "replace_selection" => Self::ReplaceSelection,
+            "next_diagnostic" | "goto_next_diag" => Self::NextDiagnostic,
+            "prev_diagnostic" | "goto_prev_diag" => Self::PrevDiagnostic,
+            "next_error" => Self::NextError,
+            "prev_error" => Self::PrevError,
+            "next_warning" => Self::NextWarning,
+            "prev_warning" => Self::PrevWarning,
+
+            "multicursor_add_next" => Self::MulticursorAddNext,
+            "multicursor_add_prev" => Self::MulticursorAddPrev,
+            "multicursor_skip_next" => Self::MulticursorSkipNext,
+            "multicursor_skip_prev" => Self::MulticursorSkipPrev,
+            "multicursor_add_all" => Self::MulticursorAddAll,
+            "multicursor_toggle" => Self::MulticursorToggle,
+            "multicursor_add_above" | "copy_selection_on_prev_line" => Self::MulticursorAddAbove,
+            "multicursor_add_below" | "copy_selection_on_next_line" => Self::MulticursorAddBelow,
+            "multicursor_prev_primary" => Self::MulticursorPrevPrimary,
+            "multicursor_next_primary" => Self::MulticursorNextPrimary,
+            "multicursor_delete_primary" => Self::MulticursorDeletePrimary,
+
+            "open_undotree" | "undotree" => Self::OpenUndotree,
+            "toggle_zen_mode" | "zen_mode" => Self::ToggleZenMode,
+            "close_all_buffers" => Self::CloseAllBuffers,
+            "yank_relative_path" => Self::YankRelativePath,
+            _ => return Err(anyhow!("unknown keymap action '{raw}'")),
+        };
+        Ok(action)
+    }
+
+    pub fn from_toml_value(val: &toml::Value) -> Result<Self> {
+        match val {
+            toml::Value::String(s) => Self::parse(s),
+            toml::Value::Array(arr) => {
+                let mut actions = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| anyhow!("keymap macro array items must be strings"))?;
+                    actions.push(Self::parse(s)?);
+                }
+                Ok(Self::Sequence(actions))
+            }
+            _ => Err(anyhow!("keymap value must be a string, array, or nested table")),
+        }
+    }
+}
+
+/// Parses a single key token in either Helix (`C-S-w`, `A-u`, `space`, `ret`) or
+/// Neovim angle-bracket (`<C-S-w>`, `<A-u>`, `<Space>`, `<CR>`, `<leader>`) notation.
+pub fn parse_key_token(token: &str, leader: char) -> Result<KeyCombo> {
+    let inner = token
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(token);
+
+    if inner.eq_ignore_ascii_case("leader") {
+        return Ok(KeyCombo::new(KeyCode::Char(leader), KeyModifiers::NONE));
+    }
+
+    let mut modifiers = KeyModifiers::NONE;
+    let mut rest = inner;
+
+    // Parse modifier prefixes like C-, S-, A-, M-
+    loop {
+        if let Some(after) = rest.strip_prefix("C-").or_else(|| rest.strip_prefix("c-")) {
+            modifiers.insert(KeyModifiers::CONTROL);
+            rest = after;
+        } else if let Some(after) = rest
+            .strip_prefix("A-")
+            .or_else(|| rest.strip_prefix("a-"))
+            .or_else(|| rest.strip_prefix("M-"))
+            .or_else(|| rest.strip_prefix("m-"))
+        {
+            modifiers.insert(KeyModifiers::ALT);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("S-").or_else(|| rest.strip_prefix("s-")) {
+            modifiers.insert(KeyModifiers::SHIFT);
+            rest = after;
+        } else {
+            break;
+        }
+    }
+
+    let lower = rest.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "space" => KeyCode::Char(' '),
+        "ret" | "cr" | "enter" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Esc,
+        "bs" | "backspace" => KeyCode::Backspace,
+        "tab" => KeyCode::Tab,
+        "del" | "delete" => KeyCode::Delete,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        _ if lower.starts_with('f') && lower.len() <= 3 => {
+            if let Ok(n) = lower[1..].parse::<u8>() {
+                KeyCode::F(n)
+            } else {
+                let mut chars = rest.chars();
+                let ch = chars.next().ok_or_else(|| anyhow!("empty key token"))?;
+                if chars.next().is_some() {
+                    return Err(anyhow!("invalid key token '{token}'"));
+                }
+                KeyCode::Char(ch)
+            }
+        }
+        _ => {
+            let mut chars = rest.chars();
+            let ch = chars.next().ok_or_else(|| anyhow!("empty key token"))?;
+            if chars.next().is_some() {
+                return Err(anyhow!("invalid key token '{token}'"));
+            }
+            KeyCode::Char(ch)
+        }
+    };
+
+    Ok(KeyCombo::new(code, modifiers))
+}
+
+/// Parses a key sequence string into `Vec<KeyCombo>`.
+/// Supports `<leader>sf`, `C-S-w`, `<A-u>`, `gm`, `]s`, `space`, `ret`, etc.
+pub fn parse_key_sequence(spec: &str, leader: char) -> Result<Vec<KeyCombo>> {
+    if spec.is_empty() {
+        return Err(anyhow!("empty key sequence"));
+    }
+
+    // Single Helix-style token (e.g. "C-d", "A-u", "C-S-w", "space", "ret", "pageup", "F1")
+    if !spec.contains('<') && (spec.contains('-') || spec.len() > 1) {
+        if let Ok(single) = parse_key_token(spec, leader) {
+            return Ok(vec![single]);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut chars = spec.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '<' {
+            if let Some(rel_end) = spec[idx + 1..].find('>') {
+                let end = idx + 1 + rel_end;
+                let tok = &spec[idx..=end];
+                out.push(parse_key_token(tok, leader)?);
+                while let Some(&(next_idx, _)) = chars.peek() {
+                    if next_idx <= end {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(KeyCombo::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+
+    if out.is_empty() {
+        return Err(anyhow!("empty key sequence '{spec}'"));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+enum KeyNode {
+    Action(KeyAction),
+    Prefix(HashMap<KeyCombo, KeyNode>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupResult {
+    Matched(KeyAction),
+    Pending,
+    NoMatch,
+}
+
+/// Prefix tree for arbitrary-depth key sequences.
+#[derive(Debug, Clone, Default)]
+pub struct KeyTrie {
+    root: HashMap<KeyCombo, KeyNode>,
+}
+
+impl KeyTrie {
+    pub fn is_empty(&self) -> bool {
+        self.root.is_empty()
+    }
+
+    pub fn insert(&mut self, seq: &[KeyCombo], action: KeyAction) {
+        if seq.is_empty() {
+            return;
+        }
+        insert_into(&mut self.root, seq, action);
+    }
+
+    pub fn lookup(&self, seq: &[KeyCombo]) -> LookupResult {
+        if seq.is_empty() {
+            return LookupResult::NoMatch;
+        }
+        let mut map = &self.root;
+        for (i, combo) in seq.iter().enumerate() {
+            match map.get(combo) {
+                Some(KeyNode::Action(act)) => {
+                    if i + 1 == seq.len() {
+                        return LookupResult::Matched(act.clone());
+                    } else {
+                        return LookupResult::NoMatch;
+                    }
+                }
+                Some(KeyNode::Prefix(next)) => {
+                    if i + 1 == seq.len() {
+                        return LookupResult::Pending;
+                    }
+                    map = next;
+                }
+                None => return LookupResult::NoMatch,
+            }
+        }
+        LookupResult::NoMatch
+    }
+
+    /// Loads a Helix-style TOML table (supporting both flat keys like `"<leader>sf"` and
+    /// nested prefix tables like `[keys.normal.g] m = "match_brackets"`).
+    pub fn load_toml_table(&mut self, table: &toml::Table, leader: char) {
+        load_table_recursive(self, &[], table, leader);
+    }
+}
+
+fn insert_into(map: &mut HashMap<KeyCombo, KeyNode>, seq: &[KeyCombo], action: KeyAction) {
+    let first = seq[0];
+    if seq.len() == 1 {
+        map.insert(first, KeyNode::Action(action));
+        return;
+    }
+    let entry = map
+        .entry(first)
+        .or_insert_with(|| KeyNode::Prefix(HashMap::new()));
+    if !matches!(entry, KeyNode::Prefix(_)) {
+        *entry = KeyNode::Prefix(HashMap::new());
+    }
+    if let KeyNode::Prefix(child) = entry {
+        insert_into(child, &seq[1..], action);
+    }
+}
+
+fn load_table_recursive(
+    trie: &mut KeyTrie,
+    prefix: &[KeyCombo],
+    table: &toml::Table,
+    leader: char,
+) {
+    for (k, v) in table {
+        let Ok(mut seq) = parse_key_sequence(k, leader) else {
+            continue;
+        };
+        let mut full = prefix.to_vec();
+        full.append(&mut seq);
+        match v {
+            toml::Value::Table(sub) => {
+                load_table_recursive(trie, &full, sub, leader);
+            }
+            other => {
+                if let Ok(action) = KeyAction::from_toml_value(other) {
+                    trie.insert(&full, action);
+                }
+            }
+        }
+    }
+}
+
+/// Raw `[keys]` section deserialized from `config.toml` (Helix-compatible).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeysConfig {
+    pub normal: toml::Table,
+    pub insert: toml::Table,
+    #[serde(alias = "select")]
+    pub visual: toml::Table,
+    pub oil: toml::Table,
+}
+
+/// Compiled user keybinding overrides per mode.
+#[derive(Debug, Clone, Default)]
+pub struct Keymaps {
+    pub normal: KeyTrie,
+    pub insert: KeyTrie,
+    pub visual: KeyTrie,
+    pub oil: KeyTrie,
+}
+
+impl KeysConfig {
+    pub fn compile(&self, leader: char) -> Keymaps {
+        let mut km = Keymaps::default();
+        km.normal.load_toml_table(&self.normal, leader);
+        km.insert.load_toml_table(&self.insert, leader);
+        km.visual.load_toml_table(&self.visual, leader);
+        km.oil.load_toml_table(&self.oil, leader);
+        km
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_helix_and_neovim_key_notations() {
+        assert_eq!(
+            parse_key_sequence("C-d", ' ').unwrap(),
+            vec![KeyCombo::new(KeyCode::Char('d'), KeyModifiers::CONTROL)]
+        );
+        assert_eq!(
+            parse_key_sequence("<A-u>", ' ').unwrap(),
+            vec![KeyCombo::new(KeyCode::Char('u'), KeyModifiers::ALT)]
+        );
+        assert_eq!(
+            parse_key_sequence("C-S-w", ' ').unwrap(),
+            vec![KeyCombo::new(
+                KeyCode::Char('w'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )]
+        );
+        assert_eq!(
+            parse_key_sequence("<leader>sf", ' ').unwrap(),
+            vec![
+                KeyCombo::new(KeyCode::Char(' '), KeyModifiers::NONE),
+                KeyCombo::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyCombo::new(KeyCode::Char('f'), KeyModifiers::NONE),
+            ]
+        );
+    }
+
+    #[test]
+    fn trie_supports_nested_tables_flat_sequences_and_macros() {
+        let raw = r#"
+            [normal]
+            "<leader>w" = ":w"
+            "C-q" = [":w", ":q"]
+            [normal.g]
+            m = "match_brackets"
+            [insert]
+            "jk" = "normal_mode"
+        "#;
+        let cfg: KeysConfig = toml::from_str(raw).unwrap();
+        let km = cfg.compile(' ');
+
+        let space = KeyCombo::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        let w = KeyCombo::new(KeyCode::Char('w'), KeyModifiers::NONE);
+        assert_eq!(km.normal.lookup(&[space]), LookupResult::Pending);
+        assert_eq!(
+            km.normal.lookup(&[space, w]),
+            LookupResult::Matched(KeyAction::ExCommand("w".into()))
+        );
+
+        let g = KeyCombo::new(KeyCode::Char('g'), KeyModifiers::NONE);
+        let m = KeyCombo::new(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert_eq!(
+            km.normal.lookup(&[g, m]),
+            LookupResult::Matched(KeyAction::MatchBracket)
+        );
+
+        let cq = KeyCombo::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert_eq!(
+            km.normal.lookup(&[cq]),
+            LookupResult::Matched(KeyAction::Sequence(vec![
+                KeyAction::ExCommand("w".into()),
+                KeyAction::ExCommand("q".into()),
+            ]))
+        );
+
+        let j = KeyCombo::new(KeyCode::Char('j'), KeyModifiers::NONE);
+        let k = KeyCombo::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(km.insert.lookup(&[j]), LookupResult::Pending);
+        assert_eq!(
+            km.insert.lookup(&[j, k]),
+            LookupResult::Matched(KeyAction::NormalMode)
+        );
+    }
+}

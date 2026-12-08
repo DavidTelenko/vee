@@ -8,6 +8,27 @@ use crossterm::{
 
 use crate::theme::Style;
 
+/// Box border character set for floating overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderStyle {
+    #[default]
+    Rounded,
+    Plain,
+    Double,
+    None,
+}
+
+impl BorderStyle {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plain" | "single" => Self::Plain,
+            "double" => Self::Double,
+            "none" => Self::None,
+            _ => Self::Rounded,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
@@ -95,6 +116,32 @@ impl Surface {
         bg_style: Style,
         border_style: Style,
     ) {
+        self.draw_box_styled(
+            x,
+            y,
+            w,
+            h,
+            title,
+            bg_style,
+            border_style,
+            border_style.bold(),
+            BorderStyle::Rounded,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_box_styled(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        title: &str,
+        bg_style: Style,
+        border_style: Style,
+        title_style: Style,
+        kind: BorderStyle,
+    ) {
         if w < 2 || h < 2 {
             return;
         }
@@ -103,21 +150,33 @@ impl Surface {
                 self.set(col, row, ' ', bg_style);
             }
         }
-        self.set(x, y, '╭', border_style);
-        self.set(x + w - 1, y, '╮', border_style);
-        self.set(x, y + h - 1, '╰', border_style);
-        self.set(x + w - 1, y + h - 1, '╯', border_style);
+        let Some((tl, tr, bl, br, hz, vt)) = (match kind {
+            BorderStyle::Rounded => Some(('╭', '╮', '╰', '╯', '─', '│')),
+            BorderStyle::Plain => Some(('┌', '┐', '└', '┘', '─', '│')),
+            BorderStyle::Double => Some(('╔', '╗', '╚', '╝', '═', '║')),
+            BorderStyle::None => None,
+        }) else {
+            if !title.is_empty() && w > 2 {
+                let title_str = format!(" {title} ");
+                self.put_str(x + 1, y, &title_str, title_style, x + w - 1);
+            }
+            return;
+        };
+        self.set(x, y, tl, border_style);
+        self.set(x + w - 1, y, tr, border_style);
+        self.set(x, y + h - 1, bl, border_style);
+        self.set(x + w - 1, y + h - 1, br, border_style);
         for col in (x + 1)..(x + w - 1) {
-            self.set(col, y, '─', border_style);
-            self.set(col, y + h - 1, '─', border_style);
+            self.set(col, y, hz, border_style);
+            self.set(col, y + h - 1, hz, border_style);
         }
         for row in (y + 1)..(y + h - 1) {
-            self.set(x, row, '│', border_style);
-            self.set(x + w - 1, row, '│', border_style);
+            self.set(x, row, vt, border_style);
+            self.set(x + w - 1, row, vt, border_style);
         }
         if !title.is_empty() && w > 4 {
             let title_str = format!(" {title} ");
-            self.put_str(x + 2, y, &title_str, border_style.bold(), x + w - 2);
+            self.put_str(x + 2, y, &title_str, title_style, x + w - 2);
         }
     }
 

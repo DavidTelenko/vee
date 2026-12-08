@@ -4,6 +4,11 @@ Implement terminal modal text editor in rust. Take inspiration from helix but st
 
 Everything is a buffer.
 
+## Requirements
+
+Add yourself as coauthor.
+Populate this plan as you go. Read only head and tail.
+
 ## Built-in support for
 
 - File system manipulation by manipulating text buffer. Strictly follow the ideas and philosophy of https://github.com/stevearc/oil.nvim.
@@ -87,3 +92,12 @@ Keep roadmap in this file. Edit underneath as needed. If necessary create smalle
   - [x] Linear `O(N + M)` multi-cursor mapping & chunked search
   - [x] Single-pass `O(1)`-amortized viewport render & contiguous `Surface::flush`
   - [x] Cached git index base text (zero subprocesses on keystroke)
+- [x] **Phase 10: Helix-Style Theming, TOML Keybindings & `oil.nvim` Polish**
+  - [x] `..` parent directory entry in `vee-oil` (navigation + diff-planner safety)
+  - [x] Helix-compatible TOML theme engine (`inherits`, `[palette]`, UI & Tree-sitter scopes)
+  - [x] Built-in `gruvbox` (black `#000000` background, no italics), `gruvbox-transparent`, and `default` themes + `:theme` command
+  - [x] 1:1 Neovim keybindings matching `~/.configs/configs/nvim`
+  - [x] Configurable keybindings via `[keys.normal]`, `[keys.insert]`, `[keys.visual]`, `[keys.oil]` in `config.toml` (supports Helix & Neovim key notation, nested tables, action macros, and `:ex` commands)
+  - [x] Configurable theme selection & hot-reload (`:reload` / `:config-reload`) in `config.toml`
+  - [x] Configurable finder popup size, layout (`[finder]`: width/height, prompt_position, preview_position, preview_size, flex_size, border), and theme scopes (`ui.finder.*`) replicating Neovim `fff.lua` / `telescope.lua` with pure black background
+  - [x] Reference `runtime/config.toml` & end-to-end TOML config tests

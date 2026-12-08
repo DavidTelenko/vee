@@ -45,7 +45,7 @@ async fn main() -> Result<()> {
         }
     } else {
         // Default: open current working directory in oil.nvim view if no file given
-        let _ = editor.open_oil(&cwd, false);
+        let _ = editor.open_oil(&cwd, true);
     }
 
     let _guard = TerminalGuard::enter()?;
