@@ -5,6 +5,7 @@ use crossterm::{
     cursor, queue,
     style::{Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor},
 };
+use unicode_width::UnicodeWidthChar;
 
 use crate::theme::Style;
 
@@ -86,22 +87,54 @@ impl Surface {
 
     pub fn set(&mut self, x: u16, y: u16, ch: char, style: Style) {
         if x < self.width && y < self.height {
-            let idx = (y as usize) * (self.width as usize) + (x as usize);
-            self.current[idx] = Cell { ch, style };
+            let w = self.width as usize;
+            let idx = (y as usize) * w + (x as usize);
+            // `'\0'` is reserved as the internal right-half continuation sentinel for 2-column glyphs.
+            // Any other control character (e.g. `\r`, `\x1b`, `\x7f`) must never be written raw.
+            let safe_ch = if ch != '\0' && ch.is_control() {
+                ' '
+            } else {
+                ch
+            };
+            if safe_ch != '\0' {
+                // Overwriting the right half of a 2-col glyph: clear its orphaned left half.
+                if self.current[idx].ch == '\0' && x > 0 {
+                    self.current[idx - 1].ch = ' ';
+                }
+                // Overwriting the left half of a 2-col glyph: clear its orphaned continuation cell.
+                if (x as usize) + 1 < w && self.current[idx + 1].ch == '\0' {
+                    self.current[idx + 1].ch = ' ';
+                }
+            }
+            self.current[idx] = Cell { ch: safe_ch, style };
         }
     }
 
     pub fn put_str(&mut self, x: u16, y: u16, text: &str, style: Style, max_x: u16) -> u16 {
+        let limit = max_x.min(self.width);
         let mut col = x;
         for ch in text.chars() {
-            if col >= max_x || col >= self.width {
+            if col >= limit {
                 break;
             }
             if ch == '\n' || ch == '\r' {
                 break;
             }
-            self.set(col, y, ch, style);
-            col += 1;
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cw == 0 {
+                continue;
+            }
+            if cw == 2 {
+                if col + 1 >= limit {
+                    break;
+                }
+                self.set(col, y, ch, style);
+                self.set(col + 1, y, '\0', style);
+                col += 2;
+            } else {
+                self.set(col, y, ch, style);
+                col += 1;
+            }
         }
         col
     }
@@ -195,7 +228,8 @@ impl Surface {
             for x in 0..self.width {
                 let idx = row_off + (x as usize);
                 let cell = self.current[idx];
-                if cell == self.previous[idx] {
+                let prev = self.previous[idx];
+                if cell == prev {
                     continue;
                 }
                 if !any_changed {
@@ -204,10 +238,20 @@ impl Surface {
                     queue!(out, cursor::Hide)?;
                     any_changed = true;
                 }
+                // If a previously non-ASCII glyph (e.g. Nerd Font icon or wide Unicode char)
+                // changed, invalidate the adjacent right cell so terminals that rendered it
+                // across 2 columns cannot leave residual characters behind.
+                if !prev.ch.is_ascii() && prev.ch != '\0' && (x as usize) + 1 < w {
+                    let next_idx = idx + 1;
+                    if self.current[next_idx] == self.previous[next_idx] {
+                        self.previous[next_idx].ch = '\0';
+                    }
+                }
                 if cell.ch == '\0' {
-                    // Continuation cell of a 2-column wide character (e.g. emoji)
+                    // Continuation cell of a 2-column wide character (e.g. emoji/CJK).
+                    // Never assume cursor position across a continuation sentinel.
                     self.previous[idx] = cell;
-                    last_pos = Some((x, y));
+                    last_pos = None;
                     continue;
                 }
                 let need_move = match last_pos {
@@ -240,7 +284,14 @@ impl Surface {
                 }
                 write!(out, "{}", cell.ch)?;
                 self.previous[idx] = cell;
-                last_pos = Some((x, y));
+                // Only elide MoveTo on the next column after printable ASCII not in the
+                // rightmost column; non-ASCII glyphs (Nerd Font / wide / ambiguous / combining)
+                // and the rightmost column (pending-wrap state) always force an explicit MoveTo.
+                if cell.ch.is_ascii() && !cell.ch.is_ascii_control() && x + 1 < self.width {
+                    last_pos = Some((x, y));
+                } else {
+                    last_pos = None;
+                }
             }
         }
         if any_changed {
@@ -256,5 +307,75 @@ impl Surface {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_emits_explicit_moveto_after_non_ascii_so_trailing_chars_never_linger() {
+        let mut s = Surface::new(20, 1);
+        let st = Style::default();
+
+        // Frame 1: Buffer A line ending with `;` at col 9
+        s.clear(st);
+        s.put_str(0, 0, "let x = 1;", st, 20);
+        let mut out1 = Vec::new();
+        assert!(s.flush(&mut out1).unwrap());
+
+        // Frame 2: Buffer B has a non-ASCII Nerd Font / symbol glyph at col 0, followed by shorter text
+        // clearing col 9 (`;`) back to `' '`. Even if a terminal rendered col 0 as 2 cells wide,
+        // `flush` MUST emit an explicit `MoveTo` (CSI 1;2H) after the non-ASCII glyph so col 9 is
+        // overwritten at the exact right column and `;` never lingers.
+        s.clear(st);
+        s.put_str(0, 0, "➜ ok", st, 20);
+        let mut out2 = Vec::new();
+        assert!(s.flush(&mut out2).unwrap());
+        let ansi = String::from_utf8_lossy(&out2);
+        // After writing `➜` at (0, 0), next cell (1, 0) MUST have an explicit CUP `\x1b[1;2H`
+        assert!(
+            ansi.contains("\x1b[1;2H"),
+            "expected explicit MoveTo after non-ASCII glyph, got: {ansi:?}"
+        );
+    }
+
+    #[test]
+    fn changing_non_ascii_cell_invalidates_right_neighbor_and_sanitizes_controls() {
+        let mut s = Surface::new(10, 1);
+        let st = Style::default();
+
+        // Frame 1: non-ASCII icon at col 0, space at col 1
+        s.clear(st);
+        s.set(0, 0, '\u{e702}', st);
+        let mut out1 = Vec::new();
+        s.flush(&mut out1).unwrap();
+
+        // Frame 2: clear col 0 to space; col 1 is still space, but must be re-emitted
+        s.clear(st);
+        let mut out2 = Vec::new();
+        s.flush(&mut out2).unwrap();
+        let ansi = String::from_utf8_lossy(&out2);
+        assert!(
+            ansi.contains("\x1b[1;1H") && ansi.contains("  "),
+            "expected both col 0 and neighbor col 1 to be redrawn, got: {ansi:?}"
+        );
+
+        // Control characters are sanitized to space
+        s.set(3, 0, '\r', st);
+        assert_eq!(s.cell_at(3, 0).unwrap().ch, ' ');
+
+        // Wide character in put_str sets continuation sentinel and cleans up on half-overwrite
+        s.clear(st);
+        let next_col = s.put_str(0, 0, "🔥a", st, 10);
+        assert_eq!(next_col, 3);
+        assert_eq!(s.cell_at(0, 0).unwrap().ch, '🔥');
+        assert_eq!(s.cell_at(1, 0).unwrap().ch, '\0');
+        assert_eq!(s.cell_at(2, 0).unwrap().ch, 'a');
+        // Overwriting right half (col 1) clears orphaned left half (col 0)
+        s.set(1, 0, 'x', st);
+        assert_eq!(s.cell_at(0, 0).unwrap().ch, ' ');
+        assert_eq!(s.cell_at(1, 0).unwrap().ch, 'x');
     }
 }

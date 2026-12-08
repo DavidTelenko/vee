@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use unicode_width::UnicodeWidthChar;
 use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind, HighlightSpan};
 
 use crate::icons;
@@ -702,8 +703,19 @@ pub fn render_buffer_in_rect(
                     let display_ch = if ch == '\t' { ' ' } else { ch };
                     (display_ch, style)
                 };
-                surface.set(ox + x, y, display_ch, cell_style);
-                x += 1;
+                let cw = UnicodeWidthChar::width(display_ch).unwrap_or(0);
+                if cw == 2 {
+                    if ox + x + 1 < max_x {
+                        surface.set(ox + x, y, display_ch, cell_style);
+                        surface.set(ox + x + 1, y, '\0', cell_style);
+                        x += 2;
+                    } else {
+                        x += 1;
+                    }
+                } else if cw == 1 {
+                    surface.set(ox + x, y, display_ch, cell_style);
+                    x += 1;
+                }
             }
             byte_offset += ch.len_utf8();
             char_offset += 1;
