@@ -795,9 +795,15 @@ fn pair_text_object(
     }
 }
 
-fn paragraph_text_object(rope: &Rope, pos: usize, inner: bool) -> Option<(usize, usize)> {
-    let total_lines = rope.len_lines();
-    let cur_line = rope.char_to_line(pos);
+/// Returns the inclusive `(start_line, end_line)` for `ip` (`inner = true`) or `ap` (`inner = false`).
+pub fn paragraph_line_range(rope: &Rope, pos: usize, inner: bool) -> Option<(usize, usize)> {
+    let total_lines = effective_line_count(rope);
+    if total_lines == 0 {
+        return None;
+    }
+    let cur_line = rope
+        .char_to_line(pos.min(rope.len_chars()))
+        .min(total_lines.saturating_sub(1));
     let is_blank = |l: usize| rope.line(l).chars().all(|c| c.is_whitespace());
     let cur_blank = is_blank(cur_line);
 
@@ -810,12 +816,23 @@ fn paragraph_text_object(rope: &Rope, pos: usize, inner: bool) -> Option<(usize,
         end_line += 1;
     }
     if !inner && !cur_blank {
+        let orig_end = end_line;
         while end_line + 1 < total_lines && is_blank(end_line + 1) {
             end_line += 1;
         }
+        if end_line == orig_end {
+            while start_line > 0 && is_blank(start_line - 1) {
+                start_line -= 1;
+            }
+        }
     }
+    Some((start_line, end_line))
+}
+
+fn paragraph_text_object(rope: &Rope, pos: usize, inner: bool) -> Option<(usize, usize)> {
+    let (start_line, end_line) = paragraph_line_range(rope, pos, inner)?;
     let start_char = rope.line_to_char(start_line);
-    let end_char = if end_line + 1 < total_lines {
+    let end_char = if end_line + 1 < rope.len_lines() {
         rope.line_to_char(end_line + 1)
     } else {
         rope.len_chars()

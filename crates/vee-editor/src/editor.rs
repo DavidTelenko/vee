@@ -4234,6 +4234,18 @@ impl Editor {
     }
 
     fn apply_operator_text_object(&mut self, op: Operator, inner: bool, obj: char) {
+        if obj == 'p' {
+            let buf = self.active();
+            let line_ranges: Vec<(usize, usize)> = buf
+                .cursors
+                .cursors()
+                .iter()
+                .filter_map(|c| motion::paragraph_line_range(&buf.rope, c.head, inner))
+                .collect();
+            self.apply_linewise_line_ranges(op, line_ranges);
+            return;
+        }
+
         let id = self.active_buffer;
         let buf = &self.buffers[&id];
         let mut ranges = Vec::new();
@@ -4372,7 +4384,8 @@ impl Editor {
                 // Neovim places cursor on first non-blank of the resulting current line
                 self.move_all_cursors(|rope, c| {
                     c.sticky_col = None;
-                    let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                    let max_line = motion::effective_line_count(rope).saturating_sub(1);
+                    let l = rope.char_to_line(c.head.min(rope.len_chars())).min(max_line);
                     motion::line_first_non_blank(rope, l)
                 });
             }
@@ -4448,7 +4461,8 @@ impl Editor {
                 return 0;
             }
             let pos = c.head.min(len);
-            let l = rope.char_to_line(pos);
+            let max_line = motion::effective_line_count(rope).saturating_sub(1);
+            let l = rope.char_to_line(pos).min(max_line);
             let last = motion::line_last_char(rope, l, false);
             pos.min(last)
         });
@@ -7900,5 +7914,59 @@ mod tests {
 
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)]).await;
         assert_eq!(ed.active_buffer, git_id);
+    }
+
+    #[tokio::test]
+    async fn e2e_dap_last_paragraph_keeps_cursor_visible() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("paras.txt");
+        std::fs::write(&file, "first line\nsecond line\n\nlast para 1\nlast para 2\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Move to last paragraph and run `dap`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+
+        assert_eq!(ed.active().text(), "first line\nsecond line\n");
+        let mut surface = Surface::new(80, 24);
+        let cursor_pos = ed.render(&mut surface);
+        assert!(
+            cursor_pos.is_some(),
+            "cursor must remain visible after dap on last paragraph"
+        );
+        let (line, _) = ed.active().cursor_line_col(ed.active().cursors.primary().head);
+        assert!(line < ed.active().line_count());
+
+        // Also delete the remaining paragraph with `dap` -> buffer empty, cursor still visible
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "");
+        let cursor_pos2 = ed.render(&mut surface);
+        assert!(
+            cursor_pos2.is_some(),
+            "cursor must remain visible after dap empties buffer"
+        );
     }
 }
