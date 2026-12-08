@@ -74,7 +74,10 @@ pub enum Operator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
     None,
-    Operator { op: Operator, op_count: Option<usize> },
+    Operator {
+        op: Operator,
+        op_count: Option<usize>,
+    },
     OperatorTextObj(Operator, bool), // inner = true
     OperatorG(Operator),
     OperatorFindChar {
@@ -84,7 +87,10 @@ pub enum Pending {
     },
     VisualTextObj(bool), // inner = true
     G,
-    FindChar { forward: bool, till: bool },
+    FindChar {
+        forward: bool,
+        till: bool,
+    },
     ReplaceChar,
     Register,
     Leader,
@@ -97,20 +103,36 @@ pub enum Pending {
     BracketPrev,
     FugitivePrefix(FugitivePrefix),
     HopPrefix,
-    HopChar1 { for_visual: bool },
+    HopChar1 {
+        for_visual: bool,
+    },
     // nvim-surround
-    SurroundAddMotion { linewise: bool },
-    SurroundAddTextObj { inner: bool, linewise: bool },
-    SurroundAddChar { ranges: Vec<(usize, usize)>, linewise: bool },
+    SurroundAddMotion {
+        linewise: bool,
+    },
+    SurroundAddTextObj {
+        inner: bool,
+        linewise: bool,
+    },
+    SurroundAddChar {
+        ranges: Vec<(usize, usize)>,
+        linewise: bool,
+    },
     SurroundDelete,
-    SurroundChangeTarget { linewise: bool },
+    SurroundChangeTarget {
+        linewise: bool,
+    },
     SurroundChangeRepl {
         spans: Vec<vee_core::surround::SurroundSpan>,
         linewise: bool,
     },
-    SurroundVisual { linewise: bool },
+    SurroundVisual {
+        linewise: bool,
+    },
     InsertCtrlG,
-    SurroundInsert { linewise: bool },
+    SurroundInsert {
+        linewise: bool,
+    },
     CtrlW,
 }
 
@@ -559,7 +581,10 @@ impl Editor {
     fn record_current_point_jump(&mut self) {
         let bid = self.active_buffer;
         let pos = self.active().cursors.primary().head;
-        let (list, idx) = self.buffer_jumplists.entry(bid).or_insert_with(|| (Vec::new(), 0));
+        let (list, idx) = self
+            .buffer_jumplists
+            .entry(bid)
+            .or_insert_with(|| (Vec::new(), 0));
         if *idx < list.len() {
             list.truncate(*idx);
         }
@@ -753,8 +778,7 @@ impl Editor {
                 }
             } else {
                 self.buffer_mtimes.insert(id, disk_mtime);
-                self.status_message =
-                    "Warning: file changed on disk (use :e! to reload)".into();
+                self.status_message = "Warning: file changed on disk (use :e! to reload)".into();
             }
         } else if prev_mtime.is_none() {
             self.buffer_mtimes.insert(id, disk_mtime);
@@ -1479,7 +1503,11 @@ impl Editor {
             state.apply_edits(&buf.rope, &edits);
         }
         // Update git signs purely in memory (only for buffers <= 2k lines per keystroke; larger buffers refresh on save)
-        if self.buffers.get(&id).is_some_and(|b| b.line_count() <= 2_000) {
+        if self
+            .buffers
+            .get(&id)
+            .is_some_and(|b| b.line_count() <= 2_000)
+        {
             self.refresh_git_signs(id);
         }
         // Notify LSP didChange only if a client is active for this language
@@ -1617,8 +1645,11 @@ impl Editor {
                     return;
                 }
                 LookupResult::NoMatch => {
-                    let buffered: Vec<KeyEvent> =
-                        self.pending_custom_keys.drain(..).map(|(_, ev)| ev).collect();
+                    let buffered: Vec<KeyEvent> = self
+                        .pending_custom_keys
+                        .drain(..)
+                        .map(|(_, ev)| ev)
+                        .collect();
                     for ev in buffered {
                         self.dispatch_builtin_key(ev).await;
                         self.clamp_oil_cursors();
@@ -1744,7 +1775,9 @@ impl Editor {
                 }
                 KeyAction::MoveRight => {
                     if is_visual {
-                        self.move_visual_heads(|rope, c| motion::move_right(rope, c.head, 1, false));
+                        self.move_visual_heads(|rope, c| {
+                            motion::move_right(rope, c.head, 1, false)
+                        });
                     } else {
                         self.move_all_cursors(|rope, c| {
                             motion::move_right(rope, c.head, 1, is_insert)
@@ -1756,7 +1789,14 @@ impl Editor {
                     if is_visual {
                         self.move_visual_heads_keep_sticky(|rope, c| {
                             if let Some(w) = wrap_w {
-                                motion::move_up_wrapped(rope, c.head, 1, &mut c.sticky_col, w, false)
+                                motion::move_up_wrapped(
+                                    rope,
+                                    c.head,
+                                    1,
+                                    &mut c.sticky_col,
+                                    w,
+                                    false,
+                                )
                             } else {
                                 motion::move_up(rope, c.head, 1, &mut c.sticky_col, false)
                             }
@@ -1764,7 +1804,14 @@ impl Editor {
                     } else {
                         self.move_all_cursors_keep_sticky(|rope, c| {
                             if let Some(w) = wrap_w {
-                                motion::move_up_wrapped(rope, c.head, 1, &mut c.sticky_col, w, is_insert)
+                                motion::move_up_wrapped(
+                                    rope,
+                                    c.head,
+                                    1,
+                                    &mut c.sticky_col,
+                                    w,
+                                    is_insert,
+                                )
                             } else {
                                 motion::move_up(rope, c.head, 1, &mut c.sticky_col, is_insert)
                             }
@@ -1776,7 +1823,14 @@ impl Editor {
                     if is_visual {
                         self.move_visual_heads_keep_sticky(|rope, c| {
                             if let Some(w) = wrap_w {
-                                motion::move_down_wrapped(rope, c.head, 1, &mut c.sticky_col, w, false)
+                                motion::move_down_wrapped(
+                                    rope,
+                                    c.head,
+                                    1,
+                                    &mut c.sticky_col,
+                                    w,
+                                    false,
+                                )
                             } else {
                                 motion::move_down(rope, c.head, 1, &mut c.sticky_col, false)
                             }
@@ -1784,7 +1838,14 @@ impl Editor {
                     } else {
                         self.move_all_cursors_keep_sticky(|rope, c| {
                             if let Some(w) = wrap_w {
-                                motion::move_down_wrapped(rope, c.head, 1, &mut c.sticky_col, w, is_insert)
+                                motion::move_down_wrapped(
+                                    rope,
+                                    c.head,
+                                    1,
+                                    &mut c.sticky_col,
+                                    w,
+                                    is_insert,
+                                )
                             } else {
                                 motion::move_down(rope, c.head, 1, &mut c.sticky_col, is_insert)
                             }
@@ -1863,13 +1924,17 @@ impl Editor {
                 }
                 KeyAction::HopWord => self.start_hop_word(is_visual),
                 KeyAction::HopChar1 => {
-                    self.pending = Pending::HopChar1 { for_visual: is_visual };
+                    self.pending = Pending::HopChar1 {
+                        for_visual: is_visual,
+                    };
                     self.status_message = "Hop char: ".into();
                 }
                 KeyAction::HopLine => self.start_hop_lines(is_visual),
                 KeyAction::HopPattern => {
                     self.cmd_input.clear();
-                    self.mode = Mode::Command(CmdKind::HopPattern { for_visual: is_visual });
+                    self.mode = Mode::Command(CmdKind::HopPattern {
+                        for_visual: is_visual,
+                    });
                 }
                 KeyAction::GotoLineStart => {
                     let f = |rope: &ropey::Rope, c: &mut Cursor| {
@@ -1941,7 +2006,11 @@ impl Editor {
                         .and_then(|v| v.path_at_line(&text, line))
                     {
                         if kind == EntryKind::Dir {
-                            let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                            let show = self
+                                .oil_views
+                                .get(&id)
+                                .map(|v| v.show_hidden)
+                                .unwrap_or(true);
                             let select_entry = match &self.active().kind {
                                 BufferKind::Oil(cur_dir)
                                     if cur_dir.parent().is_some_and(|p| p == path) =>
@@ -2067,7 +2136,9 @@ impl Editor {
                 KeyAction::NextDiagnostic => self.jump_diagnostic(true, None),
                 KeyAction::PrevDiagnostic => self.jump_diagnostic(false, None),
                 KeyAction::NextError => self.jump_diagnostic(true, Some(DiagnosticSeverity::Error)),
-                KeyAction::PrevError => self.jump_diagnostic(false, Some(DiagnosticSeverity::Error)),
+                KeyAction::PrevError => {
+                    self.jump_diagnostic(false, Some(DiagnosticSeverity::Error))
+                }
                 KeyAction::NextWarning => {
                     self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning))
                 }
@@ -2091,8 +2162,12 @@ impl Editor {
                 }
                 KeyAction::MulticursorAddAbove => self.multicursor_add_vertical(-1),
                 KeyAction::MulticursorAddBelow => self.multicursor_add_vertical(1),
-                KeyAction::MulticursorPrevPrimary => self.active_mut().cursors.select_prev_primary(),
-                KeyAction::MulticursorNextPrimary => self.active_mut().cursors.select_next_primary(),
+                KeyAction::MulticursorPrevPrimary => {
+                    self.active_mut().cursors.select_prev_primary()
+                }
+                KeyAction::MulticursorNextPrimary => {
+                    self.active_mut().cursors.select_next_primary()
+                }
                 KeyAction::MulticursorDeletePrimary => self.active_mut().cursors.remove_primary(),
                 KeyAction::OpenUndotree => self.toggle_undotree(),
                 KeyAction::ToggleZenMode => self.toggle_zen_mode(),
@@ -2484,7 +2559,8 @@ impl Editor {
                         self.move_all_cursors(|rope, c| {
                             c.sticky_col = None;
                             let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
-                            let target = (cur_line + count - 1).min(rope.len_lines().saturating_sub(1));
+                            let target =
+                                (cur_line + count - 1).min(rope.len_lines().saturating_sub(1));
                             motion::line_last_non_blank(rope, target)
                         });
                     }
@@ -2703,7 +2779,8 @@ impl Editor {
                     // Multicursor delete primary cursor: `<leader>x`
                     KeyCode::Char('x') if self.active().cursors.is_multi() => {
                         self.active_mut().cursors.remove_primary();
-                        self.status_message = format!("{} cursors active", self.active().cursors.len());
+                        self.status_message =
+                            format!("{} cursors active", self.active().cursors.len());
                     }
                     // Multicursor align cursors: `<leader>a`
                     KeyCode::Char('a') if self.active().cursors.is_multi() => {
@@ -2718,8 +2795,12 @@ impl Editor {
             Pending::LeaderSearch => {
                 self.pending = Pending::None;
                 match key.code {
-                    KeyCode::Char('f') | KeyCode::Char('o') => self.open_finder(PickerKind::FindFiles),
-                    KeyCode::Char('g') | KeyCode::Char('G') => self.open_finder(PickerKind::LiveGrep),
+                    KeyCode::Char('f') | KeyCode::Char('o') => {
+                        self.open_finder(PickerKind::FindFiles)
+                    }
+                    KeyCode::Char('g') | KeyCode::Char('G') => {
+                        self.open_finder(PickerKind::LiveGrep)
+                    }
                     KeyCode::Char('b') => self.open_finder(PickerKind::Buffers),
                     KeyCode::Char('d') => self.open_finder(PickerKind::Diagnostics),
                     KeyCode::Char('e') => self.open_finder(PickerKind::Errors),
@@ -2798,8 +2879,12 @@ impl Editor {
                 match key.code {
                     KeyCode::Char('c') => self.jump_git_hunk(true),
                     KeyCode::Char('d') => self.jump_diagnostic(true, None),
-                    KeyCode::Char('e') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Error)),
-                    KeyCode::Char('w') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning)),
+                    KeyCode::Char('e') => {
+                        self.jump_diagnostic(true, Some(DiagnosticSeverity::Error))
+                    }
+                    KeyCode::Char('w') => {
+                        self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning))
+                    }
                     KeyCode::Char('h') => self.grapple_cycle(true).await,
                     KeyCode::Char('s') => self.multicursor_add_occurrence(true),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
@@ -2812,8 +2897,12 @@ impl Editor {
                 match key.code {
                     KeyCode::Char('c') => self.jump_git_hunk(false),
                     KeyCode::Char('d') => self.jump_diagnostic(false, None),
-                    KeyCode::Char('e') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Error)),
-                    KeyCode::Char('w') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning)),
+                    KeyCode::Char('e') => {
+                        self.jump_diagnostic(false, Some(DiagnosticSeverity::Error))
+                    }
+                    KeyCode::Char('w') => {
+                        self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning))
+                    }
                     KeyCode::Char('h') => self.grapple_cycle(false).await,
                     KeyCode::Char('s') => self.multicursor_add_occurrence(false),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
@@ -3152,7 +3241,9 @@ impl Editor {
                 });
             }
             KeyCode::Char('W') => {
-                self.move_all_cursors(|rope, c| motion::move_word_forward(rope, c.head, count, true));
+                self.move_all_cursors(|rope, c| {
+                    motion::move_word_forward(rope, c.head, count, true)
+                });
             }
             KeyCode::Char('b') => {
                 let spider = self.config.spider.enabled;
@@ -3166,7 +3257,9 @@ impl Editor {
                 });
             }
             KeyCode::Char('B') => {
-                self.move_all_cursors(|rope, c| motion::move_word_backward(rope, c.head, count, true));
+                self.move_all_cursors(|rope, c| {
+                    motion::move_word_backward(rope, c.head, count, true)
+                });
             }
             KeyCode::Char('e') => {
                 let spider = self.config.spider.enabled;
@@ -3205,7 +3298,9 @@ impl Editor {
             }
             KeyCode::Char('%') => {
                 self.record_current_point_jump();
-                self.move_all_cursors(|rope, c| motion::match_bracket(rope, c.head).unwrap_or(c.head));
+                self.move_all_cursors(|rope, c| {
+                    motion::match_bracket(rope, c.head).unwrap_or(c.head)
+                });
             }
             KeyCode::Char('{') => {
                 self.record_current_point_jump();
@@ -3290,7 +3385,10 @@ impl Editor {
                     .cursors()
                     .iter()
                     .map(|c| {
-                        let l = self.active().rope.char_to_line(c.head.min(self.active().rope.len_chars()));
+                        let l = self
+                            .active()
+                            .rope
+                            .char_to_line(c.head.min(self.active().rope.len_chars()));
                         let eol = motion::line_last_char(&self.active().rope, l, true);
                         Change::insert(eol, "\n")
                     })
@@ -3300,7 +3398,11 @@ impl Editor {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_last_char(rope, l, true)
                 });
-                self.apply_tx(Transaction::from_changes(changes), "open line below", Assoc::After);
+                self.apply_tx(
+                    Transaction::from_changes(changes),
+                    "open line below",
+                    Assoc::After,
+                );
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('O') => {
@@ -3311,7 +3413,10 @@ impl Editor {
                     .cursors()
                     .iter()
                     .map(|c| {
-                        let l = self.active().rope.char_to_line(c.head.min(self.active().rope.len_chars()));
+                        let l = self
+                            .active()
+                            .rope
+                            .char_to_line(c.head.min(self.active().rope.len_chars()));
                         let sol = motion::line_start_char(&self.active().rope, l);
                         Change::insert(sol, "\n")
                     })
@@ -3320,7 +3425,11 @@ impl Editor {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_start_char(rope, l)
                 });
-                self.apply_tx(Transaction::from_changes(changes), "open line above", Assoc::Before);
+                self.apply_tx(
+                    Transaction::from_changes(changes),
+                    "open line above",
+                    Assoc::Before,
+                );
                 self.mode = Mode::Insert;
             }
 
@@ -3354,7 +3463,11 @@ impl Editor {
                     let reg = self.active_register.take();
                     self.registers
                         .set_delete(reg, RegisterContent::charwise(deleted_all));
-                    self.apply_tx(Transaction::from_changes(changes), "delete char", Assoc::Before);
+                    self.apply_tx(
+                        Transaction::from_changes(changes),
+                        "delete char",
+                        Assoc::Before,
+                    );
                     self.clamp_normal_cursors();
                 }
             }
@@ -3424,7 +3537,11 @@ impl Editor {
                     }
                 }
                 if !changes.is_empty() {
-                    self.apply_tx(Transaction::from_changes(changes), "toggle case", Assoc::After);
+                    self.apply_tx(
+                        Transaction::from_changes(changes),
+                        "toggle case",
+                        Assoc::After,
+                    );
                 } else {
                     for (cursor, target) in self
                         .active_mut()
@@ -3445,19 +3562,31 @@ impl Editor {
             KeyCode::Char('d') => {
                 self.pending = Pending::Operator {
                     op: Operator::Delete,
-                    op_count: if has_explicit_count { Some(count) } else { None },
+                    op_count: if has_explicit_count {
+                        Some(count)
+                    } else {
+                        None
+                    },
                 }
             }
             KeyCode::Char('c') => {
                 self.pending = Pending::Operator {
                     op: Operator::Change,
-                    op_count: if has_explicit_count { Some(count) } else { None },
+                    op_count: if has_explicit_count {
+                        Some(count)
+                    } else {
+                        None
+                    },
                 }
             }
             KeyCode::Char('y') => {
                 self.pending = Pending::Operator {
                     op: Operator::Yank,
-                    op_count: if has_explicit_count { Some(count) } else { None },
+                    op_count: if has_explicit_count {
+                        Some(count)
+                    } else {
+                        None
+                    },
                 }
             }
             KeyCode::Char('D') => {
@@ -3567,7 +3696,11 @@ impl Editor {
                 // `<C-l>` refreshes oil directory (oil.lua)
                 KeyCode::Char('l') => {
                     if let BufferKind::Oil(dir) = self.active().kind.clone() {
-                        let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                        let show = self
+                            .oil_views
+                            .get(&id)
+                            .map(|v| v.show_hidden)
+                            .unwrap_or(true);
                         let _ = self.open_oil(&dir, show);
                         self.status_message = "oil: refreshed".into();
                     }
@@ -3593,13 +3726,19 @@ impl Editor {
                 _ => return false,
             }
         }
-        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return false;
         }
         match key.code {
             // `<CR>` and `l` open entry (oil.lua)
             KeyCode::Enter | KeyCode::Char('l') => {
-                let line = self.active().cursor_line_col(self.active().cursors.primary().head).0;
+                let line = self
+                    .active()
+                    .cursor_line_col(self.active().cursors.primary().head)
+                    .0;
                 let text = self.active().text();
                 let target = self
                     .oil_views
@@ -3607,7 +3746,11 @@ impl Editor {
                     .and_then(|v| v.path_at_line(&text, line));
                 if let Some((path, kind)) = target {
                     if kind == EntryKind::Dir {
-                        let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                        let show = self
+                            .oil_views
+                            .get(&id)
+                            .map(|v| v.show_hidden)
+                            .unwrap_or(true);
                         let select_entry = match &self.active().kind {
                             BufferKind::Oil(cur_dir)
                                 if cur_dir.parent().is_some_and(|p| p == path) =>
@@ -3629,7 +3772,11 @@ impl Editor {
             KeyCode::Char('h') | KeyCode::Char('-') => {
                 if let BufferKind::Oil(dir) = self.active().kind.clone() {
                     if let Some(parent) = dir.parent() {
-                        let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                        let show = self
+                            .oil_views
+                            .get(&id)
+                            .map(|v| v.show_hidden)
+                            .unwrap_or(true);
                         let child_name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
                         let _ = self.open_oil_selecting(parent, show, child_name.as_deref());
                     }
@@ -3638,7 +3785,11 @@ impl Editor {
             }
             // `_` opens workspace root / cwd (oil.lua)
             KeyCode::Char('_') => {
-                let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                let show = self
+                    .oil_views
+                    .get(&id)
+                    .map(|v| v.show_hidden)
+                    .unwrap_or(true);
                 let root = self.workspace_root.clone();
                 let _ = self.open_oil(&root, show);
                 true
@@ -3678,7 +3829,10 @@ impl Editor {
         let id = self.active_buffer;
         match key.code {
             KeyCode::Enter => {
-                let line = self.active().cursor_line_col(self.active().cursors.primary().head).0;
+                let line = self
+                    .active()
+                    .cursor_line_col(self.active().cursors.primary().head)
+                    .0;
                 if let Some((target_id, mapping)) = self.undotree_maps.get(&id).cloned() {
                     if let Some(Some(node_id)) = mapping.get(line).copied() {
                         if let Some(target_buf) = self.buffers.get_mut(&target_id) {
@@ -3716,7 +3870,10 @@ impl Editor {
 
     async fn oil_select_in_split(&mut self, dir: SplitDirection) {
         let id = self.active_buffer;
-        let line = self.active().cursor_line_col(self.active().cursors.primary().head).0;
+        let line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
         let text = self.active().text();
         let target = self
             .oil_views
@@ -3725,7 +3882,11 @@ impl Editor {
         if let Some((path, kind)) = target {
             if kind == EntryKind::Dir {
                 self.window_split(dir, SplitPlacement::After, None);
-                let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                let show = self
+                    .oil_views
+                    .get(&id)
+                    .map(|v| v.show_hidden)
+                    .unwrap_or(true);
                 let _ = self.open_oil(&path, show);
             } else {
                 self.window_split(dir, SplitPlacement::After, None);
@@ -3885,6 +4046,7 @@ impl Editor {
                 self.overlay = None;
                 // Neovim convention: leaving Insert mode steps cursor 1 left if not at line start
                 self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
+                self.clamp_normal_cursors();
             }
             (_, KeyCode::Left) => {
                 self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
@@ -3954,7 +4116,11 @@ impl Editor {
                         Some(Change::delete(c.head - 1, c.head))
                     })
                     .collect();
-                self.apply_tx(Transaction::from_changes(changes), "backspace", Assoc::Before);
+                self.apply_tx(
+                    Transaction::from_changes(changes),
+                    "backspace",
+                    Assoc::Before,
+                );
             }
             (_, KeyCode::Char(c)) => {
                 let s = c.to_string();
@@ -3977,7 +4143,10 @@ impl Editor {
 
     fn handle_replace_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.clamp_normal_cursors();
+            }
             KeyCode::Char(ch) => {
                 let changes: Vec<Change> = self
                     .active()
@@ -4027,8 +4196,12 @@ impl Editor {
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
                     KeyCode::Char('c') => self.jump_git_hunk(true),
                     KeyCode::Char('d') => self.jump_diagnostic(true, None),
-                    KeyCode::Char('e') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Error)),
-                    KeyCode::Char('w') => self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning)),
+                    KeyCode::Char('e') => {
+                        self.jump_diagnostic(true, Some(DiagnosticSeverity::Error))
+                    }
+                    KeyCode::Char('w') => {
+                        self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning))
+                    }
                     _ => {}
                 }
                 return;
@@ -4040,8 +4213,12 @@ impl Editor {
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
                     KeyCode::Char('c') => self.jump_git_hunk(false),
                     KeyCode::Char('d') => self.jump_diagnostic(false, None),
-                    KeyCode::Char('e') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Error)),
-                    KeyCode::Char('w') => self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning)),
+                    KeyCode::Char('e') => {
+                        self.jump_diagnostic(false, Some(DiagnosticSeverity::Error))
+                    }
+                    KeyCode::Char('w') => {
+                        self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning))
+                    }
                     _ => {}
                 }
                 return;
@@ -4241,7 +4418,12 @@ impl Editor {
             && (d != '0' || self.count.is_some())
         {
             let digit = (d as u8 - b'0') as usize;
-            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+            self.count = Some(
+                self.count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit),
+            );
             return;
         }
 
@@ -4463,7 +4645,9 @@ impl Editor {
                 });
             }
             KeyCode::Char('%') => {
-                self.move_visual_heads(|rope, c| motion::match_bracket(rope, c.head).unwrap_or(c.head));
+                self.move_visual_heads(|rope, c| {
+                    motion::match_bracket(rope, c.head).unwrap_or(c.head)
+                });
             }
             // Visual text objects `i` / `a`
             KeyCode::Char('i') => self.pending = Pending::VisualTextObj(true),
@@ -4507,7 +4691,11 @@ impl Editor {
         let (l2, c2) = buf.cursor_line_col(primary.head);
         let min_l = l1.min(l2);
         let max_l = l1.max(l2);
-        let target_col = if at_right_edge { c1.max(c2) + 1 } else { c1.min(c2) };
+        let target_col = if at_right_edge {
+            c1.max(c2) + 1
+        } else {
+            c1.min(c2)
+        };
 
         let mut cursors = Vec::new();
         for line in min_l..=max_l {
@@ -4569,8 +4757,15 @@ impl Editor {
             }
             Operator::Delete | Operator::Change => {
                 self.register_write_delete(reg, content);
-                let changes = ranges.into_iter().map(|(s, e)| Change::delete(s, e)).collect();
-                self.apply_tx(Transaction::from_changes(changes), "visual edit", Assoc::Before);
+                let changes = ranges
+                    .into_iter()
+                    .map(|(s, e)| Change::delete(s, e))
+                    .collect();
+                self.apply_tx(
+                    Transaction::from_changes(changes),
+                    "visual edit",
+                    Assoc::Before,
+                );
                 self.active_mut().cursors.collapse_selections();
                 self.mode = if op == Operator::Change {
                     Mode::Insert
@@ -4589,7 +4784,12 @@ impl Editor {
             && (d != '0' || self.count.is_some())
         {
             let digit = (d as u8 - b'0') as usize;
-            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+            self.count = Some(
+                self.count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit),
+            );
             return;
         }
 
@@ -4784,13 +4984,16 @@ impl Editor {
                             self.config.spider.to_options(),
                         )
                     } else {
-                        motion::move_word_forward_operator(&buf.rope, start, count, false, is_change)
+                        motion::move_word_forward_operator(
+                            &buf.rope, start, count, false, is_change,
+                        )
                     };
                     (start, end)
                 }
                 KeyCode::Char('W') => {
-                    let end =
-                        motion::move_word_forward_operator(&buf.rope, start, count, true, is_change);
+                    let end = motion::move_word_forward_operator(
+                        &buf.rope, start, count, true, is_change,
+                    );
                     (start, end)
                 }
                 KeyCode::Char('e') => {
@@ -4967,7 +5170,8 @@ impl Editor {
             .iter()
             .filter_map(|c| {
                 let start = c.head.min(len);
-                let found = motion::find_char_on_line(&buf.rope, start, target, forward, till, count)?;
+                let found =
+                    motion::find_char_on_line(&buf.rope, start, target, forward, till, count)?;
                 let (rs, re) = if forward {
                     (start, (found + 1).min(len))
                 } else {
@@ -5011,7 +5215,8 @@ impl Editor {
             let range = if let Some(cap) = ts_capture {
                 self.syntax_states.get_mut(&id).and_then(|st| {
                     let byte_pos = buf.rope.char_to_byte(c.head.min(buf.rope.len_chars()));
-                    let (sb, eb) = st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
+                    let (sb, eb) =
+                        st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
                     Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
                 })
             } else {
@@ -5105,7 +5310,12 @@ impl Editor {
             && (d != '0' || self.count.is_some())
         {
             let digit = (d as u8 - b'0') as usize;
-            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+            self.count = Some(
+                self.count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit),
+            );
             return;
         }
         let count = self.take_count();
@@ -5269,7 +5479,11 @@ impl Editor {
                 changes.push(Change::insert(e, right.clone()));
             }
         }
-        self.apply_tx(Transaction::from_changes(changes), "surround add", Assoc::Before);
+        self.apply_tx(
+            Transaction::from_changes(changes),
+            "surround add",
+            Assoc::Before,
+        );
         self.clamp_normal_cursors();
     }
 
@@ -5355,7 +5569,11 @@ impl Editor {
                     format!("\n{indent}{new_right}"),
                 ));
             } else {
-                changes.push(Change::new(span.open_start, span.open_end, new_left.clone()));
+                changes.push(Change::new(
+                    span.open_start,
+                    span.open_end,
+                    new_left.clone(),
+                ));
                 changes.push(Change::new(
                     span.close_start,
                     span.close_end,
@@ -5534,7 +5752,9 @@ impl Editor {
                 self.move_all_cursors(|rope, c| {
                     c.sticky_col = None;
                     let max_line = motion::effective_line_count(rope).saturating_sub(1);
-                    let l = rope.char_to_line(c.head.min(rope.len_chars())).min(max_line);
+                    let l = rope
+                        .char_to_line(c.head.min(rope.len_chars()))
+                        .min(max_line);
                     motion::line_first_non_blank(rope, l)
                 });
             }
@@ -5586,13 +5806,19 @@ impl Editor {
             }
             Operator::Delete => {
                 self.register_write_delete(reg, content);
-                let changes = ranges.into_iter().map(|(s, e)| Change::delete(s, e)).collect();
+                let changes = ranges
+                    .into_iter()
+                    .map(|(s, e)| Change::delete(s, e))
+                    .collect();
                 self.apply_tx(Transaction::from_changes(changes), "delete", Assoc::Before);
                 self.clamp_normal_cursors();
             }
             Operator::Change => {
                 self.register_write_delete(reg, content);
-                let changes = ranges.into_iter().map(|(s, e)| Change::delete(s, e)).collect();
+                let changes = ranges
+                    .into_iter()
+                    .map(|(s, e)| Change::delete(s, e))
+                    .collect();
                 self.apply_tx(Transaction::from_changes(changes), "change", Assoc::Before);
                 self.mode = Mode::Insert;
             }
@@ -5604,17 +5830,30 @@ impl Editor {
         if self.mode != Mode::Normal {
             return;
         }
-        self.move_all_cursors(|rope, c| {
-            let len = rope.len_chars();
-            if len == 0 {
-                return 0;
+        let buf = self.active_mut();
+        let len = buf.rope.len_chars();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        let mut changed = false;
+        for c in buf.cursors.cursors_mut() {
+            let target = if len == 0 {
+                0
+            } else {
+                let pos = c.head.min(len);
+                let l = buf.rope.char_to_line(pos).min(max_line);
+                let last = motion::line_last_char(&buf.rope, l, false);
+                pos.min(last)
+            };
+            if c.head != target || c.anchor != target {
+                c.head = target;
+                c.anchor = target;
+                c.sticky_col = None;
+                changed = true;
             }
-            let pos = c.head.min(len);
-            let max_line = motion::effective_line_count(rope).saturating_sub(1);
-            let l = rope.char_to_line(pos).min(max_line);
-            let last = motion::line_last_char(rope, l, false);
-            pos.min(last)
-        });
+        }
+        if changed {
+            let p = *buf.cursors.primary();
+            buf.cursors.normalize(p);
+        }
     }
 
     fn should_sync_clipboard(&self, reg: Option<char>) -> bool {
@@ -5833,7 +6072,10 @@ impl Editor {
             }
         }
 
-        Some((Change::new(range_start, range_end, joined), last_join_offset))
+        Some((
+            Change::new(range_start, range_end, joined),
+            last_join_offset,
+        ))
     }
 
     fn join_lines(&mut self, count: usize, add_spaces: bool) {
@@ -5884,7 +6126,11 @@ impl Editor {
         if changes.is_empty() {
             return;
         }
-        let label = if add_spaces { "join lines" } else { "join lines (gJ)" };
+        let label = if add_spaces {
+            "join lines"
+        } else {
+            "join lines (gJ)"
+        };
         self.apply_tx(Transaction::from_changes(changes), label, Assoc::Before);
 
         let buf = self.active_mut();
@@ -6004,18 +6250,28 @@ impl Editor {
         if matches.is_empty() {
             return;
         }
-        let existing_starts: Vec<usize> = buf.cursors.cursors().iter().map(|c| c.range().0).collect();
+        let existing_starts: Vec<usize> =
+            buf.cursors.cursors().iter().map(|c| c.range().0).collect();
         let next = if forward {
             matches
                 .iter()
                 .find(|&&(ms, _)| ms > start && !existing_starts.contains(&ms))
-                .or_else(|| matches.iter().find(|&&(ms, _)| !existing_starts.contains(&ms)))
+                .or_else(|| {
+                    matches
+                        .iter()
+                        .find(|&&(ms, _)| !existing_starts.contains(&ms))
+                })
         } else {
             matches
                 .iter()
                 .rev()
                 .find(|&&(ms, _)| ms < start && !existing_starts.contains(&ms))
-                .or_else(|| matches.iter().rev().find(|&&(ms, _)| !existing_starts.contains(&ms)))
+                .or_else(|| {
+                    matches
+                        .iter()
+                        .rev()
+                        .find(|&&(ms, _)| !existing_starts.contains(&ms))
+                })
         };
 
         if let Some(&(ns, ne)) = next {
@@ -6108,8 +6364,8 @@ impl Editor {
     pub fn multicursor_add_vertical(&mut self, delta: isize) {
         let buf = self.active();
         let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
-        let target_line = (line as isize + delta)
-            .clamp(0, buf.line_count().saturating_sub(1) as isize) as usize;
+        let target_line =
+            (line as isize + delta).clamp(0, buf.line_count().saturating_sub(1) as isize) as usize;
         if target_line == line {
             return;
         }
@@ -6176,11 +6432,7 @@ impl Editor {
                     .iter()
                     .map(|c| {
                         let (s, e) = c.range();
-                        let pos = if append {
-                            (e + 1).min(len)
-                        } else {
-                            s.min(len)
-                        };
+                        let pos = if append { (e + 1).min(len) } else { s.min(len) };
                         Cursor::point(pos)
                     })
                     .collect()
@@ -6262,7 +6514,10 @@ impl Editor {
     async fn handle_command_key(&mut self, key: KeyEvent, kind: CmdKind) {
         // `<C-h>` / `<C-BS>` / `<A-BS>` delete word backward in cmdline (keymaps.lua)
         if (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Backspace | KeyCode::Char('w')))
+            && matches!(
+                key.code,
+                KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Backspace | KeyCode::Char('w')
+            ))
             || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Backspace)
         {
             while self.cmd_input.ends_with(' ') {
@@ -6347,7 +6602,10 @@ impl Editor {
         let arg = parts.next().unwrap_or("").trim();
 
         match cmd {
-            "w" | "write" => self.save_active_buffer(if arg.is_empty() { None } else { Some(arg) }).await,
+            "w" | "write" => {
+                self.save_active_buffer(if arg.is_empty() { None } else { Some(arg) })
+                    .await
+            }
             "update" => {
                 if self.active().dirty {
                     self.save_active_buffer(None).await;
@@ -6623,7 +6881,8 @@ impl Editor {
                         self.status_message = "oil: no filesystem changes".into();
                         return;
                     }
-                    let mut lines: Vec<String> = ops.iter().map(|o| o.describe(&view.dir)).collect();
+                    let mut lines: Vec<String> =
+                        ops.iter().map(|o| o.describe(&view.dir)).collect();
                     lines.push(String::new());
                     lines.push("Apply these filesystem changes? [y/N]".into());
                     self.pending_oil_ops = Some((id, ops));
@@ -6657,9 +6916,7 @@ impl Editor {
                 {
                     self.format_active_buffer(true).await;
                 }
-                let target = path_override
-                    .map(PathBuf::from)
-                    .unwrap_or(existing_path);
+                let target = path_override.map(PathBuf::from).unwrap_or(existing_path);
                 let text = self.active().text();
                 match std::fs::write(&target, &text) {
                     Ok(()) => {
@@ -6726,11 +6983,7 @@ impl Editor {
         };
         let original = self.active().text();
         let file_path = self.active().kind.file_path().map(PathBuf::from);
-        if let Some(resolved) = self
-            .config
-            .format
-            .resolve_formatter(&lang, &self.languages)
-        {
+        if let Some(resolved) = self.config.format.resolve_formatter(&lang, &self.languages) {
             let spec = FormatterSpec {
                 command: resolved.command.to_string_lossy().into_owned(),
                 args: resolved.args,
@@ -6742,6 +6995,7 @@ impl Editor {
                     if formatted != original {
                         let tx = diff_to_transaction(&original, &formatted);
                         self.apply_tx(tx, "format", Assoc::Before);
+                        self.clamp_normal_cursors();
                     }
                     if !on_save {
                         self.status_message = format!("Formatted with {}", resolved.display_name);
@@ -6776,15 +7030,20 @@ impl Editor {
             let changes: Vec<Change> = edits
                 .into_iter()
                 .map(|(sl, sc, el, ec, new_text)| {
-                    let from = (motion::line_start_char(&buf.rope, sl) + sc)
-                        .min(buf.rope.len_chars());
-                    let to = (motion::line_start_char(&buf.rope, el) + ec)
-                        .min(buf.rope.len_chars());
+                    let from =
+                        (motion::line_start_char(&buf.rope, sl) + sc).min(buf.rope.len_chars());
+                    let to =
+                        (motion::line_start_char(&buf.rope, el) + ec).min(buf.rope.len_chars());
                     Change::new(from, to, new_text)
                 })
                 .collect();
             if !changes.is_empty() {
-                self.apply_tx(Transaction::from_changes(changes), "lsp format", Assoc::Before);
+                self.apply_tx(
+                    Transaction::from_changes(changes),
+                    "lsp format",
+                    Assoc::Before,
+                );
+                self.clamp_normal_cursors();
             }
             if !on_save {
                 self.status_message = "Formatted with LSP".into();
@@ -7481,9 +7740,8 @@ impl Editor {
             let line_str = buf.rope.line(line_idx).to_string();
             let col = pos.saturating_sub(line_start);
             let chars: Vec<char> = line_str.chars().collect();
-            let is_path_ch = |c: char| {
-                c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~')
-            };
+            let is_path_ch =
+                |c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~');
             if col < chars.len() && is_path_ch(chars[col]) {
                 let mut s = col;
                 while s > 0 && is_path_ch(chars[s - 1]) {
@@ -7538,7 +7796,11 @@ impl Editor {
                 }
             })
             .collect();
-        self.apply_tx(Transaction::from_changes(changes), "delete word back", Assoc::Before);
+        self.apply_tx(
+            Transaction::from_changes(changes),
+            "delete word back",
+            Assoc::Before,
+        );
     }
 
     fn delete_word_forward_insert(&mut self) {
@@ -7560,7 +7822,11 @@ impl Editor {
                 }
             })
             .collect();
-        self.apply_tx(Transaction::from_changes(changes), "delete word forward", Assoc::Before);
+        self.apply_tx(
+            Transaction::from_changes(changes),
+            "delete word forward",
+            Assoc::Before,
+        );
     }
 
     fn visual_primary_selection_text(&self) -> String {
@@ -7609,7 +7875,11 @@ impl Editor {
                 Change::new(rs, re, content.text.clone())
             })
             .collect();
-        self.apply_tx(Transaction::from_changes(changes), "visual paste", Assoc::After);
+        self.apply_tx(
+            Transaction::from_changes(changes),
+            "visual paste",
+            Assoc::After,
+        );
         self.active_mut().cursors.collapse_selections();
         self.mode = Mode::Normal;
     }
@@ -7631,7 +7901,8 @@ impl Editor {
             let range = if let Some(cap) = ts_capture {
                 self.syntax_states.get_mut(&id).and_then(|st| {
                     let byte_pos = buf.rope.char_to_byte(c.head.min(buf.rope.len_chars()));
-                    let (sb, eb) = st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
+                    let (sb, eb) =
+                        st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
                     Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
                 })
             } else {
@@ -7672,6 +7943,7 @@ impl Editor {
         }
         let tx = diff_to_transaction(&orig, &replaced);
         self.apply_tx(tx, "substitute", Assoc::Before);
+        self.clamp_normal_cursors();
         self.status_message = format!("Replaced '{pat}' -> '{rep}'");
     }
 
@@ -7897,6 +8169,9 @@ impl Editor {
     }
 
     fn resync_buffer_after_undo(&mut self, id: BufferId) {
+        if id == self.active_buffer {
+            self.clamp_normal_cursors();
+        }
         if let Some(state) = self.syntax_states.get_mut(&id) {
             let buf = self.buffers.get(&id).unwrap();
             state.parse_full(&buf.rope);
@@ -7960,6 +8235,8 @@ impl Editor {
 
         // Keep active window bound to `self.active_buffer`
         self.windows.active_window_mut().buffer = self.active_buffer;
+        // Safety net: guarantee Normal-mode cursors never rest on `\n` or a phantom trailing line.
+        self.clamp_normal_cursors();
         let active_win_id = self.windows.active;
         let (win_rects, separators) = self.windows.layout(content_rect);
 
@@ -7996,7 +8273,8 @@ impl Editor {
 
                 let is_oil = matches!(buf.kind, BufferKind::Oil(_));
                 let sign_w: usize = if show_signcolumn { 2 } else { 0 };
-                let num_digits = buf.line_count().to_string().len().max(3);
+                let render_lines = buf.line_count().max(line + 1).min(buf.rope.len_lines());
+                let num_digits = render_lines.to_string().len().max(3);
                 let linenr_w: usize = if show_line_numbers { num_digits + 1 } else { 0 };
                 let icon_w: usize = if is_oil && nerd_font { 3 } else { 0 };
                 let gutter_w = sign_w + linenr_w + icon_w;
@@ -8008,15 +8286,28 @@ impl Editor {
                     while buf.scroll_line < line {
                         let mut rows_needed = 0usize;
                         for l in buf.scroll_line..=line {
-                            let line_len = buf
-                                .rope
-                                .line(l)
-                                .len_chars()
-                                .saturating_sub(usize::from(l + 1 < buf.rope.len_lines()));
+                            let line_slice = buf.rope.line(l);
+                            let breaks = motion::wrap_line_row_starts(line_slice, text_w);
                             let visual_rows = if l == line {
-                                (col / text_w) + 1
+                                let mut vis_len = line_slice.len_chars();
+                                if vis_len > 0 && line_slice.char(vis_len - 1) == '\n' {
+                                    vis_len -= 1;
+                                }
+                                if vis_len > 0 && line_slice.char(vis_len - 1) == '\r' {
+                                    vis_len -= 1;
+                                }
+                                let clamped_col = col.min(vis_len);
+                                let mut vrow = breaks.partition_point(|&b| b <= clamped_col);
+                                let row_start = if vrow == 0 { 0 } else { breaks[vrow - 1] };
+                                if clamped_col == vis_len
+                                    && vis_len > 0
+                                    && vis_len.saturating_sub(row_start) >= text_w
+                                {
+                                    vrow += 1;
+                                }
+                                vrow + 1
                             } else {
-                                line_len.max(1).div_ceil(text_w)
+                                breaks.len() + 1
                             };
                             rows_needed += visual_rows;
                         }
@@ -8126,17 +8417,14 @@ impl Editor {
                 .strip_prefix(&self.workspace_root)
                 .ok()
                 .map(|p| p.display().to_string()),
-            BufferKind::Oil(dir) => dir
-                .strip_prefix(&self.workspace_root)
-                .ok()
-                .map(|p| {
-                    let s = p.display().to_string();
-                    if s.is_empty() {
-                        "oil://.".to_string()
-                    } else {
-                        format!("oil://{s}")
-                    }
-                }),
+            BufferKind::Oil(dir) => dir.strip_prefix(&self.workspace_root).ok().map(|p| {
+                let s = p.display().to_string();
+                if s.is_empty() {
+                    "oil://.".to_string()
+                } else {
+                    format!("oil://{s}")
+                }
+            }),
             _ => None,
         };
         let lsp_clients: Vec<String> = self
@@ -8286,10 +8574,7 @@ impl Editor {
             let added = store.toggle(&path, Some(cursor));
             (added, store.scope.label.clone(), store.tags.len())
         };
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file");
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         self.status_message = if added {
             format!("Grapple [{label}]: tagged {fname} ({count} total)")
         } else {
@@ -8397,8 +8682,9 @@ impl Editor {
 
         self.overlay = Some(Overlay::Grapple {
             title,
-            footer: "<CR> open · 1-9 quick · d remove · J/K reorder · <C-v>/<C-h> split · q/<Esc> close"
-                .to_string(),
+            footer:
+                "<CR> open · 1-9 quick · d remove · J/K reorder · <C-v>/<C-h> split · q/<Esc> close"
+                    .to_string(),
             items,
             selected,
             width,
@@ -8430,7 +8716,8 @@ impl Editor {
                 }
             }
             Err(e) => {
-                self.status_message = format!("Grapple: failed to open {}: {e}", tag.path.display());
+                self.status_message =
+                    format!("Grapple: failed to open {}: {e}", tag.path.display());
             }
         }
     }
@@ -8465,7 +8752,12 @@ impl Editor {
         // Quick-select keys (default `1`..`9`) jump immediately
         if key.modifiers.is_empty()
             && let KeyCode::Char(c) = key.code
-            && let Some(idx) = self.config.grapple.quick_select.chars().position(|q| q == c)
+            && let Some(idx) = self
+                .config
+                .grapple
+                .quick_select
+                .chars()
+                .position(|q| q == c)
         {
             let tag = {
                 let store = self.ensure_grapple_store();
@@ -8495,9 +8787,7 @@ impl Editor {
                 }
                 self.refresh_grapple_overlay();
             }
-            KeyCode::Char('k') | KeyCode::Up
-                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Char('k') | KeyCode::Up if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(s) = self.grapple_menu.as_mut() {
                     s.selected = s.selected.saturating_sub(1);
                 }
@@ -8530,7 +8820,8 @@ impl Editor {
                 self.grapple_menu = None;
                 self.overlay = None;
                 if let Some(tag) = tag {
-                    self.grapple_open_tag(tag, Some(SplitDirection::Vertical)).await;
+                    self.grapple_open_tag(tag, Some(SplitDirection::Vertical))
+                        .await;
                 }
             }
             KeyCode::Char('h' | 's') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -8548,8 +8839,7 @@ impl Editor {
                 let _ = self.ensure_grapple_store().remove_at(idx);
                 self.refresh_grapple_overlay();
             }
-            KeyCode::Char('J')
-            | KeyCode::Char('j')
+            KeyCode::Char('J') | KeyCode::Char('j')
                 if key.code == KeyCode::Char('J')
                     || key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
@@ -8561,8 +8851,7 @@ impl Editor {
                 }
                 self.refresh_grapple_overlay();
             }
-            KeyCode::Char('K')
-            | KeyCode::Char('k')
+            KeyCode::Char('K') | KeyCode::Char('k')
                 if key.code == KeyCode::Char('K')
                     || key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
@@ -8718,7 +9007,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
 
         // Load initial buffer with 3 occurrences of "foo"
         let id = ed.create_buffer(BufferKind::Scratch("mc".into()), "foo bar foo baz foo");
@@ -8750,7 +9044,16 @@ mod tests {
         assert_eq!(ed.active().cursors.len(), 1);
 
         // Undo back to before "t" and create a divergent branch ("rusx")
-        send_keys(&mut ed, &[key('u'), key('a'), key('X'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[
+                key('u'),
+                key('a'),
+                key('X'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
         assert!(ed.active().text().contains("rusX"));
 
         // Non-linear time-travel with `g-` jumps back to the "rust" branch!
@@ -8770,7 +9073,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(dir.path()).await.unwrap();
         assert!(matches!(ed.active().kind, BufferKind::Oil(_)));
         assert!(ed.active().text().contains("/001 old.txt"));
@@ -8803,21 +9111,28 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(dir.path()).await.unwrap();
 
         // Line 0 is `../`, line 1 is `/001 alpha.rs`.
         // Moving down (`j`) clamps cursor onto 'a' (col 5), past the concealed `/001 ` prefix.
         send_keys(&mut ed, &[key('j')]).await;
         assert_eq!(
-            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
             (1, 5)
         );
 
         // Pressing `0` keeps cursor clamped at col 5 (start of visible filename)
         send_keys(&mut ed, &[key('0')]).await;
         assert_eq!(
-            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
             (1, 5)
         );
 
@@ -8847,7 +9162,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&sub).await.unwrap();
 
         // Press `~` (with SHIFT modifier as terminals emit) in oil buffer to set cwd/root
@@ -8869,7 +9189,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
         assert!(!ed.active().dirty);
 
@@ -8895,7 +9220,12 @@ mod tests {
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
         assert!(cfg.spider.enabled);
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
 
         // `w` moves from `camel` -> `Case` (col 5) -> `_` (col 9) -> `snake` (col 10)
@@ -8914,13 +9244,20 @@ mod tests {
         let big_file = dir.path().join("big.rs");
         let mut content = String::with_capacity(50_000 * 50);
         for i in 0..50_000 {
-            content.push_str(&format!("pub fn func_{i}(x: usize) -> usize {{ x + {i} }}\n"));
+            content.push_str(&format!(
+                "pub fn func_{i}(x: usize) -> usize {{ x + {i} }}\n"
+            ));
         }
         std::fs::write(&big_file, &content).unwrap();
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&big_file).await.unwrap();
 
         // Measure opening buffers picker filtered to `big.rs`
@@ -8947,15 +9284,23 @@ mod tests {
                     "expected Tree-sitter syntax highlights in finder preview"
                 );
                 assert!(
-                    preview_highlights.iter().any(|h| h.capture.starts_with("keyword")),
+                    preview_highlights
+                        .iter()
+                        .any(|h| h.capture.starts_with("keyword")),
                     "expected Rust keyword highlight in preview"
                 );
             }
             other => panic!("expected Finder overlay, got {other:?}"),
         }
         // Even in debug builds on a 50k-line file, bounded streaming preview + 50-line parse is fast
-        assert!(first_ms < 250.0, "preview load+highlight took {first_ms:.2}ms");
-        assert!(cached_ms < 20.0, "cached preview refresh took {cached_ms:.2}ms");
+        assert!(
+            first_ms < 250.0,
+            "preview load+highlight took {first_ms:.2}ms"
+        );
+        assert!(
+            cached_ms < 20.0,
+            "cached preview refresh took {cached_ms:.2}ms"
+        );
     }
 
     #[tokio::test]
@@ -8963,7 +9308,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_finder_with_query(PickerKind::Buffers, "foo/bar baz_qux");
 
         // Ctrl+Backspace deletes `baz_qux`
@@ -9004,7 +9354,12 @@ mod tests {
         )
         .unwrap();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
 
         send_keys(&mut ed, &[key('i')]).await;
@@ -9026,7 +9381,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
 
         // From start of line, `vij` selects inside the nearest quote (`hello 'world'`)
@@ -9052,7 +9412,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         assert!(ed.config.wrap);
         ed.execute_ex_command("set nowrap").await;
         assert!(!ed.config.wrap);
@@ -9072,14 +9437,23 @@ mod tests {
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
         cfg.wrap = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
 
         // Jump to end of 200-char line (`$`)
         send_keys(&mut ed, &[key('$')]).await;
         let mut surface = Surface::new(40, 12);
         let pos = ed.render(&mut surface);
-        assert!(ed.active().scroll_col > 150, "expected horizontal scroll, got {}", ed.active().scroll_col);
+        assert!(
+            ed.active().scroll_col > 150,
+            "expected horizontal scroll, got {}",
+            ed.active().scroll_col
+        );
         let (cx, cy) = pos.expect("cursor must remain on-screen");
         assert!(cx < 40, "cursor x={cx} went off-screen");
         assert_eq!(cy, 0);
@@ -9099,7 +9473,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
 
         send_keys(
@@ -9132,7 +9511,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         let b1 = ed.open_path(&f1).await.unwrap();
         let b2 = ed.open_path(&f2).await.unwrap();
         let b3 = ed.open_path(&f3).await.unwrap();
@@ -9154,33 +9538,66 @@ mod tests {
         // Go back to b1 and test in-buffer point jumplist with Ctrl+o / Ctrl+i
         send_keys(&mut ed, &[alt('o'), alt('o')]).await;
         assert_eq!(ed.active_buffer, b1);
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 0);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            0
+        );
 
         // Jump to last line (`G`), then to line 2 (`3gg`)
         send_keys(&mut ed, &[key('G')]).await;
-        let last_line = ed.active().cursor_line_col(ed.active().cursors.primary().head).0;
+        let last_line = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0;
         assert!(last_line >= 4);
 
         send_keys(&mut ed, &[key('3'), key('g'), key('g')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 2);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            2
+        );
 
         // Ctrl+o jumps back to last_line, then back to line 0 (staying in b1!)
         send_keys(&mut ed, &[ctrl('o')]).await;
         assert_eq!(ed.active_buffer, b1);
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, last_line);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            last_line
+        );
 
         send_keys(&mut ed, &[ctrl('o')]).await;
         assert_eq!(ed.active_buffer, b1);
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 0);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            0
+        );
 
         // Ctrl+i jumps forward to last_line, then to line 2
         send_keys(&mut ed, &[ctrl('i')]).await;
         assert_eq!(ed.active_buffer, b1);
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, last_line);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            last_line
+        );
 
         send_keys(&mut ed, &[ctrl('i')]).await;
         assert_eq!(ed.active_buffer, b1);
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 2);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            2
+        );
     }
 
     #[tokio::test]
@@ -9191,7 +9608,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
         assert_eq!(ed.active().text(), "original\n");
 
@@ -9203,7 +9625,15 @@ mod tests {
 
         // Make a local unsaved edit, then modify file externally:
         // `:e` refuses to overwrite unsaved edits, `:e!` forces reload!
-        send_keys(&mut ed, &[key('i'), key('X'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                key('X'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
         assert!(ed.active().dirty);
         std::fs::write(&file, "updated_v2\n").unwrap();
 
@@ -9224,7 +9654,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
 
         // 1. Visual-line select all 3 lines (`V2j`) and press `ga` -> 3 cursors on lines 0, 1, 2
@@ -9266,7 +9701,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_finder(PickerKind::LiveGrep);
 
         let title = |ed: &Editor| match &ed.overlay {
@@ -9275,13 +9715,25 @@ mod tests {
         };
         assert!(title(&ed).contains("[plain]"));
 
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)],
+        )
+        .await;
         assert!(title(&ed).contains("[regex]"));
 
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)],
+        )
+        .await;
         assert!(title(&ed).contains("[fuzzy]"));
 
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)],
+        )
+        .await;
         assert!(title(&ed).contains("[plain]"));
     }
 
@@ -9293,7 +9745,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
         assert!(!ed.active().highlights.is_empty());
 
@@ -9316,7 +9773,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
 
         // Default theme is gruvbox with pure black background (#000000)
         assert_eq!(ed.theme.name, "gruvbox");
@@ -9338,21 +9800,43 @@ mod tests {
 
         // `H` jumps to first non-blank ('h' at col 4), `L` jumps to EOL
         send_keys(&mut ed, &[key('H')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 4));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 4)
+        );
         send_keys(&mut ed, &[key('L')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 20));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 20)
+        );
 
         // `gm` jumps to matching bracket
         send_keys(&mut ed, &[key('0'), key('f'), key('('), key('g'), key('m')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 16));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 16)
+        );
 
         // `<C-d>` is explicitly unmapped in Neovim config (cursor stays on line 0)
         send_keys(&mut ed, &[ctrl('d')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 0);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            0
+        );
 
         // `<A-d>` scrolls down half-page (moves to line 1)
         send_keys(&mut ed, &[alt('d')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 1);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            1
+        );
 
         // `gA` adds cursors on ALL occurrences of "foo" (3 total)
         send_keys(&mut ed, &[key('0'), key('g'), key('A')]).await;
@@ -9402,7 +9886,13 @@ mod tests {
             .active()
             .cursor_line_col(ed.active().cursors.primary().head)
             .0;
-        assert!(ed.active().rope.line(cur_line).to_string().contains("child/"));
+        assert!(
+            ed.active()
+                .rope
+                .line(cur_line)
+                .to_string()
+                .contains("child/")
+        );
 
         // Zen mode starts enabled by default: `<leader>z` toggles it off (showing line numbers) and back on!
         assert!(ed.zen_mode);
@@ -9455,7 +9945,12 @@ mod tests {
         assert_eq!(layout.preview_position, vee_ui::PreviewPosition::Left);
         assert_eq!(layout.border, vee_ui::BorderStyle::Double);
 
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         assert_eq!(ed.theme.normal.bg, crossterm::style::Color::Reset);
 
         let id = ed.create_buffer(BufferKind::Scratch("cfg".into()), "first line\nsecond line");
@@ -9463,11 +9958,19 @@ mod tests {
 
         // User overrode `L` -> `no_op` (cursor stays at col 0)
         send_keys(&mut ed, &[key('L')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 0));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 0)
+        );
 
         // User bound `Q` -> macro ["move_down", "goto_line_end"]
         send_keys(&mut ed, &[key('Q')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 10));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 10)
+        );
 
         // User bound `<leader>td` -> `:theme default`
         send_keys(&mut ed, &[key(' '), key('t'), key('d')]).await;
@@ -9498,7 +10001,12 @@ mod tests {
         assert_eq!(cfg.hop.keys, "qazwsxedcrfvtgbyhnujmikolp");
         assert!(cfg.zen.show_signcolumn);
 
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         let id = ed.create_buffer(
             BufferKind::Scratch("plugins".into()),
             "let myCamelCase = foo_bar;\nsecondLine targetWord",
@@ -9507,13 +10015,29 @@ mod tests {
 
         // 1. Spider motions: `w` moves "let" -> "my" -> "Camel" -> "Case"
         send_keys(&mut ed, &[key('w')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 4));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 4)
+        );
         send_keys(&mut ed, &[key('w')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 6));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 6)
+        );
         send_keys(&mut ed, &[key('w')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 11));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 11)
+        );
         send_keys(&mut ed, &[key('b')]).await;
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 6));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 6)
+        );
         // Spider operator-pending `dw` deletes only "Camel" subword
         send_keys(&mut ed, &[key('d'), key('w')]).await;
         assert!(ed.active().text().starts_with("let myCase = foo_bar;"));
@@ -9542,7 +10066,11 @@ mod tests {
             send_keys(&mut ed, &[key(ch)]).await;
         }
         assert!(ed.hop.is_none());
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 11));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 11)
+        );
 
         // 3. Hop line (`sl`) jumps to line 0
         send_keys(&mut ed, &[key('s'), key('l')]).await;
@@ -9559,7 +10087,12 @@ mod tests {
         for ch in line0_label.chars() {
             send_keys(&mut ed, &[key(ch)]).await;
         }
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 0);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            0
+        );
 
         // 4. Hop char1 (`sf` + 'W') jumps to 'W' in "targetWord"
         send_keys(&mut ed, &[key('s'), key('f'), key('W')]).await;
@@ -9576,10 +10109,16 @@ mod tests {
         for ch in w_label.chars() {
             send_keys(&mut ed, &[key(ch)]).await;
         }
-        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 17));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 17)
+        );
 
         // 5. Zen mode is enabled by default and keeps left virtual text (git status sign) visible on Surface!
-        ed.active_mut().git_signs.insert(0, vee_core::GitSignKind::Added);
+        ed.active_mut()
+            .git_signs
+            .insert(0, vee_core::GitSignKind::Added);
         assert!(ed.zen_mode);
         assert!(ed.config.show_signcolumn);
         assert!(!ed.config.show_line_numbers);
@@ -9632,11 +10171,7 @@ mod tests {
         vee_git::run_git(root, &["init"]).unwrap();
         vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
         vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
-        vee_git::run_git(
-            root,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        )
-        .unwrap();
+        vee_git::run_git(root, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
 
         let file = root.join("hello.txt");
         std::fs::write(&file, "v1\n").unwrap();
@@ -9768,7 +10303,11 @@ mod tests {
         ed.render(&mut surf);
 
         // Cursor starts on untracked `b.txt`; press Enter to open it
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
 
         // Window count MUST remain 2 (did not add a new split)
         assert_eq!(ed.windows.window_count(), 2);
@@ -9837,7 +10376,11 @@ mod tests {
         // 4. `cvc` opens verbose commit buffer with diff & highlights; `:w` commits
         send_keys(&mut ed, &[key('c'), key('v'), key('c')]).await;
         assert!(matches!(ed.active().kind, BufferKind::GitCommit { .. }));
-        assert!(ed.active().text().contains("# ------------------------ >8 ------------------------"));
+        assert!(
+            ed.active()
+                .text()
+                .contains("# ------------------------ >8 ------------------------")
+        );
         assert!(!ed.active().highlights.is_empty());
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         // Type commit subject and save
@@ -9857,8 +10400,18 @@ mod tests {
         send_keys(&mut ed, &[key('g'), key('U')]).await;
         send_keys(&mut ed, &[key('=')]).await;
         assert!(ed.active().text().contains("+    println!(\"world\");"));
-        assert!(ed.active().highlights.iter().any(|h| h.capture == "diff.plus"));
-        assert!(ed.active().highlights.iter().any(|h| h.capture == "diff.minus"));
+        assert!(
+            ed.active()
+                .highlights
+                .iter()
+                .any(|h| h.capture == "diff.plus")
+        );
+        assert!(
+            ed.active()
+                .highlights
+                .iter()
+                .any(|h| h.capture == "diff.minus")
+        );
 
         // Stash push (`czz`) and verify Stashes (1) appears
         send_keys(&mut ed, &[key('c'), key('z'), key('z')]).await;
@@ -9872,7 +10425,12 @@ mod tests {
         ed.open_path(&file).await.unwrap();
         ed.execute_ex_command("Gdiffsplit").await;
         assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
-        assert!(ed.active().highlights.iter().any(|h| h.capture == "diff.plus"));
+        assert!(
+            ed.active()
+                .highlights
+                .iter()
+                .any(|h| h.capture == "diff.plus")
+        );
 
         ed.open_path(&file).await.unwrap();
         ed.execute_ex_command("Gblame").await;
@@ -9881,7 +10439,12 @@ mod tests {
 
         ed.execute_ex_command("Gclog").await;
         assert!(matches!(ed.active().kind, BufferKind::GitLog { .. }));
-        assert!(ed.active().highlights.iter().any(|h| h.capture == "fugitive.hash"));
+        assert!(
+            ed.active()
+                .highlights
+                .iter()
+                .any(|h| h.capture == "fugitive.hash")
+        );
 
         ed.execute_ex_command("Ggrep println").await;
         assert!(matches!(ed.active().kind, BufferKind::GitGrep { .. }));
@@ -9895,7 +10458,10 @@ mod tests {
 
         ed.open_path(&file).await.unwrap();
         ed.execute_ex_command("GBrowse!").await;
-        assert!(ed.status_message.contains("https://github.com/example/repo/blob/"));
+        assert!(
+            ed.status_message
+                .contains("https://github.com/example/repo/blob/")
+        );
     }
 
     #[tokio::test]
@@ -10083,9 +10649,8 @@ mod tests {
         let mut surface = Surface::new(40, 5);
         let _ = ed.render(&mut surface);
         assert_eq!(surface.cell_at(0, 3).unwrap().ch, 'l'); // line4 on row 3
-        let bottom_row_normal: String = (0..40)
-            .map(|x| surface.cell_at(x, 4).unwrap().ch)
-            .collect();
+        let bottom_row_normal: String =
+            (0..40).map(|x| surface.cell_at(x, 4).unwrap().ch).collect();
         assert!(bottom_row_normal.contains("cmdline.txt"));
 
         // Press `:w` -> row 4 now shows `:w`, replacing lualine!
@@ -10145,28 +10710,56 @@ mod tests {
         // Open finder on top, press Alt+o -> closes finder, back on GitStatus
         ed.open_finder(PickerKind::Buffers);
         assert!(ed.finder.is_some());
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
+        )
+        .await;
         assert!(ed.finder.is_none());
         assert_eq!(ed.active_buffer, git_id);
 
         // Press Alt+o from GitStatus -> UndoTree -> Oil -> File
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
+        )
+        .await;
         assert_eq!(ed.active_buffer, undo_id);
 
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
+        )
+        .await;
         assert_eq!(ed.active_buffer, oil_id);
 
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
+        )
+        .await;
         assert_eq!(ed.active_buffer, file_id);
 
         // Press Alt+i forward: File -> Oil -> UndoTree -> GitStatus
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)],
+        )
+        .await;
         assert_eq!(ed.active_buffer, oil_id);
 
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)],
+        )
+        .await;
         assert_eq!(ed.active_buffer, undo_id);
 
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)],
+        )
+        .await;
         assert_eq!(ed.active_buffer, git_id);
     }
 
@@ -10174,7 +10767,11 @@ mod tests {
     async fn e2e_dap_last_paragraph_keeps_cursor_visible() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("paras.txt");
-        std::fs::write(&file, "first line\nsecond line\n\nlast para 1\nlast para 2\n").unwrap();
+        std::fs::write(
+            &file,
+            "first line\nsecond line\n\nlast para 1\nlast para 2\n",
+        )
+        .unwrap();
 
         let mut ed = Editor::new(
             dir.path().to_path_buf(),
@@ -10203,7 +10800,9 @@ mod tests {
             cursor_pos.is_some(),
             "cursor must remain visible after dap on last paragraph"
         );
-        let (line, _) = ed.active().cursor_line_col(ed.active().cursors.primary().head);
+        let (line, _) = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head);
         assert!(line < ed.active().line_count());
 
         // Also delete the remaining paragraph with `dap` -> buffer empty, cursor still visible
@@ -10234,7 +10833,12 @@ mod tests {
         cfg.listchars.enabled = true;
         cfg.zen.start_enabled = true;
 
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
         assert!(ed.zen_mode);
         assert!(!ed.config.listchars.enabled);
@@ -10245,7 +10849,10 @@ mod tests {
         let row0: String = (0..20)
             .map(|x| zen_surface.cell_at(x, 0).map(|c| c.ch).unwrap_or(' '))
             .collect();
-        assert!(!row0.contains('·'), "zen mode should hide listchars: {row0:?}");
+        assert!(
+            !row0.contains('·'),
+            "zen mode should hide listchars: {row0:?}"
+        );
 
         // Toggle zen mode OFF -> listchars are restored and '·' is rendered
         ed.toggle_zen_mode();
@@ -10292,13 +10899,20 @@ mod tests {
             ],
         )
         .await;
-        let (l0, c0) = ed.active().cursor_line_col(ed.active().cursors.primary().head);
+        let (l0, c0) = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head);
         assert_eq!((l0, c0), (0, 6));
 
         // Move down to line 1 -> must stay at col 6
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)],
+        )
+        .await;
         assert_eq!(
-            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
             (1, 6)
         );
 
@@ -10312,7 +10926,8 @@ mod tests {
         )
         .await;
         assert_eq!(
-            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
             (3, 6)
         );
 
@@ -10326,7 +10941,8 @@ mod tests {
         )
         .await;
         assert_eq!(
-            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
             (1, 6)
         );
     }
@@ -10339,7 +10955,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.spider.enabled = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg.clone(), LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg.clone(),
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
 
         // 1. Charwise `10p`: yank `a` with `yl`, then `10p` -> `a` + 10*'a' + `b\n`
@@ -10423,7 +11044,12 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.spider.enabled = false;
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
 
         // 1. `ysiw"` -> `"hello" world`
@@ -10541,7 +11167,8 @@ mod tests {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml"),
         )
         .unwrap();
-        let parsed = EditorConfig::from_toml_str(&ref_toml).expect("runtime/config.toml must parse");
+        let parsed =
+            EditorConfig::from_toml_str(&ref_toml).expect("runtime/config.toml must parse");
         assert!(parsed.surround.enabled);
         assert!(parsed.surround.char_aliases().contains_key(&'j'));
     }
@@ -10562,7 +11189,11 @@ mod tests {
         ed.config.show_signcolumn = false;
         ed.open_path(&file).await.unwrap();
         // Move cursor inside the quotes (onto 'h', col 1)
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)],
+        )
+        .await;
 
         // Press `cs"` — should enter SurroundChangeRepl and highlight both `"` cells (col 0 and col 6)
         send_keys(
@@ -10636,12 +11267,20 @@ mod tests {
         assert!(cfg.hop.enabled);
         assert!(cfg.surround.enabled);
 
-        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
         ed.open_path(&file).await.unwrap();
 
         // `sd` in Normal mode must activate hop word hints (not be shadowed by SurroundVisual)
         send_keys(&mut ed, &[key('s'), key('d')]).await;
-        assert!(ed.hop.is_some(), "sd should start hop word session with default config");
+        assert!(
+            ed.hop.is_some(),
+            "sd should start hop word session with default config"
+        );
         let label = ed
             .hop
             .as_ref()
@@ -10657,7 +11296,8 @@ mod tests {
         }
         assert!(ed.hop.is_none());
         assert_eq!(
-            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
             (1, 6)
         );
 
@@ -10728,7 +11368,11 @@ mod tests {
         let (rects, seps) = ed.windows.layout(Rect::new(0, 0, 100, 29));
         assert_eq!(seps.len(), 1);
         assert!(seps[0].vertical, "Undotree split must be vertical");
-        let undo_rect = rects.iter().find(|&&(id, _)| id == ed.windows.active).unwrap().1;
+        let undo_rect = rects
+            .iter()
+            .find(|&&(id, _)| id == ed.windows.active)
+            .unwrap()
+            .1;
         assert_eq!(undo_rect.x, 0, "Undotree must open on the left");
 
         // Pressing `<leader>u` again toggles Undotree split closed
@@ -10743,7 +11387,11 @@ mod tests {
         let (rects, seps) = ed.windows.layout(Rect::new(0, 0, 100, 40));
         assert_eq!(seps.len(), 1);
         assert!(!seps[0].vertical, "Fugitive split must be horizontal");
-        let git_rect = rects.iter().find(|&&(id, _)| id == ed.windows.active).unwrap().1;
+        let git_rect = rects
+            .iter()
+            .find(|&&(id, _)| id == ed.windows.active)
+            .unwrap()
+            .1;
         assert_eq!(git_rect.y, 0, "Fugitive must open on top");
         assert!(
             (18..=20).contains(&git_rect.height),
@@ -10755,7 +11403,11 @@ mod tests {
         ed.render(&mut surf);
         send_keys(&mut ed, &[key('g'), key('j')]).await;
         assert_eq!(ed.active_buffer, id_a);
-        send_keys(&mut ed, &[key(' '), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[key(' '), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
         assert_eq!(ed.windows.window_count(), 1);
         assert_eq!(ed.active_buffer, id_a);
     }
@@ -10791,24 +11443,42 @@ mod tests {
 
         // Once delay_ms has elapsed -> shows top-level leader guide with +Git, +Search, Oil, Undotree
         ed.pending_since = Some(std::time::Instant::now() - std::time::Duration::from_millis(250));
-        let wk1 = ed.active_which_key().expect("leader should show which-key after delay");
+        let wk1 = ed
+            .active_which_key()
+            .expect("leader should show which-key after delay");
         assert!(wk1.title.contains("<leader>"));
-        assert!(wk1.items.iter().any(|i| i.key == "g" && i.is_group && i.desc == "+Git"));
-        assert!(wk1.items.iter().any(|i| i.key == "s" && i.is_group && i.desc == "+Search"));
+        assert!(
+            wk1.items
+                .iter()
+                .any(|i| i.key == "g" && i.is_group && i.desc == "+Git")
+        );
+        assert!(
+            wk1.items
+                .iter()
+                .any(|i| i.key == "s" && i.is_group && i.desc == "+Search")
+        );
         assert!(wk1.items.iter().any(|i| i.key == "u"));
 
         // Render and verify rounded border popup is drawn in bottom-right (Helix preset)
         ed.render(&mut surf);
-        let has_rounded_corner = (50..100).any(|x| {
-            (0..29).any(|y| surf.cell_at(x, y).is_some_and(|c| c.ch == '╭'))
-        });
-        assert!(has_rounded_corner, "Helix preset should draw rounded box in bottom-right");
+        let has_rounded_corner =
+            (50..100).any(|x| (0..29).any(|y| surf.cell_at(x, y).is_some_and(|c| c.ch == '╭')));
+        assert!(
+            has_rounded_corner,
+            "Helix preset should draw rounded box in bottom-right"
+        );
 
         // Type `g` next -> live updates to `<leader>g · +Git` without re-delaying
         send_keys(&mut ed, &[key('g')]).await;
-        let wk2 = ed.active_which_key().expect("leader+g should show Git guide");
+        let wk2 = ed
+            .active_which_key()
+            .expect("leader+g should show Git guide");
         assert!(wk2.title.contains("+Git"));
-        assert!(wk2.items.iter().any(|i| i.key == "g" && i.desc.contains("Fugitive")));
+        assert!(
+            wk2.items
+                .iter()
+                .any(|i| i.key == "g" && i.desc.contains("Fugitive"))
+        );
 
         // Pressing Esc dismisses pending sequence and hides which-key (resets delay timer)
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
@@ -10819,9 +11489,16 @@ mod tests {
         send_keys(&mut ed, &[ctrl('w')]).await;
         assert!(ed.active_which_key().is_none());
         ed.pending_since = Some(std::time::Instant::now() - std::time::Duration::from_millis(250));
-        let wk_win = ed.active_which_key().expect("<C-w> should show Window guide after delay");
+        let wk_win = ed
+            .active_which_key()
+            .expect("<C-w> should show Window guide after delay");
         assert!(wk_win.title.contains("+Window"));
-        assert!(wk_win.items.iter().any(|i| i.key == "v" && i.desc.contains("vertical")));
+        assert!(
+            wk_win
+                .items
+                .iter()
+                .any(|i| i.key == "v" && i.desc.contains("vertical"))
+        );
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         assert!(ed.active_which_key().is_none());
     }
@@ -10835,7 +11512,10 @@ mod tests {
         let shared_clip = Arc::new(MemoryClipboard::new(Some("EXTERNAL")));
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
-        assert!(cfg.uses_system_clipboard(), "default config should use system clipboard");
+        assert!(
+            cfg.uses_system_clipboard(),
+            "default config should use system clipboard"
+        );
 
         let mut ed = Editor::new(
             dir.path().to_path_buf(),
@@ -11465,5 +12145,205 @@ on_save = false
             std::fs::canonicalize(ed2.active().kind.file_path().unwrap()).unwrap(),
             std::fs::canonicalize(&f2).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_cursor_always_visible_across_buffer_edits() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("edit.txt");
+        // Deliberately start with an empty file (no trailing newline)
+        std::fs::write(&file, "").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        let mut surface = Surface::new(80, 24);
+
+        async fn press_and_assert_cursor(
+            ed: &mut Editor,
+            surface: &mut Surface,
+            keys: &[KeyEvent],
+            ctx: &str,
+        ) {
+            for &k in keys {
+                ed.handle_key(k).await;
+                let pos = ed.render(surface);
+                assert!(
+                    pos.is_some(),
+                    "cursor disappeared during `{ctx}` after key {k:?} (mode={:?}, head={}, text={:?})",
+                    ed.mode,
+                    ed.active().cursors.primary().head,
+                    ed.active().text(),
+                );
+            }
+        }
+
+        // 1. Insert mode Enter / Backspace / Esc on empty buffer & EOF without trailing newline
+        press_and_assert_cursor(
+            &mut ed,
+            &mut surface,
+            &[
+                KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+                // Backspace all chars of last line -> buffer becomes "foo\n" with cursor at EOF
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+            "insert enter/bs/esc",
+        )
+        .await;
+
+        // 2. `o` on last line without trailing newline + Esc
+        std::fs::write(&file, "alpha").unwrap();
+        ed.open_path(&file).await.unwrap();
+        press_and_assert_cursor(
+            &mut ed,
+            &mut surface,
+            &[
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+            "open line below without trailing newline",
+        )
+        .await;
+
+        // 3. `cc`, `S`, `cap`, undo, redo on last line
+        std::fs::write(&file, "first\n\nlast line").unwrap();
+        ed.open_path(&file).await.unwrap();
+        press_and_assert_cursor(
+            &mut ed,
+            &mut surface,
+            &[
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+            "cc/undo/redo/cap on last line",
+        )
+        .await;
+
+        // 4. Replace mode to EOL + Esc
+        std::fs::write(&file, "ab\n").unwrap();
+        ed.open_path(&file).await.unwrap();
+        press_and_assert_cursor(
+            &mut ed,
+            &mut surface,
+            &[
+                KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+            "replace mode to eol",
+        )
+        .await;
+
+        // 5. Substitute removing last line content
+        std::fs::write(&file, "keep\ndrop\n").unwrap();
+        ed.open_path(&file).await.unwrap();
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)]).await;
+        ed.execute_ex_command("%s/drop//g").await;
+        assert!(
+            ed.render(&mut surface).is_some(),
+            "cursor must remain visible after :%s"
+        );
+
+        // 6. CRLF file editing
+        std::fs::write(&file, "one\r\ntwo\r\n").unwrap();
+        ed.open_path(&file).await.unwrap();
+        press_and_assert_cursor(
+            &mut ed,
+            &mut surface,
+            &[
+                KeyEvent::new(KeyCode::Char('$'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            ],
+            "crlf edits",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn e2e_cursor_always_visible_with_word_boundary_wrap() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("wrap.txt");
+        // 4 lines with words that wrap onto extra visual rows at word boundaries
+        std::fs::write(
+            &file,
+            "short1\nshort2\nabcdefghij 123456789012345 1234567890\nabcdefghij 123456789012345 1234567890\n",
+        )
+        .unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.wrap = true;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Small viewport (26 cols -> ~20 text cols, 8 rows -> 6 text rows)
+        let mut surface = Surface::new(26, 8);
+        assert!(ed.render(&mut surface).is_some());
+
+        // Move to bottom line, append long words at EOL so word-boundary wrapping pushes past text_h
+        let keys = [
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ];
+        for k in keys {
+            ed.handle_key(k).await;
+            assert!(
+                ed.render(&mut surface).is_some(),
+                "cursor disappeared under word-boundary wrap after {k:?}"
+            );
+        }
     }
 }

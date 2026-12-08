@@ -362,10 +362,15 @@ pub fn render_buffer_in_rect(
     let max_x = ox + w;
     let total_lines = buf.line_count();
     let (primary_line, _primary_col) = buf.cursor_line_col(buf.cursors.primary().head);
+    let render_lines = if is_focused {
+        total_lines.max(primary_line + 1).min(buf.rope.len_lines())
+    } else {
+        total_lines
+    };
 
     let is_oil = matches!(buf.kind, BufferKind::Oil(_));
     let sign_w: u16 = if opts.show_signcolumn { 2 } else { 0 };
-    let num_digits = total_lines.to_string().len().max(3) as u16;
+    let num_digits = render_lines.to_string().len().max(3) as u16;
     let linenr_end: u16 = sign_w + if opts.show_line_numbers { num_digits + 1 } else { 0 };
     let icon_w: u16 = if is_oil && opts.nerd_font { 3 } else { 0 };
     let gutter_w: u16 = (linenr_end + icon_w).min(w);
@@ -380,7 +385,7 @@ pub fn render_buffer_in_rect(
     };
 
     // O(log N) binary search once at viewport start for sorted highlights & cursors
-    let first_vis_line = buf.scroll_line.min(total_lines.saturating_sub(1));
+    let first_vis_line = buf.scroll_line.min(render_lines.saturating_sub(1));
     let first_vis_byte = buf.rope.line_to_byte(first_vis_line);
     let first_vis_char = buf.rope.line_to_char(first_vis_line);
 
@@ -398,7 +403,7 @@ pub fn render_buffer_in_rect(
     while screen_row < text_height {
         let mut y = oy + screen_row as u16;
 
-        if line_idx >= total_lines {
+        if line_idx >= render_lines {
             surface.set(ox, y, '~', theme.line_nr);
             screen_row += 1;
             line_idx += 1;
@@ -543,11 +548,13 @@ pub fn render_buffer_in_rect(
                     while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
                         cursor_idx += 1;
                     }
-                    if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
-                        let is_prim = cursor_idx == primary_idx;
+                    let mut scan = cursor_idx;
+                    while scan < cursors.len() && cursors[scan].head == abs_char {
+                        let is_prim = scan == primary_idx;
                         if concealed_cursor_is_primary != Some(true) {
                             concealed_cursor_is_primary = Some(is_prim);
                         }
+                        scan += 1;
                     }
                 }
                 byte_offset += ch.len_utf8();
@@ -627,16 +634,25 @@ pub fn render_buffer_in_rect(
                     while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
                         cursor_idx += 1;
                     }
-                    if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
-                        if cursor_idx == primary_idx {
-                            if opts.cursor_is_block {
-                                style = theme.cursor_primary;
-                                is_primary_block_cursor = true;
-                            }
-                            primary_screen_pos = Some((ox + x, y));
+                    let mut has_primary = false;
+                    let mut has_secondary = false;
+                    let mut scan = cursor_idx;
+                    while scan < cursors.len() && cursors[scan].head == abs_char {
+                        if scan == primary_idx {
+                            has_primary = true;
                         } else {
-                            style = theme.cursor_secondary;
+                            has_secondary = true;
                         }
+                        scan += 1;
+                    }
+                    if has_primary {
+                        if opts.cursor_is_block {
+                            style = theme.cursor_primary;
+                            is_primary_block_cursor = true;
+                        }
+                        primary_screen_pos = Some((ox + x, y));
+                    } else if has_secondary {
+                        style = theme.cursor_secondary;
                     } else if visible_col == 0
                         && let Some(is_prim) = concealed_cursor_is_primary.take()
                     {
@@ -694,23 +710,40 @@ pub fn render_buffer_in_rect(
             visible_col += 1;
         }
 
-        // Render cursors positioned at end-of-line (e.g., empty line or Insert mode EOL)
+        // Render cursors positioned at end-of-line (e.g., empty line, Insert mode EOL, or CRLF)
         if !line_clipped_bottom {
             if is_focused {
                 let eol_char = line_start_char + char_offset;
+                let line_end_char = line_start_char + line_slice.len_chars();
                 while cursor_idx < cursors.len() && cursors[cursor_idx].head < eol_char {
                     cursor_idx += 1;
                 }
-                if cursor_idx < cursors.len() && cursors[cursor_idx].head == eol_char {
+                let mut has_primary = false;
+                let mut has_secondary = false;
+                let mut scan = cursor_idx;
+                while scan < cursors.len()
+                    && (cursors[scan].head == eol_char
+                        || (cursors[scan].head > eol_char && cursors[scan].head < line_end_char))
+                {
+                    if scan == primary_idx {
+                        has_primary = true;
+                    } else {
+                        has_secondary = true;
+                    }
+                    scan += 1;
+                }
+                if has_primary || has_secondary {
                     if wrap && x >= w {
                         if screen_row + 1 < text_height {
                             screen_row += 1;
                             y = oy + screen_row as u16;
                             x = gutter_w;
+                        } else {
+                            x = w.saturating_sub(1);
                         }
                     }
                     if x < w {
-                        if cursor_idx == primary_idx {
+                        if has_primary {
                             if opts.cursor_is_block {
                                 surface.set(ox + x, y, ' ', theme.cursor_primary);
                             }
@@ -749,6 +782,12 @@ pub fn render_buffer_in_rect(
                 }
             }
             screen_row += 1;
+        } else if is_focused && line_idx == primary_line && primary_screen_pos.is_none() {
+            // Single wrapped line exceeded viewport height before reaching the primary cursor:
+            // keep the cursor visible at the bottom-right cell rather than hiding it.
+            let fx = w.saturating_sub(1);
+            let fy = oy + (text_height - 1) as u16;
+            primary_screen_pos = Some((ox + fx, fy));
         }
         line_idx += 1;
     }
