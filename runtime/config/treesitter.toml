@@ -1,0 +1,36 @@
+# Tree-sitter languages & dynamic parser/query paths (inferred from lua/plugins/core/treesitter.lua)
+# Run `scripts/build-parsers.sh` to compile parsers into ~/.local/share/vee/parsers/
+[treesitter]
+languages = [
+  "bash",
+  "c",
+  "c3",
+  "caddy",
+  "comment",
+  "cpp",
+  "css",
+  "diff",
+  "go",
+  "javascript",
+  "jsdoc",
+  "json",
+  "lua",
+  "markdown",
+  "markdown_inline",
+  "nu",
+  "python",
+  "regex",
+  "rust",
+  "sql",
+  "toml",
+  "tsx",
+  "typescript",
+  "typst",
+  "vim",
+  "vimdoc",
+  "yaml",
+  "zig",
+]
+# Optional extra directories searched for `<lang>.so` parsers and `nvim-treesitter` queries:
+# parser_dirs = []
+# query_dirs = []

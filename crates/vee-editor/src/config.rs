@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -978,66 +979,90 @@ impl Default for EditorConfig {
 }
 
 impl EditorConfig {
+    fn apply_editor_overrides(&mut self) {
+        if let Some(ov) = self.editor.take() {
+            if let Some(v) = ov.show_line_numbers {
+                self.show_line_numbers = v;
+            }
+            if let Some(v) = ov.relative_line_numbers {
+                self.relative_line_numbers = v;
+            }
+            if let Some(v) = ov.show_signcolumn {
+                self.show_signcolumn = v;
+            }
+            if let Some(v) = ov.nerd_font {
+                self.nerd_font = v;
+            }
+            if let Some(v) = ov.scrolloff {
+                self.scrolloff = v;
+            }
+            if let Some(v) = ov.tab_size {
+                self.tab_size = v;
+            }
+            if let Some(v) = ov.leader {
+                self.leader = v;
+            }
+            if let Some(v) = ov.trim_trailing_whitespace {
+                self.trim_trailing_whitespace = v;
+            }
+            if let Some(v) = ov.enable_lsp {
+                self.enable_lsp = v;
+            }
+            if let Some(v) = ov.wrap {
+                self.wrap = v;
+            }
+            if let Some(v) = ov.highlight_yank {
+                self.highlight_yank = v;
+            }
+            if let Some(v) = ov.highlight_yank_timeout_ms {
+                self.highlight_yank_timeout_ms = v;
+            }
+            if let Some(v) = ov.hide_cmdline {
+                self.hide_cmdline = v;
+            }
+            if let Some(v) = ov.clipboard {
+                self.clipboard = v;
+            }
+            if let Some(v) = ov.undofile {
+                self.undofile = v;
+            }
+            if let Some(v) = ov.undodir {
+                self.undodir = Some(v);
+            }
+            if let Some(v) = ov.ignorecase {
+                self.ignorecase = v;
+            }
+            if let Some(v) = ov.smartcase {
+                self.smartcase = v;
+            }
+        }
+    }
+
     /// Parses `config.toml` supporting both flat fields and Helix-style `[editor]` + `[keys.*]`.
     pub fn from_toml_str(s: &str) -> anyhow::Result<Self> {
         let mut cfg: Self = toml::from_str(s)?;
-        if let Some(ov) = cfg.editor.take() {
-            if let Some(v) = ov.show_line_numbers {
-                cfg.show_line_numbers = v;
-            }
-            if let Some(v) = ov.relative_line_numbers {
-                cfg.relative_line_numbers = v;
-            }
-            if let Some(v) = ov.show_signcolumn {
-                cfg.show_signcolumn = v;
-            }
-            if let Some(v) = ov.nerd_font {
-                cfg.nerd_font = v;
-            }
-            if let Some(v) = ov.scrolloff {
-                cfg.scrolloff = v;
-            }
-            if let Some(v) = ov.tab_size {
-                cfg.tab_size = v;
-            }
-            if let Some(v) = ov.leader {
-                cfg.leader = v;
-            }
-            if let Some(v) = ov.trim_trailing_whitespace {
-                cfg.trim_trailing_whitespace = v;
-            }
-            if let Some(v) = ov.enable_lsp {
-                cfg.enable_lsp = v;
-            }
-            if let Some(v) = ov.wrap {
-                cfg.wrap = v;
-            }
-            if let Some(v) = ov.highlight_yank {
-                cfg.highlight_yank = v;
-            }
-            if let Some(v) = ov.highlight_yank_timeout_ms {
-                cfg.highlight_yank_timeout_ms = v;
-            }
-            if let Some(v) = ov.hide_cmdline {
-                cfg.hide_cmdline = v;
-            }
-            if let Some(v) = ov.clipboard {
-                cfg.clipboard = v;
-            }
-            if let Some(v) = ov.undofile {
-                cfg.undofile = v;
-            }
-            if let Some(v) = ov.undodir {
-                cfg.undodir = Some(v);
-            }
-            if let Some(v) = ov.ignorecase {
-                cfg.ignorecase = v;
-            }
-            if let Some(v) = ov.smartcase {
-                cfg.smartcase = v;
-            }
-        }
+        cfg.apply_editor_overrides();
         Ok(cfg)
+    }
+
+    /// Deserializes an `EditorConfig` from a merged `toml::Table`.
+    fn from_toml_table(table: toml::Table) -> anyhow::Result<Self> {
+        let mut cfg: Self = toml::Value::Table(table).try_into()?;
+        cfg.apply_editor_overrides();
+        Ok(cfg)
+    }
+
+    /// Loads `config.toml` from `path`, recursively resolving any top-level `imports = [...]`.
+    /// Imported files are merged in order; the importing file's own keys override imported ones.
+    pub fn from_file(path: &Path) -> anyhow::Result<Self> {
+        let mut visited = HashSet::new();
+        let merged = load_toml_table_with_imports(path, &mut visited)?;
+        Self::from_toml_table(merged)
+    }
+
+    /// Loads `config.toml` (and any `imports`) from a configuration directory.
+    pub fn from_dir(dir: &Path) -> anyhow::Result<Self> {
+        Self::from_file(&dir.join("config.toml"))
     }
 
     pub fn uses_system_clipboard(&self) -> bool {
@@ -1153,10 +1178,81 @@ impl LanguagesConfig {
     }
 }
 
+fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
+    for (k, v) in overlay {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(base_tbl)), toml::Value::Table(overlay_tbl)) => {
+                merge_toml_tables(base_tbl, overlay_tbl);
+            }
+            (_, val) => {
+                base.insert(k, val);
+            }
+        }
+    }
+}
+
+fn load_toml_table_with_imports(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> anyhow::Result<toml::Table> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(toml::Table::new());
+    }
+
+    let raw = std::fs::read_to_string(path)?;
+    let mut own: toml::Table = toml::from_str(&raw)?;
+    let mut merged = toml::Table::new();
+
+    if let Some(toml::Value::Array(items)) = own.remove("imports") {
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        for item in items {
+            let Some(rel) = item.as_str() else {
+                continue;
+            };
+            let expanded = expand_tilde(Path::new(rel));
+            let target = if expanded.is_absolute() {
+                expanded
+            } else {
+                base_dir.join(expanded)
+            };
+            if target.is_dir() {
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(&target)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("toml")
+                    })
+                    .collect();
+                entries.sort();
+                for entry in entries {
+                    let child = load_toml_table_with_imports(&entry, visited)?;
+                    merge_toml_tables(&mut merged, child);
+                }
+            } else {
+                let child = load_toml_table_with_imports(&target, visited)?;
+                merge_toml_tables(&mut merged, child);
+            }
+        }
+    }
+
+    merge_toml_tables(&mut merged, own);
+    Ok(merged)
+}
+
+fn config_dir_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("vee"));
+    }
+    home.map(PathBuf::from).map(|h| h.join(".config/vee"))
+}
+
 pub fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| h.join(".config/vee"))
+    config_dir_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 pub fn state_dir() -> Option<PathBuf> {
@@ -1194,10 +1290,7 @@ pub fn load_config() -> (EditorConfig, LanguagesConfig) {
     let Some(dir) = config_dir() else {
         return (EditorConfig::default(), LanguagesConfig::default());
     };
-    let editor_cfg = std::fs::read_to_string(dir.join("config.toml"))
-        .ok()
-        .and_then(|s| EditorConfig::from_toml_str(&s).ok())
-        .unwrap_or_default();
+    let editor_cfg = EditorConfig::from_dir(&dir).unwrap_or_default();
 
     let mut langs = LanguagesConfig::default();
     if let Ok(s) = std::fs::read_to_string(dir.join("languages.toml")) {
@@ -1261,8 +1354,8 @@ enabled = false
 
     #[test]
     fn runtime_config_toml_parses_cleanly() {
-        let raw = include_str!("../../../runtime/config.toml");
-        let cfg = EditorConfig::from_toml_str(raw).expect("runtime/config.toml must parse");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml");
+        let cfg = EditorConfig::from_file(&path).expect("runtime/config.toml must parse");
         assert!(cfg.lsp.enabled);
         assert_eq!(
             cfg.lsp.bin_dirs,
@@ -1274,6 +1367,89 @@ enabled = false
         assert!(cfg.format.on_save);
         assert!(cfg.format.formatters.contains_key("rust"));
         assert!(cfg.format.formatters.contains_key("lua"));
+        assert!(cfg.treesitter.languages.contains(&"rust".to_string()));
+        assert!(cfg.surround.char_aliases().contains_key(&'j'));
+        assert!(cfg.keys.normal.contains_key("H"));
+    }
+
+    #[test]
+    fn config_dir_respects_xdg_config_home() {
+        assert_eq!(
+            config_dir_from(Some(OsStr::new("/tmp/xdg")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/tmp/xdg/vee"))
+        );
+        assert_eq!(
+            config_dir_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/vee"))
+        );
+        assert_eq!(
+            config_dir_from(None, Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/vee"))
+        );
+        assert_eq!(config_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn from_file_merges_imports_directories_and_breaks_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("conf.d");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        std::fs::write(
+            sub.join("01-lsp.toml"),
+            r#"
+[lsp]
+enabled = true
+
+[lsp.servers.rust]
+command = "rust-analyzer"
+
+[keys.normal]
+H = "goto_first_nonwhitespace"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            sub.join("02-extra.toml"),
+            r#"
+imports = ["../config.toml"]
+
+[lsp.servers.lua]
+command = "lua-language-server"
+
+[keys.normal]
+L = "goto_line_end"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"
+imports = ["conf.d"]
+theme = "default"
+
+[editor]
+tab_size = 2
+
+[keys.normal]
+H = "no_op"
+"#,
+        )
+        .unwrap();
+
+        let cfg = EditorConfig::from_dir(dir.path()).unwrap();
+        assert_eq!(cfg.theme, "default");
+        assert_eq!(cfg.tab_size, 2);
+        assert!(cfg.lsp.servers.contains_key("rust"));
+        assert!(cfg.lsp.servers.contains_key("lua"));
+        // Deep-merged [keys.normal]: L from 02-extra.toml preserved, H overridden by config.toml
+        assert!(cfg.keys.normal.contains_key("L"));
+        assert_eq!(
+            cfg.keys.normal.get("H").and_then(|v| v.as_str()),
+            Some("no_op")
+        );
     }
 
     #[test]

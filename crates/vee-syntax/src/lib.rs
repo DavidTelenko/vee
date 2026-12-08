@@ -82,7 +82,9 @@ pub fn default_parser_dirs() -> Vec<PathBuf> {
 
 pub fn default_query_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg).join("vee/queries"));
+    } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         dirs.push(home.join(".config/vee/queries"));
     }
     if let Some(repo_root) = workspace_runtime_root() {

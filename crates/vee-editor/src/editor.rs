@@ -394,7 +394,7 @@ impl Editor {
         let git_branch = git_root.as_deref().and_then(vee_git::current_branch);
 
         let fff = if init_fff {
-            let db_dir = crate::config::config_dir().map(|d| d.join("fff-db"));
+            let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
             FffEngine::new(&workspace_root, db_dir.as_deref()).ok()
         } else {
             None
@@ -902,7 +902,7 @@ impl Editor {
         self.git_root = vee_git::find_repo_root(&self.workspace_root);
         self.git_branch = self.git_root.as_deref().and_then(vee_git::current_branch);
         if self.fff.is_some() {
-            let db_dir = crate::config::config_dir().map(|d| d.join("fff-db"));
+            let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
             self.fff = FffEngine::new(&self.workspace_root, db_dir.as_deref()).ok();
         }
         self.status_message = format!("root: {}", self.workspace_root.display());
@@ -10853,8 +10853,9 @@ mod tests {
     #[tokio::test]
     async fn e2e_spider_hop_and_zen_signcolumn() {
         let dir = tempdir().unwrap();
-        let runtime_toml = include_str!("../../../runtime/config.toml");
-        let mut cfg = EditorConfig::from_toml_str(runtime_toml).unwrap();
+        let runtime_cfg_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml");
+        let mut cfg = EditorConfig::from_file(&runtime_cfg_path).unwrap();
         cfg.enable_lsp = false;
         assert!(cfg.spider.enabled);
         assert!(cfg.spider.subword_movement);
@@ -12259,12 +12260,10 @@ mod tests {
         assert_eq!(ed.active().text(), "(x)");
 
         // 9. Verify reference `runtime/config.toml` parses cleanly with surround keybindings & aliases
-        let ref_toml = std::fs::read_to_string(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml"),
-        )
-        .unwrap();
+        let ref_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml");
         let parsed =
-            EditorConfig::from_toml_str(&ref_toml).expect("runtime/config.toml must parse");
+            EditorConfig::from_file(&ref_path).expect("runtime/config.toml must parse");
         assert!(parsed.surround.enabled);
         assert!(parsed.surround.char_aliases().contains_key(&'j'));
     }
