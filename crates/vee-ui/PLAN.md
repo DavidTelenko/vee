@@ -1,10 +1,10 @@
-# Plan: Hide Line Numbers in Finder Results (Configurable)
+# Plan: Show Invisible Symbols (`list` / `listchars`)
 
 1. In `crates/vee-ui/src/viewport.rs`:
-   - Add `pub show_line_numbers: bool` (default `false`) to `FinderLayout`.
-   - In `render_overlay` for `Overlay::Finder`, only render the preview pane line-number gutter when `layout.show_line_numbers` is `true`.
-2. In `crates/vee-editor/src/config.rs` and `runtime/config.toml`:
-   - Add `pub show_line_numbers: bool` (default `false`) to `FinderConfig` (`[finder]`).
-3. In `crates/vee-editor/src/editor.rs`:
-   - Omit line-number prefixes in `PickerKind::CurrentBuffer` and `PickerKind::LiveGrep` results when `!self.config.finder.show_line_numbers`.
-4. Add unit tests verifying line numbers are hidden by default in finder results/preview and shown when `show_line_numbers = true`.
+   - Add `ListCharsOptions { enabled, space, tab, trail, nbsp }` defaulting to Neovim config (`enabled = true`, `space = '·'`, `tab = '·'`, `trail = '·'`, `nbsp = '+'`) and re-export from `vee-ui`.
+   - Add `pub list_chars: ListCharsOptions` to `ViewportOptions`.
+   - In `render_buffer`, render spaces, tabs, trailing whitespace, and NBSP using `list_chars` glyphs with muted foreground (`theme.line_nr.fg`) when enabled (skipped in Oil buffers).
+2. In `crates/vee-editor/src/config.rs`, `crates/vee-editor/src/editor.rs`, and `runtime/config.toml`:
+   - Add `[listchars]` TOML config section (`enabled`, `space`, `tab`, `trail`, `nbsp`).
+   - Support `:set list` and `:set nolist` Ex commands.
+3. Add unit tests in `vee-ui` verifying `·` and `+` rendering when enabled and standard spaces when disabled.

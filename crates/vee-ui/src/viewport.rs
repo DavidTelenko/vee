@@ -140,6 +140,28 @@ pub struct HopHint {
     pub label: String,
 }
 
+/// Configuration for rendering invisible whitespace symbols (mirrors Neovim `list` + `listchars`).
+#[derive(Debug, Clone)]
+pub struct ListCharsOptions {
+    pub enabled: bool,
+    pub space: char,
+    pub tab: char,
+    pub trail: char,
+    pub nbsp: char,
+}
+
+impl Default for ListCharsOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            space: '·',
+            tab: '·',
+            trail: '·',
+            nbsp: '+',
+        }
+    }
+}
+
 /// Render options for the main single-viewport buffer display.
 #[derive(Debug, Clone)]
 pub struct ViewportOptions {
@@ -147,6 +169,7 @@ pub struct ViewportOptions {
     pub relative_line_numbers: bool,
     pub show_signcolumn: bool,
     pub nerd_font: bool,
+    pub list_chars: ListCharsOptions,
     pub mode_name: String,
     pub is_visual: bool,
     pub is_visual_line: bool,
@@ -173,6 +196,7 @@ impl Default for ViewportOptions {
             relative_line_numbers: true,
             show_signcolumn: true,
             nerd_font: true,
+            list_chars: ListCharsOptions::default(),
             mode_name: "NORMAL".to_string(),
             is_visual: false,
             is_visual_line: false,
@@ -395,6 +419,19 @@ pub fn render_buffer(
             });
 
         let mut line_clipped_bottom = false;
+        let show_invis = opts.list_chars.enabled && !is_oil;
+        let trail_start_char = if show_invis {
+            let mut end = line_slice.len_chars();
+            while end > 0 && matches!(line_slice.char(end - 1), '\n' | '\r') {
+                end -= 1;
+            }
+            while end > 0 && matches!(line_slice.char(end - 1), ' ' | '\t') {
+                end -= 1;
+            }
+            end
+        } else {
+            usize::MAX
+        };
         for ch in line_slice.chars() {
             if ch == '\n' || ch == '\r' {
                 break;
@@ -491,8 +528,45 @@ pub fn render_buffer(
                     }
                 }
 
-                let display_ch = if ch == '\t' { ' ' } else { ch };
-                surface.set(x, y, display_ch, style);
+                let is_primary_block_cursor = cursor_idx < cursors.len()
+                    && cursors[cursor_idx].head == abs_char
+                    && cursor_idx == primary_idx
+                    && opts.cursor_is_block;
+                let (display_ch, cell_style) = if show_invis {
+                    match ch {
+                        ' ' => {
+                            let sym = if char_offset >= trail_start_char {
+                                opts.list_chars.trail
+                            } else {
+                                opts.list_chars.space
+                            };
+                            let mut st = style;
+                            if !is_primary_block_cursor {
+                                st.fg = theme.line_nr.fg;
+                            }
+                            (sym, st)
+                        }
+                        '\t' => {
+                            let mut st = style;
+                            if !is_primary_block_cursor {
+                                st.fg = theme.line_nr.fg;
+                            }
+                            (opts.list_chars.tab, st)
+                        }
+                        '\u{00a0}' => {
+                            let mut st = style;
+                            if !is_primary_block_cursor {
+                                st.fg = theme.line_nr.fg;
+                            }
+                            (opts.list_chars.nbsp, st)
+                        }
+                        _ => (ch, style),
+                    }
+                } else {
+                    let display_ch = if ch == '\t' { ' ' } else { ch };
+                    (display_ch, style)
+                };
+                surface.set(x, y, display_ch, cell_style);
                 x += 1;
             }
             byte_offset += ch.len_utf8();
@@ -1245,5 +1319,42 @@ mod tests {
         let cursor_plain = render_buffer(&mut surface_plain, &buf, &theme, &opts_plain);
         assert_eq!(cursor_plain, Some((6, 0)));
         assert_eq!(surface_plain.cell_at(6, 0).unwrap().ch, '.');
+    }
+
+    #[test]
+    fn render_buffer_shows_invisible_whitespace_symbols_when_listchars_enabled() {
+        use vee_core::{Buffer, BufferId, BufferKind};
+        let buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Scratch("invis".into()),
+            "a b\tc\u{00a0}d \n",
+        );
+        let mut surface = Surface::new(20, 5);
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = false;
+        opts.list_chars = ListCharsOptions {
+            enabled: true,
+            space: '·',
+            tab: '→',
+            trail: '•',
+            nbsp: '+',
+        };
+
+        render_buffer(&mut surface, &buf, &theme, &opts);
+        assert_eq!(surface.cell_at(0, 0).unwrap().ch, 'a');
+        assert_eq!(surface.cell_at(1, 0).unwrap().ch, '·');
+        assert_eq!(surface.cell_at(1, 0).unwrap().style.fg, theme.line_nr.fg);
+        assert_eq!(surface.cell_at(3, 0).unwrap().ch, '→');
+        assert_eq!(surface.cell_at(5, 0).unwrap().ch, '+');
+        assert_eq!(surface.cell_at(7, 0).unwrap().ch, '•');
+
+        // Disabled -> spaces render as plain ' '
+        opts.list_chars.enabled = false;
+        let mut surface_off = Surface::new(20, 5);
+        render_buffer(&mut surface_off, &buf, &theme, &opts);
+        assert_eq!(surface_off.cell_at(1, 0).unwrap().ch, ' ');
+        assert_eq!(surface_off.cell_at(7, 0).unwrap().ch, ' ');
     }
 }

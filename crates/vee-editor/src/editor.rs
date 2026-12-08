@@ -4953,6 +4953,9 @@ impl Editor {
                         self.active_mut().scroll_col = 0;
                     }
                 }
+                "list" => self.config.listchars.enabled = true,
+                "nolist" => self.config.listchars.enabled = false,
+                "list!" => self.config.listchars.enabled = !self.config.listchars.enabled,
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
             _ => {
@@ -6267,6 +6270,7 @@ impl Editor {
             relative_line_numbers: self.config.relative_line_numbers,
             show_signcolumn: self.config.show_signcolumn,
             nerd_font: self.config.nerd_font,
+            list_chars: self.config.listchars.to_options(),
             mode_name: self.mode.label().to_string(),
             is_visual: matches!(self.mode, Mode::Visual | Mode::VisualBlock),
             is_visual_line: self.mode == Mode::VisualLine,

@@ -24,6 +24,14 @@ visual = "block"
 replace = "underline"
 command = "bar"
 
+# Invisible whitespace symbols (replicates Neovim `list = true`, `listchars = 'tab:· ,trail:·,nbsp:+,space:·'`)
+[listchars]
+enabled = true
+space = "·"
+tab = "·"
+trail = "·"
+nbsp = "+"
+
 # Zen mode settings (inferred from ~/.configs/configs/nvim/lua/helpers/zen.lua)
 [zen]
 start_enabled = true

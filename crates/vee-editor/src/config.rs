@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use vee_format::FormatterSpec;
 use vee_ui::{
-    BorderStyle, FinderLayout, LualineOptions, PreviewPosition, PromptPosition, ResultsOrder, Theme,
+    BorderStyle, FinderLayout, ListCharsOptions, LualineOptions, PreviewPosition, PromptPosition,
+    ResultsOrder, Theme,
 };
 
 use crate::keymap::KeysConfig;
@@ -310,6 +311,42 @@ struct EditorOverrides {
     wrap: Option<bool>,
 }
 
+/// Invisible whitespace symbol configuration (`[listchars]` in `config.toml`),
+/// replicating Neovim `vim.o.list = true` and `vim.o.listchars = 'tab:· ,trail:·,nbsp:+,space:·'`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListCharsConfig {
+    pub enabled: bool,
+    pub space: String,
+    pub tab: String,
+    pub trail: String,
+    pub nbsp: String,
+}
+
+impl Default for ListCharsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            space: "·".to_string(),
+            tab: "·".to_string(),
+            trail: "·".to_string(),
+            nbsp: "+".to_string(),
+        }
+    }
+}
+
+impl ListCharsConfig {
+    pub fn to_options(&self) -> ListCharsOptions {
+        ListCharsOptions {
+            enabled: self.enabled,
+            space: self.space.chars().next().unwrap_or('·'),
+            tab: self.tab.chars().next().unwrap_or('·'),
+            trail: self.trail.chars().next().unwrap_or('·'),
+            nbsp: self.nbsp.chars().next().unwrap_or('+'),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorConfig {
@@ -348,6 +385,9 @@ pub struct EditorConfig {
     /// Per-mode terminal cursor shapes (`[cursor]`).
     #[serde(default)]
     pub cursor: CursorShapeConfig,
+    /// Invisible whitespace symbols (`[listchars]`).
+    #[serde(default)]
+    pub listchars: ListCharsConfig,
 }
 
 impl Default for EditorConfig {
@@ -372,6 +412,7 @@ impl Default for EditorConfig {
             hop: HopConfig::default(),
             lualine: LualineConfig::default(),
             cursor: CursorShapeConfig::default(),
+            listchars: ListCharsConfig::default(),
         }
     }
 }
