@@ -89,7 +89,7 @@ section_z = ["location"]
 width = 1.0                  # 0.1..=1.0 fraction of terminal width
 height = 1.0                 # 0.1..=1.0 fraction of terminal height
 prompt = "> "
-pointer = "● "
+pointer = ""
 show_line_numbers = false
 prompt_position = "bottom"   # "bottom" | "top"
 results_order = "bottom_to_top" # "bottom_to_top" | "top_to_bottom"

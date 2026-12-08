@@ -83,6 +83,8 @@ pub struct PickerItem {
     pub buffer_id: Option<BufferId>,
     pub preview_override: Option<Vec<String>>,
     pub git_status: Option<String>,
+    /// Optional `fff.nvim`-style frecency indicator `(emoji, total_score)`.
+    pub frecency: Option<(char, i32)>,
 }
 
 /// Persistent pre-indexed finder engine built directly on `fff-search`.
@@ -178,6 +180,21 @@ impl FffEngine {
                 let git_status = fff_search::git::format_git_status_opt(item.git_status)
                     .filter(|s| !matches!(*s, "clean" | "ignored"))
                     .map(str::to_string);
+                let total_frec = item.total_frecency_score();
+                let frecency = if total_frec > 0 {
+                    let indicator = if item.modification_frecency_score >= 6 {
+                        '🔥'
+                    } else if item.access_frecency_score >= 4 {
+                        '⭐'
+                    } else if total_frec >= 3 {
+                        '✨'
+                    } else {
+                        '•'
+                    };
+                    Some((indicator, total_frec))
+                } else {
+                    None
+                };
                 PickerItem {
                     display: rel,
                     path: Some(full),
@@ -186,6 +203,7 @@ impl FffEngine {
                     buffer_id: None,
                     preview_override: None,
                     git_status,
+                    frecency,
                 }
             })
             .collect()
@@ -241,6 +259,7 @@ impl FffEngine {
                     buffer_id: None,
                     preview_override: None,
                     git_status,
+                    frecency: None,
                 })
             })
             .collect();

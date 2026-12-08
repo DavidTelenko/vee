@@ -27,7 +27,7 @@
 "ui.finder.border" = { fg = "gray", bg = "bg" }
 "ui.finder.title" = { fg = "light2", bg = "bg", modifiers = ["bold"] }
 "ui.finder.prompt" = { fg = "light1", bg = "bg" }
-"ui.finder.selected" = { fg = "light0", bg = "dark0_hard", modifiers = ["bold"] }
+"ui.finder.selected" = { fg = "light1", bg = "dark2" }
 "ui.finder.preview" = { fg = "light1", bg = "bg" }
 
 "diff.plus" = { fg = "bright_green" }

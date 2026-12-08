@@ -689,6 +689,7 @@ impl Editor {
                         buffer_id: Some(*id),
                         preview_override: None,
                         git_status: None,
+                        frecency: None,
                     })
                 })
                 .collect(),
@@ -714,6 +715,7 @@ impl Editor {
                             buffer_id: Some(b.id),
                             preview_override: None,
                             git_status: None,
+                            frecency: None,
                         });
                     }
                 }
@@ -739,6 +741,7 @@ impl Editor {
                         buffer_id: Some(active_id),
                         preview_override: None,
                         git_status: None,
+                        frecency: None,
                     })
                     .collect()
             }
@@ -759,6 +762,7 @@ impl Editor {
                                 buffer_id: None,
                                 preview_override: Some(show.lines().map(String::from).collect()),
                                 git_status: None,
+                                frecency: None,
                             }
                         })
                         .collect()
@@ -916,6 +920,7 @@ impl Editor {
                     display,
                     path: i.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     git_status: i.git_status.clone(),
+                    frecency: i.frecency,
                 }
             })
             .collect();
@@ -5421,6 +5426,7 @@ impl Editor {
                         buffer_id: None,
                         preview_override: None,
                         git_status: None,
+                        frecency: None,
                     })
                     .collect();
             }
@@ -5451,6 +5457,7 @@ impl Editor {
                         buffer_id: Some(self.active_buffer),
                         preview_override: None,
                         git_status: None,
+                        frecency: None,
                     })
                     .collect();
             }

@@ -195,6 +195,12 @@ impl Surface {
                 if cell == self.previous[idx] {
                     continue;
                 }
+                if cell.ch == '\0' {
+                    // Continuation cell of a 2-column wide character (e.g. emoji)
+                    self.previous[idx] = cell;
+                    last_pos = Some((x, y));
+                    continue;
+                }
                 let need_move = match last_pos {
                     Some((lx, ly)) => ly != y || lx + 1 != x,
                     None => true,

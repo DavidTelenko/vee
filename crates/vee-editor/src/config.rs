@@ -34,7 +34,7 @@ impl Default for FinderConfig {
             width: 1.0,
             height: 1.0,
             prompt: "> ".to_string(),
-            pointer: "● ".to_string(),
+            pointer: String::new(),
             show_line_numbers: false,
             prompt_position: "bottom".to_string(),
             results_order: "bottom_to_top".to_string(),

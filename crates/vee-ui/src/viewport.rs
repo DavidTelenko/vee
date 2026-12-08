@@ -89,7 +89,7 @@ impl Default for FinderLayout {
             width: 1.0,
             height: 1.0,
             prompt_prefix: "> ".to_string(),
-            pointer: "● ".to_string(),
+            pointer: String::new(),
             nerd_font: true,
             show_line_numbers: false,
             prompt_position: PromptPosition::Bottom,
@@ -110,6 +110,8 @@ pub struct FinderResultItem {
     pub path: Option<String>,
     /// Optional git status label (e.g. `"modified"`, `"untracked"`, `"staged_new"`, `"deleted"`).
     pub git_status: Option<String>,
+    /// Optional `fff.nvim`-style frecency indicator `(emoji, score)`.
+    pub frecency: Option<(char, i32)>,
 }
 
 impl From<String> for FinderResultItem {
@@ -118,6 +120,7 @@ impl From<String> for FinderResultItem {
             display,
             path: None,
             git_status: None,
+            frecency: None,
         }
     }
 }
@@ -128,6 +131,7 @@ impl From<&str> for FinderResultItem {
             display: display.to_string(),
             path: None,
             git_status: None,
+            frecency: None,
         }
     }
 }
@@ -931,7 +935,9 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             };
             let pointer_width = layout.pointer.chars().count();
             let unselected_prefix: String = " ".repeat(pointer_width);
-            let max_x = mx + mw.saturating_sub(1);
+            let bar_start_x = mx + 2;
+            let bar_end_x = mx + mw.saturating_sub(2);
+            let num_fg = theme.style_for_capture("constant.numeric").fg;
             for (i, item) in results.iter().skip(scroll).take(visible_rows).enumerate() {
                 let row_y = match layout.results_order {
                     ResultsOrder::BottomToTop => res_y + res_h.saturating_sub(2) - i as u16,
@@ -944,16 +950,51 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     theme.finder_bg
                 };
                 if is_sel {
-                    for cx in (mx + 1)..max_x {
+                    for cx in bar_start_x..bar_end_x {
                         surface.set(cx, row_y, ' ', st);
                     }
                 }
-                let prefix = if is_sel {
-                    layout.pointer.as_str()
-                } else {
-                    unselected_prefix.as_str()
-                };
-                let mut cx = surface.put_str(mx + 1, row_y, prefix, st, max_x);
+                let mut cx = bar_start_x;
+
+                // 1. Left git status sign bar (`fff.nvim` style: `┆` untracked, `┃` modified/staged, `▁` deleted)
+                let git_sign = item.git_status.as_deref().and_then(|s| match s {
+                    "untracked" | "ignored" => Some(('┆', theme.git_change.fg)),
+                    "modified" => Some(('┃', theme.diag_warn.fg)),
+                    "staged_new" | "staged_modified" => Some(('┃', theme.git_add.fg)),
+                    "deleted" | "staged_deleted" => Some(('▁', theme.git_delete.fg)),
+                    "renamed" => Some(('┃', theme.diag_info.fg)),
+                    _ => None,
+                });
+                if cx < bar_end_x {
+                    if let Some((sign_ch, sign_fg)) = git_sign {
+                        let sign_style = Style {
+                            fg: sign_fg,
+                            bg: st.bg,
+                            bold: false,
+                            ..Style::default()
+                        };
+                        surface.set(cx, row_y, sign_ch, sign_style);
+                    } else {
+                        surface.set(cx, row_y, ' ', st);
+                    }
+                    cx += 1;
+                }
+                if cx < bar_end_x {
+                    surface.set(cx, row_y, ' ', st);
+                    cx += 1;
+                }
+
+                // 2. Optional user-configured pointer prefix
+                if !layout.pointer.is_empty() {
+                    let prefix = if is_sel {
+                        layout.pointer.as_str()
+                    } else {
+                        unselected_prefix.as_str()
+                    };
+                    cx = surface.put_str(cx, row_y, prefix, st, bar_end_x);
+                }
+
+                // 3. Nerd Font devicon (icon + trailing space share exact `icon_style` so bg is seamless)
                 if layout.nerd_font
                     && let Some(path) = &item.path
                 {
@@ -968,42 +1009,61 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                         bold: false,
                         ..Style::default()
                     };
-                    if cx < max_x {
+                    if cx < bar_end_x {
                         surface.set(cx, row_y, devicon.glyph, icon_style);
                         cx += 1;
                     }
-                    if cx < max_x {
-                        // Use identical `icon_style` on the trailing space so `Surface::flush`
-                        // emits no ANSI Reset between the Nerd Font glyph and its padding cell.
+                    if cx < bar_end_x {
                         surface.set(cx, row_y, ' ', icon_style);
                         cx += 1;
                     }
                 }
-                let git_badge = item.git_status.as_deref().and_then(|s| match s {
-                    "modified" => Some(('M', theme.git_change.fg)),
-                    "staged_modified" => Some(('M', theme.git_add.fg)),
-                    "staged_new" => Some(('A', theme.git_add.fg)),
-                    "untracked" => Some(('?', theme.git_add.fg)),
-                    "deleted" | "staged_deleted" => Some(('D', theme.git_delete.fg)),
-                    "renamed" => Some(('R', theme.git_change.fg)),
-                    _ => None,
-                });
-                let text_max_x = if git_badge.is_some() {
-                    max_x.saturating_sub(3)
+
+                // 4. Filename (basename in primary fg, parent dir dimmed like `fff.nvim`)
+                let is_plain_file_path = item.path.is_some()
+                    && !item.display.contains(": ")
+                    && item.display.contains('/');
+                if is_plain_file_path {
+                    if let Some((dir, file)) = item.display.rsplit_once('/') {
+                        cx = surface.put_str(cx, row_y, file, st, bar_end_x);
+                        let dir_style = Style {
+                            fg: theme.line_nr.fg,
+                            bg: st.bg,
+                            ..Style::default()
+                        };
+                        if cx + 1 < bar_end_x {
+                            surface.set(cx, row_y, ' ', st);
+                            cx += 1;
+                            cx = surface.put_str(cx, row_y, dir, dir_style, bar_end_x);
+                        }
+                    } else {
+                        cx = surface.put_str(cx, row_y, &item.display, st, bar_end_x);
+                    }
                 } else {
-                    max_x
-                };
-                surface.put_str(cx, row_y, &item.display, st, text_max_x);
-                if let Some((badge_ch, badge_fg)) = git_badge
-                    && max_x >= mx + 3
-                {
-                    let badge_style = Style {
-                        fg: badge_fg,
-                        bg: st.bg,
-                        bold: true,
-                        ..Style::default()
-                    };
-                    surface.set(max_x - 2, row_y, badge_ch, badge_style);
+                    cx = surface.put_str(cx, row_y, &item.display, st, bar_end_x);
+                }
+
+                // 5. Frecency indicator (`🔥25`, `⭐16`, `✨3`, `•1`) right after filename
+                if let Some((emoji, score)) = item.frecency {
+                    let score_str = score.to_string();
+                    let emoji_w: u16 = if emoji == '•' { 1 } else { 2 };
+                    if cx + 2 + emoji_w + score_str.len() as u16 <= bar_end_x {
+                        surface.set(cx, row_y, ' ', st);
+                        surface.set(cx + 1, row_y, ' ', st);
+                        cx += 2;
+                        let frec_style = Style {
+                            fg: num_fg,
+                            bg: st.bg,
+                            bold: false,
+                            ..Style::default()
+                        };
+                        surface.set(cx, row_y, emoji, frec_style);
+                        if emoji_w == 2 {
+                            surface.set(cx + 1, row_y, '\0', frec_style);
+                        }
+                        cx += emoji_w;
+                        surface.put_str(cx, row_y, &score_str, frec_style, bar_end_x);
+                    }
                 }
             }
 
@@ -1169,11 +1229,13 @@ mod tests {
                     display: "src/main.rs".into(),
                     path: Some("src/main.rs".into()),
                     git_status: Some("modified".into()),
+                    frecency: Some(('🔥', 25)),
                 },
                 FinderResultItem {
                     display: "Cargo.toml".into(),
                     path: Some("Cargo.toml".into()),
                     git_status: Some("untracked".into()),
+                    frecency: Some(('⭐', 16)),
                 },
             ],
             selected: 0,
@@ -1192,28 +1254,30 @@ mod tests {
         assert_eq!(tl.style.bg, Color::Rgb { r: 0, g: 0, b: 0 });
 
         // Bottom-to-top default: results box is y=0..27 (inner y=1..=25).
-        // Index 0 ("src/main.rs") is at bottom row y=25, index 1 ("Cargo.toml") at y=24.
+        // Index 0 ("src/main.rs") is at bottom row y=25:
+        // x=1 is 1-cell black margin, x=2 is git sign '┃', x=3 is ' ', x=4 is Rust devicon, x=5 is ' ', x=6 is 'm' ("main.rs")
         let rs_icon = icons::file_icon("src/main.rs");
-        assert_eq!(surface.cell_at(1, 25).unwrap().ch, '●');
-        let icon_cell = surface.cell_at(3, 25).unwrap();
-        let icon_pad = surface.cell_at(4, 25).unwrap();
+        assert_eq!(surface.cell_at(1, 25).unwrap().style.bg, theme.finder_bg.bg);
+        let mod_sign = surface.cell_at(2, 25).unwrap();
+        assert_eq!(mod_sign.ch, '┃');
+        assert_eq!(mod_sign.style.fg, theme.diag_warn.fg);
+        assert_eq!(mod_sign.style.bg, theme.finder_selected.bg);
+        let icon_cell = surface.cell_at(4, 25).unwrap();
+        let icon_pad = surface.cell_at(5, 25).unwrap();
         assert_eq!(icon_cell.ch, rs_icon.glyph);
         assert_eq!(icon_cell.style.fg, rs_icon.color);
         assert_eq!(icon_cell.style.bg, theme.finder_selected.bg);
         assert_eq!(icon_pad.ch, ' ');
         assert_eq!(icon_pad.style, icon_cell.style);
-        assert_eq!(surface.cell_at(5, 25).unwrap().ch, 's');
-        let toml_icon = icons::file_icon("Cargo.toml");
-        assert_eq!(surface.cell_at(3, 24).unwrap().ch, toml_icon.glyph);
-        assert_eq!(surface.cell_at(5, 24).unwrap().ch, 'C');
+        assert_eq!(surface.cell_at(6, 25).unwrap().ch, 'm');
 
-        // Git status badges right-aligned at max_x - 2 (mw = 72, max_x = 71 -> x = 69)
-        let mod_badge = surface.cell_at(69, 25).unwrap();
-        assert_eq!(mod_badge.ch, 'M');
-        assert_eq!(mod_badge.style.fg, theme.git_change.fg);
-        let untracked_badge = surface.cell_at(69, 24).unwrap();
-        assert_eq!(untracked_badge.ch, '?');
-        assert_eq!(untracked_badge.style.fg, theme.git_add.fg);
+        // Index 1 ("Cargo.toml") at y=24: untracked sign '┆' + TOML devicon + "Cargo.toml"
+        let untracked_sign = surface.cell_at(2, 24).unwrap();
+        assert_eq!(untracked_sign.ch, '┆');
+        assert_eq!(untracked_sign.style.fg, theme.git_change.fg);
+        let toml_icon = icons::file_icon("Cargo.toml");
+        assert_eq!(surface.cell_at(4, 24).unwrap().ch, toml_icon.glyph);
+        assert_eq!(surface.cell_at(6, 24).unwrap().ch, 'C');
 
         // Prompt is at bottom (y = 27..30, text on y = 28)
         let prompt_ch = surface.cell_at(2, 28).unwrap();
