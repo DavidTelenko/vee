@@ -405,9 +405,25 @@ pub fn render_buffer_in_rect(
             continue;
         }
 
-        // 1. Signcolumn: col 0 = git sign, col 1 = diagnostic icon
+        // 1. Signcolumn: col 0 = diagnostic (priority) or git sign; col 1 = empty padding column
         if opts.show_signcolumn && w >= 2 {
-            if let Some(sign) = buf.git_signs.get(&line_idx) {
+            let diag = if !buf.diagnostics.is_empty() {
+                buf.diagnostics
+                    .iter()
+                    .filter(|d| d.line == line_idx)
+                    .min_by_key(|d| d.severity)
+            } else {
+                None
+            };
+            if let Some(diag) = diag {
+                let (ch, st) = match diag.severity {
+                    DiagnosticSeverity::Error => ('E', theme.diag_error),
+                    DiagnosticSeverity::Warning => ('W', theme.diag_warn),
+                    DiagnosticSeverity::Info => ('I', theme.diag_info),
+                    DiagnosticSeverity::Hint => ('H', theme.diag_hint),
+                };
+                surface.set(ox, y, ch, st);
+            } else if let Some(sign) = buf.git_signs.get(&line_idx) {
                 let (ch, st) = match sign {
                     GitSignKind::Added => ('│', theme.git_add),
                     GitSignKind::Modified => ('│', theme.git_change),
@@ -416,22 +432,6 @@ pub fn render_buffer_in_rect(
                     GitSignKind::ChangeDelete => ('~', theme.git_change),
                 };
                 surface.set(ox, y, ch, st);
-            }
-            if !buf.diagnostics.is_empty() {
-                if let Some(diag) = buf
-                    .diagnostics
-                    .iter()
-                    .filter(|d| d.line == line_idx)
-                    .min_by_key(|d| d.severity)
-                {
-                    let (ch, st) = match diag.severity {
-                        DiagnosticSeverity::Error => ('E', theme.diag_error),
-                        DiagnosticSeverity::Warning => ('W', theme.diag_warn),
-                        DiagnosticSeverity::Info => ('I', theme.diag_info),
-                        DiagnosticSeverity::Hint => ('H', theme.diag_hint),
-                    };
-                    surface.set(ox + 1, y, ch, st);
-                }
             }
         }
 
@@ -1807,5 +1807,62 @@ mod tests {
         render_buffer(&mut surface_off, &buf, &theme, &opts);
         assert_eq!(surface_off.cell_at(1, 0).unwrap().ch, ' ');
         assert_eq!(surface_off.cell_at(7, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn signcolumn_prioritizes_diagnostics_over_git_and_leaves_padding_column() {
+        use vee_core::{Buffer, BufferId, BufferKind, Diagnostic, DiagnosticSeverity, GitSignKind};
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Scratch("signs".into()),
+            "line0\nline1\nline2\n",
+        );
+        // Line 0: both git Added and Error + Warning -> Error wins at col 0
+        buf.git_signs.insert(0, GitSignKind::Added);
+        buf.diagnostics.push(Diagnostic {
+            line: 0,
+            col: 0,
+            end_line: 0,
+            end_col: 4,
+            severity: DiagnosticSeverity::Warning,
+            message: "warn".into(),
+            source: None,
+        });
+        buf.diagnostics.push(Diagnostic {
+            line: 0,
+            col: 0,
+            end_line: 0,
+            end_col: 4,
+            severity: DiagnosticSeverity::Error,
+            message: "err".into(),
+            source: None,
+        });
+        // Line 1: git Modified only -> git sign at col 0
+        buf.git_signs.insert(1, GitSignKind::Modified);
+
+        let mut surface = Surface::new(30, 6);
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = true;
+
+        render_buffer(&mut surface, &buf, &theme, &opts);
+
+        // Line 0: 'E' at col 0, empty padding at col 1, code 'l' at col 2
+        assert_eq!(surface.cell_at(0, 0).unwrap().ch, 'E');
+        assert_eq!(surface.cell_at(0, 0).unwrap().style.fg, theme.diag_error.fg);
+        assert_eq!(surface.cell_at(1, 0).unwrap().ch, ' ');
+        assert_eq!(surface.cell_at(2, 0).unwrap().ch, 'l');
+
+        // Line 1: git sign '│' at col 0, empty padding at col 1, code 'l' at col 2
+        assert_eq!(surface.cell_at(0, 1).unwrap().ch, '│');
+        assert_eq!(surface.cell_at(0, 1).unwrap().style.fg, theme.git_change.fg);
+        assert_eq!(surface.cell_at(1, 1).unwrap().ch, ' ');
+        assert_eq!(surface.cell_at(2, 1).unwrap().ch, 'l');
+
+        // Line 2: no sign -> cols 0 and 1 empty, code 'l' at col 2
+        assert_eq!(surface.cell_at(0, 2).unwrap().ch, ' ');
+        assert_eq!(surface.cell_at(1, 2).unwrap().ch, ' ');
+        assert_eq!(surface.cell_at(2, 2).unwrap().ch, 'l');
     }
 }
