@@ -137,6 +137,109 @@ pub fn move_down(rope: &Rope, pos: usize, count: usize, sticky_col: &mut Option<
     (start + target_col).min(end)
 }
 
+/// Number of non-newline characters on `line_idx`.
+fn line_visible_len(rope: &Rope, line_idx: usize) -> usize {
+    let slice = rope.line(line_idx);
+    let mut n = slice.len_chars();
+    if n > 0 && slice.char(n - 1) == '\n' {
+        n -= 1;
+    }
+    if n > 0 && slice.char(n - 1) == '\r' {
+        n -= 1;
+    }
+    n
+}
+
+/// Move down by visual wrapped display lines (width `wrap_width`), preserving sticky visual column.
+pub fn move_down_wrapped(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    sticky_col: &mut Option<usize>,
+    wrap_width: usize,
+    allow_past_end: bool,
+) -> usize {
+    if wrap_width == 0 {
+        return move_down(rope, pos, count, sticky_col, allow_past_end);
+    }
+    let total_lines = effective_line_count(rope);
+    let mut cur_line = rope
+        .char_to_line(pos.min(rope.len_chars()))
+        .min(total_lines.saturating_sub(1));
+    let cur_col = pos.saturating_sub(rope.line_to_char(cur_line));
+    let mut sub_row = cur_col / wrap_width;
+    let vis_col = cur_col % wrap_width;
+    let target_vis_col = *sticky_col.get_or_insert(vis_col);
+    let max_line = total_lines.saturating_sub(1);
+
+    for _ in 0..count {
+        let vis_len = line_visible_len(rope, cur_line);
+        let has_next_sub_row = if allow_past_end {
+            vis_len > 0 && (sub_row + 1) * wrap_width <= vis_len
+        } else {
+            (sub_row + 1) * wrap_width < vis_len
+        };
+        if has_next_sub_row {
+            sub_row += 1;
+        } else if cur_line < max_line {
+            cur_line += 1;
+            sub_row = 0;
+        } else {
+            break;
+        }
+    }
+
+    let start = rope.line_to_char(cur_line);
+    let end = line_last_char(rope, cur_line, allow_past_end);
+    let row_end_col = (sub_row + 1) * wrap_width - 1;
+    let desired_col = (sub_row * wrap_width + target_vis_col).min(row_end_col);
+    (start + desired_col).min(end)
+}
+
+/// Move up by visual wrapped display lines (width `wrap_width`), preserving sticky visual column.
+pub fn move_up_wrapped(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    sticky_col: &mut Option<usize>,
+    wrap_width: usize,
+    allow_past_end: bool,
+) -> usize {
+    if wrap_width == 0 {
+        return move_up(rope, pos, count, sticky_col, allow_past_end);
+    }
+    let total_lines = effective_line_count(rope);
+    let mut cur_line = rope
+        .char_to_line(pos.min(rope.len_chars()))
+        .min(total_lines.saturating_sub(1));
+    let cur_col = pos.saturating_sub(rope.line_to_char(cur_line));
+    let mut sub_row = cur_col / wrap_width;
+    let vis_col = cur_col % wrap_width;
+    let target_vis_col = *sticky_col.get_or_insert(vis_col);
+
+    for _ in 0..count {
+        if sub_row > 0 {
+            sub_row -= 1;
+        } else if cur_line > 0 {
+            cur_line -= 1;
+            let prev_len = line_visible_len(rope, cur_line);
+            sub_row = if allow_past_end {
+                prev_len / wrap_width
+            } else {
+                prev_len.saturating_sub(1) / wrap_width
+            };
+        } else {
+            break;
+        }
+    }
+
+    let start = rope.line_to_char(cur_line);
+    let end = line_last_char(rope, cur_line, allow_past_end);
+    let row_end_col = (sub_row + 1) * wrap_width - 1;
+    let desired_col = (sub_row * wrap_width + target_vis_col).min(row_end_col);
+    (start + desired_col).min(end)
+}
+
 /// Neovim `w` / `W` motion: start of next word (stops on empty lines, matching `:help w`).
 /// Streams via `rope.chars_at(pos)` for O(1) amortized char access instead of O(log N) per char.
 pub fn move_word_forward(rope: &Rope, mut pos: usize, count: usize, big_word: bool) -> usize {

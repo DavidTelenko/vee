@@ -1,11 +1,9 @@
-# Plan: Fix Trailing Newline Phantom Line Display
+# Plan: Navigate Wrapped Lines Visually with hjkl
 
 1. In `crates/vee-core/src/motion.rs`:
-   - Add `pub fn effective_line_count(rope: &Rope) -> usize` which treats a trailing `\n` as the line terminator of the final line rather than an extra phantom empty line (matching Vim/Neovim).
-   - Use `effective_line_count(rope)` in `move_down`, `move_word_forward`, `move_word_end`, `move_spider_forward`, and `move_spider_end` so cursor movement never enters the phantom empty line after a trailing `\n`.
-2. In `crates/vee-core/src/buffer.rs`:
-   - Update `Buffer::line_count(&self)` to delegate to `motion::effective_line_count(&self.rope)`.
-   - Because `render_buffer` in `crates/vee-ui/src/viewport.rs` uses `buf.line_count()`, files ending in `\n` will no longer display a phantom blank line at EOF (rendering `~` instead).
-3. In `crates/vee-editor/src/editor.rs`:
-   - Use `buf.line_count()` in `join_lines` and operator line clamping so `J` and linewise operators don't operate on the phantom trailing empty line.
-4. Add unit tests verifying `"a\nb\n"` has `line_count() == 2`, displays `~` on row 2, and `j` on line 2 stays on line 2.
+   - Add `move_down_wrapped` and `move_up_wrapped` that move across visual wrapped rows of width `wrap_width` (matching `gj`/`gk` behavior) while preserving `sticky_col` within the visual row.
+2. In `crates/vee-editor/src/editor.rs`:
+   - Track `last_viewport_text_width: usize` in `Editor` (updated in `Editor::render` to `text_w`).
+   - Add `Editor::active_wrap_width(&self) -> Option<usize>` returning `Some(text_w)` when `self.config.wrap` is true (and not an Oil buffer).
+   - Route `j`/`k` and Up/Down motions (Normal, Visual, Insert, and named actions) through `move_down_wrapped`/`move_up_wrapped` when `active_wrap_width()` is `Some(w)`.
+3. Add unit tests in `vee-core` and an E2E test in `vee-editor` verifying `j`/`k` step across wrapped visual rows instead of skipping to the next logical line.
