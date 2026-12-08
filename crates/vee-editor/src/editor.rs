@@ -803,10 +803,16 @@ impl Editor {
             return id;
         }
         let target_id = self.active_buffer;
+        let current_undo = self.buffers[&target_id].undo_tree.current_id();
         let (text, mapping) = self.buffers[&target_id].undo_tree.render_tree();
         let id = self.create_buffer(BufferKind::UndoTree { target: target_id }, &text);
         if let Some(b) = self.buffers.get_mut(&id) {
             b.readonly = true;
+            if let Some(line_idx) = mapping.iter().position(|n| *n == Some(current_undo)) {
+                let clamped = line_idx.min(b.rope.len_lines().saturating_sub(1));
+                let ch = b.rope.line_to_char(clamped);
+                b.cursors = CursorSet::single(Cursor::point(ch));
+            }
         }
         self.undotree_maps.insert(id, (target_id, mapping));
         self.windows

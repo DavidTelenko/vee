@@ -210,8 +210,12 @@ impl UndoTree {
         path
     }
 
-    /// Renders an ASCII branching tree for the `:Undotree` buffer and returns
+    /// Renders an ASCII history tree for the `:Undotree` buffer and returns
     /// `(rendered_text, line_to_node_id)`.
+    ///
+    /// Linear chains (nodes with a single child) stay at the same column; branch
+    /// connectors (`├─` / `└─`) and indentation are only introduced when a node
+    /// actually forks into multiple children.
     pub fn render_tree(&self) -> (String, Vec<Option<UndoNodeId>>) {
         let mut lines = Vec::new();
         let mut mapping = Vec::new();
@@ -221,7 +225,7 @@ impl UndoTree {
         lines.push("──────────────────────────────────────────────".to_string());
         mapping.push(None);
 
-        self.render_subtree(UndoNodeId(0), "", true, &mut lines, &mut mapping);
+        self.render_subtree(UndoNodeId(0), "", None, &mut lines, &mut mapping);
 
         (lines.join("\n"), mapping)
     }
@@ -230,17 +234,15 @@ impl UndoTree {
         &self,
         id: UndoNodeId,
         prefix: &str,
-        is_last: bool,
+        branch_is_last: Option<bool>,
         lines: &mut Vec<String>,
         mapping: &mut Vec<Option<UndoNodeId>>,
     ) {
         let node = &self.nodes[id.0];
-        let connector = if id.0 == 0 {
-            ""
-        } else if is_last {
-            "└─ "
-        } else {
-            "├─ "
+        let connector = match branch_is_last {
+            None => "● ",
+            Some(true) => "└─● ",
+            Some(false) => "├─● ",
         };
         let current_mark = if id == self.current { "▶ " } else { "  " };
         let saved_mark = if id == self.saved_node { " [saved]" } else { "" };
@@ -252,17 +254,19 @@ impl UndoTree {
         ));
         mapping.push(Some(id));
 
-        let child_prefix = if id.0 == 0 {
-            String::new()
-        } else if is_last {
-            format!("{prefix}   ")
-        } else {
-            format!("{prefix}│  ")
+        let next_prefix = match branch_is_last {
+            None => prefix.to_string(),
+            Some(true) => format!("{prefix}  "),
+            Some(false) => format!("{prefix}│ "),
         };
 
-        for (i, &child) in node.children.iter().enumerate() {
-            let last_child = i + 1 == node.children.len();
-            self.render_subtree(child, &child_prefix, last_child, lines, mapping);
+        if node.children.len() == 1 {
+            self.render_subtree(node.children[0], &next_prefix, None, lines, mapping);
+        } else {
+            for (i, &child) in node.children.iter().enumerate() {
+                let last_child = i + 1 == node.children.len();
+                self.render_subtree(child, &next_prefix, Some(last_child), lines, mapping);
+            }
         }
     }
 
@@ -337,11 +341,70 @@ mod tests {
         tree.jump_to(&mut rope, UndoNodeId(0)).unwrap();
         assert_eq!(rope.to_string(), "hello");
 
-        // Render tree includes both branches
+        // Render tree includes both branches with branch connectors
         let (rendered, mapping) = tree.render_tree();
         assert!(rendered.contains("insert world"));
         assert!(rendered.contains("insert rust"));
+        assert!(rendered.contains("├─● #1"));
+        assert!(rendered.contains("└─● #2"));
         assert!(mapping.contains(&Some(n1)));
         assert!(mapping.contains(&Some(n2)));
+    }
+
+    #[test]
+    fn render_tree_is_linear_without_branches_and_only_indents_on_forks() {
+        let mut rope = Rope::from_str("a");
+        let mut tree = UndoTree::new();
+
+        // 3 linear edits: #0 -> #1 -> #2 -> #3
+        for (i, ch) in ["b", "c", "d"].iter().enumerate() {
+            let pos = rope.len_chars();
+            let tx = Transaction::from_changes(vec![Change::insert(pos, *ch)]);
+            let (inv, _) = tx.apply(&mut rope);
+            tree.record(
+                tx,
+                inv,
+                CursorSet::single(Cursor::point(pos)),
+                CursorSet::single(Cursor::point(pos + 1)),
+                format!("edit {}", i + 1),
+            );
+        }
+
+        let (linear, _) = tree.render_tree();
+        assert!(!linear.contains("├─"), "linear history should not branch:\n{linear}");
+        assert!(!linear.contains("└─"), "linear history should not branch:\n{linear}");
+        let node_lines: Vec<&str> = linear.lines().skip(2).collect();
+        assert_eq!(node_lines.len(), 4);
+        assert!(node_lines[0].starts_with("  ● #0 "));
+        assert!(node_lines[1].starts_with("  ● #1 "));
+        assert!(node_lines[2].starts_with("  ● #2 "));
+        assert!(node_lines[3].starts_with("▶ ● #3 "));
+
+        // Undo back to #1 and create a second branch (#4 -> #5)
+        tree.jump_to(&mut rope, UndoNodeId(1)).unwrap();
+        for label in ["branch1", "branch2"] {
+            let pos = rope.len_chars();
+            let tx = Transaction::from_changes(vec![Change::insert(pos, "x")]);
+            let (inv, _) = tx.apply(&mut rope);
+            tree.record(
+                tx,
+                inv,
+                CursorSet::single(Cursor::point(pos)),
+                CursorSet::single(Cursor::point(pos + 1)),
+                label,
+            );
+        }
+
+        let (branched, _) = tree.render_tree();
+        let lines: Vec<&str> = branched.lines().skip(2).collect();
+        // #0 and #1 stay linear at column 0
+        assert!(lines[0].starts_with("  ● #0 "));
+        assert!(lines[1].starts_with("  ● #1 "));
+        // Fork at #1: #2 is first branch, #3 continues linearly under #2 (`│ ● #3`)
+        assert!(lines[2].starts_with("  ├─● #2 "), "got: {}", lines[2]);
+        assert!(lines[3].starts_with("  │ ● #3 "), "got: {}", lines[3]);
+        // Second branch: #4 is last branch, #5 continues linearly under #4 (`  ● #5`)
+        assert!(lines[4].starts_with("  └─● #4 "), "got: {}", lines[4]);
+        assert!(lines[5].starts_with("▶   ● #5 "), "got: {}", lines[5]);
     }
 }
