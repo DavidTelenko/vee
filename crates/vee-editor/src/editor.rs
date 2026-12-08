@@ -90,6 +90,16 @@ pub enum Pending {
     FugitivePrefix(FugitivePrefix),
     HopPrefix,
     HopChar1 { for_visual: bool },
+    // nvim-surround
+    SurroundAddMotion { linewise: bool },
+    SurroundAddTextObj { inner: bool, linewise: bool },
+    SurroundAddChar { ranges: Vec<(usize, usize)>, linewise: bool },
+    SurroundDelete,
+    SurroundChangeTarget { linewise: bool },
+    SurroundChangeRepl { target: char, linewise: bool },
+    SurroundVisual { linewise: bool },
+    InsertCtrlG,
+    SurroundInsert { linewise: bool },
 }
 
 /// A single jump target in an active `hop.nvim` session.
@@ -1753,6 +1763,47 @@ impl Editor {
                 KeyAction::ToggleZenMode => self.toggle_zen_mode(),
                 KeyAction::CloseAllBuffers => self.close_all_buffers(),
                 KeyAction::YankRelativePath => self.yank_relative_path(),
+                KeyAction::SurroundNormal => {
+                    self.pending = Pending::SurroundAddMotion { linewise: false };
+                }
+                KeyAction::SurroundNormalCur => {
+                    let ranges = self.surround_current_line_ranges();
+                    self.pending = Pending::SurroundAddChar {
+                        ranges,
+                        linewise: false,
+                    };
+                }
+                KeyAction::SurroundNormalLine => {
+                    self.pending = Pending::SurroundAddMotion { linewise: true };
+                }
+                KeyAction::SurroundNormalCurLine => {
+                    let ranges = self.surround_current_line_ranges();
+                    self.pending = Pending::SurroundAddChar {
+                        ranges,
+                        linewise: true,
+                    };
+                }
+                KeyAction::SurroundDelete => {
+                    self.pending = Pending::SurroundDelete;
+                }
+                KeyAction::SurroundChange => {
+                    self.pending = Pending::SurroundChangeTarget { linewise: false };
+                }
+                KeyAction::SurroundChangeLine => {
+                    self.pending = Pending::SurroundChangeTarget { linewise: true };
+                }
+                KeyAction::SurroundVisual => {
+                    self.pending = Pending::SurroundVisual { linewise: false };
+                }
+                KeyAction::SurroundVisualLine => {
+                    self.pending = Pending::SurroundVisual { linewise: true };
+                }
+                KeyAction::SurroundInsert => {
+                    self.pending = Pending::SurroundInsert { linewise: false };
+                }
+                KeyAction::SurroundInsertLine => {
+                    self.pending = Pending::SurroundInsert { linewise: true };
+                }
             }
         })
     }
@@ -2152,6 +2203,54 @@ impl Editor {
                 if let KeyCode::Char(obj) = key.code {
                     self.apply_operator_text_object(op, inner, obj);
                 }
+                return;
+            }
+            Pending::SurroundAddMotion { linewise } => {
+                self.handle_surround_add_motion(key, linewise);
+                return;
+            }
+            Pending::SurroundAddTextObj { inner, linewise } => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(obj) = key.code {
+                    let ranges = self.compute_text_object_ranges(inner, obj);
+                    if !ranges.is_empty() {
+                        self.pending = Pending::SurroundAddChar { ranges, linewise };
+                    }
+                }
+                return;
+            }
+            Pending::SurroundAddChar { ranges, linewise } => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(ch) = key.code {
+                    self.apply_surround_add(ranges, ch, linewise);
+                }
+                return;
+            }
+            Pending::SurroundDelete => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(target) = key.code {
+                    self.apply_surround_delete(target);
+                }
+                return;
+            }
+            Pending::SurroundChangeTarget { linewise } => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(target) = key.code {
+                    self.pending = Pending::SurroundChangeRepl { target, linewise };
+                }
+                return;
+            }
+            Pending::SurroundChangeRepl { target, linewise } => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(repl) = key.code {
+                    self.apply_surround_change(target, repl, linewise);
+                }
+                return;
+            }
+            Pending::SurroundVisual { .. }
+            | Pending::InsertCtrlG
+            | Pending::SurroundInsert { .. } => {
+                self.pending = Pending::None;
                 return;
             }
             Pending::VisualTextObj(_) => {
@@ -2654,6 +2753,9 @@ impl Editor {
             }
             KeyCode::Char('E') => {
                 self.move_all_cursors(|rope, c| motion::move_word_end(rope, c.head, count, true));
+            }
+            KeyCode::Char('s') if self.config.surround.enabled => {
+                self.pending = Pending::SurroundVisual { linewise: false };
             }
             KeyCode::Char('s') if self.config.hop.enabled => {
                 self.pending = Pending::HopPrefix;
@@ -3172,11 +3274,44 @@ impl Editor {
     }
 
     async fn handle_insert_key(&mut self, key: KeyEvent) {
+        // Handle pending insert-mode surround (`<C-g>s{ch}`, `<C-g>S{ch}`)
+        match self.pending.clone() {
+            Pending::InsertCtrlG => {
+                self.pending = Pending::None;
+                if self.config.surround.enabled {
+                    match key.code {
+                        KeyCode::Char('s') => {
+                            self.pending = Pending::SurroundInsert { linewise: false };
+                            return;
+                        }
+                        KeyCode::Char('S') => {
+                            self.pending = Pending::SurroundInsert { linewise: true };
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            Pending::SurroundInsert { linewise } => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(ch) = key.code {
+                    self.apply_surround_insert(ch, linewise);
+                }
+                return;
+            }
+            _ => {}
+        }
+
         // Unmapped in Neovim config (`<F1>`, `<C-k>`, `<C-j>`)
         if key.code == KeyCode::F(1) {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.config.surround.enabled && key.code == KeyCode::Char('g') {
+                self.pending = Pending::InsertCtrlG;
+                return;
+            }
             if key.modifiers.contains(KeyModifiers::SHIFT)
                 && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
             {
@@ -3487,10 +3622,20 @@ impl Editor {
                 }
                 return;
             }
+            Pending::SurroundVisual { linewise } => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(ch) = key.code {
+                    self.apply_surround_visual(ch, linewise);
+                }
+                return;
+            }
             Pending::G => {
                 self.pending = Pending::None;
                 let count = self.take_count();
                 match key.code {
+                    KeyCode::Char('S') if self.config.surround.enabled => {
+                        self.pending = Pending::SurroundVisual { linewise: true };
+                    }
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     KeyCode::Char('a') => self.multicursor_add_for_visual_selection(),
                     KeyCode::Char('V') => self.multicursor_restore(),
@@ -3757,6 +3902,9 @@ impl Editor {
                     motion::move_word_end(rope, c.head, count, true)
                 });
             }
+            KeyCode::Char('s') if self.config.surround.enabled => {
+                self.pending = Pending::SurroundVisual { linewise: false };
+            }
             KeyCode::Char('s') if self.config.hop.enabled => {
                 self.pending = Pending::HopPrefix;
             }
@@ -3987,6 +4135,33 @@ impl Editor {
             .max(1)
             .saturating_mul(motion_count.unwrap_or(1).max(1));
         match key.code {
+            // Built-in `nvim-surround` triggers (`ys`, `yS`, `ds`, `cs`, `cS`)
+            KeyCode::Char('s') if self.config.surround.enabled => {
+                match op {
+                    Operator::Yank => {
+                        self.pending = Pending::SurroundAddMotion { linewise: false };
+                    }
+                    Operator::Delete => {
+                        self.pending = Pending::SurroundDelete;
+                    }
+                    Operator::Change => {
+                        self.pending = Pending::SurroundChangeTarget { linewise: false };
+                    }
+                }
+                return;
+            }
+            KeyCode::Char('S') if self.config.surround.enabled && op != Operator::Delete => {
+                match op {
+                    Operator::Yank => {
+                        self.pending = Pending::SurroundAddMotion { linewise: true };
+                    }
+                    Operator::Change => {
+                        self.pending = Pending::SurroundChangeTarget { linewise: true };
+                    }
+                    Operator::Delete => {}
+                }
+                return;
+            }
             KeyCode::Char('i') => {
                 self.pending = Pending::OperatorTextObj(op, true);
                 return;
@@ -4405,6 +4580,400 @@ impl Editor {
             })
             .collect();
         self.apply_operator_ranges(op, ranges, false);
+    }
+
+    // ========================================================================
+    // `nvim-surround` operations (`ys`/`yss`/`yS`/`ySS`, `ds`, `cs`/`cS`, visual `s`/`gS`, insert `<C-g>s`/`<C-g>S`)
+    // ========================================================================
+
+    fn compute_text_object_ranges(&mut self, inner: bool, obj: char) -> Vec<(usize, usize)> {
+        let id = self.active_buffer;
+        let buf = &self.buffers[&id];
+        let mut ranges = Vec::new();
+        for c in buf.cursors.cursors() {
+            let ts_capture = match (obj, inner) {
+                ('f', false) => Some("function.outer"),
+                ('f', true) => Some("function.inner"),
+                ('c', false) => Some("class.outer"),
+                ('c', true) => Some("class.inner"),
+                ('a', false) => Some("parameter.outer"),
+                ('a', true) => Some("parameter.inner"),
+                _ => None,
+            };
+            let range = if let Some(cap) = ts_capture {
+                self.syntax_states.get_mut(&id).and_then(|st| {
+                    let byte_pos = buf.rope.char_to_byte(c.head.min(buf.rope.len_chars()));
+                    let (sb, eb) =
+                        st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
+                    Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
+                })
+            } else {
+                motion::text_object_range(&buf.rope, c.head, inner, obj)
+            };
+            if let Some((s, e)) = range
+                && s < e
+            {
+                ranges.push((s, e));
+            }
+        }
+        ranges
+    }
+
+    fn surround_current_line_ranges(&self) -> Vec<(usize, usize)> {
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        buf.cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                let l = buf.rope.char_to_line(c.head.min(len));
+                let s = motion::line_first_non_blank(&buf.rope, l);
+                let e = motion::line_last_char(&buf.rope, l, true);
+                (s <= e).then_some((s, e))
+            })
+            .collect()
+    }
+
+    fn handle_surround_add_motion(&mut self, key: KeyEvent, linewise: bool) {
+        if key.modifiers.is_empty()
+            && let KeyCode::Char(d @ '0'..='9') = key.code
+            && (d != '0' || self.count.is_some())
+        {
+            let digit = (d as u8 - b'0') as usize;
+            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+            return;
+        }
+        let count = self.take_count();
+        match key.code {
+            KeyCode::Esc => {
+                self.pending = Pending::None;
+            }
+            KeyCode::Char('s') if !linewise => {
+                let ranges = self.surround_current_line_ranges();
+                self.pending = Pending::SurroundAddChar { ranges, linewise };
+            }
+            KeyCode::Char('S') if linewise => {
+                let ranges = self.surround_current_line_ranges();
+                self.pending = Pending::SurroundAddChar { ranges, linewise };
+            }
+            KeyCode::Char('i') => {
+                self.pending = Pending::SurroundAddTextObj {
+                    inner: true,
+                    linewise,
+                };
+            }
+            KeyCode::Char('a') => {
+                self.pending = Pending::SurroundAddTextObj {
+                    inner: false,
+                    linewise,
+                };
+            }
+            other => {
+                self.pending = Pending::None;
+                let spider = self.config.spider.enabled;
+                let spider_opts = self.config.spider.to_options();
+                let buf = self.active();
+                let len = buf.rope.len_chars();
+                let ranges: Vec<(usize, usize)> = buf
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .filter_map(|c| {
+                        let start = c.head.min(len);
+                        let (rs, re) = match other {
+                            KeyCode::Char('w') => {
+                                let end = if spider {
+                                    motion::spider_move_e(&buf.rope, start, count, spider_opts) + 1
+                                } else {
+                                    // `ysw` surrounds the word without trailing whitespace (like nvim-surround)
+                                    let next_w =
+                                        motion::move_word_forward(&buf.rope, start, count, false);
+                                    let mut e = next_w;
+                                    while e > start
+                                        && buf.rope.char(e - 1).is_whitespace()
+                                        && buf.rope.char(e - 1) != '\n'
+                                    {
+                                        e -= 1;
+                                    }
+                                    e
+                                };
+                                (start, end.min(len))
+                            }
+                            KeyCode::Char('W') => {
+                                let next_w =
+                                    motion::move_word_forward(&buf.rope, start, count, true);
+                                let mut e = next_w;
+                                while e > start
+                                    && buf.rope.char(e - 1).is_whitespace()
+                                    && buf.rope.char(e - 1) != '\n'
+                                {
+                                    e -= 1;
+                                }
+                                (start, e.min(len))
+                            }
+                            KeyCode::Char('e') => {
+                                let e = if spider {
+                                    motion::spider_move_e(&buf.rope, start, count, spider_opts)
+                                } else {
+                                    motion::move_word_end(&buf.rope, start, count, false)
+                                };
+                                (start, (e + 1).min(len))
+                            }
+                            KeyCode::Char('E') => {
+                                let e = motion::move_word_end(&buf.rope, start, count, true);
+                                (start, (e + 1).min(len))
+                            }
+                            KeyCode::Char('b') => {
+                                let s = if spider {
+                                    motion::spider_move_b(&buf.rope, start, count, spider_opts)
+                                } else {
+                                    motion::move_word_backward(&buf.rope, start, count, false)
+                                };
+                                (s, start)
+                            }
+                            KeyCode::Char('B') => {
+                                let s = motion::move_word_backward(&buf.rope, start, count, true);
+                                (s, start)
+                            }
+                            KeyCode::Char('$') | KeyCode::Char('L') => {
+                                let l = buf.rope.char_to_line(start);
+                                (start, motion::line_last_char(&buf.rope, l, true))
+                            }
+                            KeyCode::Char('0') => {
+                                let l = buf.rope.char_to_line(start);
+                                (motion::line_start_char(&buf.rope, l), start)
+                            }
+                            KeyCode::Char('^') | KeyCode::Char('H') => {
+                                let l = buf.rope.char_to_line(start);
+                                let s = motion::line_first_non_blank(&buf.rope, l);
+                                if s <= start { (s, start) } else { (start, s) }
+                            }
+                            KeyCode::Char('l') => {
+                                let l = buf.rope.char_to_line(start);
+                                let eol = motion::line_last_char(&buf.rope, l, true);
+                                (start, (start + count).min(eol))
+                            }
+                            KeyCode::Char('h') => {
+                                let l = buf.rope.char_to_line(start);
+                                let sol = motion::line_start_char(&buf.rope, l);
+                                (start.saturating_sub(count).max(sol), start)
+                            }
+                            KeyCode::Char('%') => {
+                                let m = motion::match_bracket(&buf.rope, start)?;
+                                if m >= start {
+                                    (start, (m + 1).min(len))
+                                } else {
+                                    (m, (start + 1).min(len))
+                                }
+                            }
+                            _ => return None,
+                        };
+                        (rs <= re).then_some((rs, re))
+                    })
+                    .collect();
+                if !ranges.is_empty() {
+                    self.pending = Pending::SurroundAddChar { ranges, linewise };
+                }
+            }
+        }
+    }
+
+    fn line_indent_at(&self, char_pos: usize) -> String {
+        let rope = &self.active().rope;
+        let l = rope.char_to_line(char_pos.min(rope.len_chars()));
+        let slice = rope.line(l);
+        slice
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect()
+    }
+
+    fn apply_surround_add(&mut self, ranges: Vec<(usize, usize)>, ch: char, linewise: bool) {
+        if ranges.is_empty() {
+            return;
+        }
+        let (left, right) = vee_core::surround::pair_for_add(ch);
+        let mut changes = Vec::with_capacity(ranges.len() * 2);
+        for (s, e) in ranges {
+            if linewise {
+                let indent = self.line_indent_at(s);
+                changes.push(Change::insert(s, format!("{left}\n{indent}")));
+                changes.push(Change::insert(e, format!("\n{indent}{right}")));
+            } else {
+                changes.push(Change::insert(s, left.clone()));
+                changes.push(Change::insert(e, right.clone()));
+            }
+        }
+        self.apply_tx(Transaction::from_changes(changes), "surround add", Assoc::Before);
+        self.clamp_normal_cursors();
+    }
+
+    fn apply_surround_delete(&mut self, target: char) {
+        let aliases = self.config.surround.char_aliases();
+        let buf = self.active();
+        let mut changes = Vec::new();
+        let mut new_heads = Vec::new();
+        let mut shift: isize = 0;
+
+        for c in buf.cursors.cursors() {
+            if let Some(span) =
+                vee_core::surround::find_surrounding_pair(&buf.rope, c.head, target, &aliases)
+            {
+                let open_len = span.open_end.saturating_sub(span.open_start);
+                let close_len = span.close_end.saturating_sub(span.close_start);
+                let target_head = (span.open_start as isize + shift).max(0) as usize;
+                new_heads.push(target_head);
+                shift -= (open_len + close_len) as isize;
+                changes.push(Change::delete(span.open_start, span.open_end));
+                changes.push(Change::delete(span.close_start, span.close_end));
+            }
+        }
+        if !changes.is_empty() {
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                "surround delete",
+                Assoc::Before,
+            );
+            let buf = self.active_mut();
+            let len = buf.rope.len_chars();
+            if new_heads.len() == buf.cursors.cursors().len() {
+                for (c, pos) in buf.cursors.cursors_mut().iter_mut().zip(new_heads) {
+                    let p = pos.min(len.saturating_sub(1));
+                    c.head = p;
+                    c.anchor = p;
+                    c.sticky_col = None;
+                }
+            }
+            self.clamp_normal_cursors();
+        }
+    }
+
+    fn apply_surround_change(&mut self, target: char, repl: char, linewise: bool) {
+        let aliases = self.config.surround.char_aliases();
+        let (new_left, new_right) = vee_core::surround::pair_for_add(repl);
+        let spans: Vec<vee_core::surround::SurroundSpan> = self
+            .active()
+            .cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                vee_core::surround::find_surrounding_pair(
+                    &self.active().rope,
+                    c.head,
+                    target,
+                    &aliases,
+                )
+            })
+            .collect();
+        if spans.is_empty() {
+            return;
+        }
+        let mut changes = Vec::with_capacity(spans.len() * 2);
+        for span in spans {
+            if linewise {
+                let indent = self.line_indent_at(span.open_start);
+                changes.push(Change::new(
+                    span.open_start,
+                    span.open_end,
+                    format!("{new_left}\n{indent}"),
+                ));
+                changes.push(Change::new(
+                    span.close_start,
+                    span.close_end,
+                    format!("\n{indent}{new_right}"),
+                ));
+            } else {
+                changes.push(Change::new(span.open_start, span.open_end, new_left.clone()));
+                changes.push(Change::new(
+                    span.close_start,
+                    span.close_end,
+                    new_right.clone(),
+                ));
+            }
+        }
+        self.apply_tx(
+            Transaction::from_changes(changes),
+            "surround change",
+            Assoc::Before,
+        );
+        self.clamp_normal_cursors();
+    }
+
+    fn apply_surround_visual(&mut self, ch: char, linewise: bool) {
+        let was_visual_line = self.mode == Mode::VisualLine;
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let ranges: Vec<(usize, usize)> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                let (s, e) = c.range();
+                if was_visual_line {
+                    let sl = buf.rope.char_to_line(s.min(len));
+                    let el = buf.rope.char_to_line(e.min(len));
+                    let rs = motion::line_first_non_blank(&buf.rope, sl);
+                    let re = motion::line_last_char(&buf.rope, el, true);
+                    (rs <= re).then_some((rs, re))
+                } else {
+                    let rs = s.min(len);
+                    let re = (e + 1).min(len);
+                    (rs <= re).then_some((rs, re))
+                }
+            })
+            .collect();
+
+        self.mode = Mode::Normal;
+        for c in self.active_mut().cursors.cursors_mut() {
+            let s = c.range().0;
+            c.head = s;
+            c.anchor = s;
+            c.sticky_col = None;
+        }
+        self.apply_surround_add(ranges, ch, linewise || was_visual_line);
+    }
+
+    fn apply_surround_insert(&mut self, ch: char, linewise: bool) {
+        let (left, right) = vee_core::surround::pair_for_add(ch);
+        let positions: Vec<usize> = self
+            .active()
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| c.head)
+            .collect();
+        let mut changes = Vec::with_capacity(positions.len());
+        let mut new_heads = Vec::with_capacity(positions.len());
+        let mut shift = 0usize;
+        for pos in positions {
+            let (inserted, cursor_offset) = if linewise {
+                let indent = self.line_indent_at(pos);
+                let text = format!("{left}\n{indent}\n{indent}{right}");
+                let off = left.chars().count() + 1 + indent.chars().count();
+                (text, off)
+            } else {
+                let text = format!("{left}{right}");
+                let off = left.chars().count();
+                (text, off)
+            };
+            let ins_len = inserted.chars().count();
+            new_heads.push(pos + shift + cursor_offset);
+            shift += ins_len;
+            changes.push(Change::insert(pos, inserted));
+        }
+        if !changes.is_empty() {
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                "surround insert",
+                Assoc::After,
+            );
+            let buf = self.active_mut();
+            for (c, head) in buf.cursors.cursors_mut().iter_mut().zip(new_heads) {
+                c.head = head;
+                c.anchor = head;
+                c.sticky_col = None;
+            }
+        }
     }
 
     fn apply_linewise_operator(&mut self, op: Operator, count: usize) {
@@ -8304,5 +8873,136 @@ mod tests {
         )
         .await;
         assert_eq!(ed.active().text(), "one two three\nfour\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_nvim_surround_add_delete_change_visual_insert_and_keybinds() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("surround.txt");
+        std::fs::write(&file, "hello world\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.spider.enabled = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        // 1. `ysiw"` -> `"hello" world`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('"'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "\"hello\" world\n");
+
+        // 2. `csj'` using custom alias `j` from surround.lua -> `'hello' world`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('\''), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "'hello' world\n");
+
+        // 3. `cs'(` adds padded parens -> `( hello ) world`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('\''), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('('), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "( hello ) world\n");
+
+        // 4. `ds(` removes parens AND inner padding -> `hello world`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('('), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "hello world\n");
+
+        // 5. `yss]` surrounds entire line -> `[hello world]`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "[hello world]\n");
+
+        // 6. `dsr` (alias `r` -> `]`) -> `hello world`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "hello world\n");
+
+        // 7. Visual `viws"` -> `"hello" world`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('"'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "\"hello\" world\n");
+
+        // 8. Insert `<C-g>s)` inserts `()` with cursor inside
+        let file2 = dir.path().join("ins.txt");
+        std::fs::write(&file2, "").unwrap();
+        ed.open_path(&file2).await.unwrap();
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char(')'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "(x)");
+
+        // 9. Verify reference `runtime/config.toml` parses cleanly with surround keybindings & aliases
+        let ref_toml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml"),
+        )
+        .unwrap();
+        let parsed = EditorConfig::from_toml_str(&ref_toml).expect("runtime/config.toml must parse");
+        assert!(parsed.surround.enabled);
+        assert!(parsed.surround.char_aliases().contains_key(&'j'));
     }
 }

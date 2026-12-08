@@ -1,11 +1,18 @@
-# Plan: Fix Count Prefix Across Motions and Actions
+# Plan: Implement `nvim-surround` Functionality and Keybinding Configuration
 
-1. In `crates/vee-editor/src/editor.rs`:
-   - `paste(after, count)`: repeat pasted text `count` times in a single atomic transaction for both linewise (`10p`/`10P`) and charwise (`10p`/`10P`) pastes.
-   - `Pending::Operator { op, op_count }`: store operator-prefix count separately from motion-prefix count and multiply them (`count1 * count2`, so `2d3w` deletes 6 words instead of concatenating to `23`).
-   - `Pending::ReplaceChar`: honor `count` (`5rx` replaces 5 chars on the current line and lands on the last replaced char).
-   - `join_lines(count)`: honor `count` (`3J` joins 3 lines = 2 joins).
-   - `apply_operator_to_eol(op, count)`: honor `count` (`2D`/`2C`/`2Y` operates through EOL of `count - 1` lines below).
-   - `Ctrl-r` / `Alt-r` (redo), `n`/`N`/`*`/`#`, and `.` (dot repeat): honor `count`.
-   - Clear leftover `self.count` on `Pending::OperatorTextObj` so counts do not leak.
-2. Add E2E tests covering `10p` (charwise & linewise), `3P`, `5rx`, `3J`, `2D`, `2d3w`, `3n`, and `3.`.
+1. In `crates/vee-core/src/surround.rs` (exported from `crates/vee-core/src/lib.rs`):
+   - Implement `SurroundSpan`, `pair_for_add(ch)`, and `find_surrounding_pair(rope, pos, target, custom_aliases)` supporting:
+     - Bracket pairs `( )`, `[ ]`, `{ }`, `< >` (opening bracket adds/strips 1 inner space, closing bracket does not)
+     - Quotes `"`, `'`, `` ` `` and arbitrary symmetric characters
+     - Built-in aliases (`b` -> `)`, `B` -> `}`, `r` -> `]`, `a` -> `>`, `q` -> quotes, `s` -> any pair) + custom user aliases (defaulting to `'j' => ['"', '\'', '`']` from the user's `surround.lua`)
+     - Basic HTML/XML tag deletion/change (`t`)
+   - Add unit tests in `vee-core`.
+2. In `crates/vee-editor/src/keymap.rs` and `crates/vee-editor/src/config.rs`:
+   - Add `SurroundConfig` (`[surround]` in `config.toml` with `enabled: bool` and `aliases: HashMap<char, Vec<char>>`, defaulting to `j = ['"', "'", '`']` matching `~/.configs/configs/nvim/lua/plugins/motions/surround.lua`).
+   - Add `KeyAction` variants: `SurroundNormal`, `SurroundNormalCur`, `SurroundNormalLine`, `SurroundNormalCurLine`, `SurroundDelete`, `SurroundChange`, `SurroundChangeLine`, `SurroundVisual`, `SurroundVisualLine`, `SurroundInsert`, `SurroundInsertLine`.
+3. In `crates/vee-editor/src/editor.rs`:
+   - Add `Pending` states for surround operations (`SurroundAddMotion`, `SurroundAddTextObj`, `SurroundAddChar`, `SurroundDelete`, `SurroundChangeTarget`, `SurroundChangeRepl`, `SurroundVisual`, `SurroundInsert`, `InsertCtrlG`).
+   - Support built-in defaults (`ys`/`yss`/`yS`/`ySS`/`ds`/`cs`/`cS` in Normal, `s`/`gS` in Visual, `<C-g>s`/`<C-g>S` in Insert) and `[keys.*]` custom keybindings, working simultaneously across multi-cursors.
+4. In `runtime/config.toml`:
+   - Add `[surround]` section and keybindings in `[keys.normal]`, `[keys.visual]`, `[keys.insert]` matching `~/.configs/configs/nvim/lua/plugins/motions/surround.lua`.
+5. Add E2E tests covering `ysiw"`, `yss)`, `yS`, `ds"`, `ds(`, `dsj`, `cs"'`, `csj'`, visual `viws"`, and insert `<C-g>s)` + custom keybindings.

@@ -71,6 +71,13 @@ jump_on_sole_occurrence = false
 case_insensitive = true
 dim_unmatched = true
 
+# Built-in `nvim-surround` (inferred from lua/plugins/motions/surround.lua)
+[surround]
+enabled = true
+
+[surround.aliases]
+j = ["\"", "'", "`"]
+
 # `lualine.nvim`-style statusline (inferred from ~/.configs/configs/nvim/lua/plugins/core/lualine.lua)
 [lualine]
 enabled = true
@@ -161,6 +168,12 @@ sd = "hop_word"
 sf = "hop_char1"
 sl = "hop_line"
 "s/" = "hop_pattern"
+S = "no_op"
+ys = "surround_normal"
+yS = "surround_normal_line"
+ds = "surround_delete"
+cs = "surround_change"
+cS = "surround_change_line"
 "]s" = "multicursor_add_next"
 "[s" = "multicursor_add_prev"
 "]n" = "multicursor_skip_next"
@@ -195,13 +208,14 @@ C-h = "delete_word_backward"
 C-d = "delete_word_forward"
 A-s = "save_if_modified"
 C-S-w = "quit"
+"<C-g>s" = "surround_insert"
+"<C-g>S" = "surround_insert_line"
 
 [keys.visual]
 p = "visual_paste_no_yank"
-sd = "hop_word"
-sf = "hop_char1"
-sl = "hop_line"
-"s/" = "hop_pattern"
+S = "no_op"
+s = "surround_visual"
+gS = "surround_visual_line"
 ga = "multicursor_add_visual"
 gA = "multicursor_add_all"
 gV = "multicursor_restore"

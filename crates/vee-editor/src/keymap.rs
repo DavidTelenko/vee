@@ -167,6 +167,19 @@ pub enum KeyAction {
     ToggleZenMode,
     CloseAllBuffers,
     YankRelativePath,
+
+    // nvim-surround
+    SurroundNormal,
+    SurroundNormalCur,
+    SurroundNormalLine,
+    SurroundNormalCurLine,
+    SurroundDelete,
+    SurroundChange,
+    SurroundChangeLine,
+    SurroundVisual,
+    SurroundVisualLine,
+    SurroundInsert,
+    SurroundInsertLine,
 }
 
 impl KeyAction {
@@ -276,6 +289,18 @@ impl KeyAction {
             "toggle_zen_mode" | "zen_mode" => Self::ToggleZenMode,
             "close_all_buffers" => Self::CloseAllBuffers,
             "yank_relative_path" => Self::YankRelativePath,
+
+            "surround_normal" => Self::SurroundNormal,
+            "surround_normal_cur" => Self::SurroundNormalCur,
+            "surround_normal_line" => Self::SurroundNormalLine,
+            "surround_normal_cur_line" => Self::SurroundNormalCurLine,
+            "surround_delete" => Self::SurroundDelete,
+            "surround_change" => Self::SurroundChange,
+            "surround_change_line" => Self::SurroundChangeLine,
+            "surround_visual" => Self::SurroundVisual,
+            "surround_visual_line" => Self::SurroundVisualLine,
+            "surround_insert" => Self::SurroundInsert,
+            "surround_insert_line" => Self::SurroundInsertLine,
             _ => return Err(anyhow!("unknown keymap action '{raw}'")),
         };
         Ok(action)

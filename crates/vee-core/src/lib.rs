@@ -2,6 +2,7 @@ pub mod buffer;
 pub mod motion;
 pub mod registers;
 pub mod selection;
+pub mod surround;
 pub mod transaction;
 pub mod undotree;
 

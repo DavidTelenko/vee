@@ -354,6 +354,53 @@ impl ListCharsConfig {
     }
 }
 
+/// `nvim-surround` configuration (`[surround]` in `config.toml`), matching
+/// `~/.configs/configs/nvim/lua/plugins/motions/surround.lua`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SurroundConfig {
+    /// Enable built-in `nvim-surround` operations (`ys`, `ds`, `cs`, visual `s`, insert `<C-g>s`).
+    pub enabled: bool,
+    /// Custom surround aliases mapping a single key (e.g. `"j"`) to candidate delimiters.
+    pub aliases: HashMap<String, Vec<String>>,
+}
+
+impl Default for SurroundConfig {
+    fn default() -> Self {
+        let mut aliases = HashMap::new();
+        // Matches `surround.lua`: `aliases = { ['j'] = { '"', "'", '`' } }`
+        aliases.insert(
+            "j".to_string(),
+            vec!["\"".to_string(), "'".to_string(), "`".to_string()],
+        );
+        Self {
+            enabled: true,
+            aliases,
+        }
+    }
+}
+
+impl SurroundConfig {
+    pub fn char_aliases(&self) -> HashMap<char, Vec<char>> {
+        self.aliases
+            .iter()
+            .filter_map(|(k, vals)| {
+                let mut chars = k.chars();
+                let key = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                let list: Vec<char> = vals.iter().filter_map(|v| v.chars().next()).collect();
+                if list.is_empty() {
+                    None
+                } else {
+                    Some((key, list))
+                }
+            })
+            .collect()
+    }
+}
+
 /// Tree-sitter configuration (`[treesitter]` in `config.toml`), matching
 /// `~/.configs/configs/nvim/lua/plugins/core/treesitter.lua`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,6 +485,9 @@ pub struct EditorConfig {
     /// Tree-sitter languages, parser search dirs, and query search dirs (`[treesitter]`).
     #[serde(default)]
     pub treesitter: TreeSitterConfig,
+    /// `nvim-surround` settings & aliases (`[surround]`).
+    #[serde(default)]
+    pub surround: SurroundConfig,
 }
 
 impl Default for EditorConfig {
@@ -468,6 +518,7 @@ impl Default for EditorConfig {
             cursor: CursorShapeConfig::default(),
             listchars: ListCharsConfig::default(),
             treesitter: TreeSitterConfig::default(),
+            surround: SurroundConfig::default(),
         }
     }
 }
