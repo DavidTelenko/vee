@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 fff-search.workspace = true
+# Pin notify to 9.0.0-rc.4 because fff-notify-debouncer-full 0.9.4 is incompatible with notify 9.0.0
+notify = { version = "=9.0.0-rc.4", default-features = false }
 tracing.workspace = true
 vee-core.workspace = true
 

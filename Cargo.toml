@@ -11,6 +11,36 @@ members = [
     "crates/vee-ui",
     "crates/vee-editor",
 ]
+default-members = [
+    ".",
+    "crates/vee-core",
+    "crates/vee-syntax",
+    "crates/vee-oil",
+    "crates/vee-git",
+    "crates/vee-finder",
+    "crates/vee-lsp",
+    "crates/vee-format",
+    "crates/vee-ui",
+    "crates/vee-editor",
+]
+
+[package]
+name = "vee"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "vee"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+tokio.workspace = true
+vee-editor.workspace = true
+vee-ui.workspace = true
 
 [workspace.package]
 version = "0.1.0"
@@ -52,3 +82,4 @@ vee-finder = { path = "crates/vee-finder" }
 vee-lsp = { path = "crates/vee-lsp" }
 vee-format = { path = "crates/vee-format" }
 vee-ui = { path = "crates/vee-ui" }
+vee-editor = { path = "crates/vee-editor" }
