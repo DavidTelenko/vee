@@ -13,4 +13,4 @@ pub use buffer::{
 pub use registers::{RegisterBank, RegisterContent};
 pub use selection::{Cursor, CursorSet};
 pub use transaction::{Assoc, ByteEdit, Change, Transaction};
-pub use undotree::{UndoNode, UndoNodeId, UndoTree};
+pub use undotree::{UndoNode, UndoNodeId, UndoTree, undo_file_path_for};

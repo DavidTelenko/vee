@@ -317,6 +317,8 @@ struct EditorOverrides {
     highlight_yank_timeout_ms: Option<u64>,
     hide_cmdline: Option<bool>,
     clipboard: Option<String>,
+    undofile: Option<bool>,
+    undodir: Option<PathBuf>,
 }
 
 /// Invisible whitespace symbol configuration (`[listchars]` in `config.toml`),
@@ -660,6 +662,11 @@ pub struct EditorConfig {
     /// System clipboard sync mode (`"unnamedplus"` | `"unnamed"` | `"none"`).
     /// Defaults to `"unnamedplus"` matching `~/.configs/configs/nvim/lua/configs/options.lua`.
     pub clipboard: String,
+    /// Persist compressed non-linear undo history across restarts (Neovim `vim.o.undofile = true`).
+    pub undofile: bool,
+    /// Optional override directory for persisted undo files (defaults to `~/.local/state/vee/undo`).
+    #[serde(default)]
+    pub undodir: Option<PathBuf>,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
     #[serde(default, skip_serializing)]
     editor: Option<EditorOverrides>,
@@ -720,6 +727,8 @@ impl Default for EditorConfig {
             highlight_yank_timeout_ms: 200,
             hide_cmdline: true,
             clipboard: "unnamedplus".to_string(),
+            undofile: true,
+            undodir: None,
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
@@ -787,12 +796,25 @@ impl EditorConfig {
             if let Some(v) = ov.clipboard {
                 cfg.clipboard = v;
             }
+            if let Some(v) = ov.undofile {
+                cfg.undofile = v;
+            }
+            if let Some(v) = ov.undodir {
+                cfg.undodir = Some(v);
+            }
         }
         Ok(cfg)
     }
 
     pub fn uses_system_clipboard(&self) -> bool {
         crate::clipboard::ClipboardMode::parse(&self.clipboard).uses_system_by_default()
+    }
+
+    pub fn resolved_undo_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.undodir {
+            return Some(expand_tilde(dir));
+        }
+        state_dir().map(|d| d.join("undo"))
     }
 }
 
@@ -897,6 +919,17 @@ pub fn config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .map(|h| h.join(".config/vee"))
+}
+
+pub fn state_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("vee"));
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".local/state/vee"))
 }
 
 pub fn themes_dir() -> Option<PathBuf> {

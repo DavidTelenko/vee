@@ -20,6 +20,7 @@ highlight_yank = true
 highlight_yank_timeout_ms = 200
 hide_cmdline = true
 clipboard = "unnamedplus"    # "unnamedplus" (system clipboard) | "none" (only "+ / "*)
+undofile = true              # persist compressed non-linear undo history across restarts
 
 # Per-mode terminal cursor shapes (like Neovim `guicursor`: "block" | "bar" | "underline" | "blinking_bar" ...)
 [cursor]

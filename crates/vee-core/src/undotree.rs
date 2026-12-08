@@ -1,14 +1,22 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 use ropey::Rope;
+use serde::{Deserialize, Serialize};
 
 use crate::selection::CursorSet;
 use crate::transaction::Transaction;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+const UNDO_MAGIC: &[u8; 5] = b"VEEU\x01";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct UndoNodeId(pub usize);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoNode {
     pub id: UndoNodeId,
     pub parent: Option<UndoNodeId>,
@@ -24,11 +32,18 @@ pub struct UndoNode {
 
 /// Non-linear branching buffer history (undotree).
 /// Preserves every historical branch so edits after `undo` never destroy old timelines.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoTree {
     nodes: Vec<UndoNode>,
     current: UndoNodeId,
     saved_node: UndoNodeId,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedUndo {
+    content_len: usize,
+    content_hash: u128,
+    tree: UndoTree,
 }
 
 impl Default for UndoTree {
@@ -195,6 +210,77 @@ impl UndoTree {
 
         self.current = target;
         final_cursors
+    }
+
+    /// Serializes and zlib-compresses this undo tree along with a content hash of `file_text`.
+    pub fn to_compressed_bytes(&self, file_text: &str) -> std::io::Result<Vec<u8>> {
+        let payload = PersistedUndo {
+            content_len: file_text.len(),
+            content_hash: fnv1a_128(file_text.as_bytes()),
+            tree: self.clone(),
+        };
+        let json_bytes = serde_json::to_vec(&payload)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut out = Vec::with_capacity(UNDO_MAGIC.len() + json_bytes.len() / 3);
+        out.extend_from_slice(UNDO_MAGIC);
+        let mut encoder = ZlibEncoder::new(out, Compression::default());
+        encoder.write_all(&json_bytes)?;
+        encoder.finish()
+    }
+
+    /// Deserializes a compressed undo tree and validates it against `file_text`.
+    /// Returns `None` if the header is invalid, data is corrupt, or the file was modified externally.
+    pub fn from_compressed_bytes(bytes: &[u8], file_text: &str) -> Option<Self> {
+        if bytes.len() <= UNDO_MAGIC.len() || &bytes[..UNDO_MAGIC.len()] != UNDO_MAGIC {
+            return None;
+        }
+        let mut decoder = ZlibDecoder::new(&bytes[UNDO_MAGIC.len()..]);
+        let mut json_bytes = Vec::new();
+        decoder.read_to_end(&mut json_bytes).ok()?;
+        let persisted: PersistedUndo = serde_json::from_slice(&json_bytes).ok()?;
+        if persisted.content_len != file_text.len()
+            || persisted.content_hash != fnv1a_128(file_text.as_bytes())
+        {
+            return None;
+        }
+        let tree = persisted.tree;
+        if tree.nodes.is_empty()
+            || tree.current.0 >= tree.nodes.len()
+            || tree.saved_node.0 >= tree.nodes.len()
+        {
+            return None;
+        }
+        Some(tree)
+    }
+
+    /// Persists the compressed undo tree atomically to `undo_path`.
+    pub fn save_compressed(&self, undo_path: &Path, file_text: &str) -> std::io::Result<()> {
+        if let Some(parent) = undo_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = self.to_compressed_bytes(file_text)?;
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            undo_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("undo"),
+            std::process::id()
+        );
+        let tmp_path = undo_path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, &bytes)?;
+        std::fs::rename(&tmp_path, undo_path)?;
+        Ok(())
+    }
+
+    /// Loads a persisted compressed undo tree if present and matching `file_text`.
+    pub fn load_compressed(undo_path: &Path, file_text: &str) -> std::io::Result<Option<Self>> {
+        let bytes = match std::fs::read(undo_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Self::from_compressed_bytes(&bytes, file_text))
     }
 
     fn path_from_root(&self, mut id: UndoNodeId) -> Vec<UndoNodeId> {
@@ -407,4 +493,113 @@ mod tests {
         assert!(lines[4].starts_with("  └─● #4 "), "got: {}", lines[4]);
         assert!(lines[5].starts_with("▶   ● #5 "), "got: {}", lines[5]);
     }
+
+    #[test]
+    fn compressed_undo_roundtrip_compression_and_hash_validation() {
+        let mut rope = Rope::from_str("fn main() {}\n");
+        let mut tree = UndoTree::new();
+
+        // Build a branching history with enough repeated text to exercise compression
+        for i in 0..25 {
+            let pos = rope.len_chars();
+            let line = format!("let value_{i} = \"repeated_undo_payload_string\";\n");
+            let tx = Transaction::from_changes(vec![Change::insert(pos, line.clone())]);
+            let (inv, _) = tx.apply(&mut rope);
+            tree.record(
+                tx,
+                inv,
+                CursorSet::single(Cursor::point(pos)),
+                CursorSet::single(Cursor::point(pos + line.chars().count())),
+                format!("insert line {i}"),
+            );
+        }
+        // Fork a branch
+        tree.undo(&mut rope).unwrap();
+        let pos = rope.len_chars();
+        let branch_txt = "// alternate branch\n";
+        let tx = Transaction::from_changes(vec![Change::insert(pos, branch_txt)]);
+        let (inv, _) = tx.apply(&mut rope);
+        tree.record(
+            tx,
+            inv,
+            CursorSet::single(Cursor::point(pos)),
+            CursorSet::single(Cursor::point(pos + branch_txt.chars().count())),
+            "branch edit",
+        );
+        tree.mark_saved();
+
+        let saved_text = rope.to_string();
+        let raw_json_len = serde_json::to_vec(&tree).unwrap().len();
+        let compressed = tree.to_compressed_bytes(&saved_text).unwrap();
+        assert!(
+            compressed.len() * 2 < raw_json_len,
+            "expected >2x compression: compressed={} raw={}",
+            compressed.len(),
+            raw_json_len
+        );
+
+        // Round-trip on disk via save_compressed / load_compressed
+        let tmp_dir = std::env::temp_dir().join(format!("vee_undo_test_{}", std::process::id()));
+        let undo_path = undo_file_path_for(&tmp_dir, Path::new("/tmp/project/src/main.rs"));
+        tree.save_compressed(&undo_path, &saved_text).unwrap();
+
+        let mut loaded = UndoTree::load_compressed(&undo_path, &saved_text)
+            .unwrap()
+            .expect("should load matching undo tree");
+        assert_eq!(loaded.nodes().len(), tree.nodes().len());
+        assert_eq!(loaded.current_id(), tree.current_id());
+        assert!(loaded.is_at_saved());
+
+        // Verify undo works on the restored tree
+        let mut restored_rope = Rope::from_str(&saved_text);
+        loaded.undo(&mut restored_rope).unwrap();
+        assert!(!restored_rope.to_string().contains("// alternate branch"));
+
+        // External modification must invalidate the persisted undo file
+        let externally_edited = format!("{saved_text}// external edit\n");
+        assert!(
+            UndoTree::load_compressed(&undo_path, &externally_edited)
+                .unwrap()
+                .is_none()
+        );
+
+        // Corrupt bytes must safely return None
+        assert!(UndoTree::from_compressed_bytes(b"corrupt", &saved_text).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+/// Computes a deterministic flat undo-file path inside `undo_dir` for `file_path`.
+pub fn undo_file_path_for(undo_dir: &Path, file_path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let path_str = canonical.to_string_lossy();
+    let hash = fnv1a_128(path_str.as_bytes());
+    let base = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let safe_base: String = base
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    undo_dir.join(format!("{hash:032x}-{safe_base}.veeundo.gz"))
+}
+
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }

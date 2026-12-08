@@ -634,6 +634,17 @@ impl Editor {
         };
 
         let id = self.create_buffer(BufferKind::File(abs.clone()), &text);
+        if self.config.undofile
+            && let Some(undo_dir) = self.config.resolved_undo_dir()
+        {
+            let undo_path = vee_core::undo_file_path_for(&undo_dir, &abs);
+            if let Ok(Some(restored)) = vee_core::UndoTree::load_compressed(&undo_path, &text)
+                && let Some(buf) = self.buffers.get_mut(&id)
+            {
+                buf.undo_tree = restored;
+                buf.dirty = !buf.undo_tree.is_at_saved();
+            }
+        }
         if let Ok(meta) = std::fs::metadata(&abs)
             && let Ok(mtime) = meta.modified()
         {
@@ -6495,6 +6506,9 @@ impl Editor {
                     self.config.clipboard = s["clipboard=".len()..].to_string();
                 }
                 "nohide_cmdline" | "cmdheight=1" => self.config.hide_cmdline = false,
+                "undofile" => self.config.undofile = true,
+                "noundofile" => self.config.undofile = false,
+                "undofile!" => self.config.undofile = !self.config.undofile,
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
             "trim" | "TrimWhitespace" => {
@@ -6593,6 +6607,13 @@ impl Editor {
                 match std::fs::write(&target, &text) {
                     Ok(()) => {
                         self.active_mut().mark_saved();
+                        if self.config.undofile
+                            && self.active().undo_tree.nodes().len() > 1
+                            && let Some(undo_dir) = self.config.resolved_undo_dir()
+                        {
+                            let undo_path = vee_core::undo_file_path_for(&undo_dir, &target);
+                            let _ = self.active().undo_tree.save_compressed(&undo_path, &text);
+                        }
                         if let Ok(meta) = std::fs::metadata(&target)
                             && let Ok(mtime) = meta.modified()
                         {
@@ -10725,5 +10746,90 @@ mod tests {
             ed.active().diagnostics.is_empty(),
             "stale versioned diagnostics must not overwrite newer buffer state"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_persistent_compressed_undo_history_across_restarts() {
+        let dir = tempdir().unwrap();
+        let undo_dir = dir.path().join("undo-store");
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "initial\n").unwrap();
+
+        let make_cfg = || {
+            let mut cfg = EditorConfig::default();
+            cfg.enable_lsp = false;
+            cfg.undofile = true;
+            cfg.undodir = Some(undo_dir.clone());
+            cfg
+        };
+
+        // Session 1: make edits, fork a branch, and save
+        {
+            let mut ed = Editor::new(
+                dir.path().to_path_buf(),
+                make_cfg(),
+                LanguagesConfig::default(),
+                false,
+            );
+            ed.open_path(&file).await.unwrap();
+            let esc_k = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+            // Edit 1: prepend "A"
+            send_keys(&mut ed, &[key('i'), key('A'), esc_k]).await;
+            assert_eq!(ed.active().text(), "Ainitial\n");
+
+            // Undo back to "initial\n" and fork Edit 2: prepend "B"
+            send_keys(&mut ed, &[key('u')]).await;
+            assert_eq!(ed.active().text(), "initial\n");
+            send_keys(&mut ed, &[key('i'), key('B'), esc_k]).await;
+            assert_eq!(ed.active().text(), "Binitial\n");
+
+            ed.execute_ex_command("w").await;
+        }
+
+        // Verify compressed undo file was created on disk
+        let undo_path = vee_core::undo_file_path_for(&undo_dir, &file);
+        assert!(undo_path.exists(), "compressed undo file should exist");
+
+        // Session 2: reopen in a brand new Editor instance -> full branching history is preserved!
+        {
+            let mut ed = Editor::new(
+                dir.path().to_path_buf(),
+                make_cfg(),
+                LanguagesConfig::default(),
+                false,
+            );
+            ed.open_path(&file).await.unwrap();
+            assert_eq!(ed.active().text(), "Binitial\n");
+            assert!(!ed.active().dirty);
+
+            // `u` undoes Edit 2 back to "initial\n"
+            send_keys(&mut ed, &[key('u')]).await;
+            assert_eq!(ed.active().text(), "initial\n");
+            assert!(ed.active().dirty);
+
+            // `g+` traverses across the saved branch from Session 1!
+            send_keys(&mut ed, &[key('g'), key('+')]).await;
+            assert_eq!(ed.active().text(), "Ainitial\n");
+            send_keys(&mut ed, &[key('g'), key('+')]).await;
+            assert_eq!(ed.active().text(), "Binitial\n");
+            assert!(!ed.active().dirty);
+        }
+
+        // Session 3: external modification invalidates persisted undo history safely
+        std::fs::write(&file, "externally modified\n").unwrap();
+        {
+            let mut ed = Editor::new(
+                dir.path().to_path_buf(),
+                make_cfg(),
+                LanguagesConfig::default(),
+                false,
+            );
+            ed.open_path(&file).await.unwrap();
+            assert_eq!(ed.active().text(), "externally modified\n");
+            assert_eq!(ed.active().undo_tree.nodes().len(), 1);
+            send_keys(&mut ed, &[key('u')]).await;
+            assert_eq!(ed.active().text(), "externally modified\n");
+        }
     }
 }

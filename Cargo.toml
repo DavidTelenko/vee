@@ -23,6 +23,7 @@ anyhow = "1.0"
 criterion = { version = "0.8", default-features = false }
 crossterm = "0.29"
 fff-search = "0.11.1-nightly.f9760ac"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 lsp-types = "0.97"
 ropey = "1.6"
 serde = { version = "1.0", features = ["derive"] }
