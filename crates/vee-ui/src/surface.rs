@@ -1,0 +1,171 @@
+use std::io::Write;
+
+use anyhow::Result;
+use crossterm::{
+    cursor, queue,
+    style::{Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor},
+};
+
+use crate::theme::Style;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub style: Style,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            style: Style::default(),
+        }
+    }
+}
+
+/// Double-buffered terminal cell grid for flicker-free diffed rendering.
+#[derive(Debug, Clone)]
+pub struct Surface {
+    pub width: u16,
+    pub height: u16,
+    current: Vec<Cell>,
+    previous: Vec<Cell>,
+}
+
+impl Surface {
+    pub fn new(width: u16, height: u16) -> Self {
+        let len = (width as usize) * (height as usize);
+        Self {
+            width,
+            height,
+            current: vec![Cell::default(); len],
+            previous: vec![
+                Cell {
+                    ch: '\0',
+                    style: Style::default(),
+                };
+                len
+            ],
+        }
+    }
+
+    pub fn resize(&mut self, width: u16, height: u16) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        *self = Self::new(width, height);
+    }
+
+    pub fn clear(&mut self, style: Style) {
+        let blank = Cell { ch: ' ', style };
+        for cell in &mut self.current {
+            *cell = blank;
+        }
+    }
+
+    pub fn set(&mut self, x: u16, y: u16, ch: char, style: Style) {
+        if x < self.width && y < self.height {
+            let idx = (y as usize) * (self.width as usize) + (x as usize);
+            self.current[idx] = Cell { ch, style };
+        }
+    }
+
+    pub fn put_str(&mut self, x: u16, y: u16, text: &str, style: Style, max_x: u16) -> u16 {
+        let mut col = x;
+        for ch in text.chars() {
+            if col >= max_x || col >= self.width {
+                break;
+            }
+            if ch == '\n' || ch == '\r' {
+                break;
+            }
+            self.set(col, y, ch, style);
+            col += 1;
+        }
+        col
+    }
+
+    pub fn draw_box(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        title: &str,
+        bg_style: Style,
+        border_style: Style,
+    ) {
+        if w < 2 || h < 2 {
+            return;
+        }
+        for row in y..y + h {
+            for col in x..x + w {
+                self.set(col, row, ' ', bg_style);
+            }
+        }
+        self.set(x, y, '╭', border_style);
+        self.set(x + w - 1, y, '╮', border_style);
+        self.set(x, y + h - 1, '╰', border_style);
+        self.set(x + w - 1, y + h - 1, '╯', border_style);
+        for col in (x + 1)..(x + w - 1) {
+            self.set(col, y, '─', border_style);
+            self.set(col, y + h - 1, '─', border_style);
+        }
+        for row in (y + 1)..(y + h - 1) {
+            self.set(x, row, '│', border_style);
+            self.set(x + w - 1, row, '│', border_style);
+        }
+        if !title.is_empty() && w > 4 {
+            let title_str = format!(" {title} ");
+            self.put_str(x + 2, y, &title_str, border_style.bold(), x + w - 2);
+        }
+    }
+
+    /// Flushes only changed cells to `out` and swaps buffers.
+    pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<()> {
+        let mut last_style: Option<Style> = None;
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let idx = (y as usize) * (self.width as usize) + (x as usize);
+                let cell = self.current[idx];
+                if cell == self.previous[idx] {
+                    continue;
+                }
+                queue!(out, cursor::MoveTo(x, y))?;
+                if last_style != Some(cell.style) {
+                    queue!(
+                        out,
+                        SetAttribute(Attribute::Reset),
+                        SetForegroundColor(cell.style.fg),
+                        SetBackgroundColor(cell.style.bg)
+                    )?;
+                    if cell.style.bold {
+                        queue!(out, SetAttribute(Attribute::Bold))?;
+                    }
+                    if cell.style.italic {
+                        queue!(out, SetAttribute(Attribute::Italic))?;
+                    }
+                    if cell.style.underline {
+                        queue!(out, SetAttribute(Attribute::Underlined))?;
+                    }
+                    if cell.style.reverse {
+                        queue!(out, SetAttribute(Attribute::Reverse))?;
+                    }
+                    last_style = Some(cell.style);
+                }
+                write!(out, "{}", cell.ch)?;
+                self.previous[idx] = cell;
+            }
+        }
+        out.flush()?;
+        Ok(())
+    }
+
+    pub fn cell_at(&self, x: u16, y: u16) -> Option<Cell> {
+        if x < self.width && y < self.height {
+            Some(self.current[(y as usize) * (self.width as usize) + (x as usize)])
+        } else {
+            None
+        }
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "vee-format"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+similar.workspace = true
+tokio.workspace = true
+vee-core.workspace = true
+vee-lsp.workspace = true

@@ -1,0 +1,260 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use ropey::Rope;
+use serde::{Deserialize, Serialize};
+
+use crate::selection::{Cursor, CursorSet};
+use crate::transaction::{Assoc, ByteEdit, Transaction};
+use crate::undotree::UndoTree;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BufferId(pub usize);
+
+/// Unified buffer classification ("Everything is a buffer").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferKind {
+    File(PathBuf),
+    Oil(PathBuf),
+    GitStatus(PathBuf),
+    GitDiff { title: String, repo_root: PathBuf },
+    GitCommit { repo_root: PathBuf, amend: bool },
+    GitBlame { path: PathBuf, repo_root: PathBuf },
+    GitLog { repo_root: PathBuf },
+    UndoTree { target: BufferId },
+    FinderPrompt,
+    FinderResults,
+    FinderPreview,
+    Scratch(String),
+}
+
+impl BufferKind {
+    pub fn display_name(&self) -> String {
+        match self {
+            BufferKind::File(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            BufferKind::Oil(p) => format!("oil://{}", p.display()),
+            BufferKind::GitStatus(_) => "fugitive://status".to_string(),
+            BufferKind::GitDiff { title, .. } => format!("fugitive://diff/{title}"),
+            BufferKind::GitCommit { amend, .. } => {
+                if *amend {
+                    "fugitive://commit (amend)".to_string()
+                } else {
+                    "fugitive://commit".to_string()
+                }
+            }
+            BufferKind::GitBlame { path, .. } => format!("fugitive://blame/{}", path.display()),
+            BufferKind::GitLog { .. } => "fugitive://log".to_string(),
+            BufferKind::UndoTree { target } => format!("undotree://buf-{}", target.0),
+            BufferKind::FinderPrompt => "finder://prompt".to_string(),
+            BufferKind::FinderResults => "finder://results".to_string(),
+            BufferKind::FinderPreview => "finder://preview".to_string(),
+            BufferKind::Scratch(name) => name.clone(),
+        }
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            BufferKind::File(p) => Some(p.as_path()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitSignKind {
+    Added,
+    Modified,
+    Deleted,
+    TopDeleted,
+    ChangeDelete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub capture: String,
+}
+
+/// The central unified buffer structure.
+#[derive(Debug, Clone)]
+pub struct Buffer {
+    pub id: BufferId,
+    pub kind: BufferKind,
+    pub rope: Rope,
+    pub cursors: CursorSet,
+    pub undo_tree: UndoTree,
+    pub dirty: bool,
+    pub readonly: bool,
+    pub version: u64,
+    pub language: Option<String>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub git_signs: HashMap<usize, GitSignKind>,
+    pub highlights: Vec<HighlightSpan>,
+    pub scroll_line: usize,
+    pub scroll_col: usize,
+}
+
+impl Buffer {
+    pub fn new(id: BufferId, kind: BufferKind, text: &str) -> Self {
+        let language = kind
+            .file_path()
+            .and_then(|p| detect_language_from_path(p))
+            .map(String::from);
+        Self {
+            id,
+            kind,
+            rope: Rope::from_str(text),
+            cursors: CursorSet::single(Cursor::point(0)),
+            undo_tree: UndoTree::new(),
+            dirty: false,
+            readonly: false,
+            version: 0,
+            language,
+            diagnostics: Vec::new(),
+            git_signs: HashMap::new(),
+            highlights: Vec::new(),
+            scroll_line: 0,
+            scroll_col: 0,
+        }
+    }
+
+    /// Applies a `Transaction` atomically, synchronously updates all cursors,
+    /// records a node in the non-linear `UndoTree`, and returns byte edits.
+    pub fn apply_transaction(
+        &mut self,
+        tx: Transaction,
+        label: impl Into<String>,
+        assoc: Assoc,
+    ) -> Vec<ByteEdit> {
+        if tx.is_empty() {
+            return Vec::new();
+        }
+        let cursors_before = self.cursors.clone();
+        let (inverse, byte_edits) = tx.apply(&mut self.rope);
+        let max_pos = self.rope.len_chars();
+        self.cursors.map_through(&tx, assoc, max_pos);
+        let cursors_after = self.cursors.clone();
+
+        self.undo_tree
+            .record(tx, inverse, cursors_before, cursors_after, label);
+        self.version += 1;
+        self.dirty = !self.undo_tree.is_at_saved();
+        byte_edits
+    }
+
+    /// Replaces the entire contents of a virtual/special buffer without recording undo history.
+    pub fn set_virtual_content(&mut self, text: &str) {
+        self.rope = Rope::from_str(text);
+        self.cursors.clamp_all(self.rope.len_chars());
+        self.version += 1;
+        self.dirty = false;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(cursors) = self.undo_tree.undo(&mut self.rope) {
+            self.cursors = cursors;
+            self.cursors.clamp_all(self.rope.len_chars());
+            self.version += 1;
+            self.dirty = !self.undo_tree.is_at_saved();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(cursors) = self.undo_tree.redo(&mut self.rope) {
+            self.cursors = cursors;
+            self.cursors.clamp_all(self.rope.len_chars());
+            self.version += 1;
+            self.dirty = !self.undo_tree.is_at_saved();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn earlier(&mut self, count: usize) -> bool {
+        if let Some(cursors) = self.undo_tree.earlier(&mut self.rope, count) {
+            self.cursors = cursors;
+            self.cursors.clamp_all(self.rope.len_chars());
+            self.version += 1;
+            self.dirty = !self.undo_tree.is_at_saved();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn later(&mut self, count: usize) -> bool {
+        if let Some(cursors) = self.undo_tree.later(&mut self.rope, count) {
+            self.cursors = cursors;
+            self.cursors.clamp_all(self.rope.len_chars());
+            self.version += 1;
+            self.dirty = !self.undo_tree.is_at_saved();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.undo_tree.mark_saved();
+        self.dirty = false;
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines().max(1)
+    }
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    pub fn cursor_line_col(&self, char_pos: usize) -> (usize, usize) {
+        let clamped = char_pos.min(self.rope.len_chars());
+        let line = self.rope.char_to_line(clamped);
+        let col = clamped - self.rope.line_to_char(line);
+        (line, col)
+    }
+}
+
+pub fn detect_language_from_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    match ext {
+        "rs" => Some("rust"),
+        "py" | "pyi" => Some("python"),
+        "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
+        "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("tsx"),
+        "json" | "jsonc" => Some("json"),
+        "toml" => Some("toml"),
+        "c" | "h" => Some("c"),
+        "sh" | "bash" | "zsh" => Some("bash"),
+        "md" | "markdown" => Some("markdown"),
+        _ => None,
+    }
+}

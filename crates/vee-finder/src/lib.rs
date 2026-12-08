@@ -1,0 +1,286 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use fff_search::file_picker::FilePicker;
+use fff_search::frecency::FrecencyTracker;
+use fff_search::grep::GrepSearchOptions;
+use fff_search::query_tracker::QueryTracker;
+use fff_search::{
+    FFFMode, FilePickerOptions, FuzzySearchOptions, PaginationArgs, QueryParser, SharedFilePicker,
+    SharedFrecency, SharedQueryTracker,
+};
+use vee_core::BufferId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKind {
+    FindFiles,
+    LiveGrep,
+    Buffers,
+    Diagnostics,
+    LspSymbols,
+    GitCommits,
+}
+
+impl PickerKind {
+    pub fn title(&self) -> &'static str {
+        match self {
+            PickerKind::FindFiles => "Find Files (fff)",
+            PickerKind::LiveGrep => "Live Grep (fff)",
+            PickerKind::Buffers => "Buffers",
+            PickerKind::Diagnostics => "Diagnostics",
+            PickerKind::LspSymbols => "LSP Symbols",
+            PickerKind::GitCommits => "Git Commits",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerItem {
+    pub display: String,
+    pub path: Option<PathBuf>,
+    pub line: Option<usize>, // 0-based
+    pub col: Option<usize>,
+    pub buffer_id: Option<BufferId>,
+    pub preview_override: Option<Vec<String>>,
+}
+
+/// Persistent pre-indexed finder engine built directly on `fff-search`.
+pub struct FffEngine {
+    pub root: PathBuf,
+    shared_picker: SharedFilePicker,
+    shared_frecency: SharedFrecency,
+    shared_query_tracker: SharedQueryTracker,
+}
+
+impl FffEngine {
+    pub fn new(root: impl AsRef<Path>, db_dir: Option<&Path>) -> Result<Self> {
+        let root = root
+            .as_ref()
+            .canonicalize()
+            .unwrap_or_else(|_| root.as_ref().to_path_buf());
+        let shared_picker = SharedFilePicker::default();
+        let shared_frecency = SharedFrecency::default();
+        let shared_query_tracker = SharedQueryTracker::default();
+
+        if let Some(base_db) = db_dir {
+            let _ = std::fs::create_dir_all(base_db);
+            if let Ok(frec) = FrecencyTracker::open(base_db.join("frecency")) {
+                let _ = shared_frecency.init(frec);
+            }
+            if let Ok(qt) = QueryTracker::open(base_db.join("queries")) {
+                let _ = shared_query_tracker.init(qt);
+            }
+        }
+
+        FilePicker::new_with_shared_state(
+            shared_picker.clone(),
+            shared_frecency.clone(),
+            FilePickerOptions {
+                base_path: root.to_string_lossy().into_owned(),
+                mode: FFFMode::Neovim,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| anyhow!("fff FilePicker init failed: {e}"))?;
+
+        Ok(Self {
+            root,
+            shared_picker,
+            shared_frecency,
+            shared_query_tracker,
+        })
+    }
+
+    pub fn wait_for_initial_scan(&self, timeout: Duration) -> bool {
+        self.shared_picker.wait_for_scan(timeout)
+    }
+
+    /// Performs fuzzy + frecency + git-status-boosted file search via `fff-search`.
+    pub fn find_files(
+        &self,
+        query_str: &str,
+        current_file: Option<&str>,
+        limit: usize,
+    ) -> Vec<PickerItem> {
+        let Ok(picker_guard) = self.shared_picker.read() else {
+            return Vec::new();
+        };
+        let Some(picker) = picker_guard.as_ref() else {
+            return Vec::new();
+        };
+        let qt_guard = self.shared_query_tracker.read().ok();
+
+        let parser = QueryParser::default();
+        let query = parser.parse(query_str);
+
+        let results = picker.fuzzy_search(
+            &query,
+            qt_guard.as_ref().and_then(|g| g.as_ref()),
+            FuzzySearchOptions {
+                max_threads: 0,
+                current_file,
+                pagination: PaginationArgs { offset: 0, limit },
+                ..Default::default()
+            },
+        );
+
+        results
+            .items
+            .iter()
+            .map(|item| {
+                let rel = item.relative_path(picker);
+                let full = self.root.join(&rel);
+                PickerItem {
+                    display: rel,
+                    path: Some(full),
+                    line: None,
+                    col: None,
+                    buffer_id: None,
+                    preview_override: None,
+                }
+            })
+            .collect()
+    }
+
+    /// Performs SIMD-accelerated live grep across indexed files via `fff-search`.
+    pub fn live_grep(&self, query_str: &str, limit: usize) -> Vec<PickerItem> {
+        if query_str.trim().is_empty() {
+            return Vec::new();
+        }
+        let Ok(picker_guard) = self.shared_picker.read() else {
+            return Vec::new();
+        };
+        let Some(picker) = picker_guard.as_ref() else {
+            return Vec::new();
+        };
+
+        let parser = QueryParser::default();
+        let query = parser.parse(query_str);
+        let opts = GrepSearchOptions {
+            max_matches_per_file: 10,
+            ..Default::default()
+        };
+
+        let res = picker.grep(&query, &opts);
+        res.matches
+            .into_iter()
+            .take(limit)
+            .filter_map(|m| {
+                let file = res.files.get(m.file_index)?;
+                let rel = file.relative_path(picker);
+                let full = self.root.join(&rel);
+                let line_0 = m.line_number.saturating_sub(1) as usize;
+                let snippet = m.line_content.trim();
+                Some(PickerItem {
+                    display: format!("{rel}:{}: {snippet}", m.line_number),
+                    path: Some(full),
+                    line: Some(line_0),
+                    col: Some(m.col),
+                    buffer_id: None,
+                    preview_override: None,
+                })
+            })
+            .collect()
+    }
+
+    /// Records file access into LMDB frecency tracker so frequently opened files rank higher.
+    pub fn record_file_open(&self, path: &Path) {
+        if let Ok(guard) = self.shared_frecency.read() {
+            if let Some(frec) = guard.as_ref() {
+                let _ = frec.track_access(path);
+            }
+        }
+    }
+}
+
+/// Simple case-insensitive subsequence fuzzy filter for in-memory pickers
+/// (buffers, diagnostics, LSP symbols, git commits).
+pub fn filter_items(items: &[PickerItem], query: &str) -> Vec<PickerItem> {
+    if query.trim().is_empty() {
+        return items.to_vec();
+    }
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    let mut scored: Vec<(i64, PickerItem)> = items
+        .iter()
+        .filter_map(|item| {
+            let hay = item.display.to_lowercase();
+            let mut ni = 0usize;
+            let mut score = 0i64;
+            let mut consecutive = 0i64;
+            for ch in hay.chars() {
+                if ni < needle.len() && ch == needle[ni] {
+                    ni += 1;
+                    consecutive += 1;
+                    score += 10 + consecutive * 5;
+                } else {
+                    consecutive = 0;
+                }
+            }
+            if ni == needle.len() {
+                Some((score - hay.len() as i64, item.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Loads preview lines for a `PickerItem`, returning `(title, lines, highlight_row_idx)`.
+pub fn load_preview(item: &PickerItem, max_lines: usize) -> (String, Vec<String>, Option<usize>) {
+    if let Some(lines) = &item.preview_override {
+        return (
+            item.display.clone(),
+            lines.iter().take(max_lines).cloned().collect(),
+            None,
+        );
+    }
+    let Some(path) = &item.path else {
+        return (item.display.clone(), Vec::new(), None);
+    };
+    let title = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return (title, vec!["(binary or unreadable file)".to_string()], None);
+    };
+    let all_lines: Vec<&str> = content.lines().collect();
+    let target = item.line.unwrap_or(0);
+    let half = max_lines / 2;
+    let start = target.saturating_sub(half);
+    let end = (start + max_lines).min(all_lines.len());
+    let lines: Vec<String> = all_lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{:>4} │ {l}", start + i + 1))
+        .collect();
+    let hl = item.line.map(|l| l.saturating_sub(start));
+    (title, lines, hl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn fff_find_files_and_live_grep() {
+        let dir = tempdir().unwrap();
+        let db = tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.rs"), "fn alpha_func() {}\n").unwrap();
+        std::fs::write(dir.path().join("beta.rs"), "fn beta_magic_needle() {}\n").unwrap();
+
+        let engine = FffEngine::new(dir.path(), Some(db.path())).unwrap();
+        assert!(engine.wait_for_initial_scan(Duration::from_secs(5)));
+
+        let files = engine.find_files("alpha", None, 20);
+        assert!(files.iter().any(|f| f.display.ends_with("alpha.rs")));
+
+        let grep = engine.live_grep("magic_needle", 20);
+        assert!(grep.iter().any(|m| m.display.contains("beta.rs")));
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "vee-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ropey.workspace = true
+serde.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
