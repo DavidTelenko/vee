@@ -115,7 +115,13 @@ pub fn move_right(rope: &Rope, pos: usize, count: usize, allow_past_end: bool) -
 }
 
 /// Move up (`k`) preserving sticky column.
-pub fn move_up(rope: &Rope, pos: usize, count: usize, sticky_col: &mut Option<usize>, allow_past_end: bool) -> usize {
+pub fn move_up(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    sticky_col: &mut Option<usize>,
+    allow_past_end: bool,
+) -> usize {
     let cur_line = rope.char_to_line(pos.min(rope.len_chars()));
     let cur_col = pos - rope.line_to_char(cur_line);
     let target_col = *sticky_col.get_or_insert(cur_col);
@@ -126,7 +132,13 @@ pub fn move_up(rope: &Rope, pos: usize, count: usize, sticky_col: &mut Option<us
 }
 
 /// Move down (`j`) preserving sticky column.
-pub fn move_down(rope: &Rope, pos: usize, count: usize, sticky_col: &mut Option<usize>, allow_past_end: bool) -> usize {
+pub fn move_down(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    sticky_col: &mut Option<usize>,
+    allow_past_end: bool,
+) -> usize {
     let cur_line = rope.char_to_line(pos.min(rope.len_chars()));
     let cur_col = pos - rope.line_to_char(cur_line);
     let target_col = *sticky_col.get_or_insert(cur_col);
@@ -214,7 +226,12 @@ fn wrapped_row_bounds(vis_len: usize, breaks: &[usize], row: usize) -> (usize, u
     (start, end)
 }
 
-fn wrapped_row_count(vis_len: usize, breaks: &[usize], wrap_width: usize, allow_past_end: bool) -> usize {
+fn wrapped_row_count(
+    vis_len: usize,
+    breaks: &[usize],
+    wrap_width: usize,
+    allow_past_end: bool,
+) -> usize {
     let base = breaks.len() + 1;
     if allow_past_end && vis_len > 0 {
         let last_start = breaks.last().copied().unwrap_or(0);
@@ -736,7 +753,12 @@ pub fn word_range_at(rope: &Rope, pos: usize, big_word: bool) -> Option<(usize, 
 }
 
 /// Neovim text objects: `iw`/`aw`, `iW`/`aW`, `i"`/`a"`, `i'`/`a'`, `i`/`a`, `i(`/`)`, `i[`/`]`, `i{`/`}`, `i<`/`>`, `ip`/`ap`.
-pub fn text_object_range(rope: &Rope, pos: usize, inner: bool, obj: char) -> Option<(usize, usize)> {
+pub fn text_object_range(
+    rope: &Rope,
+    pos: usize,
+    inner: bool,
+    obj: char,
+) -> Option<(usize, usize)> {
     let len = rope.len_chars();
     if len == 0 {
         return None;

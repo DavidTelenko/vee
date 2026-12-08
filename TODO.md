@@ -12,4 +12,4 @@
 ## Tasks
 
 - [x] Add custom keybinding support for fugitive screen to run custom commands. Add templating system there, for example if I press `X` it should paste `Git reset <commit>^` into the command. Also implement the fugitive git command passthrough with auto-suggestions. I have custom aliases which I want to invoke from :Git, for example `:Git auto-commit` or `:Git stack`.
-- [ ] Implement special type of popups "on cursor". For example preview hunk, and LSP hover should be displayed on cursor and if I move it the buffer should be gone. Also add syntax highlighting for lsp hover. If I press `K` binding twice it should get inside the lsp hover buffer so I can use regular vim motions to navigate.
+- [x] Implement special type of popups "on cursor". For example preview hunk, and LSP hover should be displayed on cursor and if I move it the buffer should be gone. Also add syntax highlighting for lsp hover. If I press `K` binding twice it should get inside the lsp hover buffer so I can use regular vim motions to navigate.

@@ -20,8 +20,9 @@ use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{
     BorderStyle, CmdSuggestion, GrappleItem, HopHint, Overlay, Rect, Surface, Theme,
-    ViewportOptions, render_buffer_in_rect, render_cmdline_suggestions, render_overlay,
-    render_split_separator, render_statusline_and_cmdline, render_which_key,
+    ViewportOptions, cursor_popup_rect, render_buffer_in_rect, render_cmdline_suggestions,
+    render_cursor_popup, render_overlay, render_split_separator, render_statusline_and_cmdline,
+    render_which_key,
 };
 
 use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
@@ -30,6 +31,28 @@ use crate::fugitive::FugitivePrefix;
 use crate::grapple::{GrappleStore, GrappleTag, resolve_scope};
 use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
 use crate::window::{FocusDir, SplitDirection, SplitPlacement, WindowTree};
+
+/// Kind of floating "on cursor" buffer-backed popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorPopupKind {
+    LspHover,
+    GitHunkPreview,
+    GitBlameLine,
+}
+
+/// State for an active "on cursor" floating popup backed by a real `Buffer`.
+/// When unfocused, moving the cursor in `parent_buffer` automatically dismisses it.
+/// Pressing `K` twice on an `LspHover` popup focuses it so normal Vim motions navigate inside it.
+#[derive(Debug, Clone)]
+pub struct CursorPopupState {
+    pub kind: CursorPopupKind,
+    pub title: String,
+    pub buffer_id: BufferId,
+    pub parent_buffer: BufferId,
+    pub parent_cursor: usize,
+    pub focused: bool,
+    pub border: BorderStyle,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdKind {
@@ -228,6 +251,7 @@ pub struct Editor {
     pub(crate) pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
     pub(crate) pending_since: Option<std::time::Instant>,
     pub overlay: Option<Overlay>,
+    pub cursor_popup: Option<CursorPopupState>,
 
     // Navigation & UI state (per-buffer jumplist + buffer history + Zen mode + viewport height)
     pub jumplist: Vec<(BufferId, usize)>,
@@ -361,6 +385,7 @@ impl Editor {
             pending_custom_keys: Vec::new(),
             pending_since: None,
             overlay: None,
+            cursor_popup: None,
             jumplist: Vec::new(),
             jump_index: 0,
             buffer_history: Vec::new(),
@@ -1599,6 +1624,17 @@ impl Editor {
             return;
         }
 
+        // 3b. Active "on cursor" popup: Esc/q in Normal mode dismisses (both unfocused and focused)
+        if self.cursor_popup.is_some()
+            && self.mode == Mode::Normal
+            && self.pending == Pending::None
+            && self.pending_custom_keys.is_empty()
+            && matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+        {
+            self.dismiss_cursor_popup();
+            return;
+        }
+
         // 4. Completion popup in Insert mode
         if self.mode == Mode::Insert && self.completion_items.is_some() {
             match key.code {
@@ -1655,6 +1691,7 @@ impl Editor {
                     self.execute_key_action(action).await;
                     self.update_pending_timestamp();
                     self.clamp_oil_cursors();
+                    self.maybe_auto_dismiss_cursor_popup();
                     return;
                 }
                 LookupResult::Pending => {
@@ -1671,6 +1708,7 @@ impl Editor {
                         self.dispatch_builtin_key(ev).await;
                         self.clamp_oil_cursors();
                     }
+                    self.maybe_auto_dismiss_cursor_popup();
                     return;
                 }
             }
@@ -1678,6 +1716,7 @@ impl Editor {
 
         self.dispatch_builtin_key(key).await;
         self.clamp_oil_cursors();
+        self.maybe_auto_dismiss_cursor_popup();
     }
 
     async fn dispatch_builtin_key(&mut self, key: KeyEvent) {
@@ -6681,7 +6720,9 @@ impl Editor {
                 }
             }
             "q" | "quit" => {
-                if self.windows.window_count() > 1 {
+                if self.cursor_popup.as_ref().is_some_and(|p| p.focused) {
+                    self.dismiss_cursor_popup();
+                } else if self.windows.window_count() > 1 {
                     self.window_close();
                 } else if self.active().dirty {
                     self.status_message = "No write since last change (add ! to override)".into();
@@ -6690,7 +6731,9 @@ impl Editor {
                 }
             }
             "q!" | "quit!" => {
-                if self.windows.window_count() > 1 {
+                if self.cursor_popup.as_ref().is_some_and(|p| p.focused) {
+                    self.dismiss_cursor_popup();
+                } else if self.windows.window_count() > 1 {
                     self.window_close();
                 } else {
                     self.should_quit = true;
@@ -7198,12 +7241,106 @@ impl Editor {
         self.status_message = "Reset hunk".into();
     }
 
+    /// Opens a floating "on cursor" popup backed by a real readonly `Buffer`.
+    pub(crate) fn open_cursor_popup(
+        &mut self,
+        kind: CursorPopupKind,
+        title: String,
+        text: String,
+        highlights: Vec<HighlightSpan>,
+    ) {
+        self.dismiss_cursor_popup();
+        let parent_buffer = self.active_buffer;
+        let parent_cursor = self.active().cursors.primary().head;
+        let buf_id = self.create_buffer(BufferKind::Scratch(title.clone()), &text);
+        if let Some(b) = self.buffers.get_mut(&buf_id) {
+            b.readonly = true;
+            b.highlights = highlights;
+            b.cursors = CursorSet::single(Cursor::point(0));
+            b.scroll_line = 0;
+            b.scroll_col = 0;
+        }
+        self.cursor_popup = Some(CursorPopupState {
+            kind,
+            title,
+            buffer_id: buf_id,
+            parent_buffer,
+            parent_cursor,
+            focused: false,
+            border: BorderStyle::Rounded,
+        });
+    }
+
+    /// Enters (focuses) the active cursor popup so regular Vim motions navigate inside its buffer.
+    pub(crate) fn focus_cursor_popup(&mut self) {
+        if let Some(popup) = &mut self.cursor_popup {
+            if !popup.focused {
+                popup.focused = true;
+                self.active_buffer = popup.buffer_id;
+                self.mode = Mode::Normal;
+                self.pending = Pending::None;
+            }
+        }
+    }
+
+    /// Dismisses the active cursor popup, restoring `parent_buffer` if it was focused.
+    pub(crate) fn dismiss_cursor_popup(&mut self) {
+        if let Some(popup) = self.cursor_popup.take() {
+            if self.active_buffer == popup.buffer_id {
+                self.active_buffer = popup.parent_buffer;
+                self.mode = Mode::Normal;
+                self.pending = Pending::None;
+            }
+            self.buffers.remove(&popup.buffer_id);
+            self.highlight_cache.remove(&popup.buffer_id);
+            self.syntax_states.remove(&popup.buffer_id);
+        }
+    }
+
+    /// Auto-dismisses an unfocused cursor popup if the cursor moved, buffer changed, or mode left Normal.
+    fn maybe_auto_dismiss_cursor_popup(&mut self) {
+        let should_dismiss = match &self.cursor_popup {
+            Some(popup) if !popup.focused => {
+                self.active_buffer != popup.parent_buffer
+                    || self.active().cursors.primary().head != popup.parent_cursor
+                    || self.mode != Mode::Normal
+            }
+            _ => false,
+        };
+        if should_dismiss {
+            self.dismiss_cursor_popup();
+        }
+    }
+
+    /// Opens an LSP hover cursor popup with Tree-sitter + Markdown syntax highlighting.
+    pub fn open_lsp_hover_popup(&mut self, text: String, default_lang: Option<&str>) {
+        let highlights = highlight_lsp_hover(&text, default_lang, &self.syntax_registry);
+        self.open_cursor_popup(
+            CursorPopupKind::LspHover,
+            "LSP Hover".into(),
+            text,
+            highlights,
+        );
+    }
+
     fn git_preview_current_hunk(&mut self) {
+        if let Some(popup) = &self.cursor_popup {
+            if popup.kind == CursorPopupKind::GitHunkPreview {
+                if !popup.focused {
+                    self.focus_cursor_popup();
+                }
+                return;
+            }
+        }
         if let Some(hunk) = self.current_hunk() {
-            self.overlay = Some(Overlay::Popup {
-                title: "Git Hunk Preview".into(),
-                lines: hunk.unified_preview(),
-            });
+            let text = hunk.unified_preview().join("\n");
+            let highlights = vee_git::highlight_git_diff(&text);
+            self.open_cursor_popup(
+                CursorPopupKind::GitHunkPreview,
+                "Git Hunk Preview".into(),
+                text,
+                highlights,
+            );
         }
     }
 
@@ -7218,11 +7355,13 @@ impl Editor {
             self.active().kind.file_path().map(PathBuf::from),
         ) {
             if let Ok(out) = vee_git::blame_line(&root, &path, line_1) {
-                let lines: Vec<String> = out.lines().take(12).map(String::from).collect();
-                self.overlay = Some(Overlay::Popup {
-                    title: format!("Git Blame (line {line_1})"),
-                    lines,
-                });
+                let text = out.lines().take(12).collect::<Vec<_>>().join("\n");
+                self.open_cursor_popup(
+                    CursorPopupKind::GitBlameLine,
+                    format!("Git Blame (line {line_1})"),
+                    text,
+                    Vec::new(),
+                );
             }
         }
     }
@@ -7269,6 +7408,16 @@ impl Editor {
     }
 
     async fn lsp_hover(&mut self) {
+        // Pressing `K` a second time while LSP hover is open focuses the hover buffer
+        // so regular Vim motions can navigate inside it.
+        if let Some(popup) = &self.cursor_popup {
+            if popup.kind == CursorPopupKind::LspHover {
+                if !popup.focused {
+                    self.focus_cursor_popup();
+                }
+                return;
+            }
+        }
         let (Some(lang), Some(path)) = (
             self.active().language.clone(),
             self.active().kind.file_path().map(PathBuf::from),
@@ -7282,10 +7431,7 @@ impl Editor {
             .active()
             .cursor_line_col(self.active().cursors.primary().head);
         if let Ok(Some(text)) = client.hover(&path, line, col).await {
-            self.overlay = Some(Overlay::Popup {
-                title: "LSP Hover".into(),
-                lines: text.lines().map(String::from).collect(),
-            });
+            self.open_lsp_hover_popup(text, Some(&lang));
         }
     }
 
@@ -8302,8 +8448,12 @@ impl Editor {
         let content_h = surface.height.saturating_sub(bottom_chrome);
         let content_rect = Rect::new(0, 0, surface.width, content_h);
 
-        // Keep active window bound to `self.active_buffer`
-        self.windows.active_window_mut().buffer = self.active_buffer;
+        // Keep active window bound to `self.active_buffer` (unless focused inside a floating cursor popup,
+        // in which case the underlying window continues displaying the parent buffer).
+        let popup_focused = self.cursor_popup.as_ref().is_some_and(|p| p.focused);
+        if !popup_focused {
+            self.windows.active_window_mut().buffer = self.active_buffer;
+        }
         // Safety net: guarantee Normal-mode cursors never rest on `\n` or a phantom trailing line.
         self.clamp_normal_cursors();
         let active_win_id = self.windows.active;
@@ -8599,6 +8749,50 @@ impl Editor {
         if let Some(overlay) = &self.overlay {
             render_overlay(surface, overlay, &self.theme);
             return None;
+        }
+
+        if let Some(popup) = self.cursor_popup.clone() {
+            let (ax, ay) = cursor_pos.unwrap_or((0, 0));
+            if let Some(pbuf) = self.buffers.get_mut(&popup.buffer_id) {
+                let rect = cursor_popup_rect(
+                    surface.width,
+                    surface.height,
+                    bottom_chrome,
+                    pbuf,
+                    &popup.title,
+                    ax,
+                    ay,
+                );
+                let inner_h = rect.height.saturating_sub(2) as usize;
+                let inner_w = rect.width.saturating_sub(2) as usize;
+                if popup.focused && inner_h > 0 && inner_w > 0 {
+                    let (pline, pcol) = pbuf.cursor_line_col(pbuf.cursors.primary().head);
+                    if pline < pbuf.scroll_line {
+                        pbuf.scroll_line = pline;
+                    } else if pline >= pbuf.scroll_line + inner_h {
+                        pbuf.scroll_line = pline + 1 - inner_h;
+                    }
+                    if pcol < pbuf.scroll_col {
+                        pbuf.scroll_col = pcol;
+                    } else if pcol >= pbuf.scroll_col + inner_w {
+                        pbuf.scroll_col = pcol + 1 - inner_w;
+                    }
+                }
+                let popup_cursor = render_cursor_popup(
+                    surface,
+                    pbuf,
+                    &popup.title,
+                    ax,
+                    ay,
+                    popup.focused,
+                    popup.border,
+                    &self.theme,
+                    bottom_chrome,
+                );
+                if popup.focused {
+                    cursor_pos = popup_cursor;
+                }
+            }
         }
 
         if let Some(wk) = self.active_which_key() {
@@ -9060,6 +9254,161 @@ fn paths_match(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => normalize_lexical_path(a) == normalize_lexical_path(b),
     }
+}
+
+/// Normalizes Markdown fenced code block language tags to `vee-syntax` language names.
+fn normalize_fence_language(tag: &str) -> &str {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "rs" | "rust" => "rust",
+        "ts" | "typescript" => "typescript",
+        "tsx" => "tsx",
+        "js" | "javascript" | "mjs" | "cjs" => "javascript",
+        "py" | "python" => "python",
+        "go" | "golang" => "go",
+        "lua" => "lua",
+        "c" => "c",
+        "cc" | "cxx" | "cpp" | "c++" => "cpp",
+        "sh" | "bash" | "zsh" | "shell" => "bash",
+        "json" | "jsonc" => "json",
+        "toml" => "toml",
+        "yml" | "yaml" => "yaml",
+        "md" | "markdown" => "markdown",
+        "css" => "css",
+        "sql" => "sql",
+        "zig" => "zig",
+        "diff" | "patch" => "diff",
+        "vim" | "viml" => "vim",
+        _ => tag.trim(),
+    }
+}
+
+/// Highlights an LSP hover Markdown string using Tree-sitter for fenced code blocks
+/// and lightweight Markdown prose highlighting for headings, rules, bold, and inline code.
+pub fn highlight_lsp_hover(
+    text: &str,
+    default_lang: Option<&str>,
+    registry: &SyntaxRegistry,
+) -> Vec<HighlightSpan> {
+    let mut spans: Vec<HighlightSpan> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lang: Option<String> = None;
+    let mut block_start_byte: usize = 0;
+    let mut block_buf = String::new();
+    let mut offset: usize = 0;
+
+    let flush_code_block = |block_text: &str,
+                            block_offset: usize,
+                            lang: Option<&str>,
+                            spans: &mut Vec<HighlightSpan>| {
+        if block_text.is_empty() {
+            return;
+        }
+        let Some(lang_name) = lang.or(default_lang) else {
+            return;
+        };
+        if let Ok(mut state) = SyntaxState::new(lang_name, registry) {
+            let rope = ropey::Rope::from_str(block_text);
+            state.parse_full(&rope);
+            for mut s in state.highlights(&rope, registry) {
+                s.start_byte += block_offset;
+                s.end_byte += block_offset;
+                spans.push(s);
+            }
+        }
+    };
+
+    for raw_line in text.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\n', '\r']);
+        let trimmed = line.trim_start();
+
+        if let Some(after_ticks) = trimmed.strip_prefix("```") {
+            spans.push(HighlightSpan {
+                start_byte: offset,
+                end_byte: offset + line.len(),
+                capture: "comment".into(),
+            });
+            if !in_fence {
+                in_fence = true;
+                let tag = after_ticks.split_whitespace().next().unwrap_or("");
+                fence_lang = if tag.is_empty() {
+                    None
+                } else {
+                    Some(normalize_fence_language(tag).to_string())
+                };
+                block_start_byte = offset + line_len;
+                block_buf.clear();
+            } else {
+                flush_code_block(&block_buf, block_start_byte, fence_lang.as_deref(), &mut spans);
+                in_fence = false;
+                fence_lang = None;
+                block_buf.clear();
+            }
+            offset += line_len;
+            continue;
+        }
+
+        if in_fence {
+            block_buf.push_str(raw_line);
+            offset += line_len;
+            continue;
+        }
+
+        // Markdown prose highlighting outside code fences
+        if trimmed.starts_with('#') {
+            spans.push(HighlightSpan {
+                start_byte: offset,
+                end_byte: offset + line.len(),
+                capture: "keyword".into(),
+            });
+        } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            spans.push(HighlightSpan {
+                start_byte: offset,
+                end_byte: offset + line.len(),
+                capture: "comment".into(),
+            });
+        } else {
+            // Inline code (`...`) and bold (**...**)
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'`') {
+                        let end = i + 1 + rel + 1;
+                        spans.push(HighlightSpan {
+                            start_byte: offset + i,
+                            end_byte: offset + end,
+                            capture: "string".into(),
+                        });
+                        i = end;
+                        continue;
+                    }
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
+                    if let Some(rel) = line[i + 2..].find("**") {
+                        let end = i + 2 + rel + 2;
+                        spans.push(HighlightSpan {
+                            start_byte: offset + i,
+                            end_byte: offset + end,
+                            capture: "type".into(),
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        offset += line_len;
+    }
+
+    // Flush unclosed fence if server omitted closing ticks
+    if in_fence && !block_buf.is_empty() {
+        flush_code_block(&block_buf, block_start_byte, fence_lang.as_deref(), &mut spans);
+    }
+
+    spans.sort_by_key(|s| (s.start_byte, s.end_byte));
+    spans
 }
 
 #[cfg(test)]
@@ -12637,5 +12986,182 @@ on_save = false
         ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
             .await;
         assert_eq!(ed.cmd_input, "Git checkout feature/demo");
+    }
+
+    #[tokio::test]
+    async fn e2e_cursor_popup_preview_hunk_anchors_on_cursor_and_dismisses_on_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vee_git::run_git(root, &["init", "-b", "main"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+        let file = root.join("demo.rs");
+        std::fs::write(&file, "line1\nline2\nline3\nline4\n").unwrap();
+        vee_git::run_git(root, &["add", "demo.rs"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "init"]).unwrap();
+        // Modify line 2 to create a git hunk
+        std::fs::write(&file, "line1\nline2_modified\nline3\nline4\n").unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Move to line 2 (index 1) where the hunk is
+        ed.handle_key(key('j')).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            1
+        );
+
+        // Trigger `<leader>gp` (preview hunk)
+        ed.handle_key(key(' ')).await;
+        ed.handle_key(key('g')).await;
+        ed.handle_key(key('p')).await;
+
+        let popup = ed
+            .cursor_popup
+            .as_ref()
+            .expect("expected GitHunkPreview cursor popup");
+        assert_eq!(popup.kind, CursorPopupKind::GitHunkPreview);
+        assert!(!popup.focused);
+        let pbuf = &ed.buffers[&popup.buffer_id];
+        assert!(pbuf.text().contains("-line2"));
+        assert!(pbuf.text().contains("+line2_modified"));
+        assert!(
+            !pbuf.highlights.is_empty(),
+            "hunk preview should have diff syntax highlights"
+        );
+
+        // Render and verify it appears right below cursor row (row 1 -> box starts at row 2)
+        let mut surface = Surface::new(80, 20);
+        ed.render(&mut surface);
+        let row2: String = (0..80)
+            .map(|x| surface.cell_at(x, 2).unwrap().ch)
+            .collect();
+        assert!(
+            row2.contains("Git Hunk Preview"),
+            "expected popup border anchored at row 2 below cursor, got: {row2}"
+        );
+
+        // Moving cursor (`j`) immediately dismisses the popup AND still moves cursor to line 3
+        ed.handle_key(key('j')).await;
+        assert!(
+            ed.cursor_popup.is_none(),
+            "cursor popup should auto-dismiss when cursor moves"
+        );
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_lsp_hover_cursor_popup_syntax_highlighting_and_double_k_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(&file, "pub fn greet(name: &str) -> String {\n    name.to_string()\n}\n")
+            .unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        let parent_id = ed.active_buffer;
+
+        // Open LSP hover popup with fenced Rust code + Markdown prose
+        let hover_md = "```rust\npub fn greet(name: &str) -> String\n```\n---\n# Greeting\nReturns a `String` for **name**.\n";
+        ed.open_lsp_hover_popup(hover_md.to_string(), Some("rust"));
+
+        let popup = ed
+            .cursor_popup
+            .as_ref()
+            .expect("expected LspHover cursor popup");
+        assert_eq!(popup.kind, CursorPopupKind::LspHover);
+        assert!(!popup.focused);
+        let hover_buf_id = popup.buffer_id;
+
+        // Verify syntax highlighting on both Rust fenced code and Markdown prose
+        let highlights = &ed.buffers[&hover_buf_id].highlights;
+        assert!(
+            highlights.iter().any(|h| h.capture.starts_with("keyword")),
+            "expected Tree-sitter keyword highlight in Rust hover block, got: {highlights:?}"
+        );
+        assert!(
+            highlights.iter().any(|h| h.capture.starts_with("function")),
+            "expected Tree-sitter function highlight in Rust hover block, got: {highlights:?}"
+        );
+        assert!(
+            highlights.iter().any(|h| h.capture == "string"),
+            "expected inline code highlight in Markdown prose, got: {highlights:?}"
+        );
+
+        // Render unfocused hover popup
+        let mut surface = Surface::new(80, 20);
+        ed.render(&mut surface);
+        let row1: String = (0..80)
+            .map(|x| surface.cell_at(x, 1).unwrap().ch)
+            .collect();
+        assert!(
+            row1.contains("LSP Hover"),
+            "expected LSP Hover popup anchored at row 1 below cursor, got: {row1}"
+        );
+
+        // Press `K` a second time -> enters (focuses) the hover buffer!
+        ed.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT))
+            .await;
+        assert!(ed.cursor_popup.as_ref().unwrap().focused);
+        assert_eq!(ed.active_buffer, hover_buf_id);
+
+        // Navigate inside the focused hover buffer using regular Vim motions (`j`, `w`, `G`)
+        ed.handle_key(key('j')).await;
+        ed.handle_key(key('w')).await;
+        assert_eq!(ed.active_buffer, hover_buf_id);
+        assert!(ed.cursor_popup.is_some());
+        let (line, col) = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head);
+        assert_eq!(line, 1);
+        assert!(col > 0, "expected `w` motion to advance cursor in hover buffer");
+
+        // Render while focused: underlying window still displays parent buffer, popup shows [focused]
+        ed.render(&mut surface);
+        assert_eq!(ed.windows.active_window().buffer, parent_id);
+        let row1_focused: String = (0..80)
+            .map(|x| surface.cell_at(x, 1).unwrap().ch)
+            .collect();
+        assert!(row1_focused.contains("[focused]"));
+
+        // Press `q` to close focused hover buffer and return to parent buffer
+        ed.handle_key(key('q')).await;
+        assert!(ed.cursor_popup.is_none());
+        assert_eq!(ed.active_buffer, parent_id);
+        assert!(!ed.buffers.contains_key(&hover_buf_id));
+
+        // Open hover again and move cursor with `l` -> unfocused hover disappears immediately
+        ed.open_lsp_hover_popup(hover_md.to_string(), Some("rust"));
+        assert!(ed.cursor_popup.is_some());
+        ed.handle_key(key('l')).await;
+        assert!(
+            ed.cursor_popup.is_none(),
+            "unfocused LSP hover should dismiss immediately on cursor move"
+        );
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .1,
+            1
+        );
     }
 }

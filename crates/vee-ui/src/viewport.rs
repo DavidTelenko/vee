@@ -1837,6 +1837,220 @@ pub fn render_cmdline_suggestions(
     }
 }
 
+/// Computes the screen rectangle for a floating "on cursor" popup anchored at `(anchor_x, anchor_y)`.
+pub fn cursor_popup_rect(
+    surface_w: u16,
+    surface_h: u16,
+    bottom_chrome: u16,
+    buf: &Buffer,
+    title: &str,
+    anchor_x: u16,
+    anchor_y: u16,
+) -> Rect {
+    let avail_h = surface_h.saturating_sub(bottom_chrome);
+    if surface_w < 10 || avail_h < 3 {
+        return Rect::new(0, 0, 0, 0);
+    }
+
+    let line_count = buf.line_count().max(1);
+    let max_line_w = (0..line_count.min(200))
+        .map(|i| {
+            let line = buf.rope.line(i);
+            let mut len = line.len_chars();
+            if len > 0 && line.char(len - 1) == '\n' {
+                len -= 1;
+            }
+            len
+        })
+        .max()
+        .unwrap_or(20)
+        .max(title.chars().count() + 4);
+
+    let max_box_w = surface_w.saturating_sub(2).min(88).max(16);
+    let box_w = ((max_line_w + 4) as u16).clamp(16, max_box_w);
+
+    let max_box_h = avail_h.saturating_sub(1).min(20).max(3);
+    let mut box_h = ((line_count + 2) as u16).clamp(3, max_box_h);
+
+    let y0 = if anchor_y + 1 + box_h <= avail_h {
+        anchor_y + 1
+    } else if anchor_y >= box_h {
+        anchor_y - box_h
+    } else if avail_h.saturating_sub(anchor_y + 1) >= anchor_y {
+        let y = anchor_y + 1;
+        box_h = avail_h.saturating_sub(y).max(3);
+        y
+    } else {
+        box_h = anchor_y.max(3);
+        0
+    };
+
+    let x0 = anchor_x.min(surface_w.saturating_sub(box_w));
+    Rect::new(x0, y0, box_w, box_h)
+}
+
+/// Renders a buffer-backed "on cursor" floating popup with syntax highlighting, scrolling,
+/// and optional cursor + visual selection when focused (e.g. double-`K` LSP hover).
+/// Returns the terminal cursor screen position if `focused` and the cursor is visible.
+#[allow(clippy::too_many_arguments)]
+pub fn render_cursor_popup(
+    surface: &mut Surface,
+    buf: &Buffer,
+    title: &str,
+    anchor_x: u16,
+    anchor_y: u16,
+    focused: bool,
+    border: BorderStyle,
+    theme: &Theme,
+    bottom_chrome: u16,
+) -> Option<(u16, u16)> {
+    let rect = cursor_popup_rect(
+        surface.width,
+        surface.height,
+        bottom_chrome,
+        buf,
+        title,
+        anchor_x,
+        anchor_y,
+    );
+    if rect.width < 6 || rect.height < 3 {
+        return None;
+    }
+
+    let border_style = if focused {
+        theme.finder_title
+    } else {
+        theme.float_border
+    };
+    let title_style = if focused {
+        Style {
+            bold: true,
+            ..theme.finder_title
+        }
+    } else {
+        theme.float_border
+    };
+    let display_title = if focused {
+        format!(" {title} [focused] ")
+    } else {
+        format!(" {title} ")
+    };
+
+    surface.draw_box_styled(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        &display_title,
+        theme.float_bg,
+        border_style,
+        title_style,
+        border,
+    );
+
+    let inner_x = rect.x + 1;
+    let inner_y = rect.y + 1;
+    let inner_w = rect.width.saturating_sub(2) as usize;
+    let inner_h = rect.height.saturating_sub(2) as usize;
+    if inner_w == 0 || inner_h == 0 {
+        return None;
+    }
+
+    let total_lines = buf.line_count().max(1);
+    let scroll_line = buf.scroll_line.min(total_lines.saturating_sub(1));
+    let scroll_col = buf.scroll_col;
+
+    let primary = buf.cursors.primary();
+    let sel_range = if focused && primary.anchor != primary.head {
+        let (a, b) = primary.range();
+        Some((a, b))
+    } else {
+        None
+    };
+
+    let highlights = &buf.highlights;
+    let first_vis_byte = buf.rope.line_to_byte(scroll_line);
+    let mut span_idx = highlights.partition_point(|s| s.end_byte <= first_vis_byte);
+
+    let mut cursor_screen = None;
+    let (cur_line, cur_col) = buf.cursor_line_col(primary.head);
+
+    for row in 0..inner_h {
+        let line_idx = scroll_line + row;
+        if line_idx >= total_lines {
+            break;
+        }
+        let y = inner_y + row as u16;
+        let line_char_start = buf.rope.line_to_char(line_idx);
+        let line_slice = buf.rope.line(line_idx);
+        let mut byte_offset = buf.rope.line_to_byte(line_idx);
+
+        let mut col = 0usize;
+        let mut drawn_x = 0usize;
+        for ch in line_slice.chars() {
+            if ch == '\n' || ch == '\r' {
+                break;
+            }
+            let ch_len = ch.len_utf8();
+            while span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
+                span_idx += 1;
+            }
+
+            if col >= scroll_col && drawn_x < inner_w {
+                let abs_char = line_char_start + col;
+                let mut st = if span_idx < highlights.len()
+                    && byte_offset >= highlights[span_idx].start_byte
+                    && byte_offset < highlights[span_idx].end_byte
+                {
+                    let hl = theme.style_for_capture(&highlights[span_idx].capture);
+                    Style {
+                        bg: theme.float_bg.bg,
+                        ..hl
+                    }
+                } else {
+                    theme.float_bg
+                };
+
+                if let Some((sa, sb)) = sel_range {
+                    if abs_char >= sa && abs_char <= sb {
+                        st = theme.selection;
+                    }
+                }
+                if focused && line_idx == cur_line && col == cur_col {
+                    st = theme.cursor_primary;
+                    cursor_screen = Some((inner_x + drawn_x as u16, y));
+                }
+
+                let display_ch = if ch == '\t' { ' ' } else { ch };
+                surface.set(inner_x + drawn_x as u16, y, display_ch, st);
+                drawn_x += 1;
+            }
+
+            byte_offset += ch_len;
+            col += 1;
+        }
+
+        // Cursor on empty line or at end of line
+        if focused && line_idx == cur_line && cursor_screen.is_none() && cur_col >= scroll_col {
+            let rel = (cur_col - scroll_col).min(inner_w.saturating_sub(1));
+            let cx = inner_x + rel as u16;
+            surface.set(cx, y, ' ', theme.cursor_primary);
+            cursor_screen = Some((cx, y));
+        }
+    }
+
+    // Show scroll indicator on bottom border when content overflows
+    if total_lines > inner_h && rect.width >= 14 {
+        let ind = format!(" {}/{} ", (scroll_line + 1).min(total_lines), total_lines);
+        let ind_w = ind.chars().count() as u16;
+        let ix = rect.x + rect.width.saturating_sub(ind_w + 1);
+        let iy = rect.y + rect.height - 1;
+        surface.put_str(ix, iy, &ind, border_style, rect.x + rect.width - 1);
+    }
+
+    cursor_screen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

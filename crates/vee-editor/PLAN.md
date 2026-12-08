@@ -1,26 +1,24 @@
-# vee-editor Plan: Fugitive Custom Keybindings, Templating & `:Git` Passthrough Auto-Suggestions
+# vee-editor Plan: On-Cursor Buffer Popups, LSP Hover Syntax Highlighting & Double-`K` Focus
 
 ## Goal
-1. Support custom buffer-local keybindings for Fugitive screens (`[keys.fugitive]` in `config.toml`), with a templating system (`<commit>`, `<file>`, `<branch>`, `<head>`, `<upstream>`, `<stash>`, `<section>`, `<cword>`, `<root>`, `<line>`, and `{var}` equivalents) and both immediate Ex execution (`":Git ..."`) and command-line prefill (`"prompt:Git reset <commit>^"` or `{ prompt = "Git reset <commit>^" }`).
-2. Improve `:Git` / `:G` passthrough to support shell-quoted arguments (e.g., `:Git auto-commit "msg"`), custom git aliases (`:Git auto-commit`, `:Git stack`, `:Git restack`), `--paginate`/`-p`, `GIT_TERMINAL_PROMPT=0`, and refreshing all open Fugitive status buffers + git gutter signs.
-3. Add live command-line auto-suggestions for `:Git ` / `:G ` (custom git aliases from `git config`, standard git subcommands, git refs, repo files, and flags) with `<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>`/`<Down>`/`<Up>` cycling and a floating suggestion list above the command line.
+Implement floating "on cursor" buffer-backed popups for LSP hover (`K`), git hunk preview (`<leader>gp` / `<leader>hp`), and git line blame (`<leader>gb`):
+1. Anchor the popup directly at the cursor's screen position (below cursor if space allows, else above, clamped within viewport) with rounded borders.
+2. Automatically dismiss the popup and free its buffer as soon as the cursor moves (when unfocused), without swallowing the motion key.
+3. Add syntax highlighting for LSP hover (Tree-sitter highlighting for fenced code blocks in any supported language + Markdown prose highlighting) and diff syntax highlighting for git hunk preview.
+4. Pressing `K` twice enters (focuses) the LSP hover buffer so regular Vim motions (`h`/`j`/`k`/`l`, `w`/`b`/`e`, `gg`/`G`, `v`/`y`, `/`/`n`, etc.) navigate inside it; pressing `q`/`<Esc>`/`:q` closes it and returns to the parent buffer.
 
 ## Changes
-- [x] `crates/vee-git/src/ops.rs` & `crates/vee-git/src/lib.rs`:
-  - Add `list_git_aliases`, `list_git_refs`, `list_git_files`, and `STANDARD_GIT_SUBCOMMANDS`.
-- [x] `crates/vee-editor/src/keymap.rs`:
-  - Add `KeyAction::CmdlinePrefill(String)` supporting `"prompt:..."`, `"cmdline:..."`, and TOML table syntax (`{ prompt = "..." }`, `{ cmdline = "..." }`, `{ run = "..." }`, `{ command = "...", execute = false }`).
-  - Add `fugitive: toml::Table` to `KeysConfig` and `fugitive: KeyTrie` to `Keymaps`.
 - [x] `crates/vee-ui/src/viewport.rs` & `crates/vee-ui/src/lib.rs`:
-  - Add `CmdSuggestion` and `render_cmdline_suggestions` floating popup rendered above the command line.
-- [x] `crates/vee-editor/src/fugitive.rs` & `crates/vee-editor/src/editor.rs`:
-  - Wire `[keys.fugitive]` lookup for Fugitive buffers (`GitStatus`, `GitLog`, `GitBlame`, `GitDiff`, `GitObject`, `GitGrep`).
-  - Implement `expand_fugitive_template` for both `KeyAction::CmdlinePrefill` and `KeyAction::ExCommand`.
-  - Implement `split_shell_args` and enhanced `:Git` passthrough with alias execution, `GIT_TERMINAL_PROMPT=0`, pagination, and status/sign refresh.
-  - Implement `:Git` command-line auto-suggestions with lazy cached alias/ref discovery and `<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>` cycling.
-- [x] `runtime/config.toml`:
-  - Document `[keys.fugitive]` with examples (`X = "prompt:Git reset <commit>^"`, `rI = ":Git restack"`, `gd = ":Git show <cword>"`, `gD = ":Git show --name-only <cword>"`).
+  - Add `cursor_popup_rect` and `render_cursor_popup` rendering a buffer-backed floating window anchored at `(anchor_x, anchor_y)` with rounded border, `HighlightSpan` syntax highlighting, visual selection, scrolling, and cursor rendering when focused.
+- [x] `crates/vee-editor/src/editor.rs`:
+  - Add `CursorPopupKind` (`LspHover`, `GitHunkPreview`, `GitBlameLine`) and `CursorPopupState` (`kind`, `title`, `buffer_id`, `parent_buffer`, `parent_cursor`, `focused`, `border`).
+  - Add `open_cursor_popup`, `focus_cursor_popup`, `dismiss_cursor_popup`, and `highlight_lsp_hover` (Tree-sitter fenced code block + Markdown prose highlighting).
+  - Update `lsp_hover`: first `K` opens syntax-highlighted cursor popup; second `K` focuses the hover buffer (`active_buffer = popup.buffer_id`) for native Vim navigation.
+  - Update `git_preview_current_hunk` (with `highlight_git_diff`) and `git_blame_current_line` to use cursor popups.
+  - Auto-dismiss unfocused cursor popups in `handle_key` whenever the cursor moves, active buffer changes, or mode leaves Normal; allow `q`/`<Esc>`/`:q` to close focused cursor popups cleanly.
+  - Update `Editor::render` to keep the parent window showing `parent_buffer` while `popup.focused`, scroll the popup buffer, and render the cursor popup anchored at the parent cursor position.
 - [x] Tests & Benchmarks:
-  - Unit tests for keymap parsing (`[keys.fugitive]`, `CmdlinePrefill`), shell argument splitting, and template expansion.
-  - E2E tests in `editor.rs` covering custom `[keys.fugitive]` bindings (`X` pasting `Git reset <commit>^`), `:Git` alias passthrough (`:Git auto-commit`, `:Git stack`), and `:Git ` auto-suggestions + `<Tab>` completion.
-  - Benchmark against Helix with `./scripts/bench-vs-helix.sh` (1k: 0.64x, 10k: 0.09x, 50k: 0.18x).
+  - E2E tests in `editor.rs`:
+    - `e2e_cursor_popup_preview_hunk_anchors_on_cursor_and_dismisses_on_move`
+    - `e2e_lsp_hover_cursor_popup_syntax_highlighting_and_double_k_focus`
+  - Full workspace test suite passing (`cargo test --workspace`) and benchmarked against Helix (`./scripts/bench-vs-helix.sh`: 1k: 0.62x, 10k: 0.10x, 50k: 0.17x).
