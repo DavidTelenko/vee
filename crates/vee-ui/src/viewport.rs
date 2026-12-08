@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind};
 
 use crate::icons;
+use crate::lualine::{LualineOptions, render_lualine};
 use crate::surface::{BorderStyle, Surface};
 use crate::theme::{Style, Theme};
 
@@ -100,6 +101,9 @@ pub struct ViewportOptions {
     pub cmdline: Option<String>,
     pub hop_hints: Vec<HopHint>,
     pub hop_dim_unmatched: bool,
+    pub relative_path: Option<String>,
+    pub lsp_clients: Vec<String>,
+    pub lualine: LualineOptions,
 }
 
 impl Default for ViewportOptions {
@@ -118,6 +122,9 @@ impl Default for ViewportOptions {
             cmdline: None,
             hop_hints: Vec::new(),
             hop_dim_unmatched: true,
+            relative_path: None,
+            lsp_clients: Vec::new(),
+            lualine: LualineOptions::default(),
         }
     }
 }
@@ -496,6 +503,10 @@ fn render_statusline(
     line: usize,
     col: usize,
 ) {
+    if opts.lualine.enabled {
+        render_lualine(surface, buf, theme, opts, line, col);
+        return;
+    }
     let w = surface.width;
     let y = surface.height - 2;
     for x in 0..w {

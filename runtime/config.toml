@@ -36,6 +36,31 @@ jump_on_sole_occurrence = false
 case_insensitive = true
 dim_unmatched = true
 
+# `lualine.nvim`-style statusline (inferred from ~/.configs/configs/nvim/lua/plugins/core/lualine.lua)
+[lualine]
+enabled = true
+icons_enabled = true
+section_sep_left = ""
+section_sep_right = ""
+component_sep_left = ""
+component_sep_right = ""
+mode_single_char = true
+filename_path = 1
+modified_symbol = ""
+readonly_symbol = ""
+lsp_icon = ""
+lsp_done_symbol = ""
+ignore_lsp = ["emmet_language_server", "tailwindcss"]
+diff_added_symbol = " "
+diff_modified_symbol = " "
+diff_removed_symbol = " "
+section_a = ["mode"]
+section_b = ["diagnostics"]
+section_c = ["filename"]
+section_x = ["lsp_status"]
+section_y = ["diff"]
+section_z = ["location"]
+
 # Finder popup layout & looks (replicates fff.lua + telescope.lua from Neovim).
 # Colors are themed via ui.finder.bg / ui.finder.border / ui.finder.title /
 # ui.finder.prompt / ui.finder.selected / ui.finder.preview in your theme TOML.

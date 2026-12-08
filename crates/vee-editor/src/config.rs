@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use vee_format::FormatterSpec;
-use vee_ui::{BorderStyle, FinderLayout, PreviewPosition, PromptPosition, Theme};
+use vee_ui::{BorderStyle, FinderLayout, LualineOptions, PreviewPosition, PromptPosition, Theme};
 
 use crate::keymap::KeysConfig;
 
@@ -132,6 +132,94 @@ impl Default for HopConfig {
     }
 }
 
+/// `lualine.nvim`-style statusline configuration (`[lualine]` in `config.toml`),
+/// inferred from `~/.configs/configs/nvim/lua/plugins/core/lualine.lua`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LualineConfig {
+    pub enabled: bool,
+    pub icons_enabled: bool,
+    pub section_sep_left: String,
+    pub section_sep_right: String,
+    pub component_sep_left: String,
+    pub component_sep_right: String,
+    pub mode_single_char: bool,
+    pub filename_path: u8,
+    pub modified_symbol: String,
+    pub readonly_symbol: String,
+    pub lsp_icon: String,
+    pub lsp_done_symbol: String,
+    pub ignore_lsp: Vec<String>,
+    pub diff_added_symbol: String,
+    pub diff_modified_symbol: String,
+    pub diff_removed_symbol: String,
+    pub section_a: Vec<String>,
+    pub section_b: Vec<String>,
+    pub section_c: Vec<String>,
+    pub section_x: Vec<String>,
+    pub section_y: Vec<String>,
+    pub section_z: Vec<String>,
+}
+
+impl Default for LualineConfig {
+    fn default() -> Self {
+        let d = LualineOptions::default();
+        Self {
+            enabled: d.enabled,
+            icons_enabled: d.icons_enabled,
+            section_sep_left: d.section_sep_left,
+            section_sep_right: d.section_sep_right,
+            component_sep_left: d.component_sep_left,
+            component_sep_right: d.component_sep_right,
+            mode_single_char: d.mode_single_char,
+            filename_path: d.filename_path,
+            modified_symbol: d.modified_symbol,
+            readonly_symbol: d.readonly_symbol,
+            lsp_icon: d.lsp_icon,
+            lsp_done_symbol: d.lsp_done_symbol,
+            ignore_lsp: d.ignore_lsp,
+            diff_added_symbol: d.diff_added_symbol,
+            diff_modified_symbol: d.diff_modified_symbol,
+            diff_removed_symbol: d.diff_removed_symbol,
+            section_a: d.section_a,
+            section_b: d.section_b,
+            section_c: d.section_c,
+            section_x: d.section_x,
+            section_y: d.section_y,
+            section_z: d.section_z,
+        }
+    }
+}
+
+impl LualineConfig {
+    pub fn to_options(&self) -> LualineOptions {
+        LualineOptions {
+            enabled: self.enabled,
+            icons_enabled: self.icons_enabled,
+            section_sep_left: self.section_sep_left.clone(),
+            section_sep_right: self.section_sep_right.clone(),
+            component_sep_left: self.component_sep_left.clone(),
+            component_sep_right: self.component_sep_right.clone(),
+            mode_single_char: self.mode_single_char,
+            filename_path: self.filename_path,
+            modified_symbol: self.modified_symbol.clone(),
+            readonly_symbol: self.readonly_symbol.clone(),
+            lsp_icon: self.lsp_icon.clone(),
+            lsp_done_symbol: self.lsp_done_symbol.clone(),
+            ignore_lsp: self.ignore_lsp.clone(),
+            diff_added_symbol: self.diff_added_symbol.clone(),
+            diff_modified_symbol: self.diff_modified_symbol.clone(),
+            diff_removed_symbol: self.diff_removed_symbol.clone(),
+            section_a: self.section_a.clone(),
+            section_b: self.section_b.clone(),
+            section_c: self.section_c.clone(),
+            section_x: self.section_x.clone(),
+            section_y: self.section_y.clone(),
+            section_z: self.section_z.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct EditorOverrides {
@@ -177,6 +265,9 @@ pub struct EditorConfig {
     /// `hop.nvim` jump motion settings (`[hop]`).
     #[serde(default)]
     pub hop: HopConfig,
+    /// `lualine.nvim`-style statusline settings (`[lualine]`).
+    #[serde(default)]
+    pub lualine: LualineConfig,
 }
 
 impl Default for EditorConfig {
@@ -198,6 +289,7 @@ impl Default for EditorConfig {
             zen: ZenConfig::default(),
             spider: SpiderConfig::default(),
             hop: HopConfig::default(),
+            lualine: LualineConfig::default(),
         }
     }
 }

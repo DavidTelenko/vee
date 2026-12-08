@@ -5491,6 +5491,40 @@ impl Editor {
             })
             .unwrap_or_default();
 
+        let relative_path = match &self.active().kind {
+            BufferKind::File(path) => path
+                .strip_prefix(&self.workspace_root)
+                .ok()
+                .map(|p| p.display().to_string()),
+            BufferKind::Oil(dir) => dir
+                .strip_prefix(&self.workspace_root)
+                .ok()
+                .map(|p| {
+                    let s = p.display().to_string();
+                    if s.is_empty() {
+                        "oil://.".to_string()
+                    } else {
+                        format!("oil://{s}")
+                    }
+                }),
+            _ => None,
+        };
+        let lsp_clients: Vec<String> = self
+            .active()
+            .language
+            .as_deref()
+            .and_then(|lang| {
+                self.lsp_clients.get(lang).map(|_| {
+                    self.languages
+                        .languages
+                        .get(lang)
+                        .and_then(|entry| entry.lsp_command.clone())
+                        .unwrap_or_else(|| lang.to_string())
+                })
+            })
+            .into_iter()
+            .collect();
+
         let opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
             relative_line_numbers: self.config.relative_line_numbers,
@@ -5505,6 +5539,9 @@ impl Editor {
             cmdline,
             hop_hints,
             hop_dim_unmatched: self.config.hop.dim_unmatched,
+            relative_path,
+            lsp_clients,
+            lualine: self.config.lualine.to_options(),
         };
 
         let cursor_pos = render_buffer(surface, self.active(), &self.theme, &opts);
