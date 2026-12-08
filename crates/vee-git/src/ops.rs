@@ -723,3 +723,108 @@ fn normalize_remote_to_https(raw: &str) -> Option<String> {
     }
     None
 }
+
+/// Standard git subcommands with short descriptions for `:Git` command-line auto-suggestions.
+pub const STANDARD_GIT_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("add", "Add file contents to the index"),
+    ("am", "Apply a series of patches from a mailbox"),
+    ("apply", "Apply a patch to files and/or to the index"),
+    ("bisect", "Use binary search to find the commit that introduced a bug"),
+    ("blame", "Show what revision and author last modified each line"),
+    ("branch", "List, create, or delete branches"),
+    ("checkout", "Switch branches or restore working tree files"),
+    ("cherry-pick", "Apply the changes introduced by existing commits"),
+    ("clean", "Remove untracked files from the working tree"),
+    ("clone", "Clone a repository into a new directory"),
+    ("commit", "Record changes to the repository"),
+    ("config", "Get and set repository or global options"),
+    ("describe", "Give an object a human readable name based on a ref"),
+    ("diff", "Show changes between commits, commit and working tree"),
+    ("difftool", "Show changes using common diff tools"),
+    ("fetch", "Download objects and refs from another repository"),
+    ("grep", "Print lines matching a pattern"),
+    ("init", "Create an empty Git repository"),
+    ("log", "Show commit logs"),
+    ("merge", "Join two or more development histories together"),
+    ("mergetool", "Run merge conflict resolution tools"),
+    ("mv", "Move or rename a file, a directory, or a symlink"),
+    ("notes", "Add or inspect object notes"),
+    ("pull", "Fetch from and integrate with another repository or branch"),
+    ("push", "Update remote refs along with associated objects"),
+    ("rebase", "Reapply commits on top of another base tip"),
+    ("reflog", "Manage reflog information"),
+    ("remote", "Manage set of tracked repositories"),
+    ("reset", "Reset current HEAD to the specified state"),
+    ("restore", "Restore working tree files"),
+    ("revert", "Revert some existing commits"),
+    ("rm", "Remove files from the working tree and from the index"),
+    ("shortlog", "Summarize git log output"),
+    ("show", "Show various types of objects"),
+    ("stash", "Stash the changes in a dirty working directory away"),
+    ("status", "Show the working tree status"),
+    ("submodule", "Initialize, update or inspect submodules"),
+    ("switch", "Switch branches"),
+    ("tag", "Create, list, delete or verify a tag object"),
+    ("worktree", "Manage multiple working trees"),
+];
+
+/// Lists configured git aliases (`alias.<name>`) visible from `repo_root` (global + local).
+pub fn list_git_aliases(repo_root: &Path) -> Vec<(String, String)> {
+    let Ok(out) = run_git(repo_root, &["config", "--get-regexp", "^alias\\."]) else {
+        return Vec::new();
+    };
+    let mut map = std::collections::BTreeMap::<String, String>::new();
+    for line in out.lines() {
+        let Some(rest) = line.strip_prefix("alias.") else {
+            continue;
+        };
+        let (name, expansion) = match rest.split_once(char::is_whitespace) {
+            Some((n, e)) => (n.trim(), e.trim()),
+            None => (rest.trim(), ""),
+        };
+        if !name.is_empty() {
+            // Later entries (repo-local) override earlier entries (global)
+            map.insert(name.to_string(), expansion.to_string());
+        }
+    }
+    map.into_iter().collect()
+}
+
+/// Lists short ref names (HEAD, local branches, remote branches, tags) for `:Git` completion.
+pub fn list_git_refs(repo_root: &Path) -> Vec<String> {
+    let mut refs = vec!["HEAD".to_string()];
+    if let Ok(out) = run_git(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    ) {
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !refs.iter().any(|r| r == trimmed) {
+                refs.push(trimmed.to_string());
+            }
+        }
+    }
+    refs
+}
+
+/// Lists tracked and untracked (non-ignored) repository files for `:Git` completion.
+pub fn list_git_files(repo_root: &Path, limit: usize) -> Vec<String> {
+    let Ok(out) = run_git(
+        repo_root,
+        &["ls-files", "--cached", "--others", "--exclude-standard"],
+    ) else {
+        return Vec::new();
+    };
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(limit)
+        .map(String::from)
+        .collect()
+}

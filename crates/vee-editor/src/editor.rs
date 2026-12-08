@@ -19,9 +19,9 @@ use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{
-    BorderStyle, GrappleItem, HopHint, Overlay, Rect, Surface, Theme, ViewportOptions,
-    render_buffer_in_rect, render_overlay, render_split_separator, render_statusline_and_cmdline,
-    render_which_key,
+    BorderStyle, CmdSuggestion, GrappleItem, HopHint, Overlay, Rect, Surface, Theme,
+    ViewportOptions, render_buffer_in_rect, render_cmdline_suggestions, render_overlay,
+    render_split_separator, render_statusline_and_cmdline, render_which_key,
 };
 
 use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
@@ -214,6 +214,9 @@ pub struct Editor {
     pub registers: RegisterBank,
     pub clipboard: Arc<dyn ClipboardBackend>,
     pub cmd_input: String,
+    pub cmd_suggestions: Vec<CmdSuggestion>,
+    pub cmd_suggestion_idx: Option<usize>,
+    pub(crate) cmd_suggestion_base: String,
     pub last_search: String,
     pub last_search_forward: bool,
     pub last_find_char: Option<(char, bool, bool)>,
@@ -263,6 +266,10 @@ pub struct Editor {
     pub git_push_in_flight: Option<GitPushState>,
     pub(crate) git_push_tx: mpsc::UnboundedSender<GitPushResult>,
     git_push_rx: mpsc::UnboundedReceiver<GitPushResult>,
+    /// Lazy caches for `:Git` command-line auto-suggestions.
+    pub(crate) git_aliases_cache: Option<(PathBuf, Vec<(String, String)>)>,
+    pub(crate) git_refs_cache: Option<(PathBuf, Vec<String>)>,
+    pub(crate) git_files_cache: Option<(PathBuf, Vec<String>)>,
 
     pub undotree_maps: HashMap<BufferId, (BufferId, Vec<Option<UndoNodeId>>)>,
 
@@ -341,6 +348,9 @@ impl Editor {
                 Arc::new(SystemClipboard::detect())
             },
             cmd_input: String::new(),
+            cmd_suggestions: Vec::new(),
+            cmd_suggestion_idx: None,
+            cmd_suggestion_base: String::new(),
             last_search: String::new(),
             last_search_forward: true,
             last_find_char: None,
@@ -379,6 +389,9 @@ impl Editor {
             git_push_in_flight: None,
             git_push_tx,
             git_push_rx,
+            git_aliases_cache: None,
+            git_refs_cache: None,
+            git_files_cache: None,
             undotree_maps: HashMap::new(),
             syntax_registry: Arc::new(SyntaxRegistry::with_config(syntax_cfg)),
             syntax_states: HashMap::new(),
@@ -1695,6 +1708,7 @@ impl Editor {
                 !self.keymaps.normal.is_empty()
                     || (matches!(self.active().kind, BufferKind::Oil(_))
                         && !self.keymaps.oil.is_empty())
+                    || (self.is_fugitive_buffer() && !self.keymaps.fugitive.is_empty())
             }
             Mode::Insert => !self.keymaps.insert.is_empty(),
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => !self.keymaps.visual.is_empty(),
@@ -1708,6 +1722,12 @@ impl Editor {
                 if matches!(self.active().kind, BufferKind::Oil(_)) && !self.keymaps.oil.is_empty()
                 {
                     let res = self.keymaps.oil.lookup(seq);
+                    if res != LookupResult::NoMatch {
+                        return res;
+                    }
+                }
+                if self.is_fugitive_buffer() && !self.keymaps.fugitive.is_empty() {
+                    let res = self.keymaps.fugitive.lookup(seq);
                     if res != LookupResult::NoMatch {
                         return res;
                     }
@@ -1732,7 +1752,22 @@ impl Editor {
             let is_insert = self.mode == Mode::Insert;
             match action {
                 KeyAction::NoOp => {}
-                KeyAction::ExCommand(cmd) => self.execute_ex_command(&cmd).await,
+                KeyAction::ExCommand(cmd) => {
+                    if self.is_fugitive_buffer() || cmd.contains('<') || cmd.contains('{') {
+                        match self.expand_fugitive_template(&cmd) {
+                            Ok(expanded) => self.execute_ex_command(&expanded).await,
+                            Err(err) => self.status_message = err,
+                        }
+                    } else {
+                        self.execute_ex_command(&cmd).await;
+                    }
+                }
+                KeyAction::CmdlinePrefill(template) => {
+                    match self.expand_fugitive_template(&template) {
+                        Ok(expanded) => self.populate_ex_cmdline(&expanded),
+                        Err(err) => self.status_message = err,
+                    }
+                }
                 KeyAction::Sequence(actions) => {
                     for act in actions {
                         self.execute_key_action(act).await;
@@ -6516,6 +6551,30 @@ impl Editor {
     }
 
     async fn handle_command_key(&mut self, key: KeyEvent, kind: CmdKind) {
+        // Ex command-line auto-suggestion navigation (`<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>`/`<Down>`/`<Up>`/`<C-y>`)
+        if kind == CmdKind::Ex {
+            if matches!(key.code, KeyCode::Tab | KeyCode::Down)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')))
+            {
+                if self.apply_cmdline_suggestion(true) {
+                    return;
+                }
+            } else if matches!(key.code, KeyCode::BackTab | KeyCode::Up)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')))
+            {
+                if self.apply_cmdline_suggestion(false) {
+                    return;
+                }
+            } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'))
+            {
+                self.update_cmdline_suggestions();
+                return;
+            }
+        }
+
         // `<C-h>` / `<C-BS>` / `<A-BS>` delete word backward in cmdline (keymaps.lua)
         if (key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(
@@ -6534,6 +6593,7 @@ impl Editor {
                 self.cmd_input.pop();
             }
             match kind {
+                CmdKind::Ex => self.update_cmdline_suggestions(),
                 CmdKind::SearchForward => self.update_incsearch(true),
                 CmdKind::SearchBackward => self.update_incsearch(false),
                 _ => {}
@@ -6544,15 +6604,18 @@ impl Editor {
         match key.code {
             KeyCode::Esc => {
                 self.cmd_input.clear();
+                self.clear_cmdline_suggestions();
                 self.cancel_incsearch();
                 self.mode = Mode::Normal;
             }
             KeyCode::Backspace => {
                 if self.cmd_input.pop().is_none() {
+                    self.clear_cmdline_suggestions();
                     self.cancel_incsearch();
                     self.mode = Mode::Normal;
                 } else {
                     match kind {
+                        CmdKind::Ex => self.update_cmdline_suggestions(),
                         CmdKind::SearchForward => self.update_incsearch(true),
                         CmdKind::SearchBackward => self.update_incsearch(false),
                         _ => {}
@@ -6561,6 +6624,7 @@ impl Editor {
             }
             KeyCode::Enter => {
                 let input = std::mem::take(&mut self.cmd_input);
+                self.clear_cmdline_suggestions();
                 self.mode = Mode::Normal;
                 match kind {
                     CmdKind::Ex => self.execute_ex_command(&input).await,
@@ -6580,6 +6644,7 @@ impl Editor {
             KeyCode::Char(c) => {
                 self.cmd_input.push(c);
                 match kind {
+                    CmdKind::Ex => self.update_cmdline_suggestions(),
                     CmdKind::SearchForward => self.update_incsearch(true),
                     CmdKind::SearchBackward => self.update_incsearch(false),
                     _ => {}
@@ -8538,6 +8603,16 @@ impl Editor {
 
         if let Some(wk) = self.active_which_key() {
             render_which_key(surface, &wk, &self.theme, bottom_chrome);
+        }
+
+        if self.mode == Mode::Command(CmdKind::Ex) && !self.cmd_suggestions.is_empty() {
+            render_cmdline_suggestions(
+                surface,
+                &self.cmd_suggestions,
+                self.cmd_suggestion_idx,
+                &self.theme,
+                bottom_chrome,
+            );
         }
 
         cmdline_cursor.or(cursor_pos)
@@ -12411,5 +12486,156 @@ on_save = false
                 "cursor disappeared under word-boundary wrap after {k:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn e2e_fugitive_custom_keybindings_templates_and_git_alias_passthrough() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vee_git::run_git(root, &["init", "-b", "main"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+        // Configure repo-local custom aliases (just like user's ~/.gitconfig)
+        vee_git::run_git(
+            root,
+            &[
+                "config",
+                "alias.auto-commit",
+                "!f() { echo \"auto-commit-ran:$1\"; }; f",
+            ],
+        )
+        .unwrap();
+        vee_git::run_git(
+            root,
+            &["config", "alias.stack", "!echo \"main\nfeature/demo\""],
+        )
+        .unwrap();
+        vee_git::run_git(
+            root,
+            &["config", "alias.echo-info", "!f() { echo \"$1@$2\"; }; f"],
+        )
+        .unwrap();
+
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        vee_git::run_git(root, &["add", "a.txt"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "initial commit"]).unwrap();
+        vee_git::run_git(root, &["branch", "feature/demo"]).unwrap();
+        let head_short = vee_git::run_git(root, &["rev-parse", "--short", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let toml_cfg = r#"
+            [keys.fugitive]
+            X = "prompt:Git reset <commit>^"
+            rI = ":Git echo-info <commit> <branch>"
+        "#;
+        let cfg: EditorConfig = toml::from_str(toml_cfg).unwrap();
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // Open Fugitive status buffer
+        ed.execute_ex_command("Git").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+
+        // Move cursor onto the Recent commit line containing `head_short`
+        let commit_line = ed
+            .git_status_views
+            .get(&ed.active_buffer)
+            .unwrap()
+            .1
+            .iter()
+            .position(|li| li.commit_hash().is_some())
+            .expect("expected a commit line in Fugitive status");
+        let ch = ed.active().rope.line_to_char(commit_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(ch));
+
+        // 1. Press `X` -> pastes `Git reset <commit>^` into Ex command line
+        ed.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
+            .await;
+        assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+        assert_eq!(ed.cmd_input, format!("Git reset {head_short}^"));
+
+        // Escape back to normal mode
+        ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.mode, Mode::Normal);
+
+        // 2. Press `rI` -> immediately executes `:Git echo-info <commit> <branch>`
+        ed.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            .await;
+        ed.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT))
+            .await;
+        assert_eq!(ed.status_message, format!("{head_short}@main"));
+
+        // 3. `:Git ` auto-suggestions include custom aliases (`auto-commit`, `stack`)
+        ed.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
+            .await;
+        for c in "Git auto".chars() {
+            ed.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .await;
+        }
+        assert!(
+            ed.cmd_suggestions
+                .iter()
+                .any(|s| s.label == "auto-commit" && s.kind == "alias"),
+            "expected auto-commit alias in suggestions, got {:?}",
+            ed.cmd_suggestions
+        );
+
+        // Render suggestions popup and verify it shows `auto-commit`
+        let mut surface = Surface::new(100, 24);
+        ed.render(&mut surface);
+        let rendered: String = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| surface.cell_at(x, y).unwrap().ch)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("auto-commit"));
+
+        // Press `<Tab>` to complete `auto-commit`, add quoted message, press `<Enter>`
+        ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.cmd_input, "Git auto-commit");
+        for c in " \"ship it\"".chars() {
+            ed.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .await;
+        }
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.status_message, "auto-commit-ran:ship it");
+
+        // 4. `:Git stack` custom alias passthrough + `:Git checkout fe<Tab>` ref completion
+        ed.execute_ex_command("Git stack").await;
+        assert!(
+            ed.status_message.contains("main") || ed.active().text().contains("feature/demo"),
+            "expected stack alias output, status={}, buf={}",
+            ed.status_message,
+            ed.active().text()
+        );
+
+        ed.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
+            .await;
+        for c in "Git checkout fe".chars() {
+            ed.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .await;
+        }
+        assert!(
+            ed.cmd_suggestions
+                .iter()
+                .any(|s| s.label == "feature/demo" && s.kind == "ref"),
+            "expected feature/demo ref suggestion, got {:?}",
+            ed.cmd_suggestions
+        );
+        ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.cmd_input, "Git checkout feature/demo");
     }
 }

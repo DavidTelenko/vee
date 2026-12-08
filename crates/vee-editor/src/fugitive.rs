@@ -4,20 +4,21 @@ use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vee_core::{Assoc, BufferId, BufferKind, Cursor, CursorSet, RegisterContent};
 use vee_git::{
-    CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, StatusLineInfo,
-    StatusSection, append_to_exclude, build_browse_url, build_commit_template, extract_blame_hash,
-    git_blame_at, git_checkout, git_commit_amend_no_edit, git_commit_fixup,
+    CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
+    StatusLineInfo, StatusSection, append_to_exclude, build_browse_url, build_commit_template,
+    extract_blame_hash, git_blame_at, git_checkout, git_commit_amend_no_edit, git_commit_fixup,
     git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_against, git_diff_staged,
     git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_push, git_read,
     git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
     git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
     git_stash_show, git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
     highlight_git_commit, highlight_git_diff, highlight_git_grep, highlight_git_log,
-    highlight_git_rebase_todo, next_file_line, next_item_line, next_section_line, prev_file_line,
-    prev_item_line, prev_section_line, rebase_upstream_for_commit, resolve_fugitive_object,
-    run_git, run_git_with_env, section_first_item_line,
+    highlight_git_rebase_todo, list_git_aliases, list_git_files, list_git_refs, next_file_line,
+    next_item_line, next_section_line, prev_file_line, prev_item_line, prev_section_line,
+    rebase_upstream_for_commit, resolve_fugitive_object, run_git, run_git_with_env,
+    section_first_item_line,
 };
-use vee_ui::Overlay;
+use vee_ui::{CmdSuggestion, Overlay};
 
 use crate::window::{FocusDir, SplitDirection, SplitPlacement};
 
@@ -449,10 +450,452 @@ impl Editor {
         }
     }
 
+    /// Returns `true` when the active buffer is a Fugitive git screen.
+    pub(crate) fn is_fugitive_buffer(&self) -> bool {
+        matches!(
+            self.active().kind,
+            BufferKind::GitStatus(_)
+                | BufferKind::GitLog { .. }
+                | BufferKind::GitBlame { .. }
+                | BufferKind::GitDiff { .. }
+                | BufferKind::GitObject { .. }
+                | BufferKind::GitGrep { .. }
+        )
+    }
+
     /// Starts command mode pre-populated with `prefill` (e.g. `Git commit `).
-    fn populate_ex_cmdline(&mut self, prefill: &str) {
+    pub(crate) fn populate_ex_cmdline(&mut self, prefill: &str) {
         self.cmd_input = prefill.to_string();
         self.mode = Mode::Command(CmdKind::Ex);
+        self.cmd_suggestion_idx = None;
+        self.cmd_suggestion_base = self.cmd_input.clone();
+        self.update_cmdline_suggestions();
+    }
+
+    /// Expands Fugitive template placeholders (`<commit>`, `<file>`, `<branch>`, `<head>`,
+    /// `<upstream>`, `<stash>`, `<section>`, `<cword>`, `<root>`, `<line>`, and `{var}` forms).
+    pub(crate) fn expand_fugitive_template(&mut self, template: &str) -> Result<String, String> {
+        if !template.contains('<') && !template.contains('{') {
+            return Ok(template.to_string());
+        }
+
+        let id = self.active_buffer;
+        let head_char = self.active().cursors.primary().head;
+        let (line, col) = self.active().cursor_line_col(head_char);
+        let line_text = self
+            .active()
+            .rope
+            .line(line.min(self.active().rope.len_lines().saturating_sub(1)))
+            .to_string();
+        let cword = extract_cword(&line_text, col);
+        let kind = self.active().kind.clone();
+        let line_info = self
+            .git_status_views
+            .get(&id)
+            .and_then(|(_, info)| info.get(line).cloned());
+
+        let repo_root = match &kind {
+            BufferKind::GitStatus(r) => Some(r.clone()),
+            BufferKind::GitBlame { repo_root, .. }
+            | BufferKind::GitLog { repo_root }
+            | BufferKind::GitDiff { repo_root, .. }
+            | BufferKind::GitObject { repo_root, .. }
+            | BufferKind::GitGrep { repo_root, .. } => Some(repo_root.clone()),
+            _ => self.resolve_git_root().ok(),
+        };
+
+        let commit = match &kind {
+            BufferKind::GitStatus(_) => line_info
+                .as_ref()
+                .and_then(|li| li.commit_hash())
+                .map(String::from),
+            BufferKind::GitLog { .. } => line_text
+                .split_whitespace()
+                .next()
+                .filter(|t| is_hex_commit_hash(t))
+                .map(String::from),
+            BufferKind::GitBlame { .. } => extract_blame_hash(&line_text),
+            _ => cword
+                .as_deref()
+                .filter(|w| is_hex_commit_hash(w))
+                .map(String::from),
+        };
+
+        let file = match &kind {
+            BufferKind::GitStatus(_) => line_info
+                .as_ref()
+                .and_then(|li| li.file_entry())
+                .map(|e| e.path.clone()),
+            BufferKind::GitBlame { path, repo_root, .. } => Some(
+                path.strip_prefix(repo_root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            BufferKind::GitDiff { title, .. } if !title.is_empty() && title != "repo" => {
+                Some(title.clone())
+            }
+            _ => kind.file_path().map(|p| {
+                if let Some(root) = &repo_root {
+                    p.strip_prefix(root)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    p.to_string_lossy().into_owned()
+                }
+            }),
+        };
+
+        let stash = line_info.as_ref().and_then(|li| match li {
+            StatusLineInfo::Stash(s) => Some(s.reference.clone()),
+            _ => None,
+        });
+
+        let section = line_info.as_ref().and_then(|li| {
+            let s = match li {
+                StatusLineInfo::SectionHeading { section, .. } => *section,
+                StatusLineInfo::File(e)
+                | StatusLineInfo::DiffHunkHeader { entry: e, .. }
+                | StatusLineInfo::DiffLine { entry: e, .. } => e.section,
+                StatusLineInfo::Commit(c) => c.section,
+                StatusLineInfo::Stash(_) => StatusSection::Stashes,
+                _ => return None,
+            };
+            Some(
+                match s {
+                    StatusSection::Rebasing => "rebasing",
+                    StatusSection::Sequencing => "sequencing",
+                    StatusSection::Untracked => "untracked",
+                    StatusSection::Unstaged => "unstaged",
+                    StatusSection::Staged => "staged",
+                    StatusSection::Unpushed => "unpushed",
+                    StatusSection::Unpulled => "unpulled",
+                    StatusSection::Stashes => "stashes",
+                    StatusSection::Recent => "recent",
+                }
+                .to_string(),
+            )
+        });
+
+        let branch = self
+            .git_branch
+            .clone()
+            .or_else(|| repo_root.as_deref().and_then(vee_git::current_branch));
+
+        let mut head_cache: Option<Option<String>> = None;
+        let mut upstream_cache: Option<Option<String>> = None;
+
+        let mut out = String::with_capacity(template.len() + 16);
+        let bytes = template.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'<' || b == b'{' {
+                let close = if b == b'<' { b'>' } else { b'}' };
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&c| c == close) {
+                    let end = i + 1 + rel_end;
+                    let var_raw = &template[i + 1..end];
+                    let var = var_raw.to_ascii_lowercase();
+                    let resolved: Option<Result<String, String>> = match var.as_str() {
+                        "commit" | "hash" => Some(
+                            commit
+                                .clone()
+                                .ok_or_else(|| "Fugitive template: no <commit> under cursor".into()),
+                        ),
+                        "file" | "path" => Some(
+                            file.clone()
+                                .ok_or_else(|| "Fugitive template: no <file> under cursor".into()),
+                        ),
+                        "branch" => Some(
+                            branch
+                                .clone()
+                                .ok_or_else(|| "Fugitive template: no active <branch>".into()),
+                        ),
+                        "head" => {
+                            let val = head_cache.get_or_insert_with(|| {
+                                repo_root.as_deref().and_then(|r| {
+                                    run_git(r, &["rev-parse", "--short", "HEAD"])
+                                        .ok()
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                })
+                            });
+                            Some(
+                                val.clone()
+                                    .ok_or_else(|| "Fugitive template: cannot resolve <head>".into()),
+                            )
+                        }
+                        "upstream" => {
+                            let val = upstream_cache.get_or_insert_with(|| {
+                                repo_root.as_deref().and_then(|r| {
+                                    run_git(r, &["rev-parse", "--abbrev-ref", "@{upstream}"])
+                                        .ok()
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                })
+                            });
+                            Some(
+                                val.clone().ok_or_else(|| {
+                                    "Fugitive template: no <upstream> configured".into()
+                                }),
+                            )
+                        }
+                        "stash" => Some(
+                            stash
+                                .clone()
+                                .ok_or_else(|| "Fugitive template: no <stash> under cursor".into()),
+                        ),
+                        "section" => Some(
+                            section
+                                .clone()
+                                .ok_or_else(|| "Fugitive template: no <section> under cursor".into()),
+                        ),
+                        "cword" => Some(
+                            cword
+                                .clone()
+                                .ok_or_else(|| "Fugitive template: no <cword> under cursor".into()),
+                        ),
+                        "root" => Some(
+                            repo_root
+                                .as_ref()
+                                .map(|r| r.to_string_lossy().into_owned())
+                                .ok_or_else(|| "Fugitive template: not in a git repository".into()),
+                        ),
+                        "line" => Some(Ok((line + 1).to_string())),
+                        _ => None,
+                    };
+                    if let Some(res) = resolved {
+                        out.push_str(&res?);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+            let ch = template[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        Ok(out)
+    }
+
+    /// Clears active Ex command-line suggestions.
+    pub(crate) fn clear_cmdline_suggestions(&mut self) {
+        self.cmd_suggestions.clear();
+        self.cmd_suggestion_idx = None;
+        self.cmd_suggestion_base.clear();
+    }
+
+    /// Invalidates cached git aliases and refs (e.g. after running a git command or `:reload`).
+    pub(crate) fn invalidate_git_completion_caches(&mut self) {
+        self.git_aliases_cache = None;
+        self.git_refs_cache = None;
+        self.git_files_cache = None;
+    }
+
+    fn cached_git_aliases(&mut self, root: &Path) -> Vec<(String, String)> {
+        if let Some((cached_root, aliases)) = &self.git_aliases_cache {
+            if cached_root == root {
+                return aliases.clone();
+            }
+        }
+        let aliases = list_git_aliases(root);
+        self.git_aliases_cache = Some((root.to_path_buf(), aliases.clone()));
+        aliases
+    }
+
+    fn cached_git_refs(&mut self, root: &Path) -> Vec<String> {
+        if let Some((cached_root, refs)) = &self.git_refs_cache {
+            if cached_root == root {
+                return refs.clone();
+            }
+        }
+        let refs = list_git_refs(root);
+        self.git_refs_cache = Some((root.to_path_buf(), refs.clone()));
+        refs
+    }
+
+    fn cached_git_files(&mut self, root: &Path) -> Vec<String> {
+        if let Some((cached_root, files)) = &self.git_files_cache {
+            if cached_root == root {
+                return files.clone();
+            }
+        }
+        let files = list_git_files(root, 400);
+        self.git_files_cache = Some((root.to_path_buf(), files.clone()));
+        files
+    }
+
+    /// Recomputes live Ex command-line auto-suggestions (focused on `:Git` / `:G` passthrough
+    /// including custom git aliases, standard subcommands, refs, files, and flags).
+    pub(crate) fn update_cmdline_suggestions(&mut self) {
+        if self.mode != Mode::Command(CmdKind::Ex) {
+            self.clear_cmdline_suggestions();
+            return;
+        }
+
+        let input = self.cmd_input.clone();
+        let trimmed_start = input.trim_start();
+        let Some(after_git) = strip_git_cmd_prefix(trimmed_start) else {
+            self.cmd_suggestions.clear();
+            self.cmd_suggestion_idx = None;
+            return;
+        };
+
+        let Ok(root) = self.resolve_git_root() else {
+            self.cmd_suggestions.clear();
+            self.cmd_suggestion_idx = None;
+            return;
+        };
+
+        let ends_with_space = after_git.ends_with(char::is_whitespace);
+        let mut tokens = split_shell_args(after_git);
+        let partial = if ends_with_space {
+            String::new()
+        } else {
+            tokens.pop().unwrap_or_default()
+        };
+
+        // Strip leading fugitive wrapper flags so subcommand position is accurate
+        let non_wrapper_tokens: Vec<&str> = tokens
+            .iter()
+            .map(String::as_str)
+            .skip_while(|t| matches!(*t, "--paginate" | "-p" | "++curwin"))
+            .collect();
+
+        let partial_lower = partial.to_ascii_lowercase();
+        let mut suggestions: Vec<(u8, CmdSuggestion)> = Vec::new();
+
+        if non_wrapper_tokens.is_empty() {
+            // Subcommand position: custom git aliases + standard git subcommands
+            let aliases = self.cached_git_aliases(&root);
+            let mut seen = std::collections::HashSet::new();
+            for (name, expansion) in aliases {
+                let name_lower = name.to_ascii_lowercase();
+                if let Some(rank) = match_rank(&name_lower, &partial_lower) {
+                    seen.insert(name.clone());
+                    let detail = truncate_one_line(&expansion, 52);
+                    suggestions.push((
+                        rank,
+                        CmdSuggestion {
+                            label: name,
+                            kind: "alias".into(),
+                            detail: Some(detail),
+                        },
+                    ));
+                }
+            }
+            for &(sub, desc) in STANDARD_GIT_SUBCOMMANDS {
+                if seen.contains(sub) {
+                    continue;
+                }
+                if let Some(rank) = match_rank(sub, &partial_lower) {
+                    suggestions.push((
+                        rank + 1,
+                        CmdSuggestion {
+                            label: sub.to_string(),
+                            kind: "git".into(),
+                            detail: Some(desc.to_string()),
+                        },
+                    ));
+                }
+            }
+        } else {
+            let subcmd = non_wrapper_tokens[0];
+            if partial.starts_with('-') {
+                for &(flag, desc) in git_flags_for_subcommand(subcmd) {
+                    if let Some(rank) = match_rank(&flag.to_ascii_lowercase(), &partial_lower) {
+                        suggestions.push((
+                            rank,
+                            CmdSuggestion {
+                                label: flag.to_string(),
+                                kind: "flag".into(),
+                                detail: Some(desc.to_string()),
+                            },
+                        ));
+                    }
+                }
+            } else {
+                let want_files = matches!(
+                    subcmd,
+                    "add" | "restore" | "diff" | "blame" | "rm" | "mv" | "checkout" | "reset"
+                );
+                let want_refs = !matches!(subcmd, "add" | "rm" | "mv" | "clean" | "init");
+                if want_refs {
+                    for r in self.cached_git_refs(&root) {
+                        if let Some(rank) = match_rank(&r.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: r,
+                                    kind: "ref".into(),
+                                    detail: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+                if want_files {
+                    for f in self.cached_git_files(&root) {
+                        if let Some(rank) = match_rank(&f.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank + 1,
+                                CmdSuggestion {
+                                    label: f,
+                                    kind: "file".into(),
+                                    detail: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        suggestions.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.label.cmp(&b.label)));
+        suggestions.truncate(50);
+        self.cmd_suggestions = suggestions.into_iter().map(|(_, s)| s).collect();
+        self.cmd_suggestion_idx = None;
+        self.cmd_suggestion_base = self.cmd_input.clone();
+    }
+
+    /// Cycles Ex command-line auto-suggestions (`<Tab>`/`<C-n>` forward, `<S-Tab>`/`<C-p>` backward)
+    /// and replaces the current token in `cmd_input` with the selected suggestion.
+    pub(crate) fn apply_cmdline_suggestion(&mut self, forward: bool) -> bool {
+        if self.cmd_suggestions.is_empty() {
+            return false;
+        }
+        let len = self.cmd_suggestions.len();
+        let next_idx = match self.cmd_suggestion_idx {
+            None => {
+                if forward {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+            Some(i) => {
+                if forward {
+                    (i + 1) % len
+                } else {
+                    (i + len - 1) % len
+                }
+            }
+        };
+        self.cmd_suggestion_idx = Some(next_idx);
+        let chosen = self.cmd_suggestions[next_idx].label.clone();
+
+        // Replace the trailing partial token in `cmd_suggestion_base`
+        let base = &self.cmd_suggestion_base;
+        let prefix = if base.ends_with(char::is_whitespace) {
+            base.as_str()
+        } else if let Some(pos) = base.rfind(char::is_whitespace) {
+            &base[..=pos]
+        } else {
+            ""
+        };
+        self.cmd_input = format!("{prefix}{chosen}");
+        true
     }
 
     /// Re-highlights non-Tree-sitter git buffers (like `GitCommit` or `git-rebase-todo`) lazily.
@@ -2029,15 +2472,20 @@ impl Editor {
             return;
         };
 
-        let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut owned_tokens = split_shell_args(trimmed);
+        let mut paginate = false;
         // Strip fugitive `--paginate` / `-p` / `++curwin` leading flags
-        while let Some(&first) = tokens.first() {
+        while let Some(first) = owned_tokens.first().map(String::as_str) {
             if matches!(first, "--paginate" | "-p" | "++curwin") {
-                tokens.remove(0);
+                if matches!(first, "--paginate" | "-p") {
+                    paginate = true;
+                }
+                owned_tokens.remove(0);
             } else {
                 break;
             }
         }
+        let tokens: Vec<&str> = owned_tokens.iter().map(String::as_str).collect();
         let Some(&subcmd) = tokens.first() else {
             let _ = self.open_git_status();
             return;
@@ -2125,16 +2573,26 @@ impl Editor {
                 };
                 self.spawn_git_push_args(root, args, label);
             }
-            _ => match run_git(&root, &tokens) {
+            _ => match run_git_with_env(&root, &tokens, &[("GIT_TERMINAL_PROMPT", "0")]) {
                 Ok(out) => {
                     self.git_branch = vee_git::current_branch(&root);
-                    if matches!(self.active().kind, BufferKind::GitStatus(_)) {
-                        self.refresh_fugitive_status_buffer(self.active_buffer);
+                    self.invalidate_git_completion_caches();
+                    // Refresh all open Fugitive status buffers for this repo
+                    let status_ids: Vec<BufferId> = self
+                        .buffers
+                        .iter()
+                        .filter_map(|(&bid, b)| {
+                            matches!(&b.kind, BufferKind::GitStatus(r) if r == &root)
+                                .then_some(bid)
+                        })
+                        .collect();
+                    for sid in status_ids {
+                        self.refresh_fugitive_status_buffer(sid);
                     }
                     let line_count = out.lines().count();
                     if out.trim().is_empty() {
                         self.status_message = format!("git {trimmed}: ok");
-                    } else if line_count <= 2 {
+                    } else if !paginate && line_count <= 2 {
                         self.status_message = out.lines().next().unwrap_or("ok").to_string();
                     } else {
                         let is_diff = out.contains("diff --git ") || out.contains("@@ ");
@@ -2600,5 +3058,259 @@ impl Editor {
                 "Commands:  :Git :G :Gedit :Gread :Gwrite :Gwq :Gdiffsplit :Gblame :Gclog :Ggrep :GMove :GRename :GDelete :GBrowse :Gcd".into(),
             ],
         });
+    }
+}
+
+/// Splits a shell-like argument string into tokens, respecting single quotes,
+/// double quotes, and backslash escapes.
+pub(crate) fn split_shell_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                }
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                has_token = true;
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            _ => {
+                has_token = true;
+                cur.push(ch);
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
+fn strip_git_cmd_prefix(trimmed_start: &str) -> Option<&str> {
+    for prefix in ["Git! ", "Git ", "G! ", "G "] {
+        if let Some(rest) = trimmed_start.strip_prefix(prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn is_hex_commit_hash(s: &str) -> bool {
+    let len = s.len();
+    (7..=40).contains(&len) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_cword(line: &str, col_chars: usize) -> Option<String> {
+    let chars: Vec<char> = line.trim_end_matches(['\n', '\r']).chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+    let mut idx = col_chars.min(chars.len().saturating_sub(1));
+    if !is_word(chars[idx]) {
+        // Scan forward to next word char on line (matching Vim's `<cword>`)
+        while idx < chars.len() && !is_word(chars[idx]) {
+            idx += 1;
+        }
+        if idx >= chars.len() {
+            return None;
+        }
+    }
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_word(chars[end]) {
+        end += 1;
+    }
+    let word: String = chars[start..end].iter().collect();
+    if word.is_empty() { None } else { Some(word) }
+}
+
+/// Returns a match rank (lower is better): 0 = exact, 1 = prefix, 2 = substring.
+fn match_rank(candidate_lower: &str, query_lower: &str) -> Option<u8> {
+    if query_lower.is_empty() {
+        return Some(1);
+    }
+    if candidate_lower == query_lower {
+        Some(0)
+    } else if candidate_lower.starts_with(query_lower) {
+        Some(1)
+    } else if candidate_lower.contains(query_lower) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn truncate_one_line(s: &str, max_chars: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in flat.chars().enumerate() {
+        if i + 1 >= max_chars && flat.chars().count() > max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn git_flags_for_subcommand(subcmd: &str) -> &'static [(&'static str, &'static str)] {
+    match subcmd {
+        "push" => &[
+            ("--force-with-lease", "Force push safely if remote matches expected"),
+            ("--force", "Force update remote refs"),
+            ("--set-upstream", "Set upstream tracking reference"),
+            ("--tags", "Push all tags"),
+            ("--delete", "Delete remote ref"),
+            ("--dry-run", "Do everything except actually send the updates"),
+        ],
+        "pull" => &[
+            ("--rebase", "Rebase the current branch on top of upstream"),
+            ("--ff-only", "Refuse to merge unless fast-forward is possible"),
+            ("--autostash", "Automatically stash/pop before and after"),
+            ("--no-rebase", "Merge instead of rebase"),
+        ],
+        "reset" => &[
+            ("--soft", "Reset HEAD only; keep index and working tree"),
+            ("--mixed", "Reset HEAD and index; keep working tree"),
+            ("--hard", "Reset HEAD, index, and working tree"),
+            ("--keep", "Reset index entries and update files that differ"),
+        ],
+        "commit" => &[
+            ("--amend", "Amend previous commit"),
+            ("--no-edit", "Use existing commit message without editing"),
+            ("--all", "Automatically stage modified and deleted files"),
+            ("--verbose", "Show unified diff in commit template"),
+            ("--fixup=", "Construct a commit message for rebase --autosquash"),
+            ("--no-verify", "Bypass pre-commit and commit-msg hooks"),
+        ],
+        "rebase" => &[
+            ("--interactive", "Make a list of commits to be rebased"),
+            ("--continue", "Restart the rebasing process after resolving conflicts"),
+            ("--abort", "Abort the rebase operation and reset HEAD"),
+            ("--skip", "Restart the rebasing process by skipping the current patch"),
+            ("--autosquash", "Automatically squash fixup!/squash! commits"),
+            ("--autostash", "Automatically stash/pop before and after"),
+        ],
+        "diff" | "show" => &[
+            ("--staged", "Show changes staged for the next commit"),
+            ("--cached", "Show changes staged for the next commit"),
+            ("--stat", "Generate a diffstat"),
+            ("--name-only", "Show only names of changed files"),
+            ("--name-status", "Show only names and status of changed files"),
+        ],
+        "log" => &[
+            ("--oneline", "Condense each commit to a single line"),
+            ("--graph", "Draw a text-based graphical representation of history"),
+            ("--all", "Show all refs in refs/"),
+            ("--stat", "Show diffstat for each commit"),
+            ("--patch", "Show patch for each commit"),
+        ],
+        "checkout" | "switch" => &[
+            ("-b", "Create and switch to a new branch"),
+            ("-c", "Create and switch to a new branch"),
+            ("--track", "Set up upstream tracking configuration"),
+            ("--force", "Proceed even if index or working tree differs"),
+        ],
+        "stash" => &[
+            ("push", "Save local modifications to a new stash entry"),
+            ("pop", "Remove a single stashed state and apply it"),
+            ("apply", "Apply a stashed state without removing it"),
+            ("list", "List stash entries"),
+            ("drop", "Remove a single stash entry"),
+            ("--include-untracked", "Include untracked files in stash"),
+        ],
+        _ => &[
+            ("--all", "Apply to all items/refs"),
+            ("--force", "Force operation"),
+            ("--verbose", "Be verbose"),
+            ("--dry-run", "Show what would be done without making changes"),
+            ("--stat", "Show diffstat"),
+            ("--name-only", "Show file names only"),
+            ("--help", "Show git help"),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod fugitive_helper_tests {
+    use super::*;
+
+    #[test]
+    fn split_shell_args_handles_quotes_and_escapes() {
+        assert_eq!(
+            split_shell_args(r#"auto-commit "fix bug in parser" --all"#),
+            vec!["auto-commit", "fix bug in parser", "--all"]
+        );
+        assert_eq!(
+            split_shell_args("commit -m 'hello world'"),
+            vec!["commit", "-m", "hello world"]
+        );
+        assert_eq!(
+            split_shell_args(r#"log --format="hello \"world\"" -n 5"#),
+            vec!["log", r#"--format=hello "world""#, "-n", "5"]
+        );
+    }
+
+    #[test]
+    fn extract_cword_finds_commit_hash_and_words() {
+        assert_eq!(
+            extract_cword("abc1234 feat: add feature", 2).as_deref(),
+            Some("abc1234")
+        );
+        assert_eq!(
+            extract_cword("  def5678 fix bug", 0).as_deref(),
+            Some("def5678")
+        );
+        assert!(is_hex_commit_hash("abc1234"));
+        assert!(!is_hex_commit_hash("notahash"));
     }
 }

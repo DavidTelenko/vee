@@ -431,3 +431,13 @@ _ = "oil_open_cwd"
 "~" = "oil_cd"
 C-l = "oil_refresh"
 C-c = "oil_close"
+
+# Fugitive screen keybindings (GitStatus, GitLog, GitBlame, GitDiff, GitObject, GitGrep).
+# Supports immediate Ex commands (`":Git ..."`) and cmdline prefill (`"prompt:Git ..."` or `{ prompt = "Git ..." }`)
+# with template variables: `<commit>`, `<file>`, `<branch>`, `<head>`, `<upstream>`, `<stash>`, `<section>`, `<cword>`, `<root>`, `<line>` (and `{var}` forms).
+[keys.fugitive]
+gd = ":Git show <cword>"
+gD = ":Git show --name-only <cword>"
+rI = ":Git restack"
+# Example: press `X` on a commit to prefill `:Git reset <commit>^` in the command line:
+# X = "prompt:Git reset <commit>^"

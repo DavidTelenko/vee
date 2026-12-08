@@ -93,6 +93,8 @@ impl KeyCombo {
 pub enum KeyAction {
     NoOp,
     ExCommand(String),
+    /// Prefills the Ex command line without executing (supports template placeholders).
+    CmdlinePrefill(String),
     Sequence(Vec<KeyAction>),
 
     // Mode / basic actions
@@ -241,8 +243,20 @@ pub enum KeyAction {
 impl KeyAction {
     pub fn parse(raw: &str) -> Result<Self> {
         let s = raw.trim();
+        if let Some(rest) = s
+            .strip_prefix("prompt:")
+            .or_else(|| s.strip_prefix("cmdline:"))
+        {
+            let cmd = rest.trim_start().trim_start_matches(':');
+            return Ok(Self::CmdlinePrefill(cmd.to_string()));
+        }
         if let Some(cmd) = s.strip_prefix(':') {
-            return Ok(Self::ExCommand(cmd.trim().to_string()));
+            let trimmed = cmd.trim();
+            let stripped = trimmed
+                .strip_suffix("<CR>")
+                .or_else(|| trimmed.strip_suffix("<cr>"))
+                .unwrap_or(trimmed);
+            return Ok(Self::ExCommand(stripped.trim().to_string()));
         }
         let lower = s.to_ascii_lowercase();
         let action = match lower.as_str() {
@@ -395,8 +409,54 @@ impl KeyAction {
                 }
                 Ok(Self::Sequence(actions))
             }
-            _ => Err(anyhow!("keymap value must be a string, array, or nested table")),
+            toml::Value::Table(tbl) => Self::from_action_table(tbl),
+            _ => Err(anyhow!(
+                "keymap value must be a string, array, or nested table"
+            )),
         }
+    }
+
+    fn is_action_table(tbl: &toml::Table) -> bool {
+        if tbl.is_empty() {
+            return false;
+        }
+        let has_cmd_key = tbl.contains_key("prompt")
+            || tbl.contains_key("cmdline")
+            || tbl.contains_key("run")
+            || tbl.contains_key("command");
+        if !has_cmd_key {
+            return false;
+        }
+        tbl.keys()
+            .all(|k| matches!(k.as_str(), "prompt" | "cmdline" | "run" | "command" | "execute" | "desc"))
+    }
+
+    fn from_action_table(tbl: &toml::Table) -> Result<Self> {
+        if let Some(s) = tbl
+            .get("prompt")
+            .or_else(|| tbl.get("cmdline"))
+            .and_then(|v| v.as_str())
+        {
+            let cmd = s.trim_start().trim_start_matches(':');
+            return Ok(Self::CmdlinePrefill(cmd.to_string()));
+        }
+        if let Some(s) = tbl.get("run").and_then(|v| v.as_str()) {
+            let cmd = s.trim().trim_start_matches(':');
+            return Ok(Self::ExCommand(cmd.to_string()));
+        }
+        if let Some(s) = tbl.get("command").and_then(|v| v.as_str()) {
+            let execute = tbl
+                .get("execute")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let cmd = s.trim_start().trim_start_matches(':');
+            return if execute {
+                Ok(Self::ExCommand(cmd.trim().to_string()))
+            } else {
+                Ok(Self::CmdlinePrefill(cmd.to_string()))
+            };
+        }
+        Err(anyhow!("invalid keymap action table"))
     }
 
     /// Human-readable description for which-key guides.
@@ -404,6 +464,7 @@ impl KeyAction {
         match self {
             Self::NoOp => "No-op".into(),
             Self::ExCommand(cmd) => format!(":{cmd}"),
+            Self::CmdlinePrefill(cmd) => format!(":{cmd}…"),
             Self::Sequence(seq) => seq
                 .iter()
                 .map(|a| a.description())
@@ -728,7 +789,7 @@ fn load_table_recursive(
         let mut full = prefix.to_vec();
         full.append(&mut seq);
         match v {
-            toml::Value::Table(sub) => {
+            toml::Value::Table(sub) if !KeyAction::is_action_table(sub) => {
                 load_table_recursive(trie, &full, sub, leader);
             }
             other => {
@@ -749,6 +810,7 @@ pub struct KeysConfig {
     #[serde(alias = "select")]
     pub visual: toml::Table,
     pub oil: toml::Table,
+    pub fugitive: toml::Table,
 }
 
 /// Compiled user keybinding overrides per mode.
@@ -758,6 +820,7 @@ pub struct Keymaps {
     pub insert: KeyTrie,
     pub visual: KeyTrie,
     pub oil: KeyTrie,
+    pub fugitive: KeyTrie,
 }
 
 impl KeysConfig {
@@ -767,6 +830,7 @@ impl KeysConfig {
         km.insert.load_toml_table(&self.insert, leader);
         km.visual.load_toml_table(&self.visual, leader);
         km.oil.load_toml_table(&self.oil, leader);
+        km.fugitive.load_toml_table(&self.fugitive, leader);
         km
     }
 }
@@ -846,6 +910,53 @@ mod tests {
         assert_eq!(
             km.insert.lookup(&[j, k]),
             LookupResult::Matched(KeyAction::NormalMode)
+        );
+    }
+
+    #[test]
+    fn fugitive_keymaps_support_prompt_prefill_tables_and_prefixes() {
+        let raw = r#"
+            [fugitive]
+            X = "prompt:Git reset <commit>^"
+            rI = ":Git restack<CR>"
+            gp = { prompt = "Git push --force-with-lease <branch>" }
+            gc = { command = "Git show {commit}", execute = false }
+            [fugitive.g]
+            d = ":Git show <cword>"
+        "#;
+        let cfg: KeysConfig = toml::from_str(raw).unwrap();
+        let km = cfg.compile(' ');
+
+        let x = KeyCombo::new(KeyCode::Char('X'), KeyModifiers::NONE);
+        assert_eq!(
+            km.fugitive.lookup(&[x]),
+            LookupResult::Matched(KeyAction::CmdlinePrefill("Git reset <commit>^".into()))
+        );
+
+        let r = KeyCombo::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        let big_i = KeyCombo::new(KeyCode::Char('I'), KeyModifiers::NONE);
+        assert_eq!(
+            km.fugitive.lookup(&[r, big_i]),
+            LookupResult::Matched(KeyAction::ExCommand("Git restack".into()))
+        );
+
+        let g = KeyCombo::new(KeyCode::Char('g'), KeyModifiers::NONE);
+        let p = KeyCombo::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        let c = KeyCombo::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        let d = KeyCombo::new(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(
+            km.fugitive.lookup(&[g, p]),
+            LookupResult::Matched(KeyAction::CmdlinePrefill(
+                "Git push --force-with-lease <branch>".into()
+            ))
+        );
+        assert_eq!(
+            km.fugitive.lookup(&[g, c]),
+            LookupResult::Matched(KeyAction::CmdlinePrefill("Git show {commit}".into()))
+        );
+        assert_eq!(
+            km.fugitive.lookup(&[g, d]),
+            LookupResult::Matched(KeyAction::ExCommand("Git show <cword>".into()))
         );
     }
 }

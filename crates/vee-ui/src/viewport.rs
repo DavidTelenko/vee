@@ -1703,6 +1703,140 @@ pub fn render_which_key(
     }
 }
 
+/// Single auto-suggestion item for the Ex command-line completion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdSuggestion {
+    pub label: String,
+    pub kind: String,
+    pub detail: Option<String>,
+}
+
+/// Renders a floating auto-suggestion menu directly above the bottom command line.
+pub fn render_cmdline_suggestions(
+    surface: &mut Surface,
+    items: &[CmdSuggestion],
+    selected: Option<usize>,
+    theme: &Theme,
+    bottom_chrome: u16,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let w = surface.width;
+    let h = surface.height;
+    let avail_h = h.saturating_sub(bottom_chrome);
+    if w < 16 || avail_h < 4 {
+        return;
+    }
+
+    let max_visible = 10usize.min(avail_h.saturating_sub(2) as usize).max(1);
+    let visible_rows = items.len().min(max_visible);
+    let sel_idx = selected.unwrap_or(0).min(items.len().saturating_sub(1));
+    let scroll = if sel_idx >= visible_rows {
+        sel_idx + 1 - visible_rows
+    } else {
+        0
+    };
+
+    let max_label_w = items
+        .iter()
+        .skip(scroll)
+        .take(visible_rows)
+        .map(|it| it.label.chars().count())
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 36);
+
+    let max_kind_w = items
+        .iter()
+        .skip(scroll)
+        .take(visible_rows)
+        .map(|it| it.kind.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(10);
+
+    let box_w = (w.saturating_sub(2)).min(88).max(28);
+    let box_h = (visible_rows as u16) + 2;
+    let x0 = 0u16;
+    let y0 = avail_h.saturating_sub(box_h);
+
+    let title = format!(" Suggestions ({}) ", items.len());
+    surface.draw_box_styled(
+        x0,
+        y0,
+        box_w,
+        box_h,
+        &title,
+        theme.float_bg,
+        theme.float_border,
+        theme.finder_title,
+        BorderStyle::Rounded,
+    );
+
+    let right_limit = x0 + box_w.saturating_sub(1);
+    let kind_style = Style {
+        fg: theme.finder_title.fg,
+        bg: theme.float_bg.bg,
+        bold: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+    };
+    let detail_style = Style {
+        fg: theme.line_nr.fg,
+        bg: theme.float_bg.bg,
+        bold: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+    };
+
+    for (row_i, item) in items.iter().enumerate().skip(scroll).take(visible_rows) {
+        let row_y = y0 + 1 + (row_i - scroll) as u16;
+        let is_sel = selected == Some(row_i);
+        let row_bg = if is_sel {
+            theme.finder_selected
+        } else {
+            theme.float_bg
+        };
+        for x in (x0 + 1)..right_limit {
+            surface.set(x, row_y, ' ', row_bg);
+        }
+        let mut cx = x0 + 2;
+        let label_st = if is_sel {
+            Style {
+                bold: true,
+                ..theme.finder_selected
+            }
+        } else {
+            theme.float_bg
+        };
+        let padded_label = format!("{:<width$}", item.label, width = max_label_w);
+        cx = surface.put_str(cx, row_y, &padded_label, label_st, right_limit);
+        if max_kind_w > 0 && !item.kind.is_empty() && cx + 2 < right_limit {
+            let kst = if is_sel {
+                theme.finder_selected
+            } else {
+                kind_style
+            };
+            let badge = format!(" [{:<width$}]", item.kind, width = max_kind_w);
+            cx = surface.put_str(cx, row_y, &badge, kst, right_limit);
+        }
+        if let Some(detail) = &item.detail {
+            if !detail.is_empty() && cx + 2 < right_limit {
+                let dst = if is_sel {
+                    theme.finder_selected
+                } else {
+                    detail_style
+                };
+                cx = surface.put_str(cx, row_y, "  ", dst, right_limit);
+                surface.put_str(cx, row_y, detail, dst, right_limit);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,24 +1,26 @@
-# vee-editor Plan: Per-Branch Quick List (`grapple.nvim`)
+# vee-editor Plan: Fugitive Custom Keybindings, Templating & `:Git` Passthrough Auto-Suggestions
 
 ## Goal
-Implement a `grapple.nvim`-compatible quick list persisted per git branch (`scope = "git_branch"`), matching `~/.configs/configs/nvim/lua/plugins/menus/grapple.lua` and `/home/david/.local/share/nvim/lazy/grapple.nvim`.
+1. Support custom buffer-local keybindings for Fugitive screens (`[keys.fugitive]` in `config.toml`), with a templating system (`<commit>`, `<file>`, `<branch>`, `<head>`, `<upstream>`, `<stash>`, `<section>`, `<cword>`, `<root>`, `<line>`, and `{var}` equivalents) and both immediate Ex execution (`":Git ..."`) and command-line prefill (`"prompt:Git reset <commit>^"` or `{ prompt = "Git reset <commit>^" }`).
+2. Improve `:Git` / `:G` passthrough to support shell-quoted arguments (e.g., `:Git auto-commit "msg"`), custom git aliases (`:Git auto-commit`, `:Git stack`, `:Git restack`), `--paginate`/`-p`, `GIT_TERMINAL_PROMPT=0`, and refreshing all open Fugitive status buffers + git gutter signs.
+3. Add live command-line auto-suggestions for `:Git ` / `:G ` (custom git aliases from `git config`, standard git subcommands, git refs, repo files, and flags) with `<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>`/`<Down>`/`<Up>` cycling and a floating suggestion list above the command line.
 
 ## Changes
-- [x] `crates/vee-editor/src/grapple.rs` (new module):
-  - `GrappleTag { path, name, cursor }` + `GrappleScope` (`git_branch` -> `<repo_root>:<branch>` with `cwd` fallback, `git`, `cwd`, `global`).
-  - Percent-encoded per-scope JSON persistence in `$XDG_DATA_HOME/vee/grapple` (or `~/.local/share/vee/grapple`, overridable via `[grapple].save_path`) with atomic temp+rename writes.
-  - `GrappleStore` supporting `toggle`, `tag`, `untag`, `remove_at`, `move_tag`, `select_index`, `select_name`, `cycle`, `update_cursor`, `reset`.
+- [x] `crates/vee-git/src/ops.rs` & `crates/vee-git/src/lib.rs`:
+  - Add `list_git_aliases`, `list_git_refs`, `list_git_files`, and `STANDARD_GIT_SUBCOMMANDS`.
+- [x] `crates/vee-editor/src/keymap.rs`:
+  - Add `KeyAction::CmdlinePrefill(String)` supporting `"prompt:..."`, `"cmdline:..."`, and TOML table syntax (`{ prompt = "..." }`, `{ cmdline = "..." }`, `{ run = "..." }`, `{ command = "...", execute = false }`).
+  - Add `fugitive: toml::Table` to `KeysConfig` and `fugitive: KeyTrie` to `Keymaps`.
 - [x] `crates/vee-ui/src/viewport.rs` & `crates/vee-ui/src/lib.rs`:
-  - Add `GrappleItem` and `Overlay::Grapple { title, items, selected, width, height, border, footer }` rendering a floating menu with quick-select indices, devicons, relative paths, current-buffer marker, missing-file indicator, and selected-row highlight.
-- [x] `crates/vee-editor/src/config.rs`, `keymap.rs`, `which_key.rs`, `runtime/config.toml`:
-  - Add `GrappleConfig` (`[grapple]`: `scope`, `quick_select`, `width`, `height`, `border`, `save_path`).
-  - Add `KeyAction` variants (`GrappleToggle`, `GrappleToggleTags`, `GrappleCycleNext`, `GrappleCyclePrev`, `GrappleReset`).
-  - Add built-in Neovim bindings matching `grapple.lua`: `<leader>ha` (toggle), `<leader><leader>` (toggle tags menu), `]h` (next tag), `[h` (prev tag), plus `which-key` guide entries and `:Grapple` Ex commands.
-- [x] `crates/vee-editor/src/editor.rs`:
-  - Add `GrappleSession` modal handling (`j`/`k`, `<CR>`, `<C-v>`, `<C-h>`, `1`-`9` quick select, `d`/`x` remove, `J`/`K` reorder, `c` clear, `q`/`<Esc>` close).
-  - Resolve current git branch dynamically so switching branches automatically switches to that branch's saved quick list.
-  - Restore saved cursor `(line, col)` when jumping to a tagged file, and update cursor on toggle/jump/save.
+  - Add `CmdSuggestion` and `render_cmdline_suggestions` floating popup rendered above the command line.
+- [x] `crates/vee-editor/src/fugitive.rs` & `crates/vee-editor/src/editor.rs`:
+  - Wire `[keys.fugitive]` lookup for Fugitive buffers (`GitStatus`, `GitLog`, `GitBlame`, `GitDiff`, `GitObject`, `GitGrep`).
+  - Implement `expand_fugitive_template` for both `KeyAction::CmdlinePrefill` and `KeyAction::ExCommand`.
+  - Implement `split_shell_args` and enhanced `:Git` passthrough with alias execution, `GIT_TERMINAL_PROMPT=0`, pagination, and status/sign refresh.
+  - Implement `:Git` command-line auto-suggestions with lazy cached alias/ref discovery and `<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>` cycling.
+- [x] `runtime/config.toml`:
+  - Document `[keys.fugitive]` with examples (`X = "prompt:Git reset <commit>^"`, `rI = ":Git restack"`, `gd = ":Git show <cword>"`, `gD = ":Git show --name-only <cword>"`).
 - [x] Tests & Benchmarks:
-  - Unit tests in `grapple.rs` for per-branch isolation, persistence across reload, toggle/reorder/cycle/reset.
-  - E2E test in `editor.rs` exercising `<leader>ha`, `<leader><leader>` menu (`j`/`k`/`<CR>`/`1`-`9`/`d`/`J`/`K`), `]h`/`[h` cycling, cursor restoration, and separate per-branch quick lists in a real temp git repo.
-  - Benchmark against Helix with `./scripts/bench-vs-helix.sh`.
+  - Unit tests for keymap parsing (`[keys.fugitive]`, `CmdlinePrefill`), shell argument splitting, and template expansion.
+  - E2E tests in `editor.rs` covering custom `[keys.fugitive]` bindings (`X` pasting `Git reset <commit>^`), `:Git` alias passthrough (`:Git auto-commit`, `:Git stack`), and `:Git ` auto-suggestions + `<Tab>` completion.
+  - Benchmark against Helix with `./scripts/bench-vs-helix.sh` (1k: 0.64x, 10k: 0.09x, 50k: 0.18x).
