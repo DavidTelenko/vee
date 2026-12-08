@@ -109,6 +109,15 @@ pub struct HopSession {
     pub for_visual: bool,
 }
 
+type PreviewCacheKey = (Option<PathBuf>, Option<usize>, String);
+type CachedPreviewData = (
+    String,
+    Vec<String>,
+    Option<usize>,
+    Option<usize>,
+    Vec<HighlightSpan>,
+);
+
 /// Active Telescope-style finder session backed by unified buffers.
 pub struct FinderSession {
     pub kind: PickerKind,
@@ -120,14 +129,7 @@ pub struct FinderSession {
     pub selected: usize,
     pub grep_mode: FinderGrepMode,
     pub grep_regex_error: Option<String>,
-    pub cached_preview_key: Option<(Option<PathBuf>, Option<usize>, String)>,
-    pub cached_preview: Option<(
-        String,
-        Vec<String>,
-        Option<usize>,
-        Option<usize>,
-        Vec<HighlightSpan>,
-    )>,
+    pub preview_cache: HashMap<PreviewCacheKey, CachedPreviewData>,
     pub preview_syntax_states: HashMap<String, SyntaxState>,
 }
 
@@ -783,11 +785,101 @@ impl Editor {
             selected: 0,
             grep_mode: FinderGrepMode::Plain,
             grep_regex_error: None,
-            cached_preview_key: None,
-            cached_preview: None,
+            preview_cache: HashMap::new(),
             preview_syntax_states: HashMap::new(),
         });
         self.update_finder_results();
+    }
+
+    /// Loads or fetches the cached preview + syntax highlights for the currently selected finder item.
+    fn resolve_selected_preview(
+        session: &mut FinderSession,
+        syntax_registry: &SyntaxRegistry,
+    ) -> CachedPreviewData {
+        let Some(item) = session.filtered.get(session.selected) else {
+            return ("Preview".to_string(), Vec::new(), None, None, Vec::new());
+        };
+        let key: PreviewCacheKey = (item.path.clone(), item.line, item.display.clone());
+        if let Some(cached) = session.preview_cache.get(&key) {
+            return cached.clone();
+        }
+        let data = load_preview_data(item, 50);
+        let preview_text = data.lines.join("\n");
+        let highlights = if let Some(path) = &item.path {
+            if let Some(lang) = vee_core::buffer::detect_language_from_path(path) {
+                let rope = ropey::Rope::from_str(&preview_text);
+                let state = match session.preview_syntax_states.entry(lang.to_string()) {
+                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        SyntaxState::new(lang, syntax_registry)
+                            .ok()
+                            .map(|st| e.insert(st))
+                    }
+                };
+                if let Some(st) = state {
+                    st.parse_full(&rope);
+                    st.highlights_in_range(&rope, syntax_registry, 0..rope.len_bytes())
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let tuple = (
+            data.title,
+            data.lines,
+            data.start_line,
+            data.highlight_line,
+            highlights,
+        );
+        if session.preview_cache.len() >= 64 {
+            session.preview_cache.clear();
+        }
+        session.preview_cache.insert(key, tuple.clone());
+        tuple
+    }
+
+    /// Fast path for finder cursor movement (`Up`/`Down`/`Ctrl-n`/`Ctrl-p`/`Ctrl-j`/`Ctrl-k`):
+    /// skips re-running fuzzy search / grep and updates `Overlay::Finder` in place.
+    pub fn update_finder_selection(&mut self) {
+        let Some(session) = &mut self.finder else {
+            return;
+        };
+        if session.selected >= session.filtered.len() {
+            session.selected = session.filtered.len().saturating_sub(1);
+        }
+        let selected = session.selected;
+        let preview_id = session.preview_buf;
+        let (preview_title, preview_lines, preview_start_line, preview_hl, preview_highlights) =
+            Self::resolve_selected_preview(session, &self.syntax_registry);
+
+        if let Some(pb) = self.buffers.get_mut(&preview_id) {
+            pb.set_virtual_content(&preview_lines.join("\n"));
+            pb.highlights = preview_highlights.clone();
+        }
+
+        if let Some(Overlay::Finder {
+            selected: ov_selected,
+            preview_title: ov_title,
+            preview_lines: ov_lines,
+            preview_start_line: ov_start,
+            preview_highlight_line: ov_hl,
+            preview_highlights: ov_highlights,
+            ..
+        }) = &mut self.overlay
+        {
+            *ov_selected = selected;
+            *ov_title = preview_title;
+            *ov_lines = preview_lines;
+            *ov_start = preview_start_line;
+            *ov_hl = preview_hl;
+            *ov_highlights = preview_highlights;
+        } else {
+            self.update_finder_results();
+        }
     }
 
     pub fn update_finder_results(&mut self) {
@@ -835,56 +927,8 @@ impl Editor {
             .join("\n");
         let results_id = session.results_buf;
         let preview_id = session.preview_buf;
-        let selected_item = session.filtered.get(session.selected);
-        let preview_key = selected_item.map(|it| (it.path.clone(), it.line, it.display.clone()));
-
         let (preview_title, preview_lines, preview_start_line, preview_hl, preview_highlights) =
-            if preview_key.is_some() && preview_key == session.cached_preview_key {
-                session
-                    .cached_preview
-                    .clone()
-                    .unwrap_or_else(|| ("Preview".to_string(), Vec::new(), None, None, Vec::new()))
-            } else if let Some(item) = selected_item {
-                let data = load_preview_data(item, 50);
-                let preview_text = data.lines.join("\n");
-                let highlights = if let Some(path) = &item.path {
-                    if let Some(lang) = vee_core::buffer::detect_language_from_path(path) {
-                        let rope = ropey::Rope::from_str(&preview_text);
-                        let state = match session.preview_syntax_states.entry(lang.to_string()) {
-                            std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                SyntaxState::new(lang, &self.syntax_registry)
-                                    .ok()
-                                    .map(|st| e.insert(st))
-                            }
-                        };
-                        if let Some(st) = state {
-                            st.parse_full(&rope);
-                            st.highlights_in_range(&rope, &self.syntax_registry, 0..rope.len_bytes())
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-                let tuple = (
-                    data.title,
-                    data.lines,
-                    data.start_line,
-                    data.highlight_line,
-                    highlights,
-                );
-                session.cached_preview_key = preview_key;
-                session.cached_preview = Some(tuple.clone());
-                tuple
-            } else {
-                session.cached_preview_key = None;
-                session.cached_preview = None;
-                ("Preview".to_string(), Vec::new(), None, None, Vec::new())
-            };
+            Self::resolve_selected_preview(session, &self.syntax_registry);
         let preview_text = preview_lines.join("\n");
 
         let title = if session.kind == PickerKind::LiveGrep {
@@ -1744,7 +1788,7 @@ impl Editor {
                         }
                     }
                 }
-                self.update_finder_results();
+                self.update_finder_selection();
             }
             (KeyModifiers::CONTROL, KeyCode::Char('p'))
             | (KeyModifiers::CONTROL, KeyCode::Char('k'))
@@ -1764,7 +1808,7 @@ impl Editor {
                         }
                     }
                 }
-                self.update_finder_results();
+                self.update_finder_selection();
             }
             (_, KeyCode::Enter) => {
                 let chosen = self

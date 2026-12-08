@@ -229,8 +229,26 @@ fn intern_capture(name: &str) -> &'static str {
 }
 
 /// Lightweight Lua pattern matcher supporting the subset used by `nvim-treesitter`
-/// `#lua-match?` predicates: `^`, `$`, `.`, `*`, `+`, `?`, `[...]` / `[^...]`, and `%d`/`%u`/`%l`/`%a`/`%w`/`%s`/`%%`.
+/// `#lua-match?` predicates, with zero-allocation fast-paths for hot patterns.
 fn lua_pattern_match(text: &str, pat: &str) -> bool {
+    let b = text.as_bytes();
+    match pat {
+        "^[A-Z]" | "^%u" => return b.first().is_some_and(|c| c.is_ascii_uppercase()),
+        "^[A-Z][A-Z%d_]*$" | "^[A-Z][A-Z_0-9]*$" => {
+            return b.first().is_some_and(|c| c.is_ascii_uppercase())
+                && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_');
+        }
+        "^[A-Z][A-Z0-9_]+$" => {
+            return b.len() >= 2
+                && b[0].is_ascii_uppercase()
+                && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_');
+        }
+        "^[%l_].*$" => return b.first().is_some_and(|c| c.is_ascii_lowercase() || *c == b'_'),
+        "^#!/" => return text.starts_with("#!/"),
+        "^__builtin_" => return text.starts_with("__builtin_"),
+        _ => {}
+    }
+
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pat.chars().collect();
     let anchored_start = p.first() == Some(&'^');
@@ -404,9 +422,13 @@ fn eval_general_predicates(query: &Query, mat: &QueryMatch<'_, '_>, rope: &Rope)
             "any-of?" | "not-any-of?" => {
                 let s = node.start_byte().min(rope.len_bytes());
                 let e = node.end_byte().min(rope.len_bytes());
-                let text = rope.byte_slice(s..e).to_string();
+                let slice = rope.byte_slice(s..e);
+                let text: Cow<'_, str> = match slice.as_str() {
+                    Some(st) => Cow::Borrowed(st),
+                    None => Cow::Owned(slice.to_string()),
+                };
                 let found = args[1..].iter().any(|a| match a {
-                    QueryPredicateArg::String(val) => val.as_ref() == text.as_str(),
+                    QueryPredicateArg::String(val) => val.as_ref() == text.as_ref(),
                     _ => false,
                 });
                 if (op == "any-of?" && !found) || (op == "not-any-of?" && found) {
@@ -417,8 +439,12 @@ fn eval_general_predicates(query: &Query, mat: &QueryMatch<'_, '_>, rope: &Rope)
                 if let Some(QueryPredicateArg::String(pat)) = args.get(1) {
                     let s = node.start_byte().min(rope.len_bytes());
                     let e = node.end_byte().min(rope.len_bytes());
-                    let text = rope.byte_slice(s..e).to_string();
-                    let matched = lua_pattern_match(&text, pat.as_ref());
+                    let slice = rope.byte_slice(s..e);
+                    let text: Cow<'_, str> = match slice.as_str() {
+                        Some(st) => Cow::Borrowed(st),
+                        None => Cow::Owned(slice.to_string()),
+                    };
+                    let matched = lua_pattern_match(text.as_ref(), pat.as_ref());
                     if (op == "lua-match?" && !matched) || (op == "not-lua-match?" && matched) {
                         return false;
                     }
@@ -427,7 +453,11 @@ fn eval_general_predicates(query: &Query, mat: &QueryMatch<'_, '_>, rope: &Rope)
             "contains?" | "not-contains?" => {
                 let s = node.start_byte().min(rope.len_bytes());
                 let e = node.end_byte().min(rope.len_bytes());
-                let text = rope.byte_slice(s..e).to_string();
+                let slice = rope.byte_slice(s..e);
+                let text: Cow<'_, str> = match slice.as_str() {
+                    Some(st) => Cow::Borrowed(st),
+                    None => Cow::Owned(slice.to_string()),
+                };
                 let all_found = args[1..].iter().all(|a| match a {
                     QueryPredicateArg::String(sub) => text.contains(sub.as_ref()),
                     _ => true,

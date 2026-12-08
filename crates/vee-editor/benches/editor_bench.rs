@@ -64,5 +64,71 @@ fn bench_e2e_keystroke_to_frame(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_e2e_keystroke_to_frame);
+use std::time::Duration;
+use vee_finder::PickerKind;
+
+fn bench_finder_cursor_move(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempdir().unwrap();
+    for i in 0..200 {
+        let p = dir.path().join(format!("mod_{i:03}.rs"));
+        std::fs::write(&p, generate_rust_source(200)).unwrap();
+    }
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        true,
+    );
+    if let Some(fff) = &ed.fff {
+        fff.wait_for_initial_scan(Duration::from_secs(5));
+    }
+
+    let mut surface = Surface::new(140, 40);
+    let mut group = c.benchmark_group("vee_editor/finder_cursor_move");
+    group.sample_size(20);
+
+    // 1. FindFiles cursor navigation (Up/Down across different Rust files + preview + render)
+    ed.open_finder(PickerKind::FindFiles);
+    let _ = ed.render(&mut surface);
+    group.bench_function("find_files_200_rust_files_move_and_render", |b| {
+        let mut step = 0usize;
+        b.iter(|| {
+            let k = if step % 10 < 5 {
+                KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)
+            } else {
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+            };
+            step += 1;
+            rt.block_on(ed.handle_key(k));
+            let pos = ed.render(&mut surface);
+            black_box(pos)
+        });
+    });
+
+    // 2. LiveGrep cursor navigation (query "compute" across 200 Rust files)
+    ed.open_finder_with_query(PickerKind::LiveGrep, "compute");
+    let _ = ed.render(&mut surface);
+    group.bench_function("live_grep_200_rust_files_move_and_render", |b| {
+        let mut step = 0usize;
+        b.iter(|| {
+            let k = if step % 10 < 5 {
+                KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)
+            } else {
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+            };
+            step += 1;
+            rt.block_on(ed.handle_key(k));
+            let pos = ed.render(&mut surface);
+            black_box(pos)
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_e2e_keystroke_to_frame, bench_finder_cursor_move);
 criterion_main!(benches);
