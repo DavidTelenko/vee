@@ -1556,10 +1556,12 @@ impl Editor {
                 LookupResult::Matched(action) => {
                     self.pending_custom_keys.clear();
                     self.execute_key_action(action).await;
+                    self.update_pending_timestamp();
                     self.clamp_oil_cursors();
                     return;
                 }
                 LookupResult::Pending => {
+                    self.update_pending_timestamp();
                     return;
                 }
                 LookupResult::NoMatch => {
@@ -8837,6 +8839,7 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
+        cfg.which_key.delay_ms = 0;
         let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
         ed.open_path(&file).await.unwrap();
         ed.execute_ex_command("Git").await;
@@ -8877,6 +8880,7 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
+        cfg.which_key.delay_ms = 0;
         let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
         ed.open_path(&file).await.unwrap();
         ed.execute_ex_command("Git").await;
@@ -8983,6 +8987,7 @@ mod tests {
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
+        cfg.which_key.delay_ms = 0;
         let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
         ed.open_path(&file_a).await.unwrap();
         assert_eq!(ed.windows.window_count(), 1);
@@ -10009,10 +10014,19 @@ mod tests {
 
         // No pending keys -> no which-key popup
         assert!(ed.active_which_key().is_none());
+        assert_eq!(ed.config.which_key.delay_ms, 200);
 
-        // Type `<leader>` -> shows top-level leader guide with +Git, +Search, Oil, Undotree
+        // Type `<leader>` -> hidden immediately because of default 200ms open delay
         send_keys(&mut ed, &[key(' ')]).await;
-        let wk1 = ed.active_which_key().expect("leader should show which-key");
+        assert!(
+            ed.active_which_key().is_none(),
+            "which-key should wait for delay_ms before opening"
+        );
+        assert!(ed.pending_since.is_some());
+
+        // Once delay_ms has elapsed -> shows top-level leader guide with +Git, +Search, Oil, Undotree
+        ed.pending_since = Some(std::time::Instant::now() - std::time::Duration::from_millis(250));
+        let wk1 = ed.active_which_key().expect("leader should show which-key after delay");
         assert!(wk1.title.contains("<leader>"));
         assert!(wk1.items.iter().any(|i| i.key == "g" && i.is_group && i.desc == "+Git"));
         assert!(wk1.items.iter().any(|i| i.key == "s" && i.is_group && i.desc == "+Search"));
@@ -10025,19 +10039,22 @@ mod tests {
         });
         assert!(has_rounded_corner, "Helix preset should draw rounded box in bottom-right");
 
-        // Type `g` next -> live updates to `<leader>g · +Git`
+        // Type `g` next -> live updates to `<leader>g · +Git` without re-delaying
         send_keys(&mut ed, &[key('g')]).await;
         let wk2 = ed.active_which_key().expect("leader+g should show Git guide");
         assert!(wk2.title.contains("+Git"));
         assert!(wk2.items.iter().any(|i| i.key == "g" && i.desc.contains("Fugitive")));
 
-        // Pressing Esc dismisses pending sequence and hides which-key
+        // Pressing Esc dismisses pending sequence and hides which-key (resets delay timer)
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         assert!(ed.active_which_key().is_none());
+        assert!(ed.pending_since.is_none());
 
-        // `<C-w>` shows Window guide
+        // `<C-w>` waits for delay, then shows Window guide
         send_keys(&mut ed, &[ctrl('w')]).await;
-        let wk_win = ed.active_which_key().expect("<C-w> should show Window guide");
+        assert!(ed.active_which_key().is_none());
+        ed.pending_since = Some(std::time::Instant::now() - std::time::Duration::from_millis(250));
+        let wk_win = ed.active_which_key().expect("<C-w> should show Window guide after delay");
         assert!(wk_win.title.contains("+Window"));
         assert!(wk_win.items.iter().any(|i| i.key == "v" && i.desc.contains("vertical")));
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;

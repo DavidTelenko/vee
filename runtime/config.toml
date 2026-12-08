@@ -150,7 +150,7 @@ j = ["\"", "'", "`"]
 # `which-key.nvim`-style live keybinding guides (inferred from lua/plugins/menus/which-key.lua)
 [which_key]
 enabled = true
-delay_ms = 0                 # 0 = show immediately as each key is typed
+delay_ms = 200               # delay before opening popup (ms); 0 = immediate
 preset = "helix"             # "helix" (bottom-right compact popup) | "classic" (bottom columns)
 border = "rounded"           # "rounded" | "plain" | "double" | "none"
 

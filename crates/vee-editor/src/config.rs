@@ -501,7 +501,7 @@ impl Default for WhichKeyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            delay_ms: 0,
+            delay_ms: 200,
             preset: "helix".to_string(),
             border: "rounded".to_string(),
         }
