@@ -160,6 +160,7 @@ pub struct Theme {
     pub finder_prompt: Style,
     pub finder_selected: Style,
     pub finder_preview: Style,
+    pub directory: Style,
     pub git_add: Style,
     pub git_change: Style,
     pub git_delete: Style,
@@ -545,6 +546,7 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let git_add = resolve_on_normal(&["diff.plus"], normal);
     let git_change = resolve_on_normal(&["diff.delta"], normal);
     let git_delete = resolve_on_normal(&["diff.minus"], normal);
+    let directory = resolve_on_normal(&["directory", "ui.directory"], git_add.bold());
 
     let diag_error = resolve_on_normal(&["error", "diagnostic.error"], normal.bold());
     let diag_warn = resolve_on_normal(&["warning", "diagnostic.warning"], normal.bold());
@@ -624,6 +626,7 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         finder_prompt,
         finder_selected,
         finder_preview,
+        directory,
         git_add,
         git_change,
         git_delete,

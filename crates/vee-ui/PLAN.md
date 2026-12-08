@@ -1,7 +1,12 @@
-# Plan: Fix Leaked `reverse: true` on `selection`, `float_selected`, and `finder_selected`
+# Plan: Display Folders Using Theme Directory Color (Gruvbox Green)
 
-1. In `crates/vee-ui/src/theme.rs` (`build_theme`):
-   - Only use `normal.reverse()` as fallback when `ui.selection` is absent; when `ui.selection` is defined in the theme, apply it over `normal` so `reverse: true` does not leak.
-   - Apply `ui.menu.selected` over `normal` when present (fallback `selection.bold()`).
-   - Apply `ui.finder.selected` over `normal` when present (fallback `float_selected`) so neither `reverse: true` nor `bold: true` leaks into `theme.finder_selected` (which previously swapped `fg`/`bg` making the selected finder row background cream/white `#ebdbb2` while icons rendered dark gray `#504945`).
-2. Add assertions in `theme.rs` unit tests verifying `selection`, `float_selected`, and `finder_selected` all have `reverse == false` and `finder_selected` has the exact `dark2` `#504945` background and `bold == false`.
+1. In `runtime/themes/gruvbox.toml` and `runtime/themes/default.toml`:
+   - Add `"ui.directory" = { fg = "bright_green", modifiers = ["bold"] }` (`#b8bb26`) in `gruvbox.toml` (matching `gruvbox.nvim`'s `Directory = { link = "GruvboxGreenBold" }`; `gruvbox-transparent` inherits it automatically).
+   - Add `"ui.directory" = { fg = "blue", modifiers = ["bold"] }` in `default.toml`.
+2. In `crates/vee-ui/src/theme.rs`:
+   - Add `pub directory: Style` to `Theme`, resolved from `"ui.directory"` (fallback `"directory"`, then `git_add.bold()`).
+3. In `crates/vee-ui/src/icons.rs`:
+   - Update `DIR_COLOR` default constant to Gruvbox bright green (`#b8bb26`).
+4. In `crates/vee-ui/src/viewport.rs`:
+   - Render Oil directory names using `theme.directory` and Oil/Finder folder icons using `theme.directory.fg` instead of hardcoded `icons::DIR_COLOR`.
+5. Update/add unit tests in `vee-ui` verifying Gruvbox folders use `#b8bb26` bold and respect theme overrides.

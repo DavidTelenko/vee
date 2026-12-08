@@ -18,8 +18,8 @@ const fn icon(glyph: char, r: u8, g: u8, b: u8) -> DevIcon {
     }
 }
 
-/// Default directory highlight color (matches Gruvbox bright blue / `OilDir`).
-pub const DIR_COLOR: Color = rgb(0x83, 0xa5, 0x98);
+/// Default directory highlight color (matches Gruvbox bright green `#b8bb26` / `Directory`).
+pub const DIR_COLOR: Color = rgb(0xb8, 0xbb, 0x26);
 
 /// Default folder icon used by `oil.nvim` (`nf-fa-folder`, U+F07B).
 pub const DIRECTORY_ICON: DevIcon = DevIcon {

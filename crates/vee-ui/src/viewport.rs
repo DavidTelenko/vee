@@ -402,7 +402,11 @@ pub fn render_buffer(
         {
             let dev_icon = icons::icon_for_entry(info.name, info.is_dir);
             let icon_style = Style {
-                fg: dev_icon.color,
+                fg: if info.is_dir {
+                    theme.directory.fg
+                } else {
+                    dev_icon.color
+                },
                 bg: theme.normal.bg,
                 ..Style::default()
             };
@@ -494,12 +498,7 @@ pub fn render_buffer(
                     theme.style_for_capture(&highlights[span_idx].capture)
                 } else if let Some(info) = &oil_info {
                     if info.is_dir {
-                        Style {
-                            fg: icons::DIR_COLOR,
-                            bg: theme.normal.bg,
-                            bold: true,
-                            ..Style::default()
-                        }
+                        theme.directory
                     } else {
                         theme.normal
                     }
@@ -998,13 +997,18 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                 if layout.nerd_font
                     && let Some(path) = &item.path
                 {
-                    let devicon = if path.ends_with('/') {
+                    let is_dir_path = path.ends_with('/');
+                    let devicon = if is_dir_path {
                         icons::directory_icon(path)
                     } else {
                         icons::file_icon(path)
                     };
                     let icon_style = Style {
-                        fg: devicon.color,
+                        fg: if is_dir_path {
+                            theme.directory.fg
+                        } else {
+                            devicon.color
+                        },
                         bg: st.bg,
                         bold: false,
                         ..Style::default()
@@ -1383,18 +1387,27 @@ mod tests {
         // Row 0: ../ -> folder icon + spaces + text
         let dir0 = surface.cell_at(6, 0).unwrap();
         assert_eq!(dir0.ch, icons::DIRECTORY_ICON.glyph);
-        assert_eq!(dir0.style.fg, icons::DIRECTORY_ICON.color);
+        assert_eq!(dir0.style.fg, theme.directory.fg);
+        assert_eq!(
+            theme.directory.fg,
+            crossterm::style::Color::Rgb {
+                r: 0xb8,
+                g: 0xbb,
+                b: 0x26
+            }
+        );
         assert_eq!(surface.cell_at(7, 0).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(8, 0).unwrap().ch, ' ');
 
         // Row 1: /001 src/ -> folder icon + spaces + concealed ID, so `src/` starts at x = 9
         let dir1 = surface.cell_at(6, 1).unwrap();
         assert_eq!(dir1.ch, icons::DIRECTORY_ICON.glyph);
+        assert_eq!(dir1.style.fg, theme.directory.fg);
         assert_eq!(surface.cell_at(7, 1).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(8, 1).unwrap().ch, ' ');
         let dir1_name_ch = surface.cell_at(9, 1).unwrap();
         assert_eq!(dir1_name_ch.ch, 's');
-        assert_eq!(dir1_name_ch.style.fg, icons::DIR_COLOR);
+        assert_eq!(dir1_name_ch.style.fg, theme.directory.fg);
         assert!(dir1_name_ch.style.bold);
 
         // Row 2: /002 main.rs -> Rust devicon + spaces + concealed ID, `main.rs` starts at x = 9

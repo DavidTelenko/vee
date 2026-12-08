@@ -29,6 +29,7 @@
 "ui.finder.prompt" = { fg = "light1", bg = "bg" }
 "ui.finder.selected" = { fg = "light1", bg = "dark2" }
 "ui.finder.preview" = { fg = "light1", bg = "bg" }
+"ui.directory" = { fg = "bright_green", modifiers = ["bold"] }
 
 "diff.plus" = { fg = "bright_green" }
 "diff.delta" = { fg = "bright_aqua" }
