@@ -5551,12 +5551,62 @@ impl Editor {
         if text_h > 0 {
             self.last_viewport_height = text_h;
             let scrolloff = self.config.scrolloff.min(text_h / 2);
+            let show_signcolumn = self.config.show_signcolumn;
+            let show_line_numbers = self.config.show_line_numbers;
+            let nerd_font = self.config.nerd_font;
+            let wrap = self.config.wrap;
             let buf = self.buffers.get_mut(&id).unwrap();
-            let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
+            let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
             if line < buf.scroll_line + scrolloff {
                 buf.scroll_line = line.saturating_sub(scrolloff);
             } else if line + scrolloff >= buf.scroll_line + text_h {
                 buf.scroll_line = (line + scrolloff + 1).saturating_sub(text_h);
+            }
+
+            // Compute gutter width matching `vee_ui::render_buffer` for horizontal scroll / wrap clamping
+            let is_oil = matches!(buf.kind, BufferKind::Oil(_));
+            let sign_w: usize = if show_signcolumn { 2 } else { 0 };
+            let num_digits = buf.line_count().to_string().len().max(3);
+            let linenr_w: usize = if show_line_numbers { num_digits + 1 } else { 0 };
+            let icon_w: usize = if is_oil && nerd_font { 3 } else { 0 };
+            let gutter_w = sign_w + linenr_w + icon_w;
+            let text_w = (surface.width as usize).saturating_sub(gutter_w).max(1);
+
+            if wrap && !is_oil {
+                buf.scroll_col = 0;
+                // Ensure wrapped lines above `line` do not push the cursor off the bottom of the viewport
+                while buf.scroll_line < line {
+                    let mut rows_needed = 0usize;
+                    for l in buf.scroll_line..=line {
+                        let line_len = buf
+                            .rope
+                            .line(l)
+                            .len_chars()
+                            .saturating_sub(usize::from(l + 1 < buf.rope.len_lines()));
+                        let visual_rows = if l == line {
+                            (col / text_w) + 1
+                        } else {
+                            line_len.max(1).div_ceil(text_w)
+                        };
+                        rows_needed += visual_rows;
+                    }
+                    if rows_needed <= text_h {
+                        break;
+                    }
+                    buf.scroll_line += 1;
+                }
+            } else {
+                let conceal = if is_oil {
+                    Self::oil_line_prefix_len(&buf.rope, line)
+                } else {
+                    0
+                };
+                let visible_col = col.saturating_sub(conceal);
+                if visible_col < buf.scroll_col {
+                    buf.scroll_col = visible_col;
+                } else if visible_col >= buf.scroll_col + text_w {
+                    buf.scroll_col = (visible_col + 1).saturating_sub(text_w);
+                }
             }
 
             // Lazily highlight ONLY the visible viewport byte range when version/scroll changed!
@@ -6074,6 +6124,35 @@ mod tests {
         assert!(!ed.config.wrap);
         ed.execute_ex_command("set wrap!").await;
         assert!(ed.config.wrap);
+    }
+
+    #[tokio::test]
+    async fn e2e_long_line_scrolls_horizontally_to_keep_cursor_on_screen() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("long.txt");
+        let long_line = "x".repeat(200) + "\n";
+        std::fs::write(&file, &long_line).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.wrap = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        // Jump to end of 200-char line (`$`)
+        send_keys(&mut ed, &[key('$')]).await;
+        let mut surface = Surface::new(40, 12);
+        let pos = ed.render(&mut surface);
+        assert!(ed.active().scroll_col > 150, "expected horizontal scroll, got {}", ed.active().scroll_col);
+        let (cx, cy) = pos.expect("cursor must remain on-screen");
+        assert!(cx < 40, "cursor x={cx} went off-screen");
+        assert_eq!(cy, 0);
+
+        // Jump back to start of line (`0`) -> scrolls back to 0
+        send_keys(&mut ed, &[key('0')]).await;
+        let pos2 = ed.render(&mut surface);
+        assert_eq!(ed.active().scroll_col, 0);
+        assert!(pos2.is_some());
     }
 
     #[tokio::test]

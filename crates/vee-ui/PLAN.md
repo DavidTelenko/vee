@@ -1,9 +1,7 @@
-# Plan: Implement Buffer Line Wrapping (`:set wrap` / `:set nowrap`)
+# Plan: Horizontal Buffer Scrolling to Keep Cursor On-Screen
 
-1. Add `wrap: bool` (default `false`) to `EditorConfig` / `EditorOverrides` in `crates/vee-editor/src/config.rs` and `runtime/config.toml`.
-2. Add `:set wrap`, `:set nowrap`, and `:set wrap!` in `crates/vee-editor/src/editor.rs`.
-3. Add `wrap: bool` to `ViewportOptions` in `crates/vee-ui/src/viewport.rs` (disabled for Oil buffers per `oil.lua`), and update `render_buffer` to track `screen_row` independently from `line_idx`:
-   - When `wrap == false`, keep exact 1-row-per-line fast path.
-   - When `wrap == true`, wrap characters across continuation rows at `x >= w` (with blank gutter on continuation rows), keeping syntax highlighting, visual selection, multi-cursor rendering, and `primary_screen_pos` accurate.
-4. Ensure vertical scrolling in `Editor::render` accounts for wrapped visual row heights so the primary cursor stays visible.
-5. Add unit tests verifying wrapped rendering across multiple visual rows and `:set wrap` / `:set nowrap`.
+1. In `crates/vee-editor/src/editor.rs` (`Editor::render`):
+   - Compute exact `gutter_w` and `text_w = surface.width - gutter_w`.
+   - When `wrap == false` (or Oil buffer), adjust `buf.scroll_col` so the primary cursor's visible column always stays within `[scroll_col, scroll_col + text_w)`.
+   - When `wrap == true`, reset `buf.scroll_col = 0` and advance `buf.scroll_line` if wrapped lines above the cursor push the cursor row past `text_h`.
+2. Add an E2E test verifying that moving to the end of a 200-column line in a 40-column viewport scrolls `buf.scroll_col` and keeps the rendered cursor strictly within `[gutter_w, 40)`.
