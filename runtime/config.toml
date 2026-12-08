@@ -12,7 +12,6 @@ nerd_font = true
 scrolloff = 8
 tab_size = 4
 leader = " "
-format_on_save = true
 trim_trailing_whitespace = true
 enable_lsp = true
 wrap = true

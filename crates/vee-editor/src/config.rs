@@ -309,7 +309,6 @@ struct EditorOverrides {
     scrolloff: Option<usize>,
     tab_size: Option<usize>,
     leader: Option<char>,
-    format_on_save: Option<bool>,
     trim_trailing_whitespace: Option<bool>,
     enable_lsp: Option<bool>,
     wrap: Option<bool>,
@@ -685,7 +684,7 @@ pub struct FormatterEntryConfig {
     pub args: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Optional per-language override of `format.on_save` / `editor.format_on_save`.
+    /// Optional per-language override of `format.on_save`.
     #[serde(default)]
     pub on_save: Option<bool>,
     /// Optional per-language timeout override in milliseconds.
@@ -710,7 +709,7 @@ pub struct ResolvedFormatter {
 pub struct FormatConfig {
     /// Master switch for external + LSP formatting.
     pub enabled: bool,
-    /// Format buffers automatically before writing on `:w` (combined with `editor.format_on_save`).
+    /// Format buffers automatically before writing on `:w`.
     pub on_save: bool,
     /// Default timeout in milliseconds for external formatters.
     pub timeout_ms: u64,
@@ -794,7 +793,7 @@ impl FormatConfig {
     }
 
     /// Returns whether format-on-save should run for `lang`.
-    pub fn should_format_on_save(&self, lang: &str, editor_format_on_save: bool) -> bool {
+    pub fn should_format_on_save(&self, lang: &str) -> bool {
         if !self.enabled {
             return false;
         }
@@ -806,7 +805,7 @@ impl FormatConfig {
                 return override_on_save;
             }
         }
-        editor_format_on_save && self.on_save
+        self.on_save
     }
 
     /// Resolves the external formatter configuration and executable path for `lang`.
@@ -870,7 +869,6 @@ pub struct EditorConfig {
     pub scrolloff: usize,
     pub tab_size: usize,
     pub leader: char,
-    pub format_on_save: bool,
     pub trim_trailing_whitespace: bool,
     pub enable_lsp: bool,
     pub wrap: bool,
@@ -943,7 +941,6 @@ impl Default for EditorConfig {
             scrolloff: 8,
             tab_size: 4,
             leader: ' ',
-            format_on_save: true,
             trim_trailing_whitespace: true,
             enable_lsp: true,
             wrap: true,
@@ -997,9 +994,6 @@ impl EditorConfig {
             }
             if let Some(v) = ov.leader {
                 cfg.leader = v;
-            }
-            if let Some(v) = ov.format_on_save {
-                cfg.format_on_save = v;
             }
             if let Some(v) = ov.trim_trailing_whitespace {
                 cfg.trim_trailing_whitespace = v;
@@ -1276,9 +1270,6 @@ enabled = false
 
         let toml_str = format!(
             r#"
-[editor]
-format_on_save = true
-
 [format]
 on_save = true
 timeout_ms = 3000
@@ -1309,20 +1300,20 @@ on_save = false
         assert_eq!(lua.command, fake_stylua);
         assert_eq!(lua.display_name, "stylua");
         assert_eq!(lua.timeout_ms, 3000);
-        assert!(cfg.format.should_format_on_save("lua", cfg.format_on_save));
+        assert!(cfg.format.should_format_on_save("lua"));
 
         // Explicit custom path + custom timeout
         let py = cfg.format.resolve_formatter("python", &langs).unwrap();
         assert_eq!(py.command, PathBuf::from("/opt/custom/bin/ruff"));
         assert_eq!(py.timeout_ms, 8000);
-        assert!(cfg.format.should_format_on_save("python", cfg.format_on_save));
+        assert!(cfg.format.should_format_on_save("python"));
 
         // Disabled formatter returns None and skips format_on_save
         assert!(cfg.format.resolve_formatter("bash", &langs).is_none());
-        assert!(!cfg.format.should_format_on_save("bash", cfg.format_on_save));
+        assert!(!cfg.format.should_format_on_save("bash"));
 
         // Per-language on_save = false disables save formatting while keeping manual :Format working
         assert!(cfg.format.resolve_formatter("rust", &langs).is_some());
-        assert!(!cfg.format.should_format_on_save("rust", cfg.format_on_save));
+        assert!(!cfg.format.should_format_on_save("rust"));
     }
 }

@@ -6559,18 +6559,10 @@ impl Editor {
                 "undofile" => self.config.undofile = true,
                 "noundofile" => self.config.undofile = false,
                 "undofile!" => self.config.undofile = !self.config.undofile,
-                "format_on_save" | "fos" => {
-                    self.config.format_on_save = true;
-                    self.config.format.on_save = true;
-                }
-                "noformat_on_save" | "nofos" => {
-                    self.config.format_on_save = false;
-                    self.config.format.on_save = false;
-                }
+                "format_on_save" | "fos" => self.config.format.on_save = true,
+                "noformat_on_save" | "nofos" => self.config.format.on_save = false,
                 "format_on_save!" | "fos!" => {
-                    let next = !(self.config.format_on_save && self.config.format.on_save);
-                    self.config.format_on_save = next;
-                    self.config.format.on_save = next;
+                    self.config.format.on_save = !self.config.format.on_save;
                 }
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
@@ -6661,10 +6653,7 @@ impl Editor {
                     self.trim_trailing_whitespace_in_active_buffer();
                 }
                 if let Some(lang) = self.active().language.clone()
-                    && self
-                        .config
-                        .format
-                        .should_format_on_save(&lang, self.config.format_on_save)
+                    && self.config.format.should_format_on_save(&lang)
                 {
                     self.format_active_buffer(true).await;
                 }
@@ -11341,7 +11330,6 @@ mod tests {
         let toml_cfg = r#"
 [editor]
 enable_lsp = false
-format_on_save = true
 undofile = false
 
 [format]
