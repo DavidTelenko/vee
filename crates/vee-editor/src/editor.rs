@@ -67,7 +67,7 @@ pub enum Operator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
     None,
-    Operator(Operator),
+    Operator { op: Operator, op_count: Option<usize> },
     OperatorTextObj(Operator, bool), // inner = true
     OperatorG(Operator),
     OperatorFindChar {
@@ -1980,22 +1980,53 @@ impl Editor {
             }
             Pending::ReplaceChar => {
                 self.pending = Pending::None;
+                let count = self.take_count();
                 if let KeyCode::Char(ch) = key.code {
+                    let mut end_positions = Vec::new();
                     let changes: Vec<Change> = self
                         .active()
                         .cursors
                         .cursors()
                         .iter()
                         .filter_map(|c| {
-                            let len = self.active().rope.len_chars();
-                            if c.head < len && self.active().rope.char(c.head) != '\n' {
-                                Some(Change::new(c.head, c.head + 1, ch.to_string()))
+                            let rope = &self.active().rope;
+                            let len = rope.len_chars();
+                            if c.head < len && rope.char(c.head) != '\n' {
+                                let line = rope.char_to_line(c.head);
+                                let eol = motion::line_last_char(rope, line, true);
+                                if c.head + count <= eol {
+                                    let repl: String = std::iter::repeat_n(ch, count).collect();
+                                    end_positions.push(c.head + count - 1);
+                                    Some(Change::new(c.head, c.head + count, repl))
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
                         })
                         .collect();
-                    self.apply_tx(Transaction::from_changes(changes), "replace char", Assoc::Before);
+                    if !changes.is_empty() {
+                        self.apply_tx(
+                            Transaction::from_changes(changes),
+                            "replace char",
+                            Assoc::Before,
+                        );
+                        if count > 1 && end_positions.len() == self.active().cursors.cursors().len()
+                        {
+                            for (c, pos) in self
+                                .active_mut()
+                                .cursors
+                                .cursors_mut()
+                                .iter_mut()
+                                .zip(end_positions)
+                            {
+                                c.head = pos;
+                                c.anchor = pos;
+                                c.sticky_col = None;
+                            }
+                        }
+                    }
                 }
                 return;
             }
@@ -2097,8 +2128,8 @@ impl Editor {
                 }
                 return;
             }
-            Pending::Operator(op) => {
-                self.handle_operator_motion(op, key);
+            Pending::Operator { op, op_count } => {
+                self.handle_operator_motion(op, op_count, key);
                 return;
             }
             Pending::OperatorG(op) => {
@@ -2117,6 +2148,7 @@ impl Editor {
             }
             Pending::OperatorTextObj(op, inner) => {
                 self.pending = Pending::None;
+                let _ = self.take_count();
                 if let KeyCode::Char(obj) = key.code {
                     self.apply_operator_text_object(op, inner, obj);
                 }
@@ -2299,9 +2331,18 @@ impl Editor {
                 KeyCode::Char('i') => self.jump_forward(),
                 KeyCode::Char('W') => self.execute_ex_command("q").await,
                 KeyCode::Char('r') => {
-                    if !self.active_mut().redo() {
-                        self.status_message = "Already at newest change".into();
-                    } else {
+                    let count = self.take_count();
+                    let mut did_redo = false;
+                    for _ in 0..count {
+                        if !self.active_mut().redo() {
+                            if !did_redo {
+                                self.status_message = "Already at newest change".into();
+                            }
+                            break;
+                        }
+                        did_redo = true;
+                    }
+                    if did_redo {
                         self.resync_after_undo();
                     }
                 }
@@ -2332,9 +2373,18 @@ impl Editor {
                 KeyCode::Char('o') => self.buffer_prev(),
                 KeyCode::Char('i') => self.buffer_next(),
                 KeyCode::Char('r') => {
-                    if !self.active_mut().redo() {
-                        self.status_message = "Already at newest change".into();
-                    } else {
+                    let count = self.take_count();
+                    let mut did_redo = false;
+                    for _ in 0..count {
+                        if !self.active_mut().redo() {
+                            if !did_redo {
+                                self.status_message = "Already at newest change".into();
+                            }
+                            break;
+                        }
+                        did_redo = true;
+                    }
+                    if did_redo {
                         self.resync_after_undo();
                     }
                 }
@@ -2393,15 +2443,27 @@ impl Editor {
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Char('d') => {
-                    self.pending = Pending::Operator(Operator::Delete);
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Delete,
+                        op_count,
+                    };
                     return;
                 }
                 KeyCode::Char('c') => {
-                    self.pending = Pending::Operator(Operator::Change);
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Change,
+                        op_count,
+                    };
                     return;
                 }
                 KeyCode::Char('y') => {
-                    self.pending = Pending::Operator(Operator::Yank);
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Yank,
+                        op_count,
+                    };
                     return;
                 }
                 KeyCode::Char('g') => {
@@ -2853,25 +2915,40 @@ impl Editor {
             }
             KeyCode::Char('r') => self.pending = Pending::ReplaceChar,
             KeyCode::Char('R') => self.mode = Mode::Replace,
-            KeyCode::Char('d') => self.pending = Pending::Operator(Operator::Delete),
-            KeyCode::Char('c') => self.pending = Pending::Operator(Operator::Change),
-            KeyCode::Char('y') => self.pending = Pending::Operator(Operator::Yank),
+            KeyCode::Char('d') => {
+                self.pending = Pending::Operator {
+                    op: Operator::Delete,
+                    op_count: if has_explicit_count { Some(count) } else { None },
+                }
+            }
+            KeyCode::Char('c') => {
+                self.pending = Pending::Operator {
+                    op: Operator::Change,
+                    op_count: if has_explicit_count { Some(count) } else { None },
+                }
+            }
+            KeyCode::Char('y') => {
+                self.pending = Pending::Operator {
+                    op: Operator::Yank,
+                    op_count: if has_explicit_count { Some(count) } else { None },
+                }
+            }
             KeyCode::Char('D') => {
-                self.apply_operator_to_eol(Operator::Delete);
+                self.apply_operator_to_eol(Operator::Delete, count);
             }
             KeyCode::Char('C') => {
-                self.apply_operator_to_eol(Operator::Change);
+                self.apply_operator_to_eol(Operator::Change, count);
             }
             KeyCode::Char('Y') => {
                 // Neovim default (`:help Y`): `Y` is mapped to `y$`
-                self.apply_operator_to_eol(Operator::Yank);
+                self.apply_operator_to_eol(Operator::Yank, count);
             }
             KeyCode::Char('S') => {
                 self.apply_linewise_operator(Operator::Change, count);
             }
-            KeyCode::Char('p') => self.paste(true),
-            KeyCode::Char('P') => self.paste(false),
-            KeyCode::Char('J') => self.join_lines(),
+            KeyCode::Char('p') => self.paste(true, count),
+            KeyCode::Char('P') => self.paste(false, count),
+            KeyCode::Char('J') => self.join_lines(count),
             KeyCode::Char('u') => {
                 for _ in 0..count {
                     if !self.active_mut().undo() {
@@ -2881,7 +2958,11 @@ impl Editor {
                 }
                 self.resync_after_undo();
             }
-            KeyCode::Char('.') => self.replay_dot_repeat().await,
+            KeyCode::Char('.') => {
+                for _ in 0..count {
+                    self.replay_dot_repeat().await;
+                }
+            }
 
             // Visual modes
             KeyCode::Char('v') => {
@@ -2918,10 +2999,26 @@ impl Editor {
                 self.begin_incsearch();
                 self.mode = Mode::Command(CmdKind::SearchBackward);
             }
-            KeyCode::Char('n') => self.search_next(self.last_search_forward),
-            KeyCode::Char('N') => self.search_next(!self.last_search_forward),
-            KeyCode::Char('*') => self.search_word_under_cursor(true),
-            KeyCode::Char('#') => self.search_word_under_cursor(false),
+            KeyCode::Char('n') => {
+                for _ in 0..count {
+                    self.search_next(self.last_search_forward);
+                }
+            }
+            KeyCode::Char('N') => {
+                for _ in 0..count {
+                    self.search_next(!self.last_search_forward);
+                }
+            }
+            KeyCode::Char('*') => {
+                for _ in 0..count {
+                    self.search_word_under_cursor(true);
+                }
+            }
+            KeyCode::Char('#') => {
+                for _ in 0..count {
+                    self.search_word_under_cursor(false);
+                }
+            }
 
             // `-`: open parent directory in oil (also `<leader>o` in Neovim config)
             KeyCode::Char('-') => self.open_oil_parent_of_active(),
@@ -3872,8 +3969,8 @@ impl Editor {
         }
     }
 
-    fn handle_operator_motion(&mut self, op: Operator, key: KeyEvent) {
-        // Support counts typed after the operator (e.g. `d2w`, `y3j`)
+    fn handle_operator_motion(&mut self, op: Operator, op_count: Option<usize>, key: KeyEvent) {
+        // Support counts typed after the operator (e.g. `d2w`, `y3j`, `2d3w` -> 6dw)
         if key.modifiers.is_empty()
             && let KeyCode::Char(d @ '0'..='9') = key.code
             && (d != '0' || self.count.is_some())
@@ -3883,8 +3980,12 @@ impl Editor {
             return;
         }
 
-        let has_explicit_count = self.count.is_some();
-        let count = self.take_count();
+        let motion_count = self.count.take();
+        let has_explicit_count = op_count.is_some() || motion_count.is_some();
+        let count = op_count
+            .unwrap_or(1)
+            .max(1)
+            .saturating_mul(motion_count.unwrap_or(1).max(1));
         match key.code {
             KeyCode::Char('i') => {
                 self.pending = Pending::OperatorTextObj(op, true);
@@ -4285,15 +4386,17 @@ impl Editor {
         self.apply_operator_ranges(op, ranges, false);
     }
 
-    fn apply_operator_to_eol(&mut self, op: Operator) {
+    fn apply_operator_to_eol(&mut self, op: Operator, count: usize) {
         let buf = self.active();
+        let max_line = buf.line_count().saturating_sub(1);
         let ranges = buf
             .cursors
             .cursors()
             .iter()
             .filter_map(|c| {
                 let l = buf.rope.char_to_line(c.head.min(buf.rope.len_chars()));
-                let eol = motion::line_last_char(&buf.rope, l, true);
+                let target_line = (l + count.saturating_sub(1)).min(max_line);
+                let eol = motion::line_last_char(&buf.rope, target_line, true);
                 if c.head < eol {
                     Some((c.head, eol))
                 } else {
@@ -4473,7 +4576,8 @@ impl Editor {
         });
     }
 
-    fn paste(&mut self, after: bool) {
+    fn paste(&mut self, after: bool, count: usize) {
+        let count = count.max(1);
         let reg = self.active_register.take();
         let Some(content) = self.registers.get(reg).cloned() else {
             return;
@@ -4486,10 +4590,11 @@ impl Editor {
         let total_lines = buf.rope.len_lines();
 
         if content.linewise {
-            let mut normalized = content.text.clone();
-            if !normalized.ends_with('\n') {
-                normalized.push('\n');
+            let mut single = content.text.clone();
+            if !single.ends_with('\n') {
+                single.push('\n');
             }
+            let normalized = single.repeat(count);
             let mut target_lines = Vec::new();
             let mut line_shift = 0usize;
             let pasted_line_count = normalized.matches('\n').count();
@@ -4531,7 +4636,8 @@ impl Editor {
                 buf.cursors = CursorSet::from_cursors(updated, primary_idx);
             }
         } else {
-            let paste_chars = content.text.chars().count();
+            let repeated = content.text.repeat(count);
+            let paste_chars = repeated.chars().count();
             let mut char_shift = 0usize;
             let mut target_positions = Vec::new();
             let changes: Vec<Change> = buf
@@ -4548,7 +4654,7 @@ impl Editor {
                     let end_pos = pos + char_shift + paste_chars.saturating_sub(1);
                     target_positions.push(end_pos);
                     char_shift += paste_chars;
-                    Change::insert(pos, content.text.clone())
+                    Change::insert(pos, repeated.clone())
                 })
                 .collect();
             self.apply_tx(Transaction::from_changes(changes), "paste", Assoc::After);
@@ -4565,28 +4671,32 @@ impl Editor {
         }
     }
 
-    fn join_lines(&mut self) {
-        let buf = self.active();
-        let mut target_positions = Vec::new();
-        let mut shift: isize = 0;
-        let changes: Vec<Change> = buf
-            .cursors
-            .cursors()
-            .iter()
-            .filter_map(|c| {
-                let l = buf.rope.char_to_line(c.head.min(buf.rope.len_chars()));
-                if l + 1 >= buf.line_count() {
-                    return None;
-                }
-                let eol = motion::line_last_char(&buf.rope, l, true);
-                let next_non_blank = motion::line_first_non_blank(&buf.rope, l + 1);
-                let new_pos = (eol as isize + shift).max(0) as usize;
-                target_positions.push(new_pos);
-                shift += 1 - (next_non_blank - eol) as isize;
-                Some(Change::new(eol, next_non_blank, " "))
-            })
-            .collect();
-        if !changes.is_empty() {
+    fn join_lines(&mut self, count: usize) {
+        let joins = count.saturating_sub(1).max(1);
+        for _ in 0..joins {
+            let buf = self.active();
+            let mut target_positions = Vec::new();
+            let mut shift: isize = 0;
+            let changes: Vec<Change> = buf
+                .cursors
+                .cursors()
+                .iter()
+                .filter_map(|c| {
+                    let l = buf.rope.char_to_line(c.head.min(buf.rope.len_chars()));
+                    if l + 1 >= buf.line_count() {
+                        return None;
+                    }
+                    let eol = motion::line_last_char(&buf.rope, l, true);
+                    let next_non_blank = motion::line_first_non_blank(&buf.rope, l + 1);
+                    let new_pos = (eol as isize + shift).max(0) as usize;
+                    target_positions.push(new_pos);
+                    shift += 1 - (next_non_blank - eol) as isize;
+                    Some(Change::new(eol, next_non_blank, " "))
+                })
+                .collect();
+            if changes.is_empty() {
+                break;
+            }
             self.apply_tx(Transaction::from_changes(changes), "join lines", Assoc::Before);
             let buf = self.active_mut();
             let len = buf.rope.len_chars();
@@ -8110,5 +8220,89 @@ mod tests {
             ed.active().cursor_line_col(ed.active().cursors.primary().head),
             (1, 6)
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_count_prefix_for_paste_operators_and_actions() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("counts.txt");
+        std::fs::write(&file, "ab\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.spider.enabled = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg.clone(), LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Charwise `10p`: yank `a` with `yl`, then `10p` -> `a` + 10*'a' + `b\n`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "aaaaaaaaaaab\n");
+
+        // 2. Linewise `3p`: `yy` then `3p` -> 4 total lines
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().line_count(), 4);
+
+        // 3. `2d3w` multiplies counts (2 * 3 = 6 words, NOT 23!)
+        let file2 = dir.path().join("words.txt");
+        std::fs::write(&file2, "w1 w2 w3 w4 w5 w6 w7 w8\n").unwrap();
+        ed.open_path(&file2).await.unwrap();
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "w7 w8\n");
+
+        // 4. `5rx` replaces 5 characters
+        let file3 = dir.path().join("rep.txt");
+        std::fs::write(&file3, "abcdefg\n").unwrap();
+        ed.open_path(&file3).await.unwrap();
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "xxxxxfg\n");
+
+        // 5. `3J` joins 3 lines
+        let file4 = dir.path().join("join.txt");
+        std::fs::write(&file4, "one\ntwo\nthree\nfour\n").unwrap();
+        ed.open_path(&file4).await.unwrap();
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "one two three\nfour\n");
     }
 }

@@ -1,8 +1,11 @@
-# Plan: Preserve Cursor Column on `j`/`k` Movement
+# Plan: Fix Count Prefix Across Motions and Actions
 
-1. Root cause: horizontal motions (`w`, `W`, `b`, `B`, `e`, `E`, `f`/`F`/`t`/`T`/`;`/`,`, `%`, `MoveLeft`/`MoveRight`/`MoveWordForward`, etc.) did not clear `Cursor::sticky_col`. After pressing `j`/`k` at column 0 (`sticky_col = Some(0)`), moving horizontally with `w`/`e`/`f`/etc. left `sticky_col = Some(0)` stale, causing the next `j`/`k` to snap the cursor back to column 0.
-2. In `crates/vee-editor/src/editor.rs`:
-   - Clear `c.sticky_col = None` inside `move_all_cursors` and `move_visual_heads` by default so no horizontal motion or jump can leave a stale `sticky_col`.
-   - Add `move_all_cursors_keep_sticky` and `move_visual_heads_keep_sticky` and use them exclusively for vertical motions (`j`/`k`/`Up`/`Down`, `MoveUp`/`MoveDown`, `gg`, `G`, `half_page_scroll`).
-   - Clear `sticky_col` on direct cursor head updates (`multicursor_skip_occurrence`, `x` advance).
-3. Add E2E tests verifying `j -> w -> j -> k` preserves the current column (including across shorter/empty lines) instead of resetting to column 0.
+1. In `crates/vee-editor/src/editor.rs`:
+   - `paste(after, count)`: repeat pasted text `count` times in a single atomic transaction for both linewise (`10p`/`10P`) and charwise (`10p`/`10P`) pastes.
+   - `Pending::Operator { op, op_count }`: store operator-prefix count separately from motion-prefix count and multiply them (`count1 * count2`, so `2d3w` deletes 6 words instead of concatenating to `23`).
+   - `Pending::ReplaceChar`: honor `count` (`5rx` replaces 5 chars on the current line and lands on the last replaced char).
+   - `join_lines(count)`: honor `count` (`3J` joins 3 lines = 2 joins).
+   - `apply_operator_to_eol(op, count)`: honor `count` (`2D`/`2C`/`2Y` operates through EOL of `count - 1` lines below).
+   - `Ctrl-r` / `Alt-r` (redo), `n`/`N`/`*`/`#`, and `.` (dot repeat): honor `count`.
+   - Clear leftover `self.count` on `Pending::OperatorTextObj` so counts do not leak.
+2. Add E2E tests covering `10p` (charwise & linewise), `3P`, `5rx`, `3J`, `2D`, `2d3w`, `3n`, and `3.`.
