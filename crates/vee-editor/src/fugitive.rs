@@ -636,7 +636,20 @@ impl Editor {
             FugitivePrefix::C => match key.code {
                 KeyCode::Char('c') | KeyCode::Enter => {
                     if let Ok(root) = self.resolve_git_root() {
-                        self.open_git_commit_buffer_with_opts(root, CommitOptions::default());
+                        let has_staged = self
+                            .git_status_views
+                            .get(&id)
+                            .map(|(v, _)| !v.staged.is_empty())
+                            .unwrap_or_else(|| {
+                                GitStatusView::load(&root)
+                                    .map(|v| !v.staged.is_empty())
+                                    .unwrap_or(false)
+                            });
+                        if !has_staged {
+                            self.status_message = "git: nothing staged to commit".into();
+                        } else {
+                            self.open_git_commit_buffer_with_opts(root, CommitOptions::default());
+                        }
                     }
                 }
                 KeyCode::Char('a') => {

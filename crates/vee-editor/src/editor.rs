@@ -6058,6 +6058,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_fugitive_cc_requires_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vee_git::run_git(root, &["init"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("Git").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+
+        // With nothing staged, `cc` must NOT open a GitCommit buffer
+        send_keys(&mut ed, &[key('c'), key('c')]).await;
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+        assert!(ed.status_message.contains("nothing staged"));
+
+        // Stage the untracked file with `s`, then `cc` opens GitCommit buffer
+        send_keys(&mut ed, &[key('s')]).await;
+        send_keys(&mut ed, &[key('c'), key('c')]).await;
+        assert!(matches!(ed.active().kind, BufferKind::GitCommit { .. }));
+    }
+
+    #[tokio::test]
     async fn e2e_fugitive_full_workflow_and_highlighting() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
