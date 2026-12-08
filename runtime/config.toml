@@ -79,6 +79,7 @@ height = 1.0                 # 0.1..=1.0 fraction of terminal height
 prompt = "> "
 pointer = "● "
 prompt_position = "bottom"   # "bottom" | "top"
+results_order = "bottom_to_top" # "bottom_to_top" | "top_to_bottom"
 preview_position = "right"   # "right" | "left" | "top" | "bottom" | "none"
 preview_size = 0.4           # 0.0..=0.85 fraction for preview pane
 flex_size = 100              # stack preview vertically when width < flex_size (0 to disable)

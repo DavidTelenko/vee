@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use vee_format::FormatterSpec;
-use vee_ui::{BorderStyle, FinderLayout, LualineOptions, PreviewPosition, PromptPosition, Theme};
+use vee_ui::{
+    BorderStyle, FinderLayout, LualineOptions, PreviewPosition, PromptPosition, ResultsOrder, Theme,
+};
 
 use crate::keymap::KeysConfig;
 
@@ -17,6 +19,7 @@ pub struct FinderConfig {
     pub prompt: String,
     pub pointer: String,
     pub prompt_position: String,
+    pub results_order: String,
     pub preview_position: String,
     pub preview_size: f32,
     pub flex_size: u16,
@@ -31,6 +34,7 @@ impl Default for FinderConfig {
             prompt: "> ".to_string(),
             pointer: "● ".to_string(),
             prompt_position: "bottom".to_string(),
+            results_order: "bottom_to_top".to_string(),
             preview_position: "right".to_string(),
             preview_size: 0.4,
             flex_size: 100,
@@ -48,6 +52,7 @@ impl FinderConfig {
             pointer: self.pointer.clone(),
             nerd_font: true,
             prompt_position: PromptPosition::parse(&self.prompt_position),
+            results_order: ResultsOrder::parse(&self.results_order),
             preview_position: PreviewPosition::parse(&self.preview_position),
             preview_size: self.preview_size,
             flex_size: self.flex_size,

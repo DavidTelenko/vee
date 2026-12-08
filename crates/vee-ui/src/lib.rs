@@ -10,5 +10,5 @@ pub use surface::{BorderStyle, Cell, Surface};
 pub use theme::{Style, Theme};
 pub use viewport::{
     FinderLayout, FinderResultItem, HopHint, Overlay, PreviewPosition, PromptPosition,
-    ViewportOptions, render_buffer, render_overlay,
+    ResultsOrder, ViewportOptions, render_buffer, render_overlay,
 };

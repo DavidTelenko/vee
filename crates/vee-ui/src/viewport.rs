@@ -47,6 +47,23 @@ impl PreviewPosition {
     }
 }
 
+/// Ordering of items inside the finder results box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultsOrder {
+    #[default]
+    BottomToTop,
+    TopToBottom,
+}
+
+impl ResultsOrder {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top_to_bottom" | "top-to-bottom" | "top" | "descending" => Self::TopToBottom,
+            _ => Self::BottomToTop,
+        }
+    }
+}
+
 /// Configurable layout & appearance for the floating Finder overlay.
 /// Defaults replicate `~/.configs/configs/nvim` (`fff.lua` + `telescope.lua`):
 /// full-screen (1.0 x 1.0), prompt at bottom, preview on right (40%), rounded borders, flex @ 100 cols.
@@ -58,6 +75,7 @@ pub struct FinderLayout {
     pub pointer: String,
     pub nerd_font: bool,
     pub prompt_position: PromptPosition,
+    pub results_order: ResultsOrder,
     pub preview_position: PreviewPosition,
     pub preview_size: f32,
     pub flex_size: u16,
@@ -73,6 +91,7 @@ impl Default for FinderLayout {
             pointer: "● ".to_string(),
             nerd_font: true,
             prompt_position: PromptPosition::Bottom,
+            results_order: ResultsOrder::BottomToTop,
             preview_position: PreviewPosition::Right,
             preview_size: 0.4,
             flex_size: 100,
@@ -800,7 +819,10 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             let unselected_prefix: String = " ".repeat(pointer_width);
             let max_x = mx + mw.saturating_sub(1);
             for (i, item) in results.iter().skip(scroll).take(visible_rows).enumerate() {
-                let row_y = res_y + 1 + i as u16;
+                let row_y = match layout.results_order {
+                    ResultsOrder::BottomToTop => res_y + res_h.saturating_sub(2) - i as u16,
+                    ResultsOrder::TopToBottom => res_y + 1 + i as u16,
+                };
                 let is_sel = scroll + i == *selected;
                 let st = if is_sel {
                     theme.finder_selected
@@ -999,10 +1021,16 @@ mod tests {
         let overlay = Overlay::Finder {
             title: "Files".into(),
             prompt: "main".into(),
-            results: vec![FinderResultItem {
-                display: "src/main.rs".into(),
-                path: Some("src/main.rs".into()),
-            }],
+            results: vec![
+                FinderResultItem {
+                    display: "src/main.rs".into(),
+                    path: Some("src/main.rs".into()),
+                },
+                FinderResultItem {
+                    display: "Cargo.toml".into(),
+                    path: Some("Cargo.toml".into()),
+                },
+            ],
             selected: 0,
             preview_title: "src/main.rs".into(),
             preview_lines: vec!["fn main() {}".into()],
@@ -1018,13 +1046,17 @@ mod tests {
         assert_eq!(tl.ch, '╭');
         assert_eq!(tl.style.bg, Color::Rgb { r: 0, g: 0, b: 0 });
 
-        // Selected item uses circle pointer '●' + Rust devicon + filename
+        // Bottom-to-top default: results box is y=0..27 (inner y=1..=25).
+        // Index 0 ("src/main.rs") is at bottom row y=25, index 1 ("Cargo.toml") at y=24.
         let rs_icon = icons::file_icon("src/main.rs");
-        assert_eq!(surface.cell_at(1, 1).unwrap().ch, '●');
-        let icon_cell = surface.cell_at(3, 1).unwrap();
+        assert_eq!(surface.cell_at(1, 25).unwrap().ch, '●');
+        let icon_cell = surface.cell_at(3, 25).unwrap();
         assert_eq!(icon_cell.ch, rs_icon.glyph);
         assert_eq!(icon_cell.style.fg, rs_icon.color);
-        assert_eq!(surface.cell_at(5, 1).unwrap().ch, 's');
+        assert_eq!(surface.cell_at(5, 25).unwrap().ch, 's');
+        let toml_icon = icons::file_icon("Cargo.toml");
+        assert_eq!(surface.cell_at(3, 24).unwrap().ch, toml_icon.glyph);
+        assert_eq!(surface.cell_at(5, 24).unwrap().ch, 'C');
 
         // Prompt is at bottom (y = 27..30, text on y = 28)
         let prompt_ch = surface.cell_at(2, 28).unwrap();
@@ -1048,6 +1080,7 @@ mod tests {
             pointer: "● ".into(),
             nerd_font: true,
             prompt_position: PromptPosition::Top,
+            results_order: ResultsOrder::TopToBottom,
             preview_position: PreviewPosition::None,
             preview_size: 0.0,
             flex_size: 0,
