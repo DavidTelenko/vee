@@ -111,6 +111,26 @@ fn bench_search_and_motions(c: &mut Criterion) {
             black_box(pos)
         });
     });
+
+    group.bench_function("spider_word_forward_1000_steps", |b| {
+        let opts = motion::SpiderOptions::default();
+        b.iter(|| {
+            let pos = motion::spider_move_w(&rope, 0, 1000, opts);
+            black_box(pos)
+        });
+    });
+
+    group.bench_function("hop_camel_case_viewport_40_lines", |b| {
+        b.iter(|| {
+            let mut count = 0usize;
+            for line_idx in 0..40 {
+                let s = rope.line(line_idx).to_string();
+                let trimmed = s.trim_end_matches(['\n', '\r']);
+                count += motion::camel_case_positions(trimmed).len();
+            }
+            black_box(count)
+        });
+    });
     group.finish();
 }
 

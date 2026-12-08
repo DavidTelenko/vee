@@ -52,12 +52,93 @@ impl FinderConfig {
     }
 }
 
+/// Zen mode configuration (`[zen]` in `config.toml`), inferred from `~/.configs/configs/nvim/lua/helpers/zen.lua`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZenConfig {
+    /// Whether to start with zen mode enabled.
+    pub start_enabled: bool,
+    /// Show line numbers while in zen mode (`false` in `zen.lua`).
+    pub show_line_numbers: bool,
+    /// Keep left virtual text / signcolumn (git status signs & diagnostic icons) visible in zen mode.
+    pub show_signcolumn: bool,
+}
+
+impl Default for ZenConfig {
+    fn default() -> Self {
+        Self {
+            start_enabled: false,
+            show_line_numbers: false,
+            show_signcolumn: true,
+        }
+    }
+}
+
+/// `nvim-spider` subword motion configuration (`[spider]` in `config.toml`),
+/// inferred from `~/.configs/configs/nvim/lua/plugins/motions/spider.lua`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpiderConfig {
+    /// When `true`, `w`/`e`/`b`/`ge` in normal/visual/operator-pending modes use spider motions.
+    pub enabled: bool,
+    pub skip_insignificant_punctuation: bool,
+    pub consistent_operator_pending: bool,
+    pub subword_movement: bool,
+}
+
+impl Default for SpiderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            skip_insignificant_punctuation: false,
+            consistent_operator_pending: false,
+            subword_movement: true,
+        }
+    }
+}
+
+impl SpiderConfig {
+    pub fn to_options(&self) -> vee_core::motion::SpiderOptions {
+        vee_core::motion::SpiderOptions {
+            skip_insignificant_punctuation: self.skip_insignificant_punctuation,
+            consistent_operator_pending: self.consistent_operator_pending,
+            subword_movement: self.subword_movement,
+        }
+    }
+}
+
+/// `hop.nvim` jump motion configuration (`[hop]` in `config.toml`),
+/// inferred from `~/.configs/configs/nvim/lua/plugins/motions/hop.lua`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HopConfig {
+    pub enabled: bool,
+    /// Hint key alphabet (inferred from `hop.lua`: `'qazwsxedcrfvtgbyhnujmikolp'`).
+    pub keys: String,
+    pub jump_on_sole_occurrence: bool,
+    pub case_insensitive: bool,
+    pub dim_unmatched: bool,
+}
+
+impl Default for HopConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keys: "qazwsxedcrfvtgbyhnujmikolp".to_string(),
+            jump_on_sole_occurrence: false,
+            case_insensitive: true,
+            dim_unmatched: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct EditorOverrides {
     show_line_numbers: Option<bool>,
     relative_line_numbers: Option<bool>,
     show_signcolumn: Option<bool>,
+    nerd_font: Option<bool>,
     scrolloff: Option<usize>,
     tab_size: Option<usize>,
     leader: Option<char>,
@@ -72,6 +153,7 @@ pub struct EditorConfig {
     pub show_line_numbers: bool,
     pub relative_line_numbers: bool,
     pub show_signcolumn: bool,
+    pub nerd_font: bool,
     pub scrolloff: usize,
     pub tab_size: usize,
     pub leader: char,
@@ -86,6 +168,15 @@ pub struct EditorConfig {
     /// Finder popup size, layout, and border settings (`[finder]`).
     #[serde(default)]
     pub finder: FinderConfig,
+    /// Zen mode settings (`[zen]`).
+    #[serde(default)]
+    pub zen: ZenConfig,
+    /// `nvim-spider` subword motion settings (`[spider]`).
+    #[serde(default)]
+    pub spider: SpiderConfig,
+    /// `hop.nvim` jump motion settings (`[hop]`).
+    #[serde(default)]
+    pub hop: HopConfig,
 }
 
 impl Default for EditorConfig {
@@ -95,6 +186,7 @@ impl Default for EditorConfig {
             show_line_numbers: true,
             relative_line_numbers: true,
             show_signcolumn: true,
+            nerd_font: true,
             scrolloff: 8,
             tab_size: 4,
             leader: ' ',
@@ -103,6 +195,9 @@ impl Default for EditorConfig {
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
+            zen: ZenConfig::default(),
+            spider: SpiderConfig::default(),
+            hop: HopConfig::default(),
         }
     }
 }
@@ -120,6 +215,9 @@ impl EditorConfig {
             }
             if let Some(v) = ov.show_signcolumn {
                 cfg.show_signcolumn = v;
+            }
+            if let Some(v) = ov.nerd_font {
+                cfg.nerd_font = v;
             }
             if let Some(v) = ov.scrolloff {
                 cfg.scrolloff = v;

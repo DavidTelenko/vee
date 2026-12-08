@@ -2039,6 +2039,7 @@ dependencies = [
  "lsp-types",
  "ropey",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",

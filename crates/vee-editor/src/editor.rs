@@ -16,7 +16,7 @@ use vee_git::{GitHunk, GitStatusView, StatusEntry};
 use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
-use vee_ui::{Overlay, Surface, Theme, ViewportOptions, render_buffer, render_overlay};
+use vee_ui::{HopHint, Overlay, Surface, Theme, ViewportOptions, render_buffer, render_overlay};
 
 use crate::config::{EditorConfig, LanguagesConfig};
 use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
@@ -26,6 +26,7 @@ pub enum CmdKind {
     Ex,
     SearchForward,
     SearchBackward,
+    HopPattern { for_visual: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +66,13 @@ pub enum Pending {
     None,
     Operator(Operator),
     OperatorTextObj(Operator, bool), // inner = true
-    VisualTextObj(bool),             // inner = true
+    OperatorG(Operator),
+    OperatorFindChar {
+        op: Operator,
+        forward: bool,
+        till: bool,
+    },
+    VisualTextObj(bool), // inner = true
     G,
     FindChar { forward: bool, till: bool },
     ReplaceChar,
@@ -78,6 +85,25 @@ pub enum Pending {
     BracketNext,
     BracketPrev,
     FugitiveC,
+    HopPrefix,
+    HopChar1 { for_visual: bool },
+}
+
+/// A single jump target in an active `hop.nvim` session.
+#[derive(Debug, Clone)]
+pub struct HopTarget {
+    pub char_pos: usize,
+    pub line: usize,
+    pub col: usize,
+    pub label: String,
+}
+
+/// Active `hop.nvim` jump session displaying hint labels over the viewport.
+#[derive(Debug, Clone)]
+pub struct HopSession {
+    pub targets: Vec<HopTarget>,
+    pub typed: String,
+    pub for_visual: bool,
 }
 
 /// Active Telescope-style finder session backed by unified buffers.
@@ -148,6 +174,7 @@ pub struct Editor {
 
     pub fff: Option<FffEngine>,
     pub finder: Option<FinderSession>,
+    pub hop: Option<HopSession>,
 
     pub lsp_clients: HashMap<String, Arc<LspClient>>,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
@@ -229,6 +256,7 @@ impl Editor {
             highlight_cache: HashMap::new(),
             fff,
             finder: None,
+            hop: None,
             lsp_clients: HashMap::new(),
             lsp_events_tx,
             lsp_events_rx,
@@ -240,6 +268,10 @@ impl Editor {
 
         let scratch_id = ed.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
         ed.active_buffer = scratch_id;
+        let start_zen = ed.config.zen.start_enabled;
+        if start_zen {
+            ed.toggle_zen_mode();
+        }
         ed
     }
 
@@ -366,12 +398,38 @@ impl Editor {
 
     /// Opens an `oil.nvim`-style directory buffer.
     pub fn open_oil(&mut self, dir: impl AsRef<Path>, show_hidden: bool) -> Result<BufferId> {
+        self.open_oil_selecting(dir, show_hidden, None)
+    }
+
+    /// Opens an `oil.nvim`-style directory buffer and optionally places the cursor on `select_entry`.
+    pub fn open_oil_selecting(
+        &mut self,
+        dir: impl AsRef<Path>,
+        show_hidden: bool,
+        select_entry: Option<&str>,
+    ) -> Result<BufferId> {
         let view = OilView::open(dir, show_hidden)?;
         let text = view.render_buffer_text();
+        let target_line = select_entry.and_then(|name| {
+            let offset = usize::from(view.dir.parent().is_some());
+            view.entries
+                .iter()
+                .position(|e| e.name == name)
+                .map(|idx| idx + offset)
+        });
         let dir_path = view.dir.clone();
         let id = self.create_buffer(BufferKind::Oil(dir_path), &text);
         self.oil_views.insert(id, view);
         self.switch_buffer(id);
+        if let Some(line_idx) = target_line {
+            let buf = self.active_mut();
+            if line_idx < buf.rope.len_lines() {
+                let pos = buf.rope.line_to_char(line_idx)
+                    + Self::oil_line_prefix_len(&buf.rope, line_idx);
+                buf.cursors = CursorSet::single(Cursor::point(pos));
+            }
+        }
+        self.clamp_oil_cursors();
         self.status_message = format!(
             "oil: {} (l/<CR>=open, h/-=parent, _=cwd, g.=hidden, :w=apply)",
             self.active().kind.display_name()
@@ -772,6 +830,12 @@ impl Editor {
 
     /// Main key event dispatcher (strictly Neovim modal philosophy).
     pub async fn handle_key(&mut self, key: KeyEvent) {
+        // 0. Active `hop.nvim` jump session intercepts keys first
+        if self.hop.is_some() {
+            self.handle_hop_key(key);
+            return;
+        }
+
         // 1. Oil confirmation modal takes priority
         if let Some((oil_buf_id, ops)) = self.pending_oil_ops.take() {
             match key.code {
@@ -790,6 +854,7 @@ impl Editor {
                                     if let Some(b) = self.buffers.get_mut(&oil_buf_id) {
                                         b.set_virtual_content(&text);
                                     }
+                                    self.clamp_oil_cursors();
                                 }
                             }
                         }
@@ -872,6 +937,7 @@ impl Editor {
                 LookupResult::Matched(action) => {
                     self.pending_custom_keys.clear();
                     self.execute_key_action(action).await;
+                    self.clamp_oil_cursors();
                     return;
                 }
                 LookupResult::Pending => {
@@ -882,6 +948,7 @@ impl Editor {
                         self.pending_custom_keys.drain(..).map(|(_, ev)| ev).collect();
                     for ev in buffered {
                         self.dispatch_builtin_key(ev).await;
+                        self.clamp_oil_cursors();
                     }
                     return;
                 }
@@ -889,6 +956,7 @@ impl Editor {
         }
 
         self.dispatch_builtin_key(key).await;
+        self.clamp_oil_cursors();
     }
 
     async fn dispatch_builtin_key(&mut self, key: KeyEvent) {
@@ -1042,6 +1110,64 @@ impl Editor {
                         });
                     }
                 }
+                KeyAction::SpiderW => {
+                    let opts = self.config.spider.to_options();
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            motion::spider_move_w(rope, c.head, 1, opts)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::spider_move_w(rope, c.head, 1, opts)
+                        });
+                    }
+                }
+                KeyAction::SpiderE => {
+                    let opts = self.config.spider.to_options();
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            motion::spider_move_e(rope, c.head, 1, opts)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::spider_move_e(rope, c.head, 1, opts)
+                        });
+                    }
+                }
+                KeyAction::SpiderB => {
+                    let opts = self.config.spider.to_options();
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            motion::spider_move_b(rope, c.head, 1, opts)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::spider_move_b(rope, c.head, 1, opts)
+                        });
+                    }
+                }
+                KeyAction::SpiderGe => {
+                    let opts = self.config.spider.to_options();
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            motion::spider_move_ge(rope, c.head, 1, opts)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            motion::spider_move_ge(rope, c.head, 1, opts)
+                        });
+                    }
+                }
+                KeyAction::HopWord => self.start_hop_word(is_visual),
+                KeyAction::HopChar1 => {
+                    self.pending = Pending::HopChar1 { for_visual: is_visual };
+                    self.status_message = "Hop char: ".into();
+                }
+                KeyAction::HopLine => self.start_hop_lines(is_visual),
+                KeyAction::HopPattern => {
+                    self.cmd_input.clear();
+                    self.mode = Mode::Command(CmdKind::HopPattern { for_visual: is_visual });
+                }
                 KeyAction::GotoLineStart => {
                     let f = |rope: &ropey::Rope, c: &mut Cursor| {
                         c.sticky_col = None;
@@ -1111,7 +1237,17 @@ impl Editor {
                     {
                         if kind == EntryKind::Dir {
                             let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
-                            let _ = self.open_oil(&path, show);
+                            let select_entry = match &self.active().kind {
+                                BufferKind::Oil(cur_dir)
+                                    if cur_dir.parent().is_some_and(|p| p == path) =>
+                                {
+                                    cur_dir
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                }
+                                _ => None,
+                            };
+                            let _ = self.open_oil_selecting(&path, show, select_entry.as_deref());
                         } else {
                             let _ = self.open_path(&path).await;
                         }
@@ -1365,6 +1501,31 @@ impl Editor {
                 }
                 return;
             }
+            Pending::HopPrefix => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('d') => self.start_hop_word(false),
+                    KeyCode::Char('f') => {
+                        self.pending = Pending::HopChar1 { for_visual: false };
+                        self.status_message = "Hop char: ".into();
+                    }
+                    KeyCode::Char('l') => self.start_hop_lines(false),
+                    KeyCode::Char('/') => {
+                        self.cmd_input.clear();
+                        self.mode = Mode::Command(CmdKind::HopPattern { for_visual: false });
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Pending::HopChar1 { for_visual } => {
+                self.pending = Pending::None;
+                self.status_message.clear();
+                if let KeyCode::Char(ch) = key.code {
+                    self.start_hop_char1(ch, for_visual);
+                }
+                return;
+            }
             Pending::ReplaceChar => {
                 self.pending = Pending::None;
                 if let KeyCode::Char(ch) = key.code {
@@ -1391,7 +1552,45 @@ impl Editor {
                 match key.code {
                     KeyCode::Char('g') => {
                         let line = self.count.take().unwrap_or(1).saturating_sub(1);
-                        self.move_all_cursors(|rope, _| motion::line_start_char(rope, line));
+                        let max_line = self.active().line_count().saturating_sub(1);
+                        let target_line = line.min(max_line);
+                        self.move_all_cursors(|rope, c| {
+                            let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
+                            let cur_col = c.head - rope.line_to_char(cur_line);
+                            let col = *c.sticky_col.get_or_insert(cur_col);
+                            let start = rope.line_to_char(target_line);
+                            let end = motion::line_last_char(rope, target_line, false);
+                            (start + col).min(end)
+                        });
+                    }
+                    KeyCode::Char('e') => {
+                        let count = self.take_count();
+                        let spider = self.config.spider.enabled;
+                        let opts = self.config.spider.to_options();
+                        self.move_all_cursors(|rope, c| {
+                            c.sticky_col = None;
+                            if spider {
+                                motion::spider_move_ge(rope, c.head, count, opts)
+                            } else {
+                                motion::move_word_end_backward(rope, c.head, count, false)
+                            }
+                        });
+                    }
+                    KeyCode::Char('E') => {
+                        let count = self.take_count();
+                        self.move_all_cursors(|rope, c| {
+                            c.sticky_col = None;
+                            motion::move_word_end_backward(rope, c.head, count, true)
+                        });
+                    }
+                    KeyCode::Char('_') => {
+                        let count = self.take_count();
+                        self.move_all_cursors(|rope, c| {
+                            c.sticky_col = None;
+                            let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
+                            let target = (cur_line + count - 1).min(rope.len_lines().saturating_sub(1));
+                            motion::line_last_non_blank(rope, target)
+                        });
                     }
                     KeyCode::Char('-') => {
                         let count = self.take_count();
@@ -1445,6 +1644,20 @@ impl Editor {
             }
             Pending::Operator(op) => {
                 self.handle_operator_motion(op, key);
+                return;
+            }
+            Pending::OperatorG(op) => {
+                self.pending = Pending::None;
+                self.handle_operator_g_motion(op, key);
+                return;
+            }
+            Pending::OperatorFindChar { op, forward, till } => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(ch) = key.code {
+                    let count = self.take_count();
+                    self.last_find_char = Some((ch, forward, till));
+                    self.apply_operator_find_char(op, ch, forward, till, count);
+                }
                 return;
             }
             Pending::OperatorTextObj(op, inner) => {
@@ -1725,6 +1938,74 @@ impl Editor {
             return;
         }
 
+        // Prefix keys that must preserve any typed numeric count (e.g. `2yy`, `2dw`, `4gg`, `2f_`)
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.pending = Pending::Operator(Operator::Delete);
+                    return;
+                }
+                KeyCode::Char('c') => {
+                    self.pending = Pending::Operator(Operator::Change);
+                    return;
+                }
+                KeyCode::Char('y') => {
+                    self.pending = Pending::Operator(Operator::Yank);
+                    return;
+                }
+                KeyCode::Char('g') => {
+                    self.pending = Pending::G;
+                    return;
+                }
+                KeyCode::Char('f') => {
+                    self.pending = Pending::FindChar {
+                        forward: true,
+                        till: false,
+                    };
+                    return;
+                }
+                KeyCode::Char('F') => {
+                    self.pending = Pending::FindChar {
+                        forward: false,
+                        till: false,
+                    };
+                    return;
+                }
+                KeyCode::Char('t') => {
+                    self.pending = Pending::FindChar {
+                        forward: true,
+                        till: true,
+                    };
+                    return;
+                }
+                KeyCode::Char('T') => {
+                    self.pending = Pending::FindChar {
+                        forward: false,
+                        till: true,
+                    };
+                    return;
+                }
+                KeyCode::Char('r') => {
+                    self.pending = Pending::ReplaceChar;
+                    return;
+                }
+                KeyCode::Char('"') => {
+                    self.pending = Pending::Register;
+                    return;
+                }
+                KeyCode::Char(']') => {
+                    self.pending = Pending::BracketNext;
+                    return;
+                }
+                KeyCode::Char('[') => {
+                    self.pending = Pending::BracketPrev;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let has_explicit_count = self.count.is_some();
         let count = self.take_count();
         match key.code {
             // Collapse multicursors on <Esc>
@@ -1792,30 +2073,65 @@ impl Editor {
                 });
             }
             KeyCode::Char('w') => {
-                self.move_all_cursors(|rope, c| motion::move_word_forward(rope, c.head, count, false));
+                let spider = self.config.spider.enabled;
+                let opts = self.config.spider.to_options();
+                self.move_all_cursors(|rope, c| {
+                    if spider {
+                        motion::spider_move_w(rope, c.head, count, opts)
+                    } else {
+                        motion::move_word_forward(rope, c.head, count, false)
+                    }
+                });
             }
             KeyCode::Char('W') => {
                 self.move_all_cursors(|rope, c| motion::move_word_forward(rope, c.head, count, true));
             }
             KeyCode::Char('b') => {
-                self.move_all_cursors(|rope, c| motion::move_word_backward(rope, c.head, count, false));
+                let spider = self.config.spider.enabled;
+                let opts = self.config.spider.to_options();
+                self.move_all_cursors(|rope, c| {
+                    if spider {
+                        motion::spider_move_b(rope, c.head, count, opts)
+                    } else {
+                        motion::move_word_backward(rope, c.head, count, false)
+                    }
+                });
             }
             KeyCode::Char('B') => {
                 self.move_all_cursors(|rope, c| motion::move_word_backward(rope, c.head, count, true));
             }
             KeyCode::Char('e') => {
-                self.move_all_cursors(|rope, c| motion::move_word_end(rope, c.head, count, false));
+                let spider = self.config.spider.enabled;
+                let opts = self.config.spider.to_options();
+                self.move_all_cursors(|rope, c| {
+                    if spider {
+                        motion::spider_move_e(rope, c.head, count, opts)
+                    } else {
+                        motion::move_word_end(rope, c.head, count, false)
+                    }
+                });
             }
             KeyCode::Char('E') => {
                 self.move_all_cursors(|rope, c| motion::move_word_end(rope, c.head, count, true));
             }
+            KeyCode::Char('s') if self.config.hop.enabled => {
+                self.pending = Pending::HopPrefix;
+            }
             KeyCode::Char('G') => {
-                let target_line = if count > 1 {
-                    count - 1
+                let last_line = self.active().line_count().saturating_sub(1);
+                let target_line = if has_explicit_count {
+                    count.saturating_sub(1).min(last_line)
                 } else {
-                    self.active().line_count().saturating_sub(1)
+                    last_line
                 };
-                self.move_all_cursors(|rope, _| motion::line_start_char(rope, target_line));
+                self.move_all_cursors(|rope, c| {
+                    let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
+                    let cur_col = c.head - rope.line_to_char(cur_line);
+                    let col = *c.sticky_col.get_or_insert(cur_col);
+                    let start = rope.line_to_char(target_line);
+                    let end = motion::line_last_char(rope, target_line, false);
+                    (start + col).min(end)
+                });
             }
             KeyCode::Char('%') => {
                 self.move_all_cursors(|rope, c| motion::match_bracket(rope, c.head).unwrap_or(c.head));
@@ -1853,14 +2169,16 @@ impl Editor {
             KeyCode::Char(';') => {
                 if let Some((ch, fwd, till)) = self.last_find_char {
                     self.move_all_cursors(|rope, c| {
-                        motion::find_char_on_line(rope, c.head, ch, fwd, till, count).unwrap_or(c.head)
+                        motion::find_char_on_line_ex(rope, c.head, ch, fwd, till, count, true)
+                            .unwrap_or(c.head)
                     });
                 }
             }
             KeyCode::Char(',') => {
                 if let Some((ch, fwd, till)) = self.last_find_char {
                     self.move_all_cursors(|rope, c| {
-                        motion::find_char_on_line(rope, c.head, ch, !fwd, till, count).unwrap_or(c.head)
+                        motion::find_char_on_line_ex(rope, c.head, ch, !fwd, till, count, true)
+                            .unwrap_or(c.head)
                     });
                 }
             }
@@ -1942,11 +2260,18 @@ impl Editor {
                     .cursors()
                     .iter()
                     .filter_map(|c| {
-                        let len = self.active().rope.len_chars();
-                        if c.head < len && self.active().rope.char(c.head) != '\n' {
-                            let end = (c.head + count).min(len);
-                            deleted_all.push_str(&self.active().rope.slice(c.head..end).to_string());
-                            Some(Change::delete(c.head, end))
+                        let rope = &self.active().rope;
+                        let len = rope.len_chars();
+                        if c.head < len && rope.char(c.head) != '\n' {
+                            let line = rope.char_to_line(c.head);
+                            let eol = motion::line_last_char(rope, line, true);
+                            let end = (c.head + count).min(eol);
+                            if end > c.head {
+                                deleted_all.push_str(&rope.slice(c.head..end).to_string());
+                                Some(Change::delete(c.head, end))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -1957,6 +2282,76 @@ impl Editor {
                     self.registers
                         .set_delete(reg, RegisterContent::charwise(deleted_all));
                     self.apply_tx(Transaction::from_changes(changes), "delete char", Assoc::Before);
+                    self.clamp_normal_cursors();
+                }
+            }
+            KeyCode::Char('X') => {
+                let mut deleted_all = String::new();
+                let changes: Vec<Change> = self
+                    .active()
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .filter_map(|c| {
+                        let rope = &self.active().rope;
+                        let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                        let sol = rope.line_to_char(line);
+                        if c.head > sol {
+                            let start = c.head.saturating_sub(count).max(sol);
+                            deleted_all.push_str(&rope.slice(start..c.head).to_string());
+                            Some(Change::delete(start, c.head))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !changes.is_empty() {
+                    let reg = self.active_register.take();
+                    self.registers
+                        .set_delete(reg, RegisterContent::charwise(deleted_all));
+                    self.apply_tx(
+                        Transaction::from_changes(changes),
+                        "delete char before",
+                        Assoc::Before,
+                    );
+                    self.clamp_normal_cursors();
+                }
+            }
+            KeyCode::Char('~') => {
+                let changes: Vec<Change> = self
+                    .active()
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .filter_map(|c| {
+                        let rope = &self.active().rope;
+                        let len = rope.len_chars();
+                        if c.head < len && rope.char(c.head) != '\n' {
+                            let line = rope.char_to_line(c.head);
+                            let eol = motion::line_last_char(rope, line, true);
+                            let end = (c.head + count).min(eol);
+                            let toggled: String = rope
+                                .slice(c.head..end)
+                                .chars()
+                                .map(|ch| {
+                                    if ch.is_lowercase() {
+                                        ch.to_uppercase().next().unwrap_or(ch)
+                                    } else if ch.is_uppercase() {
+                                        ch.to_lowercase().next().unwrap_or(ch)
+                                    } else {
+                                        ch
+                                    }
+                                })
+                                .collect();
+                            Some(Change::new(c.head, end, toggled))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !changes.is_empty() {
+                    self.apply_tx(Transaction::from_changes(changes), "toggle case", Assoc::After);
+                    self.clamp_normal_cursors();
                 }
             }
             KeyCode::Char('r') => self.pending = Pending::ReplaceChar,
@@ -1969,6 +2364,13 @@ impl Editor {
             }
             KeyCode::Char('C') => {
                 self.apply_operator_to_eol(Operator::Change);
+            }
+            KeyCode::Char('Y') => {
+                // Neovim default (`:help Y`): `Y` is mapped to `y$`
+                self.apply_operator_to_eol(Operator::Yank);
+            }
+            KeyCode::Char('S') => {
+                self.apply_linewise_operator(Operator::Change, count);
             }
             KeyCode::Char('p') => self.paste(true),
             KeyCode::Char('P') => self.paste(false),
@@ -2070,7 +2472,17 @@ impl Editor {
                 if let Some((path, kind)) = target {
                     if kind == EntryKind::Dir {
                         let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
-                        let _ = self.open_oil(&path, show);
+                        let select_entry = match &self.active().kind {
+                            BufferKind::Oil(cur_dir)
+                                if cur_dir.parent().is_some_and(|p| p == path) =>
+                            {
+                                cur_dir
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                            }
+                            _ => None,
+                        };
+                        let _ = self.open_oil_selecting(&path, show, select_entry.as_deref());
                     } else {
                         let _ = self.open_path(&path).await;
                     }
@@ -2082,7 +2494,8 @@ impl Editor {
                 if let BufferKind::Oil(dir) = self.active().kind.clone() {
                     if let Some(parent) = dir.parent() {
                         let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
-                        let _ = self.open_oil(parent, show);
+                        let child_name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                        let _ = self.open_oil_selecting(parent, show, child_name.as_deref());
                     }
                 }
                 true
@@ -2370,17 +2783,26 @@ impl Editor {
                 self.insert_text_at_all_cursors(&spaces);
             }
             (_, KeyCode::Backspace) => {
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 let changes: Vec<Change> = self
                     .active()
                     .cursors
                     .cursors()
                     .iter()
                     .filter_map(|c| {
-                        if c.head > 0 {
-                            Some(Change::delete(c.head - 1, c.head))
-                        } else {
-                            None
+                        if c.head == 0 {
+                            return None;
                         }
+                        if is_oil {
+                            let rope = &self.active().rope;
+                            let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                            let min_pos =
+                                rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line);
+                            if c.head <= min_pos {
+                                return None;
+                            }
+                        }
+                        Some(Change::delete(c.head - 1, c.head))
                     })
                     .collect();
                 self.apply_tx(Transaction::from_changes(changes), "backspace", Assoc::Before);
@@ -2469,8 +2891,46 @@ impl Editor {
                 }
                 return;
             }
+            Pending::FindChar { forward, till } => {
+                self.pending = Pending::None;
+                if let KeyCode::Char(ch) = key.code {
+                    let count = self.take_count();
+                    self.last_find_char = Some((ch, forward, till));
+                    self.move_visual_heads(|rope, c| {
+                        motion::find_char_on_line(rope, c.head, ch, forward, till, count)
+                            .unwrap_or(c.head)
+                    });
+                }
+                return;
+            }
+            Pending::HopPrefix => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('d') => self.start_hop_word(true),
+                    KeyCode::Char('f') => {
+                        self.pending = Pending::HopChar1 { for_visual: true };
+                        self.status_message = "Hop char: ".into();
+                    }
+                    KeyCode::Char('l') => self.start_hop_lines(true),
+                    KeyCode::Char('/') => {
+                        self.cmd_input.clear();
+                        self.mode = Mode::Command(CmdKind::HopPattern { for_visual: true });
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Pending::HopChar1 { for_visual } => {
+                self.pending = Pending::None;
+                self.status_message.clear();
+                if let KeyCode::Char(ch) = key.code {
+                    self.start_hop_char1(ch, for_visual);
+                }
+                return;
+            }
             Pending::G => {
                 self.pending = Pending::None;
+                let count = self.take_count();
                 match key.code {
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     KeyCode::Char('m') => {
@@ -2479,7 +2939,33 @@ impl Editor {
                         });
                     }
                     KeyCode::Char('g') => {
-                        self.move_visual_heads(|rope, _| motion::line_start_char(rope, 0));
+                        let target_line = count.saturating_sub(1);
+                        self.move_visual_heads(|rope, _| {
+                            motion::line_first_non_blank(rope, target_line)
+                        });
+                    }
+                    KeyCode::Char('e') => {
+                        let spider = self.config.spider.enabled;
+                        let opts = self.config.spider.to_options();
+                        self.move_visual_heads(|rope, c| {
+                            if spider {
+                                motion::spider_move_ge(rope, c.head, count, opts)
+                            } else {
+                                motion::move_word_end_backward(rope, c.head, count, false)
+                            }
+                        });
+                    }
+                    KeyCode::Char('E') => {
+                        self.move_visual_heads(|rope, c| {
+                            motion::move_word_end_backward(rope, c.head, count, true)
+                        });
+                    }
+                    KeyCode::Char('_') => {
+                        self.move_visual_heads(|rope, c| {
+                            let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                            let target = (l + count - 1).min(rope.len_lines().saturating_sub(1));
+                            motion::line_last_non_blank(rope, target)
+                        });
                     }
                     _ => {}
                 }
@@ -2581,65 +3067,212 @@ impl Editor {
             }
         }
 
+        // Numeric count prefix in Visual mode (e.g. `v3w`, `V2j`)
+        if key.modifiers.is_empty()
+            && let KeyCode::Char(d @ '0'..='9') = key.code
+            && (d != '0' || self.count.is_some())
+        {
+            let digit = (d as u8 - b'0') as usize;
+            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+            return;
+        }
+
+        let has_explicit_count = self.count.is_some();
+        let count = self.take_count();
+
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
                 self.active_mut().cursors.collapse_selections();
             }
+            KeyCode::Char('v') => {
+                if self.mode == Mode::Visual {
+                    self.mode = Mode::Normal;
+                    self.active_mut().cursors.collapse_selections();
+                } else {
+                    self.mode = Mode::Visual;
+                }
+            }
+            KeyCode::Char('V') => {
+                if self.mode == Mode::VisualLine {
+                    self.mode = Mode::Normal;
+                    self.active_mut().cursors.collapse_selections();
+                } else {
+                    self.mode = Mode::VisualLine;
+                }
+            }
+            // Neovim `v_o` / `v_O`: swap anchor and head of visual selection!
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                for c in self.active_mut().cursors.cursors_mut() {
+                    std::mem::swap(&mut c.anchor, &mut c.head);
+                    c.sticky_col = None;
+                }
+            }
             KeyCode::PageUp => self.half_page_scroll(false, true),
             KeyCode::PageDown => self.half_page_scroll(true, true),
             KeyCode::Char('h') | KeyCode::Left => {
-                self.move_visual_heads(|rope, c| motion::move_left(rope, c.head, 1));
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    motion::move_left(rope, c.head, count)
+                });
             }
             KeyCode::Char('l') | KeyCode::Right => {
-                self.move_visual_heads(|rope, c| motion::move_right(rope, c.head, 1, false));
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    motion::move_right(rope, c.head, count, false)
+                });
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.move_visual_heads(|rope, c| {
-                    motion::move_down(rope, c.head, 1, &mut c.sticky_col, false)
+                    motion::move_down(rope, c.head, count, &mut c.sticky_col, false)
                 });
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.move_visual_heads(|rope, c| {
-                    motion::move_up(rope, c.head, 1, &mut c.sticky_col, false)
+                    motion::move_up(rope, c.head, count, &mut c.sticky_col, false)
                 });
             }
             KeyCode::Char('w') => {
-                self.move_visual_heads(|rope, c| motion::move_word_forward(rope, c.head, 1, false));
+                let spider = self.config.spider.enabled;
+                let opts = self.config.spider.to_options();
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    if spider {
+                        motion::spider_move_w(rope, c.head, count, opts)
+                    } else {
+                        motion::move_word_forward(rope, c.head, count, false)
+                    }
+                });
             }
             KeyCode::Char('W') => {
-                self.move_visual_heads(|rope, c| motion::move_word_forward(rope, c.head, 1, true));
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    motion::move_word_forward(rope, c.head, count, true)
+                });
             }
             KeyCode::Char('b') => {
-                self.move_visual_heads(|rope, c| motion::move_word_backward(rope, c.head, 1, false));
+                let spider = self.config.spider.enabled;
+                let opts = self.config.spider.to_options();
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    if spider {
+                        motion::spider_move_b(rope, c.head, count, opts)
+                    } else {
+                        motion::move_word_backward(rope, c.head, count, false)
+                    }
+                });
             }
             KeyCode::Char('B') => {
-                self.move_visual_heads(|rope, c| motion::move_word_backward(rope, c.head, 1, true));
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    motion::move_word_backward(rope, c.head, count, true)
+                });
             }
             KeyCode::Char('e') => {
-                self.move_visual_heads(|rope, c| motion::move_word_end(rope, c.head, 1, false));
+                let spider = self.config.spider.enabled;
+                let opts = self.config.spider.to_options();
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    if spider {
+                        motion::spider_move_e(rope, c.head, count, opts)
+                    } else {
+                        motion::move_word_end(rope, c.head, count, false)
+                    }
+                });
+            }
+            KeyCode::Char('E') => {
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    motion::move_word_end(rope, c.head, count, true)
+                });
+            }
+            KeyCode::Char('s') if self.config.hop.enabled => {
+                self.pending = Pending::HopPrefix;
+            }
+            KeyCode::Char('{') => {
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    motion::move_paragraph(rope, c.head, false, count)
+                });
+            }
+            KeyCode::Char('}') => {
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    motion::move_paragraph(rope, c.head, true, count)
+                });
+            }
+            KeyCode::Char('f') => {
+                self.pending = Pending::FindChar {
+                    forward: true,
+                    till: false,
+                };
+            }
+            KeyCode::Char('F') => {
+                self.pending = Pending::FindChar {
+                    forward: false,
+                    till: false,
+                };
+            }
+            KeyCode::Char('t') => {
+                self.pending = Pending::FindChar {
+                    forward: true,
+                    till: true,
+                };
+            }
+            KeyCode::Char('T') => {
+                self.pending = Pending::FindChar {
+                    forward: false,
+                    till: true,
+                };
+            }
+            KeyCode::Char(';') => {
+                if let Some((ch, fwd, till)) = self.last_find_char {
+                    self.move_visual_heads(|rope, c| {
+                        motion::find_char_on_line_ex(rope, c.head, ch, fwd, till, count, true)
+                            .unwrap_or(c.head)
+                    });
+                }
+            }
+            KeyCode::Char(',') => {
+                if let Some((ch, fwd, till)) = self.last_find_char {
+                    self.move_visual_heads(|rope, c| {
+                        motion::find_char_on_line_ex(rope, c.head, ch, !fwd, till, count, true)
+                            .unwrap_or(c.head)
+                    });
+                }
             }
             KeyCode::Char('L') | KeyCode::Char('$') => {
                 self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_last_char(rope, l, false)
                 });
             }
             KeyCode::Char('H') | KeyCode::Char('^') => {
                 self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_first_non_blank(rope, l)
                 });
             }
             KeyCode::Char('0') => {
                 self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_start_char(rope, l)
                 });
             }
             KeyCode::Char('G') => {
                 let last = self.active().line_count().saturating_sub(1);
-                self.move_visual_heads(|rope, _| motion::line_start_char(rope, last));
+                let target = if has_explicit_count {
+                    count.saturating_sub(1).min(last)
+                } else {
+                    last
+                };
+                self.move_visual_heads(|rope, c| {
+                    c.sticky_col = None;
+                    motion::line_first_non_blank(rope, target)
+                });
             }
             KeyCode::Char('%') => {
                 self.move_visual_heads(|rope, c| motion::match_bracket(rope, c.head).unwrap_or(c.head));
@@ -2722,6 +3355,9 @@ impl Editor {
         }
 
         let content = if is_line {
+            if !yanked.ends_with('\n') {
+                yanked.push('\n');
+            }
             RegisterContent::linewise(yanked)
         } else {
             RegisterContent::charwise(yanked)
@@ -2731,7 +3367,13 @@ impl Editor {
             Operator::Yank => {
                 self.registers.set_yank(reg, content);
                 self.mode = Mode::Normal;
-                self.active_mut().cursors.collapse_selections();
+                // Neovim `v_y` places cursor at the start of the yanked selection
+                for c in self.active_mut().cursors.cursors_mut() {
+                    let s = c.range().0;
+                    c.head = s;
+                    c.anchor = s;
+                    c.sticky_col = None;
+                }
             }
             Operator::Delete | Operator::Change => {
                 self.registers.set_delete(reg, content);
@@ -2743,11 +3385,23 @@ impl Editor {
                 } else {
                     Mode::Normal
                 };
+                self.clamp_normal_cursors();
             }
         }
     }
 
     fn handle_operator_motion(&mut self, op: Operator, key: KeyEvent) {
+        // Support counts typed after the operator (e.g. `d2w`, `y3j`)
+        if key.modifiers.is_empty()
+            && let KeyCode::Char(d @ '0'..='9') = key.code
+            && (d != '0' || self.count.is_some())
+        {
+            let digit = (d as u8 - b'0') as usize;
+            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+            return;
+        }
+
+        let has_explicit_count = self.count.is_some();
         let count = self.take_count();
         match key.code {
             KeyCode::Char('i') => {
@@ -2756,6 +3410,57 @@ impl Editor {
             }
             KeyCode::Char('a') => {
                 self.pending = Pending::OperatorTextObj(op, false);
+                return;
+            }
+            KeyCode::Char('g') => {
+                if has_explicit_count {
+                    self.count = Some(count);
+                }
+                self.pending = Pending::OperatorG(op);
+                return;
+            }
+            KeyCode::Char('f') => {
+                if has_explicit_count {
+                    self.count = Some(count);
+                }
+                self.pending = Pending::OperatorFindChar {
+                    op,
+                    forward: true,
+                    till: false,
+                };
+                return;
+            }
+            KeyCode::Char('F') => {
+                if has_explicit_count {
+                    self.count = Some(count);
+                }
+                self.pending = Pending::OperatorFindChar {
+                    op,
+                    forward: false,
+                    till: false,
+                };
+                return;
+            }
+            KeyCode::Char('t') => {
+                if has_explicit_count {
+                    self.count = Some(count);
+                }
+                self.pending = Pending::OperatorFindChar {
+                    op,
+                    forward: true,
+                    till: true,
+                };
+                return;
+            }
+            KeyCode::Char('T') => {
+                if has_explicit_count {
+                    self.count = Some(count);
+                }
+                self.pending = Pending::OperatorFindChar {
+                    op,
+                    forward: false,
+                    till: true,
+                };
                 return;
             }
             KeyCode::Char('d') if op == Operator::Delete => {
@@ -2773,6 +3478,57 @@ impl Editor {
                 self.apply_linewise_operator(Operator::Yank, count);
                 return;
             }
+            // Linewise vertical motions: j, k, G, _, {, }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(op, count + 1);
+                return;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.pending = Pending::None;
+                let buf = self.active();
+                let total_lines = buf.rope.len_lines();
+                let len = buf.rope.len_chars();
+                let line_ranges: Vec<(usize, usize)> = buf
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .map(|c| {
+                        let cur = buf.rope.char_to_line(c.head.min(len));
+                        let sl = cur.saturating_sub(count);
+                        (sl, cur.min(total_lines.saturating_sub(1)))
+                    })
+                    .collect();
+                self.apply_linewise_line_ranges(op, line_ranges);
+                return;
+            }
+            KeyCode::Char('G') => {
+                self.pending = Pending::None;
+                let buf = self.active();
+                let last_line = buf.rope.len_lines().saturating_sub(1);
+                let target = if has_explicit_count {
+                    count.saturating_sub(1).min(last_line)
+                } else {
+                    last_line
+                };
+                let len = buf.rope.len_chars();
+                let line_ranges: Vec<(usize, usize)> = buf
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .map(|c| {
+                        let cur = buf.rope.char_to_line(c.head.min(len));
+                        (cur.min(target), cur.max(target))
+                    })
+                    .collect();
+                self.apply_linewise_line_ranges(op, line_ranges);
+                return;
+            }
+            KeyCode::Char('_') => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(op, count);
+                return;
+            }
             _ => {
                 self.pending = Pending::None;
             }
@@ -2780,38 +3536,222 @@ impl Editor {
 
         let buf = self.active();
         let len = buf.rope.len_chars();
+        let is_change = op == Operator::Change;
         let mut ranges = Vec::new();
         for c in buf.cursors.cursors() {
             let start = c.head.min(len);
-            let end = match key.code {
-                KeyCode::Char('w') => motion::move_word_forward(&buf.rope, start, count, false),
-                KeyCode::Char('W') => motion::move_word_forward(&buf.rope, start, count, true),
-                KeyCode::Char('e') => {
-                    (motion::move_word_end(&buf.rope, start, count, false) + 1).min(len)
+            let (rs, re) = match key.code {
+                KeyCode::Char('h') | KeyCode::Left => {
+                    let target = motion::move_left(&buf.rope, start, count);
+                    (target, start)
                 }
-                KeyCode::Char('b') => motion::move_word_backward(&buf.rope, start, count, false),
+                KeyCode::Char('l') | KeyCode::Right => {
+                    let l = buf.rope.char_to_line(start);
+                    let eol = motion::line_last_char(&buf.rope, l, true);
+                    (start, (start + count).min(eol))
+                }
+                KeyCode::Char('w') => {
+                    let end = if self.config.spider.enabled {
+                        motion::spider_operator_w_end(
+                            &buf.rope,
+                            start,
+                            count,
+                            is_change,
+                            self.config.spider.to_options(),
+                        )
+                    } else {
+                        motion::move_word_forward_operator(&buf.rope, start, count, false, is_change)
+                    };
+                    (start, end)
+                }
+                KeyCode::Char('W') => {
+                    let end =
+                        motion::move_word_forward_operator(&buf.rope, start, count, true, is_change);
+                    (start, end)
+                }
+                KeyCode::Char('e') => {
+                    let end = if self.config.spider.enabled {
+                        (motion::spider_move_e(
+                            &buf.rope,
+                            start,
+                            count,
+                            self.config.spider.to_options(),
+                        ) + 1)
+                            .min(len)
+                    } else {
+                        (motion::move_word_end(&buf.rope, start, count, false) + 1).min(len)
+                    };
+                    (start, end)
+                }
+                KeyCode::Char('E') => {
+                    let end = (motion::move_word_end(&buf.rope, start, count, true) + 1).min(len);
+                    (start, end)
+                }
+                KeyCode::Char('b') => {
+                    let target = if self.config.spider.enabled {
+                        motion::spider_move_b(
+                            &buf.rope,
+                            start,
+                            count,
+                            self.config.spider.to_options(),
+                        )
+                    } else {
+                        motion::move_word_backward(&buf.rope, start, count, false)
+                    };
+                    (target, start)
+                }
+                KeyCode::Char('B') => {
+                    let target = motion::move_word_backward(&buf.rope, start, count, true);
+                    (target, start)
+                }
                 KeyCode::Char('L') | KeyCode::Char('$') => {
                     let l = buf.rope.char_to_line(start);
-                    motion::line_last_char(&buf.rope, l, true)
+                    let eol = motion::line_last_char(&buf.rope, l, true);
+                    (start, eol)
                 }
                 KeyCode::Char('H') | KeyCode::Char('^') => {
                     let l = buf.rope.char_to_line(start);
-                    motion::line_first_non_blank(&buf.rope, l)
+                    let target = motion::line_first_non_blank(&buf.rope, l);
+                    if start <= target {
+                        (start, target)
+                    } else {
+                        (target, start)
+                    }
                 }
                 KeyCode::Char('0') => {
                     let l = buf.rope.char_to_line(start);
-                    motion::line_start_char(&buf.rope, l)
+                    let target = motion::line_start_char(&buf.rope, l);
+                    (target, start)
                 }
-                KeyCode::Char('%') => motion::match_bracket(&buf.rope, start)
-                    .map(|p| (p + 1).min(len))
-                    .unwrap_or(start),
-                _ => start,
+                KeyCode::Char('{') => {
+                    let target = motion::move_paragraph(&buf.rope, start, false, count);
+                    (target, start)
+                }
+                KeyCode::Char('}') => {
+                    let target = motion::move_paragraph(&buf.rope, start, true, count);
+                    (start, target)
+                }
+                KeyCode::Char('%') => match motion::match_bracket(&buf.rope, start) {
+                    Some(p) if p >= start => (start, (p + 1).min(len)),
+                    Some(p) => (p, (start + 1).min(len)),
+                    None => (start, start),
+                },
+                _ => (start, start),
             };
-            let (rs, re) = if start <= end { (start, end) } else { (end, start) };
             if rs < re {
                 ranges.push((rs, re));
             }
         }
+        self.apply_operator_ranges(op, ranges, false);
+    }
+
+    fn handle_operator_g_motion(&mut self, op: Operator, key: KeyEvent) {
+        let count = self.take_count();
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        match key.code {
+            KeyCode::Char('g') => {
+                let last_line = buf.rope.len_lines().saturating_sub(1);
+                let target = count.saturating_sub(1).min(last_line);
+                let line_ranges: Vec<(usize, usize)> = buf
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .map(|c| {
+                        let cur = buf.rope.char_to_line(c.head.min(len));
+                        (cur.min(target), cur.max(target))
+                    })
+                    .collect();
+                self.apply_linewise_line_ranges(op, line_ranges);
+            }
+            KeyCode::Char('e') => {
+                let spider = self.config.spider.enabled;
+                let opts = self.config.spider.to_options();
+                let ranges = buf
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .filter_map(|c| {
+                        let start = c.head.min(len);
+                        let target = if spider {
+                            motion::spider_move_ge(&buf.rope, start, count, opts)
+                        } else {
+                            motion::move_word_end_backward(&buf.rope, start, count, false)
+                        };
+                        if target <= start {
+                            Some((target, (start + 1).min(len)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                self.apply_operator_ranges(op, ranges, false);
+            }
+            KeyCode::Char('E') => {
+                let ranges = buf
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .filter_map(|c| {
+                        let start = c.head.min(len);
+                        let target = motion::move_word_end_backward(&buf.rope, start, count, true);
+                        if target <= start {
+                            Some((target, (start + 1).min(len)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                self.apply_operator_ranges(op, ranges, false);
+            }
+            KeyCode::Char('_') => {
+                let ranges = buf
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .filter_map(|c| {
+                        let start = c.head.min(len);
+                        let l = buf.rope.char_to_line(start);
+                        let target = motion::line_last_non_blank(&buf.rope, l);
+                        let (rs, re) = if start <= target {
+                            (start, (target + 1).min(len))
+                        } else {
+                            (target, (start + 1).min(len))
+                        };
+                        (rs < re).then_some((rs, re))
+                    })
+                    .collect();
+                self.apply_operator_ranges(op, ranges, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_operator_find_char(
+        &mut self,
+        op: Operator,
+        target: char,
+        forward: bool,
+        till: bool,
+        count: usize,
+    ) {
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let ranges = buf
+            .cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                let start = c.head.min(len);
+                let found = motion::find_char_on_line(&buf.rope, start, target, forward, till, count)?;
+                let (rs, re) = if forward {
+                    (start, (found + 1).min(len))
+                } else {
+                    (found, start)
+                };
+                (rs < re).then_some((rs, re))
+            })
+            .collect();
         self.apply_operator_ranges(op, ranges, false);
     }
 
@@ -2873,31 +3813,114 @@ impl Editor {
         let buf = self.active();
         let total_lines = buf.rope.len_lines();
         let len = buf.rope.len_chars();
-        let mut ranges = Vec::new();
-        for c in buf.cursors.cursors() {
-            let sl = buf.rope.char_to_line(c.head.min(len));
-            let el = (sl + count - 1).min(total_lines.saturating_sub(1));
-            let start = buf.rope.line_to_char(sl);
-            let end = if op == Operator::Change {
-                motion::line_last_char(&buf.rope, el, true)
-            } else if el + 1 < total_lines {
+        let line_ranges: Vec<(usize, usize)> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| {
+                let sl = buf.rope.char_to_line(c.head.min(len));
+                let el = (sl + count - 1).min(total_lines.saturating_sub(1));
+                (sl, el)
+            })
+            .collect();
+        self.apply_linewise_line_ranges(op, line_ranges);
+    }
+
+    fn apply_linewise_line_ranges(&mut self, op: Operator, line_ranges: Vec<(usize, usize)>) {
+        if line_ranges.is_empty() {
+            return;
+        }
+        let buf = self.active();
+        let total_lines = buf.rope.len_lines();
+        let len = buf.rope.len_chars();
+        let mut yanked = String::new();
+        let mut delete_ranges = Vec::new();
+
+        for (sl, el) in line_ranges {
+            let line_start = buf.rope.line_to_char(sl);
+            let line_end_excl_nl = motion::line_last_char(&buf.rope, el, true);
+            let slice_end = if el + 1 < total_lines {
                 buf.rope.line_to_char(el + 1)
             } else {
                 len
             };
-            ranges.push((start, end));
+
+            // Neovim linewise yank/delete register ALWAYS ends with `\n`
+            let mut chunk = buf.rope.slice(line_start..slice_end).to_string();
+            if !chunk.ends_with('\n') {
+                chunk.push('\n');
+            }
+            yanked.push_str(&chunk);
+
+            match op {
+                Operator::Yank => {}
+                Operator::Change => {
+                    delete_ranges.push((line_start, line_end_excl_nl));
+                }
+                Operator::Delete => {
+                    if el + 1 < total_lines {
+                        delete_ranges.push((line_start, slice_end));
+                    } else if sl > 0 {
+                        // Deleting the last line(s) of a buffer without a trailing newline:
+                        // remove the preceding `\n` too so no empty trailing line remains.
+                        delete_ranges.push((line_start.saturating_sub(1), slice_end));
+                    } else {
+                        delete_ranges.push((line_start, slice_end));
+                    }
+                }
+            }
         }
-        self.apply_operator_ranges(op, ranges, true);
+
+        let content = RegisterContent::linewise(yanked);
+        let reg = self.active_register.take();
+        match op {
+            Operator::Yank => {
+                self.registers.set_yank(reg, content);
+                self.status_message = "Yanked".into();
+            }
+            Operator::Delete => {
+                self.registers.set_delete(reg, content);
+                let changes: Vec<Change> = delete_ranges
+                    .into_iter()
+                    .filter(|(s, e)| s < e)
+                    .map(|(s, e)| Change::delete(s, e))
+                    .collect();
+                if !changes.is_empty() {
+                    self.apply_tx(Transaction::from_changes(changes), "delete", Assoc::Before);
+                }
+                // Neovim places cursor on first non-blank of the resulting current line
+                self.move_all_cursors(|rope, c| {
+                    c.sticky_col = None;
+                    let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                    motion::line_first_non_blank(rope, l)
+                });
+            }
+            Operator::Change => {
+                self.registers.set_delete(reg, content);
+                let changes: Vec<Change> = delete_ranges
+                    .into_iter()
+                    .filter(|(s, e)| s < e)
+                    .map(|(s, e)| Change::delete(s, e))
+                    .collect();
+                if !changes.is_empty() {
+                    self.apply_tx(Transaction::from_changes(changes), "change", Assoc::Before);
+                }
+                self.mode = Mode::Insert;
+            }
+        }
     }
 
     fn apply_operator_ranges(&mut self, op: Operator, ranges: Vec<(usize, usize)>, linewise: bool) {
         if ranges.is_empty() {
             return;
         }
-        let yanked: String = ranges
+        let mut yanked: String = ranges
             .iter()
             .map(|&(s, e)| self.active().rope.slice(s..e).to_string())
             .collect();
+        if linewise && !yanked.ends_with('\n') {
+            yanked.push('\n');
+        }
         let content = if linewise {
             RegisterContent::linewise(yanked)
         } else {
@@ -2913,6 +3936,7 @@ impl Editor {
                 self.registers.set_delete(reg, content);
                 let changes = ranges.into_iter().map(|(s, e)| Change::delete(s, e)).collect();
                 self.apply_tx(Transaction::from_changes(changes), "delete", Assoc::Before);
+                self.clamp_normal_cursors();
             }
             Operator::Change => {
                 self.registers.set_delete(reg, content);
@@ -2921,6 +3945,23 @@ impl Editor {
                 self.mode = Mode::Insert;
             }
         }
+    }
+
+    /// Clamps normal-mode cursors so they never rest on a `\n` or past the last char of a non-empty line.
+    fn clamp_normal_cursors(&mut self) {
+        if self.mode != Mode::Normal {
+            return;
+        }
+        self.move_all_cursors(|rope, c| {
+            let len = rope.len_chars();
+            if len == 0 {
+                return 0;
+            }
+            let pos = c.head.min(len);
+            let l = rope.char_to_line(pos);
+            let last = motion::line_last_char(rope, l, false);
+            pos.min(last)
+        });
     }
 
     fn paste(&mut self, after: bool) {
@@ -2933,38 +3974,92 @@ impl Editor {
         }
         let buf = self.active();
         let len = buf.rope.len_chars();
-        let changes: Vec<Change> = buf
-            .cursors
-            .cursors()
-            .iter()
-            .map(|c| {
-                if content.linewise {
+        let total_lines = buf.rope.len_lines();
+
+        if content.linewise {
+            let mut normalized = content.text.clone();
+            if !normalized.ends_with('\n') {
+                normalized.push('\n');
+            }
+            let mut target_lines = Vec::new();
+            let mut line_shift = 0usize;
+            let pasted_line_count = normalized.matches('\n').count();
+            let changes: Vec<Change> = buf
+                .cursors
+                .cursors()
+                .iter()
+                .map(|c| {
                     let l = buf.rope.char_to_line(c.head.min(len));
-                    let pos = if after {
-                        if l + 1 < buf.rope.len_lines() {
-                            buf.rope.line_to_char(l + 1)
+                    if after {
+                        target_lines.push(l + 1 + line_shift);
+                        line_shift += pasted_line_count;
+                        if l + 1 < total_lines {
+                            let pos = buf.rope.line_to_char(l + 1);
+                            Change::insert(pos, normalized.clone())
                         } else {
-                            len
+                            // Last line without trailing newline: prepend `\n` and strip trailing `\n`
+                            let insert_text = format!("\n{}", normalized.trim_end_matches('\n'));
+                            Change::insert(len, insert_text)
                         }
                     } else {
-                        buf.rope.line_to_char(l)
-                    };
-                    Change::insert(pos, content.text.clone())
-                } else {
+                        target_lines.push(l + line_shift);
+                        line_shift += pasted_line_count;
+                        let pos = buf.rope.line_to_char(l);
+                        Change::insert(pos, normalized.clone())
+                    }
+                })
+                .collect();
+            self.apply_tx(Transaction::from_changes(changes), "paste", Assoc::Before);
+            // Neovim places cursor on first non-blank of the first pasted line
+            let buf = self.active_mut();
+            let mut updated = Vec::with_capacity(target_lines.len());
+            for line_idx in target_lines {
+                let pos = motion::line_first_non_blank(&buf.rope, line_idx);
+                updated.push(Cursor::point(pos));
+            }
+            if !updated.is_empty() {
+                let primary_idx = buf.cursors.primary_index().min(updated.len() - 1);
+                buf.cursors = CursorSet::from_cursors(updated, primary_idx);
+            }
+        } else {
+            let paste_chars = content.text.chars().count();
+            let mut char_shift = 0usize;
+            let mut target_positions = Vec::new();
+            let changes: Vec<Change> = buf
+                .cursors
+                .cursors()
+                .iter()
+                .map(|c| {
                     let pos = if after {
                         motion::move_right(&buf.rope, c.head, 1, true)
                     } else {
-                        c.head
+                        c.head.min(len)
                     };
+                    // Neovim charwise paste lands on the last pasted character
+                    let end_pos = pos + char_shift + paste_chars.saturating_sub(1);
+                    target_positions.push(end_pos);
+                    char_shift += paste_chars;
                     Change::insert(pos, content.text.clone())
-                }
-            })
-            .collect();
-        self.apply_tx(Transaction::from_changes(changes), "paste", Assoc::After);
+                })
+                .collect();
+            self.apply_tx(Transaction::from_changes(changes), "paste", Assoc::After);
+            let buf = self.active_mut();
+            let new_len = buf.rope.len_chars();
+            let updated: Vec<Cursor> = target_positions
+                .into_iter()
+                .map(|p| Cursor::point(p.min(new_len.saturating_sub(1))))
+                .collect();
+            if !updated.is_empty() {
+                let primary_idx = buf.cursors.primary_index().min(updated.len() - 1);
+                buf.cursors = CursorSet::from_cursors(updated, primary_idx);
+            }
+        }
     }
 
     fn join_lines(&mut self) {
         let buf = self.active();
+        let mut target_positions = Vec::new();
+        let mut shift: isize = 0;
         let changes: Vec<Change> = buf
             .cursors
             .cursors()
@@ -2976,10 +4071,25 @@ impl Editor {
                 }
                 let eol = motion::line_last_char(&buf.rope, l, true);
                 let next_non_blank = motion::line_first_non_blank(&buf.rope, l + 1);
+                let new_pos = (eol as isize + shift).max(0) as usize;
+                target_positions.push(new_pos);
+                shift += 1 - (next_non_blank - eol) as isize;
                 Some(Change::new(eol, next_non_blank, " "))
             })
             .collect();
-        self.apply_tx(Transaction::from_changes(changes), "join lines", Assoc::Before);
+        if !changes.is_empty() {
+            self.apply_tx(Transaction::from_changes(changes), "join lines", Assoc::Before);
+            let buf = self.active_mut();
+            let len = buf.rope.len_chars();
+            let updated: Vec<Cursor> = target_positions
+                .into_iter()
+                .map(|p| Cursor::point(p.min(len.saturating_sub(1))))
+                .collect();
+            if !updated.is_empty() {
+                let primary_idx = buf.cursors.primary_index().min(updated.len() - 1);
+                buf.cursors = CursorSet::from_cursors(updated, primary_idx);
+            }
+        }
     }
 
     /// Simultaneous Multicursor `<C-n>` / `]s` / `[s`: selects word under primary cursor & adds next/prev occurrence.
@@ -3160,6 +4270,11 @@ impl Editor {
                         self.last_search = input;
                         self.last_search_forward = false;
                         self.search_next(false);
+                    }
+                    CmdKind::HopPattern { for_visual } => {
+                        if !input.is_empty() {
+                            self.start_hop_pattern(&input, for_visual);
+                        }
                     }
                 }
             }
@@ -3808,27 +4923,332 @@ impl Editor {
     // ========================================================================
 
     fn open_oil_parent_of_active(&mut self) {
-        let target_dir = match &self.active().kind {
-            BufferKind::File(p) => p.parent().map(PathBuf::from),
-            BufferKind::Oil(d) => d.parent().map(PathBuf::from),
-            _ => Some(self.workspace_root.clone()),
-        }
-        .unwrap_or_else(|| self.workspace_root.clone());
-        let _ = self.open_oil(&target_dir, true);
+        let (target_dir, select_entry) = match &self.active().kind {
+            BufferKind::File(p) => (
+                p.parent().map(PathBuf::from),
+                p.file_name().map(|n| n.to_string_lossy().into_owned()),
+            ),
+            BufferKind::Oil(d) => (
+                d.parent().map(PathBuf::from),
+                d.file_name().map(|n| n.to_string_lossy().into_owned()),
+            ),
+            _ => (Some(self.workspace_root.clone()), None),
+        };
+        let target_dir = target_dir.unwrap_or_else(|| self.workspace_root.clone());
+        let show = self
+            .oil_views
+            .get(&self.active_buffer)
+            .map(|v| v.show_hidden)
+            .unwrap_or(true);
+        let _ = self.open_oil_selecting(&target_dir, show, select_entry.as_deref());
     }
 
-    fn toggle_zen_mode(&mut self) {
+    /// Returns the character length of an oil entry ID prefix (`/001 `) on `line_idx`, or `0`.
+    fn oil_line_prefix_len(rope: &ropey::Rope, line_idx: usize) -> usize {
+        if line_idx >= rope.len_lines() {
+            return 0;
+        }
+        let slice = rope.line(line_idx);
+        let cow: std::borrow::Cow<'_, str> = match slice.as_str() {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => std::borrow::Cow::Owned(slice.to_string()),
+        };
+        let line = cow.trim_end_matches(['\n', '\r']);
+        if let Some(rest) = line.strip_prefix('/')
+            && let Some((id_str, _)) = rest.split_once(' ')
+            && !id_str.is_empty()
+            && id_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return 1 + id_str.len() + 1;
+        }
+        0
+    }
+
+    /// Keeps cursors out of the concealed `/001 ` ID prefix in oil buffers (mirroring `oil.nvim`).
+    fn clamp_oil_cursors(&mut self) {
+        if !matches!(self.active().kind, BufferKind::Oil(_)) {
+            return;
+        }
+        let is_visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
+        let buf = self.active_mut();
+        let rope = &buf.rope;
+        let len = rope.len_chars();
+        let mut updated = Vec::with_capacity(buf.cursors.len());
+        for c in buf.cursors.cursors() {
+            let clamped_head = c.head.min(len);
+            let line = rope.char_to_line(clamped_head);
+            let min_pos = rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line);
+            let new_head = clamped_head.max(min_pos).min(len);
+            if is_visual {
+                let clamped_anchor = c.anchor.min(len);
+                let a_line = rope.char_to_line(clamped_anchor);
+                let a_min = rope.line_to_char(a_line) + Self::oil_line_prefix_len(rope, a_line);
+                let new_anchor = clamped_anchor.max(a_min).min(len);
+                updated.push(Cursor::selection(new_anchor, new_head));
+            } else {
+                updated.push(Cursor::point(new_head));
+            }
+        }
+        let primary_idx = buf.cursors.primary_index();
+        let mut set = CursorSet::from_cursors(updated, primary_idx);
+        set.clamp_all(len);
+        buf.cursors = set;
+    }
+
+    pub fn toggle_zen_mode(&mut self) {
         self.zen_mode = !self.zen_mode;
         if self.zen_mode {
             self.saved_line_numbers = self.config.show_line_numbers;
             self.saved_signcolumn = self.config.show_signcolumn;
-            self.config.show_line_numbers = false;
-            self.config.show_signcolumn = false;
+            self.config.show_line_numbers = self.config.zen.show_line_numbers;
+            self.config.show_signcolumn = self.config.zen.show_signcolumn;
             self.status_message = "Zen mode: ON".into();
         } else {
             self.config.show_line_numbers = self.saved_line_numbers;
             self.config.show_signcolumn = self.saved_signcolumn;
             self.status_message = "Zen mode: OFF".into();
+        }
+    }
+
+    // ========================================================================
+    // `hop.nvim` jump motions (`sd`, `sf`, `sl`, `s/`)
+    // ========================================================================
+
+    fn hop_visible_line_range(&self) -> (usize, usize) {
+        let buf = self.active();
+        let total = buf.line_count();
+        let start = buf.scroll_line.min(total);
+        let height = self.last_viewport_height.max(1);
+        let end = (start + height).min(total);
+        (start, end)
+    }
+
+    /// `hop.hint_camel_case` (`sd`): hints all camelCase / snake_case / word starts in the viewport.
+    pub fn start_hop_word(&mut self, for_visual: bool) {
+        let (start_line, end_line) = self.hop_visible_line_range();
+        let buf = self.active();
+        let mut raw = Vec::new();
+        for line_idx in start_line..end_line {
+            let line_start = buf.rope.line_to_char(line_idx);
+            let s = buf.rope.line(line_idx).to_string();
+            let trimmed = s.trim_end_matches(['\n', '\r']);
+            for col in motion::camel_case_positions(trimmed) {
+                raw.push((line_start + col, line_idx, col));
+            }
+        }
+        self.activate_hop_targets(raw, for_visual);
+    }
+
+    /// `hop.hint_char1` (`sf`): hints all occurrences of `target` in the viewport.
+    pub fn start_hop_char1(&mut self, target: char, for_visual: bool) {
+        let (start_line, end_line) = self.hop_visible_line_range();
+        let buf = self.active();
+        let ci = self.config.hop.case_insensitive;
+        let target_cmp = if ci {
+            target.to_lowercase().next().unwrap_or(target)
+        } else {
+            target
+        };
+        let mut raw = Vec::new();
+        for line_idx in start_line..end_line {
+            let line_start = buf.rope.line_to_char(line_idx);
+            for (col, ch) in buf.rope.line(line_idx).chars().enumerate() {
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                let cmp = if ci {
+                    ch.to_lowercase().next().unwrap_or(ch)
+                } else {
+                    ch
+                };
+                if cmp == target_cmp {
+                    raw.push((line_start + col, line_idx, col));
+                }
+            }
+        }
+        self.activate_hop_targets(raw, for_visual);
+    }
+
+    /// `hop.hint_lines` (`sl`): hints the first non-blank character of every visible line.
+    pub fn start_hop_lines(&mut self, for_visual: bool) {
+        let (start_line, end_line) = self.hop_visible_line_range();
+        let buf = self.active();
+        let mut raw = Vec::new();
+        for line_idx in start_line..end_line {
+            let line_start = buf.rope.line_to_char(line_idx);
+            let pos = motion::line_first_non_blank(&buf.rope, line_idx);
+            let col = pos.saturating_sub(line_start);
+            raw.push((pos, line_idx, col));
+        }
+        self.activate_hop_targets(raw, for_visual);
+    }
+
+    /// `hop.hint_patterns` (`s/`): hints all occurrences of `pattern` in the viewport.
+    pub fn start_hop_pattern(&mut self, pattern: &str, for_visual: bool) {
+        if pattern.is_empty() {
+            return;
+        }
+        let (start_line, end_line) = self.hop_visible_line_range();
+        let buf = self.active();
+        let ci = self.config.hop.case_insensitive;
+        let needle = if ci {
+            pattern.to_lowercase()
+        } else {
+            pattern.to_string()
+        };
+        let mut raw = Vec::new();
+        for line_idx in start_line..end_line {
+            let line_start = buf.rope.line_to_char(line_idx);
+            let raw_line = buf.rope.line(line_idx).to_string();
+            let trimmed = raw_line.trim_end_matches(['\n', '\r']);
+            let hay = if ci {
+                trimmed.to_lowercase()
+            } else {
+                trimmed.to_string()
+            };
+            let mut byte_off = 0;
+            while let Some(rel) = hay[byte_off..].find(&needle) {
+                let abs_byte = byte_off + rel;
+                let col = hay[..abs_byte].chars().count();
+                raw.push((line_start + col, line_idx, col));
+                byte_off = abs_byte + needle.len().max(1);
+            }
+        }
+        self.activate_hop_targets(raw, for_visual);
+    }
+
+    fn activate_hop_targets(&mut self, mut raw: Vec<(usize, usize, usize)>, for_visual: bool) {
+        if raw.is_empty() {
+            self.status_message = "Hop: no targets".into();
+            return;
+        }
+        let cursor_pos = self.active().cursors.primary().head;
+        // Sort by distance from primary cursor so closest targets get single-key labels
+        raw.sort_by_key(|&(char_pos, _, _)| char_pos.abs_diff(cursor_pos));
+
+        if raw.len() == 1 && self.config.hop.jump_on_sole_occurrence {
+            self.hop_jump_to(raw[0].0, for_visual);
+            return;
+        }
+
+        let alphabet: Vec<char> = {
+            let mut seen = std::collections::HashSet::new();
+            let v: Vec<char> = self
+                .config
+                .hop
+                .keys
+                .chars()
+                .filter(|c| seen.insert(*c))
+                .collect();
+            if v.len() >= 2 {
+                v
+            } else {
+                "qazwsxedcrfvtgbyhnujmikolp".chars().collect()
+            }
+        };
+
+        let labels = Self::assign_hop_labels(raw.len(), &alphabet);
+        let targets: Vec<HopTarget> = raw
+            .into_iter()
+            .zip(labels)
+            .map(|((char_pos, line, col), label)| HopTarget {
+                char_pos,
+                line,
+                col,
+                label,
+            })
+            .collect();
+
+        self.status_message = format!("Hop ({} targets): press hint key", targets.len());
+        self.hop = Some(HopSession {
+            targets,
+            typed: String::new(),
+            for_visual,
+        });
+    }
+
+    /// Generates prefix-free 1- and 2-character hint labels (matching `hop.nvim`).
+    fn assign_hop_labels(count: usize, alphabet: &[char]) -> Vec<String> {
+        let k = alphabet.len();
+        if count == 0 || k == 0 {
+            return Vec::new();
+        }
+        if count <= k {
+            return alphabet.iter().take(count).map(|c| c.to_string()).collect();
+        }
+        // Reserve `g` prefix keys for 2-char labels so (k - g) + g * k >= count
+        let needed_extra = count - k;
+        let g = needed_extra.div_ceil(k.saturating_sub(1).max(1)).min(k);
+        let singles = k - g;
+        let mut out = Vec::with_capacity(count);
+        for &c in &alphabet[..singles] {
+            out.push(c.to_string());
+        }
+        for &first in &alphabet[singles..] {
+            for &second in alphabet {
+                if out.len() >= count {
+                    return out;
+                }
+                let mut s = String::with_capacity(2);
+                s.push(first);
+                s.push(second);
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    fn handle_hop_key(&mut self, key: KeyEvent) {
+        let Some(mut session) = self.hop.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.status_message.clear();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                session.typed.push(ch);
+                if let Some(exact) = session.targets.iter().find(|t| t.label == session.typed) {
+                    let pos = exact.char_pos;
+                    let for_visual = session.for_visual;
+                    self.status_message.clear();
+                    self.hop_jump_to(pos, for_visual);
+                    return;
+                }
+                let remaining: Vec<HopTarget> = session
+                    .targets
+                    .into_iter()
+                    .filter(|t| t.label.starts_with(&session.typed))
+                    .collect();
+                if remaining.is_empty() {
+                    self.status_message = "Hop: cancelled".into();
+                } else {
+                    session.targets = remaining;
+                    self.hop = Some(session);
+                }
+            }
+            _ => {
+                self.status_message.clear();
+            }
+        }
+    }
+
+    fn hop_jump_to(&mut self, char_pos: usize, for_visual: bool) {
+        let cur_buf = self.active_buffer;
+        let cur_pos = self.active().cursors.primary().head;
+        self.record_jump(cur_buf, cur_pos);
+        if for_visual {
+            self.move_visual_heads(|_, c| {
+                c.sticky_col = None;
+                char_pos
+            });
+        } else {
+            let buf = self.active_mut();
+            let clamped = char_pos.min(buf.rope.len_chars().saturating_sub(1));
+            buf.cursors = CursorSet::single(Cursor::point(clamped));
         }
     }
 
@@ -4254,13 +5674,34 @@ impl Editor {
             Mode::Command(CmdKind::Ex) => Some(format!(":{}", self.cmd_input)),
             Mode::Command(CmdKind::SearchForward) => Some(format!("/{}", self.cmd_input)),
             Mode::Command(CmdKind::SearchBackward) => Some(format!("?{}", self.cmd_input)),
+            Mode::Command(CmdKind::HopPattern { .. }) => Some(format!("Hop /{}", self.cmd_input)),
             _ => None,
         };
+
+        let hop_hints: Vec<HopHint> = self
+            .hop
+            .as_ref()
+            .map(|session| {
+                session
+                    .targets
+                    .iter()
+                    .filter_map(|t| {
+                        let rem = t.label.strip_prefix(&session.typed)?;
+                        Some(HopHint {
+                            line: t.line,
+                            col: t.col,
+                            label: rem.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
             relative_line_numbers: self.config.relative_line_numbers,
             show_signcolumn: self.config.show_signcolumn,
+            nerd_font: self.config.nerd_font,
             mode_name: self.mode.label().to_string(),
             is_visual: matches!(self.mode, Mode::Visual | Mode::VisualBlock),
             is_visual_line: self.mode == Mode::VisualLine,
@@ -4268,6 +5709,8 @@ impl Editor {
             git_branch: self.git_branch.clone(),
             status_message: self.status_message.clone(),
             cmdline,
+            hop_hints,
+            hop_dim_unmatched: self.config.hop.dim_unmatched,
         };
 
         let cursor_pos = render_buffer(surface, self.active(), &self.theme, &opts);
@@ -4383,6 +5826,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_oil_concealed_id_clamps_cursor_and_protects_prefix() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.rs"), "fn main() {}").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(dir.path()).await.unwrap();
+
+        // Line 0 is `../`, line 1 is `/001 alpha.rs`.
+        // Moving down (`j`) clamps cursor onto 'a' (col 5), past the concealed `/001 ` prefix.
+        send_keys(&mut ed, &[key('j')]).await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (1, 5)
+        );
+
+        // Pressing `0` keeps cursor clamped at col 5 (start of visible filename)
+        send_keys(&mut ed, &[key('0')]).await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (1, 5)
+        );
+
+        // Entering insert mode and pressing Backspace does NOT eat the concealed `/001 ` prefix;
+        // typing `my_` prefixes the filename cleanly -> `/001 my_alpha.rs`
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                key('m'),
+                key('y'),
+                key('_'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert!(ed.active().text().contains("/001 my_alpha.rs"));
+    }
+
+    #[tokio::test]
     async fn e2e_treesitter_textobject_delete_function() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("sample.rs");
@@ -4464,23 +5949,52 @@ mod tests {
         // Unnamed register still holds "foo" (not "bar")!
         assert_eq!(ed.registers.get(None).unwrap().text, "foo");
 
-        // `<leader>o` opens Oil in `child/` with `../` at line 0; pressing `l` on `../` navigates to parent!
+        // `<leader>o` opens Oil in `child/` with cursor on `sample.rs`; pressing `k` + `l` on `../` navigates to parent
+        // and places the cursor on `child/` (the directory we came from, not `../`)!
         send_keys(&mut ed, &[key(' '), key('o')]).await;
         assert!(matches!(ed.active().kind, BufferKind::Oil(_)));
         assert!(ed.active().text().starts_with("../\n"));
-        send_keys(&mut ed, &[key('l')]).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            1
+        );
+        send_keys(&mut ed, &[key('k'), key('l')]).await;
         if let BufferKind::Oil(p) = &ed.active().kind {
             assert_eq!(*p, dir.path().canonicalize().unwrap());
+            let cur_line = ed
+                .active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0;
+            let line_text = ed.active().rope.line(cur_line).to_string();
+            assert!(
+                line_text.contains("child/"),
+                "expected cursor on 'child/' after going back, got line {cur_line}: {line_text:?}"
+            );
         } else {
             panic!("expected Oil buffer after navigating to ../");
         }
 
-        // `<leader>z` toggles Zen mode
+        // Entering `child/` again and pressing `h` to go back also lands on `child/`
+        send_keys(&mut ed, &[key('l')]).await;
+        assert!(matches!(ed.active().kind, BufferKind::Oil(ref p) if p.ends_with("child")));
+        send_keys(&mut ed, &[key('h')]).await;
+        let cur_line = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0;
+        assert!(ed.active().rope.line(cur_line).to_string().contains("child/"));
+
+        // `<leader>z` toggles Zen mode: hides line numbers but keeps left signcolumn (git status) visible!
         assert!(ed.config.show_line_numbers);
+        assert!(ed.config.show_signcolumn);
         send_keys(&mut ed, &[key(' '), key('z')]).await;
         assert!(!ed.config.show_line_numbers);
+        assert!(ed.config.show_signcolumn);
         send_keys(&mut ed, &[key(' '), key('z')]).await;
         assert!(ed.config.show_line_numbers);
+        assert!(ed.config.show_signcolumn);
     }
 
     #[tokio::test]
@@ -4546,5 +6060,109 @@ mod tests {
         send_keys(&mut ed, &[key('i'), key('j'), key('a'), key('j'), key('k')]).await;
         assert_eq!(ed.mode, Mode::Normal);
         assert!(ed.active().text().contains("ja"));
+    }
+
+    #[tokio::test]
+    async fn e2e_spider_hop_and_zen_signcolumn() {
+        let dir = tempdir().unwrap();
+        let runtime_toml = include_str!("../../../runtime/config.toml");
+        let mut cfg = EditorConfig::from_toml_str(runtime_toml).unwrap();
+        cfg.enable_lsp = false;
+        assert!(cfg.spider.enabled);
+        assert!(cfg.spider.subword_movement);
+        assert!(!cfg.spider.skip_insignificant_punctuation);
+        assert!(cfg.hop.enabled);
+        assert_eq!(cfg.hop.keys, "qazwsxedcrfvtgbyhnujmikolp");
+        assert!(cfg.zen.show_signcolumn);
+
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let id = ed.create_buffer(
+            BufferKind::Scratch("plugins".into()),
+            "let myCamelCase = foo_bar;\nsecondLine targetWord",
+        );
+        ed.switch_buffer(id);
+
+        // 1. Spider motions: `w` moves "let" -> "my" -> "Camel" -> "Case"
+        send_keys(&mut ed, &[key('w')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 4));
+        send_keys(&mut ed, &[key('w')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 6));
+        send_keys(&mut ed, &[key('w')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 11));
+        send_keys(&mut ed, &[key('b')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (0, 6));
+        // Spider operator-pending `dw` deletes only "Camel" subword
+        send_keys(&mut ed, &[key('d'), key('w')]).await;
+        assert!(ed.active().text().starts_with("let myCase = foo_bar;"));
+
+        // 2. Hop camelCase (`sd`) activates hints, renders them onto Surface, and jumps on label key!
+        send_keys(&mut ed, &[key('s'), key('d')]).await;
+        assert!(ed.hop.is_some());
+        let target_label = ed
+            .hop
+            .as_ref()
+            .unwrap()
+            .targets
+            .iter()
+            .find(|t| t.line == 1 && t.col == 11) // "target"
+            .expect("expected hop target at 'targetWord'")
+            .label
+            .clone();
+
+        let mut surface = Surface::new(80, 10);
+        ed.render(&mut surface);
+        let first_ch = target_label.chars().next().unwrap();
+        // signcolumn(2) + no linenr(0) + col(11) = x 13, line 1 = y 1
+        assert_eq!(surface.cell_at(13, 1).unwrap().ch, first_ch);
+
+        for ch in target_label.chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        assert!(ed.hop.is_none());
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 11));
+
+        // 3. Hop line (`sl`) jumps to line 0
+        send_keys(&mut ed, &[key('s'), key('l')]).await;
+        let line0_label = ed
+            .hop
+            .as_ref()
+            .unwrap()
+            .targets
+            .iter()
+            .find(|t| t.line == 0)
+            .unwrap()
+            .label
+            .clone();
+        for ch in line0_label.chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 0);
+
+        // 4. Hop char1 (`sf` + 'W') jumps to 'W' in "targetWord"
+        send_keys(&mut ed, &[key('s'), key('f'), key('W')]).await;
+        let w_label = ed
+            .hop
+            .as_ref()
+            .unwrap()
+            .targets
+            .iter()
+            .find(|t| t.line == 1 && t.col == 17)
+            .unwrap()
+            .label
+            .clone();
+        for ch in w_label.chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 17));
+
+        // 5. Zen mode keeps left virtual text (git status sign) visible on Surface!
+        ed.active_mut().git_signs.insert(0, vee_core::GitSignKind::Added);
+        ed.toggle_zen_mode();
+        assert!(ed.zen_mode);
+        assert!(ed.config.show_signcolumn);
+        assert!(!ed.config.show_line_numbers);
+        let mut zen_surface = Surface::new(80, 10);
+        ed.render(&mut zen_surface);
+        assert_eq!(zen_surface.cell_at(0, 0).unwrap().ch, '│');
     }
 }

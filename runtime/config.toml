@@ -5,14 +5,36 @@
 theme = "gruvbox"
 
 [editor]
-show_line_numbers = true
-relative_line_numbers = true
+show_line_numbers = false    # inferred from ~/.configs/configs/nvim/lua/configs/options.lua
+relative_line_numbers = false
 show_signcolumn = true
+nerd_font = true
 scrolloff = 8
 tab_size = 4
 leader = " "
 format_on_save = false
 enable_lsp = true
+
+# Zen mode settings (inferred from ~/.configs/configs/nvim/lua/helpers/zen.lua)
+[zen]
+start_enabled = false
+show_line_numbers = false
+show_signcolumn = true       # keeps left git status & diagnostic signs visible in zen mode
+
+# Built-in `nvim-spider` subword motions (inferred from lua/plugins/motions/spider.lua)
+[spider]
+enabled = true
+subword_movement = true
+skip_insignificant_punctuation = false
+consistent_operator_pending = false
+
+# Built-in `hop.nvim` jump motions (inferred from lua/plugins/motions/hop.lua)
+[hop]
+enabled = true
+keys = "qazwsxedcrfvtgbyhnujmikolp"
+jump_on_sole_occurrence = false
+case_insensitive = true
+dim_unmatched = true
 
 # Finder popup layout & looks (replicates fff.lua + telescope.lua from Neovim).
 # Colors are themed via ui.finder.bg / ui.finder.border / ui.finder.title /
@@ -72,6 +94,10 @@ C-S-w = "quit"
 "<leader>rr" = "replace_word"
 "<leader>fx" = "close_all_buffers"
 "<leader>fy" = "yank_relative_path"
+sd = "hop_word"
+sf = "hop_char1"
+sl = "hop_line"
+"s/" = "hop_pattern"
 "]s" = "multicursor_add_next"
 "[s" = "multicursor_add_prev"
 "]n" = "multicursor_skip_next"
@@ -108,6 +134,10 @@ C-S-w = "quit"
 
 [keys.visual]
 p = "visual_paste_no_yank"
+sd = "hop_word"
+sf = "hop_char1"
+sl = "hop_line"
+"s/" = "hop_pattern"
 "<leader>s" = "live_grep_selection"
 "<leader>rr" = "replace_selection"
 

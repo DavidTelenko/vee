@@ -1,7 +1,10 @@
-use vee_core::{Buffer, DiagnosticSeverity, GitSignKind};
+use std::borrow::Cow;
 
+use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind};
+
+use crate::icons;
 use crate::surface::{BorderStyle, Surface};
-use crate::theme::Theme;
+use crate::theme::{Style, Theme};
 
 /// Where the finder prompt box is placed relative to the results list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -73,12 +76,21 @@ impl Default for FinderLayout {
     }
 }
 
+/// A single `hop.nvim`-style jump hint rendered over a buffer coordinate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopHint {
+    pub line: usize,
+    pub col: usize,
+    pub label: String,
+}
+
 /// Render options for the main single-viewport buffer display.
 #[derive(Debug, Clone)]
 pub struct ViewportOptions {
     pub show_line_numbers: bool,
     pub relative_line_numbers: bool,
     pub show_signcolumn: bool,
+    pub nerd_font: bool,
     pub mode_name: String,
     pub is_visual: bool,
     pub is_visual_line: bool,
@@ -86,6 +98,8 @@ pub struct ViewportOptions {
     pub git_branch: Option<String>,
     pub status_message: String,
     pub cmdline: Option<String>,
+    pub hop_hints: Vec<HopHint>,
+    pub hop_dim_unmatched: bool,
 }
 
 impl Default for ViewportOptions {
@@ -94,6 +108,7 @@ impl Default for ViewportOptions {
             show_line_numbers: true,
             relative_line_numbers: true,
             show_signcolumn: true,
+            nerd_font: true,
             mode_name: "NORMAL".to_string(),
             is_visual: false,
             is_visual_line: false,
@@ -101,7 +116,50 @@ impl Default for ViewportOptions {
             git_branch: None,
             status_message: String::new(),
             cmdline: None,
+            hop_hints: Vec::new(),
+            hop_dim_unmatched: true,
         }
+    }
+}
+
+struct OilLineInfo<'a> {
+    id_prefix_bytes: usize,
+    name: &'a str,
+    is_dir: bool,
+    is_empty: bool,
+}
+
+fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return OilLineInfo {
+            id_prefix_bytes: 0,
+            name: "",
+            is_dir: false,
+            is_empty: true,
+        };
+    }
+    if let Some(rest) = line.strip_prefix('/')
+        && let Some((id_str, name_part)) = rest.split_once(' ')
+        && !id_str.is_empty()
+        && id_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        let id_prefix_bytes = 1 + id_str.len() + 1;
+        let name = name_part.trim();
+        let is_dir = name == ".." || name.ends_with('/');
+        return OilLineInfo {
+            id_prefix_bytes,
+            name,
+            is_dir,
+            is_empty: name.is_empty(),
+        };
+    }
+    let is_dir = trimmed == ".." || trimmed.ends_with('/');
+    OilLineInfo {
+        id_prefix_bytes: 0,
+        name: trimmed,
+        is_dir,
+        is_empty: false,
     }
 }
 
@@ -123,9 +181,12 @@ pub fn render_buffer(
     let total_lines = buf.line_count();
     let (primary_line, primary_col) = buf.cursor_line_col(buf.cursors.primary().head);
 
+    let is_oil = matches!(buf.kind, BufferKind::Oil(_));
     let sign_w: u16 = if opts.show_signcolumn { 2 } else { 0 };
     let num_digits = total_lines.to_string().len().max(3) as u16;
-    let gutter_w: u16 = sign_w + if opts.show_line_numbers { num_digits + 1 } else { 0 };
+    let linenr_end: u16 = sign_w + if opts.show_line_numbers { num_digits + 1 } else { 0 };
+    let icon_w: u16 = if is_oil && opts.nerd_font { 3 } else { 0 };
+    let gutter_w: u16 = linenr_end + icon_w;
 
     let mut primary_screen_pos = None;
 
@@ -200,7 +261,7 @@ pub fn render_buffer(
                 theme.line_nr
             };
             let label = format!("{:>width$} ", num, width = num_digits as usize);
-            surface.put_str(sign_w, y, &label, style, gutter_w);
+            surface.put_str(sign_w, y, &label, style, linenr_end);
         }
 
         // 3. Buffer text + O(1) amortized syntax highlights + O(1) amortized multi-cursors (zero String alloc!)
@@ -208,9 +269,49 @@ pub fn render_buffer(
         let line_start_byte = buf.rope.line_to_byte(line_idx);
         let line_slice = buf.rope.line(line_idx);
 
+        // 2b. Oil mode Nerd Font devicon column (mirrors oil.nvim + nvim-web-devicons)
+        let oil_line_cow: Option<Cow<'_, str>> = if is_oil {
+            Some(match line_slice.as_str() {
+                Some(s) => Cow::Borrowed(s),
+                None => Cow::Owned(line_slice.to_string()),
+            })
+        } else {
+            None
+        };
+        let oil_info = oil_line_cow
+            .as_deref()
+            .map(|s| parse_oil_display_line(s.trim_end_matches(['\n', '\r'])));
+        if let Some(info) = &oil_info
+            && opts.nerd_font
+            && !info.is_empty
+            && linenr_end < w
+        {
+            let dev_icon = icons::icon_for_entry(info.name, info.is_dir);
+            let icon_style = Style {
+                fg: dev_icon.color,
+                bg: theme.normal.bg,
+                ..Style::default()
+            };
+            surface.set(linenr_end, y, dev_icon.glyph, icon_style);
+            if linenr_end + 1 < w {
+                surface.set(linenr_end + 1, y, ' ', theme.normal);
+            }
+            if linenr_end + 2 < w {
+                surface.set(linenr_end + 2, y, ' ', theme.normal);
+            }
+        }
+
         let mut x = gutter_w;
         let mut byte_offset = line_start_byte;
         let mut char_offset = 0usize;
+        let mut visible_col = 0usize;
+        let conceal_chars = oil_info
+            .as_ref()
+            .map(|info| info.id_prefix_bytes)
+            .unwrap_or(0);
+        // Defensive fallback: if a cursor sits inside a concealed oil ID prefix,
+        // snap its visual indicator onto the first visible cell of the line.
+        let mut concealed_cursor_is_primary: Option<bool> = None;
 
         let line_visual_selected = opts.is_visual_line
             && selections.iter().any(|&(s, e)| {
@@ -224,15 +325,42 @@ pub fn render_buffer(
                 break;
             }
             let abs_char = line_start_char + char_offset;
-            if char_offset >= buf.scroll_col && x < w {
+            if char_offset < conceal_chars {
+                while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
+                    cursor_idx += 1;
+                }
+                if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
+                    let is_prim = cursor_idx == primary_idx;
+                    if concealed_cursor_is_primary != Some(true) {
+                        concealed_cursor_is_primary = Some(is_prim);
+                    }
+                }
+                byte_offset += ch.len_utf8();
+                char_offset += 1;
+                continue;
+            }
+            if visible_col >= buf.scroll_col && x < w {
                 // Advance highlight sweep pointer in O(1) amortized time
                 while span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
                     span_idx += 1;
                 }
-                let mut style = if span_idx < highlights.len()
+                let mut style = if !opts.hop_hints.is_empty() && opts.hop_dim_unmatched {
+                    theme.hop_unmatched
+                } else if span_idx < highlights.len()
                     && byte_offset >= highlights[span_idx].start_byte
                 {
                     theme.style_for_capture(&highlights[span_idx].capture)
+                } else if let Some(info) = &oil_info {
+                    if info.is_dir {
+                        Style {
+                            fg: icons::DIR_COLOR,
+                            bg: theme.normal.bg,
+                            bold: true,
+                            ..Style::default()
+                        }
+                    } else {
+                        theme.normal
+                    }
                 } else {
                     theme.normal
                 };
@@ -259,6 +387,15 @@ pub fn render_buffer(
                     } else {
                         style = theme.cursor_secondary;
                     }
+                } else if visible_col == 0
+                    && let Some(is_prim) = concealed_cursor_is_primary.take()
+                {
+                    if is_prim {
+                        style = theme.cursor_primary;
+                        primary_screen_pos = Some((x, y));
+                    } else {
+                        style = theme.cursor_secondary;
+                    }
                 }
 
                 let display_ch = if ch == '\t' { ' ' } else { ch };
@@ -267,6 +404,7 @@ pub fn render_buffer(
             }
             byte_offset += ch.len_utf8();
             char_offset += 1;
+            visible_col += 1;
         }
 
         // Render cursors positioned at end-of-line (e.g., empty line or Insert mode EOL)
@@ -276,6 +414,15 @@ pub fn render_buffer(
         }
         if cursor_idx < cursors.len() && cursors[cursor_idx].head == eol_char && x < w {
             if cursor_idx == primary_idx {
+                surface.set(x, y, ' ', theme.cursor_primary);
+                primary_screen_pos = Some((x, y));
+            } else {
+                surface.set(x, y, ' ', theme.cursor_secondary);
+            }
+        } else if let Some(is_prim) = concealed_cursor_is_primary.take()
+            && x < w
+        {
+            if is_prim {
                 surface.set(x, y, ' ', theme.cursor_primary);
                 primary_screen_pos = Some((x, y));
             } else {
@@ -295,6 +442,33 @@ pub fn render_buffer(
                     };
                     let msg = format!("  ■ {}", diag.message);
                     surface.put_str(x + 1, y, &msg, st, w);
+                }
+            }
+        }
+    }
+
+    // 3b. Render `hop.nvim` jump hint overlays
+    if !opts.hop_hints.is_empty() {
+        for hint in &opts.hop_hints {
+            if hint.line < buf.scroll_line || hint.line >= buf.scroll_line + text_height {
+                continue;
+            }
+            if hint.col < buf.scroll_col {
+                continue;
+            }
+            let y = (hint.line - buf.scroll_line) as u16;
+            let x0 = gutter_w + (hint.col - buf.scroll_col) as u16;
+            let chars: Vec<char> = hint.label.chars().collect();
+            if chars.len() == 1 {
+                if x0 < w {
+                    surface.set(x0, y, chars[0], theme.hop_next_key);
+                }
+            } else if chars.len() >= 2 {
+                if x0 < w {
+                    surface.set(x0, y, chars[0], theme.hop_next_key1);
+                }
+                if x0 + 1 < w {
+                    surface.set(x0 + 1, y, chars[1], theme.hop_next_key2);
                 }
             }
         }
@@ -716,5 +890,66 @@ mod tests {
         assert_eq!(surface.cell_at(10, 6).unwrap().ch, '╔');
         // Prompt at top -> y = 7, prefix '?' at x = 12
         assert_eq!(surface.cell_at(12, 7).unwrap().ch, '?');
+    }
+
+    #[test]
+    fn oil_buffer_renders_nerdfont_directory_and_file_icons_without_trailing_blank_line() {
+        use std::path::PathBuf;
+        use vee_core::BufferId;
+
+        let mut surface = Surface::new(80, 12);
+        let theme = Theme::gruvbox();
+        let text = "../\n/001 src/\n/002 main.rs\n/003 Cargo.toml";
+        let buf = Buffer::new(BufferId(1), BufferKind::Oil(PathBuf::from("/tmp")), text);
+
+        // sign_w(2) + linenr(3 + 1 = 4) = 6 -> icon at x = 6, padding spaces at x = 7..=8, text starts at x = 9
+        let opts = ViewportOptions::default();
+        assert!(opts.nerd_font);
+        let cursor_pos = render_buffer(&mut surface, &buf, &theme, &opts);
+        assert_eq!(cursor_pos, Some((9, 0)));
+
+        // Row 0: ../ -> folder icon + spaces + text
+        let dir0 = surface.cell_at(6, 0).unwrap();
+        assert_eq!(dir0.ch, icons::DIRECTORY_ICON.glyph);
+        assert_eq!(dir0.style.fg, icons::DIRECTORY_ICON.color);
+        assert_eq!(surface.cell_at(7, 0).unwrap().ch, ' ');
+        assert_eq!(surface.cell_at(8, 0).unwrap().ch, ' ');
+
+        // Row 1: /001 src/ -> folder icon + spaces + concealed ID, so `src/` starts at x = 9
+        let dir1 = surface.cell_at(6, 1).unwrap();
+        assert_eq!(dir1.ch, icons::DIRECTORY_ICON.glyph);
+        assert_eq!(surface.cell_at(7, 1).unwrap().ch, ' ');
+        assert_eq!(surface.cell_at(8, 1).unwrap().ch, ' ');
+        let dir1_name_ch = surface.cell_at(9, 1).unwrap();
+        assert_eq!(dir1_name_ch.ch, 's');
+        assert_eq!(dir1_name_ch.style.fg, icons::DIR_COLOR);
+        assert!(dir1_name_ch.style.bold);
+
+        // Row 2: /002 main.rs -> Rust devicon + spaces + concealed ID, `main.rs` starts at x = 9
+        let rs_icon = icons::file_icon("main.rs");
+        let cell2 = surface.cell_at(6, 2).unwrap();
+        assert_eq!(cell2.ch, rs_icon.glyph);
+        assert_eq!(cell2.style.fg, rs_icon.color);
+        assert_eq!(surface.cell_at(9, 2).unwrap().ch, 'm');
+
+        // Row 3: /003 Cargo.toml -> TOML devicon + spaces + concealed ID, `Cargo.toml` starts at x = 9
+        let toml_icon = icons::file_icon("Cargo.toml");
+        let cell3 = surface.cell_at(6, 3).unwrap();
+        assert_eq!(cell3.ch, toml_icon.glyph);
+        assert_eq!(cell3.style.fg, toml_icon.color);
+        assert_eq!(surface.cell_at(9, 3).unwrap().ch, 'C');
+
+        // Row 4: past end of buffer -> '~' (no trailing empty line!)
+        assert_eq!(surface.cell_at(0, 4).unwrap().ch, '~');
+
+        // With nerd_font disabled, text starts right after line numbers at x = 6
+        let mut surface_plain = Surface::new(80, 12);
+        let opts_plain = ViewportOptions {
+            nerd_font: false,
+            ..ViewportOptions::default()
+        };
+        let cursor_plain = render_buffer(&mut surface_plain, &buf, &theme, &opts_plain);
+        assert_eq!(cursor_plain, Some((6, 0)));
+        assert_eq!(surface_plain.cell_at(6, 0).unwrap().ch, '.');
     }
 }

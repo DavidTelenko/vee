@@ -167,6 +167,10 @@ pub struct Theme {
     pub diag_warn: Style,
     pub diag_info: Style,
     pub diag_hint: Style,
+    pub hop_next_key: Style,
+    pub hop_next_key1: Style,
+    pub hop_next_key2: Style,
+    pub hop_unmatched: Style,
     pub scopes: HashMap<String, Style>,
 }
 
@@ -496,6 +500,43 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let diag_info = resolve_on_normal(&["info", "diagnostic.info"], normal);
     let diag_hint = resolve_on_normal(&["hint", "diagnostic.hint"], normal);
 
+    // Hop.nvim styles (mirrors hop.lua: RedBold, OrangeBold, YellowBold, Comment)
+    let hop_next_key = resolve_on_normal(
+        &["ui.hop.next_key"],
+        Style {
+            fg: Color::Rgb { r: 0xfb, g: 0x49, b: 0x34 },
+            bg: normal.bg,
+            bold: true,
+            ..Style::default()
+        },
+    );
+    let hop_next_key1 = resolve_on_normal(
+        &["ui.hop.next_key1"],
+        Style {
+            fg: Color::Rgb { r: 0xfe, g: 0x80, b: 0x19 },
+            bg: normal.bg,
+            bold: true,
+            ..Style::default()
+        },
+    );
+    let hop_next_key2 = resolve_on_normal(
+        &["ui.hop.next_key2"],
+        Style {
+            fg: Color::Rgb { r: 0xfa, g: 0xbd, b: 0x2f },
+            bg: normal.bg,
+            bold: true,
+            ..Style::default()
+        },
+    );
+    let hop_unmatched = resolve_on_normal(
+        &["ui.hop.unmatched", "comment"],
+        Style {
+            fg: Color::Rgb { r: 0x92, g: 0x83, b: 0x74 },
+            bg: normal.bg,
+            ..Style::default()
+        },
+    );
+
     // Populate syntax scopes
     let mut scopes = HashMap::new();
     for (k, ps) in entries {
@@ -539,6 +580,10 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         diag_warn,
         diag_info,
         diag_hint,
+        hop_next_key,
+        hop_next_key1,
+        hop_next_key2,
+        hop_unmatched,
         scopes,
     }
 }

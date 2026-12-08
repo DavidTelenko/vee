@@ -62,6 +62,32 @@ pub fn line_first_non_blank(rope: &Rope, line_idx: usize) -> usize {
     start
 }
 
+/// Returns the last non-whitespace char on `line_idx` (`g_` motion).
+pub fn line_last_non_blank(rope: &Rope, line_idx: usize) -> usize {
+    let clamped = line_idx.min(rope.len_lines().saturating_sub(1));
+    let start = rope.line_to_char(clamped);
+    let line = rope.line(clamped);
+    let mut last_non_ws = None;
+    for (i, ch) in line.chars().enumerate() {
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        if !ch.is_whitespace() {
+            last_non_ws = Some(start + i);
+        }
+    }
+    last_non_ws.unwrap_or(start)
+}
+
+/// Returns true if `line_idx` contains no characters other than line terminators (`\n`/`\r`).
+fn is_empty_line(rope: &Rope, line_idx: usize) -> bool {
+    if line_idx >= rope.len_lines() {
+        return true;
+    }
+    let line = rope.line(line_idx);
+    line.chars().all(|c| c == '\n' || c == '\r')
+}
+
 /// Move left (`h`) within the current line.
 pub fn move_left(rope: &Rope, pos: usize, count: usize) -> usize {
     let line = rope.char_to_line(pos.min(rope.len_chars()));
@@ -99,46 +125,175 @@ pub fn move_down(rope: &Rope, pos: usize, count: usize, sticky_col: &mut Option<
     (start + target_col).min(end)
 }
 
-/// Neovim `w` / `W` motion: start of next word.
+/// Neovim `w` / `W` motion: start of next word (stops on empty lines, matching `:help w`).
+/// Streams via `rope.chars_at(pos)` for O(1) amortized char access instead of O(log N) per char.
 pub fn move_word_forward(rope: &Rope, mut pos: usize, count: usize, big_word: bool) -> usize {
+    let len = rope.len_chars();
+    if len == 0 || count == 0 {
+        return pos.min(len.saturating_sub(1));
+    }
+    let last_line = rope.len_lines().saturating_sub(1);
+    let max_pos = line_last_char(rope, last_line, false);
+    if pos >= max_pos {
+        return max_pos;
+    }
+
+    let mut chars = rope.chars_at(pos);
+    let mut cur_ch = chars.next();
+
+    for _ in 0..count {
+        if pos >= max_pos {
+            return max_pos;
+        }
+        let Some(ch) = cur_ch else {
+            return max_pos;
+        };
+        if ch == '\n' {
+            // Currently on an empty line: step to start of next line, then skip leading spaces
+            pos += 1;
+            cur_ch = chars.next();
+            while let Some(c) = cur_ch {
+                if c == '\n' || !c.is_whitespace() {
+                    break;
+                }
+                pos += 1;
+                cur_ch = chars.next();
+            }
+            if pos >= len {
+                return max_pos;
+            }
+            continue;
+        }
+
+        let start_class = classify(ch, big_word);
+        if start_class != CharClass::Whitespace {
+            while let Some(c) = cur_ch {
+                if c == '\n' || classify(c, big_word) != start_class {
+                    break;
+                }
+                pos += 1;
+                cur_ch = chars.next();
+            }
+        }
+        // Skip whitespace; if we cross a newline into an empty line, stop on that empty line!
+        while let Some(c) = cur_ch {
+            if classify(c, big_word) != CharClass::Whitespace {
+                break;
+            }
+            if c == '\n' {
+                pos += 1;
+                cur_ch = chars.next();
+                if pos >= len {
+                    return max_pos;
+                }
+                if matches!(cur_ch, Some('\n' | '\r') | None) {
+                    break;
+                }
+            } else {
+                pos += 1;
+                cur_ch = chars.next();
+            }
+        }
+        if pos >= len {
+            return max_pos;
+        }
+    }
+    pos.min(max_pos)
+}
+
+/// Neovim operator-pending `w` / `W` motion (handles `dw`/`yw` EOL clamping and `cw` -> `ce`).
+pub fn move_word_forward_operator(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    big_word: bool,
+    is_change: bool,
+) -> usize {
+    let len = rope.len_chars();
+    if len == 0 || pos >= len {
+        return len;
+    }
+    if is_change && classify(rope.char(pos), big_word) != CharClass::Whitespace {
+        // Neovim special case (:help cw): `cw` on a word behaves like `ce`
+        let end = move_word_end(rope, pos, count, big_word);
+        return (end + 1).min(len);
+    }
+    let start_line = rope.char_to_line(pos);
+    let start_eol = line_last_char(rope, start_line, true);
+
+    // Run count - 1 normal word steps, then final step clamped to current line's EOL if it crosses lines
+    let mut cur = pos;
+    for i in 0..count {
+        let cur_line = rope.char_to_line(cur.min(len));
+        let cur_eol = line_last_char(rope, cur_line, true);
+        if cur >= len {
+            return len;
+        }
+        if rope.char(cur) == '\n' {
+            cur = move_word_forward(rope, cur, 1, big_word);
+            continue;
+        }
+        let start_class = classify(rope.char(cur), big_word);
+        if start_class != CharClass::Whitespace {
+            while cur < cur_eol && classify(rope.char(cur), big_word) == start_class {
+                cur += 1;
+            }
+        }
+        while cur < cur_eol && classify(rope.char(cur), big_word) == CharClass::Whitespace {
+            cur += 1;
+        }
+        // If we reached EOL on the last repetition, Neovim stops at EOL (doesn't eat the newline)
+        if i + 1 == count {
+            if cur >= cur_eol && cur_line == start_line {
+                return start_eol;
+            }
+            return cur.min(len);
+        }
+        // Otherwise cross onto next line if at EOL
+        if cur >= cur_eol && cur < len && rope.char(cur) == '\n' {
+            cur += 1;
+            while cur < len && rope.char(cur) != '\n' && rope.char(cur).is_whitespace() {
+                cur += 1;
+            }
+        }
+    }
+    cur.min(len)
+}
+
+/// Neovim `b` / `B` motion: start of previous word (stops on empty lines, matching `:help b`).
+pub fn move_word_backward(rope: &Rope, mut pos: usize, count: usize, big_word: bool) -> usize {
     let len = rope.len_chars();
     if len == 0 {
         return 0;
     }
-    let last = len - 1;
-    for _ in 0..count {
-        if pos >= last {
-            return last;
-        }
-        let start_class = classify(rope.char(pos), big_word);
-        if start_class != CharClass::Whitespace {
-            while pos < last && classify(rope.char(pos), big_word) == start_class {
-                pos += 1;
-            }
-        }
-        while pos < last && classify(rope.char(pos), big_word) == CharClass::Whitespace {
-            pos += 1;
-        }
-    }
-    pos
-}
-
-/// Neovim `b` / `B` motion: start of previous word.
-pub fn move_word_backward(rope: &Rope, mut pos: usize, count: usize, big_word: bool) -> usize {
-    if rope.len_chars() == 0 {
-        return 0;
-    }
-    pos = pos.min(rope.len_chars() - 1);
+    pos = pos.min(len - 1);
     for _ in 0..count {
         if pos == 0 {
             return 0;
         }
         pos -= 1;
+        // Skip backward over whitespace; stop if we land on an empty line
         while pos > 0 && classify(rope.char(pos), big_word) == CharClass::Whitespace {
+            if rope.char(pos) == '\n' {
+                let line = rope.char_to_line(pos);
+                if is_empty_line(rope, line) {
+                    pos = rope.line_to_char(line);
+                    break;
+                }
+            }
             pos -= 1;
         }
+        if is_empty_line(rope, rope.char_to_line(pos)) {
+            continue;
+        }
+        if classify(rope.char(pos), big_word) == CharClass::Whitespace {
+            return pos;
+        }
         let target_class = classify(rope.char(pos), big_word);
-        while pos > 0 && classify(rope.char(pos - 1), big_word) == target_class {
+        while pos > 0
+            && rope.char(pos - 1) != '\n'
+            && classify(rope.char(pos - 1), big_word) == target_class
+        {
             pos -= 1;
         }
     }
@@ -151,24 +306,66 @@ pub fn move_word_end(rope: &Rope, mut pos: usize, count: usize, big_word: bool) 
     if len == 0 {
         return 0;
     }
-    let last = len - 1;
+    let last_line = rope.len_lines().saturating_sub(1);
+    let max_pos = line_last_char(rope, last_line, false);
     for _ in 0..count {
-        if pos >= last {
-            return last;
+        if pos >= max_pos {
+            return max_pos;
         }
         pos += 1;
-        while pos < last && classify(rope.char(pos), big_word) == CharClass::Whitespace {
+        while pos < max_pos && classify(rope.char(pos), big_word) == CharClass::Whitespace {
             pos += 1;
         }
+        if pos >= max_pos {
+            return max_pos;
+        }
         let target_class = classify(rope.char(pos), big_word);
-        while pos < last && classify(rope.char(pos + 1), big_word) == target_class {
+        while pos < max_pos
+            && rope.char(pos + 1) != '\n'
+            && classify(rope.char(pos + 1), big_word) == target_class
+        {
             pos += 1;
+        }
+    }
+    pos.min(max_pos)
+}
+
+/// Neovim `ge` / `gE` motion: backward to end of previous word.
+pub fn move_word_end_backward(rope: &Rope, mut pos: usize, count: usize, big_word: bool) -> usize {
+    let len = rope.len_chars();
+    if len == 0 {
+        return 0;
+    }
+    pos = pos.min(len - 1);
+    for _ in 0..count {
+        if pos == 0 {
+            return 0;
+        }
+        let start_class = classify(rope.char(pos), big_word);
+        if start_class != CharClass::Whitespace {
+            // Walk back out of the current word
+            while pos > 0
+                && rope.char(pos - 1) != '\n'
+                && classify(rope.char(pos - 1), big_word) == start_class
+            {
+                pos -= 1;
+            }
+        }
+        if pos == 0 {
+            return 0;
+        }
+        pos -= 1;
+        // Skip backward over whitespace to land on the last char of the previous word
+        while pos > 0 && classify(rope.char(pos), big_word) == CharClass::Whitespace {
+            pos -= 1;
         }
     }
     pos
 }
 
 /// Neovim `f`/`t`/`F`/`T` single-line character find.
+/// When `repeat` is true (for `;` / `,`) and `till` is true, starts 1 char further so
+/// repeating `t`/`T` advances past an adjacent match just like Neovim.
 pub fn find_char_on_line(
     rope: &Rope,
     pos: usize,
@@ -177,13 +374,32 @@ pub fn find_char_on_line(
     till: bool,
     count: usize,
 ) -> Option<usize> {
+    find_char_on_line_ex(rope, pos, target, forward, till, count, false)
+}
+
+pub fn find_char_on_line_ex(
+    rope: &Rope,
+    pos: usize,
+    target: char,
+    forward: bool,
+    till: bool,
+    count: usize,
+    repeat: bool,
+) -> Option<usize> {
     let line_idx = rope.char_to_line(pos.min(rope.len_chars()));
     let line_start = rope.line_to_char(line_idx);
     let line_end = line_last_char(rope, line_idx, false);
     let mut found = 0;
 
     if forward {
-        for idx in (pos + 1)..=line_end {
+        let mut start = pos + 1;
+        if repeat && till && start <= line_end && rope.char(start) == target {
+            start += 1;
+        }
+        if start > line_end {
+            return None;
+        }
+        for idx in start..=line_end {
             if rope.char(idx) == target {
                 found += 1;
                 if found == count {
@@ -192,7 +408,11 @@ pub fn find_char_on_line(
             }
         }
     } else {
-        for idx in (line_start..pos).rev() {
+        let mut end = pos;
+        if repeat && till && end > line_start && rope.char(end - 1) == target {
+            end -= 1;
+        }
+        for idx in (line_start..end).rev() {
             if rope.char(idx) == target {
                 found += 1;
                 if found == count {
@@ -522,6 +742,340 @@ pub fn find_all_occurrences(rope: &Rope, needle: &str) -> Vec<(usize, usize)> {
     results
 }
 
+/// Options for `nvim-spider` subword motions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpiderOptions {
+    pub skip_insignificant_punctuation: bool,
+    pub consistent_operator_pending: bool,
+    pub subword_movement: bool,
+}
+
+impl Default for SpiderOptions {
+    fn default() -> Self {
+        Self {
+            skip_insignificant_punctuation: false,
+            consistent_operator_pending: false,
+            subword_movement: true,
+        }
+    }
+}
+
+/// Tokenizes a single line (without trailing newline) into `(start_col, end_col)` inclusive-exclusive
+/// char offsets according to `nvim-spider` rules, reusing `chars` and `tokens` buffers to avoid allocations.
+fn spider_line_tokens_into(
+    line: &str,
+    opts: SpiderOptions,
+    chars: &mut Vec<char>,
+    tokens: &mut Vec<(usize, usize)>,
+) {
+    chars.clear();
+    chars.extend(line.chars());
+    tokens.clear();
+    let n = chars.len();
+    let mut i = 0;
+
+    while i < n {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch.is_alphanumeric() || (!opts.subword_movement && ch == '_') {
+            let start = i;
+            if opts.subword_movement {
+                if ch.is_ascii_digit() {
+                    while i < n && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                } else if ch.is_uppercase() {
+                    let mut upper_end = i;
+                    while upper_end < n && chars[upper_end].is_uppercase() {
+                        upper_end += 1;
+                    }
+                    let upper_len = upper_end - i;
+                    if upper_len == 1 {
+                        i = upper_end;
+                        while i < n && chars[i].is_lowercase() {
+                            i += 1;
+                        }
+                    } else if upper_end < n && chars[upper_end].is_lowercase() {
+                        i = upper_end - 1;
+                    } else {
+                        i = upper_end;
+                    }
+                } else {
+                    while i < n && chars[i].is_alphabetic() && !chars[i].is_uppercase() {
+                        i += 1;
+                    }
+                }
+            } else {
+                while i < n && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+            }
+            tokens.push((start, i));
+        } else {
+            let start = i;
+            if opts.subword_movement && ch == '_' {
+                while i < n && chars[i] == '_' {
+                    i += 1;
+                }
+                if !opts.skip_insignificant_punctuation {
+                    let prev_ws = start == 0 || chars[start - 1].is_whitespace();
+                    let next_ws = i >= n || chars[i].is_whitespace();
+                    if prev_ws && next_ws {
+                        tokens.push((start, i));
+                    }
+                }
+            } else {
+                while i < n
+                    && !chars[i].is_whitespace()
+                    && !chars[i].is_alphanumeric()
+                    && !(opts.subword_movement && chars[i] == '_')
+                {
+                    i += 1;
+                }
+                if !opts.skip_insignificant_punctuation {
+                    tokens.push((start, i));
+                } else {
+                    let prev_ws = start == 0 || chars[start - 1].is_whitespace();
+                    let next_ws = i >= n || chars[i].is_whitespace();
+                    if prev_ws && next_ws {
+                        tokens.push((start, i));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn spider_line_tokens_from_rope(
+    rope: &Rope,
+    line_idx: usize,
+    opts: SpiderOptions,
+    chars: &mut Vec<char>,
+    tokens: &mut Vec<(usize, usize)>,
+) {
+    let slice = rope.line(line_idx);
+    if let Some(s) = slice.as_str() {
+        let trimmed = s.trim_end_matches(['\n', '\r']);
+        spider_line_tokens_into(trimmed, opts, chars, tokens);
+    } else {
+        let owned = slice.to_string();
+        let trimmed = owned.trim_end_matches(['\n', '\r']);
+        spider_line_tokens_into(trimmed, opts, chars, tokens);
+    }
+}
+
+/// `nvim-spider` `w` motion: start of next subword/token (caches tokenized line across steps).
+pub fn spider_move_w(rope: &Rope, mut pos: usize, count: usize, opts: SpiderOptions) -> usize {
+    let total_lines = rope.len_lines();
+    if rope.len_chars() == 0 || count == 0 {
+        return pos;
+    }
+    let mut chars = Vec::with_capacity(128);
+    let mut tokens = Vec::with_capacity(32);
+    let mut cached_line: Option<usize> = None;
+    let mut cur_line = rope.char_to_line(pos.min(rope.len_chars()));
+    let mut line_start = rope.line_to_char(cur_line);
+
+    for _ in 0..count {
+        if cached_line != Some(cur_line) {
+            spider_line_tokens_from_rope(rope, cur_line, opts, &mut chars, &mut tokens);
+            cached_line = Some(cur_line);
+        }
+        let cur_col = pos.saturating_sub(line_start);
+        // Binary search since `tokens` is strictly sorted by start col
+        let idx = tokens.partition_point(|&(s, _)| s <= cur_col);
+        if idx < tokens.len() {
+            pos = line_start + tokens[idx].0;
+            continue;
+        }
+        let mut moved = false;
+        for next_line in (cur_line + 1)..total_lines {
+            spider_line_tokens_from_rope(rope, next_line, opts, &mut chars, &mut tokens);
+            cached_line = Some(next_line);
+            if let Some(&(s, _)) = tokens.first() {
+                cur_line = next_line;
+                line_start = rope.line_to_char(next_line);
+                pos = line_start + s;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            pos = line_last_char(rope, total_lines.saturating_sub(1), false);
+            break;
+        }
+    }
+    pos
+}
+
+/// `nvim-spider` `e` motion: end of current/next subword/token.
+pub fn spider_move_e(rope: &Rope, mut pos: usize, count: usize, opts: SpiderOptions) -> usize {
+    let total_lines = rope.len_lines();
+    if rope.len_chars() == 0 || count == 0 {
+        return pos;
+    }
+    let mut chars = Vec::with_capacity(128);
+    let mut tokens = Vec::with_capacity(32);
+    let mut cached_line: Option<usize> = None;
+    let mut cur_line = rope.char_to_line(pos.min(rope.len_chars()));
+    let mut line_start = rope.line_to_char(cur_line);
+
+    for _ in 0..count {
+        if cached_line != Some(cur_line) {
+            spider_line_tokens_from_rope(rope, cur_line, opts, &mut chars, &mut tokens);
+            cached_line = Some(cur_line);
+        }
+        let cur_col = pos.saturating_sub(line_start);
+        let idx = tokens.partition_point(|&(_, e)| e <= cur_col + 1);
+        if idx < tokens.len() {
+            pos = line_start + tokens[idx].1 - 1;
+            continue;
+        }
+        let mut moved = false;
+        for next_line in (cur_line + 1)..total_lines {
+            spider_line_tokens_from_rope(rope, next_line, opts, &mut chars, &mut tokens);
+            cached_line = Some(next_line);
+            if let Some(&(_, e)) = tokens.first() {
+                cur_line = next_line;
+                line_start = rope.line_to_char(next_line);
+                pos = line_start + e - 1;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            pos = line_last_char(rope, total_lines.saturating_sub(1), false);
+            break;
+        }
+    }
+    pos
+}
+
+/// `nvim-spider` `b` motion: start of previous subword/token.
+pub fn spider_move_b(rope: &Rope, mut pos: usize, count: usize, opts: SpiderOptions) -> usize {
+    if rope.len_chars() == 0 || count == 0 {
+        return pos;
+    }
+    let mut chars = Vec::with_capacity(128);
+    let mut tokens = Vec::with_capacity(32);
+    let mut cached_line: Option<usize> = None;
+    let mut cur_line = rope.char_to_line(pos.min(rope.len_chars()));
+    let mut line_start = rope.line_to_char(cur_line);
+
+    for _ in 0..count {
+        if cached_line != Some(cur_line) {
+            spider_line_tokens_from_rope(rope, cur_line, opts, &mut chars, &mut tokens);
+            cached_line = Some(cur_line);
+        }
+        let cur_col = pos.saturating_sub(line_start);
+        let idx = tokens.partition_point(|&(s, _)| s < cur_col);
+        if idx > 0 {
+            pos = line_start + tokens[idx - 1].0;
+            continue;
+        }
+        let mut moved = false;
+        for prev_line in (0..cur_line).rev() {
+            spider_line_tokens_from_rope(rope, prev_line, opts, &mut chars, &mut tokens);
+            cached_line = Some(prev_line);
+            if let Some(&(s, _)) = tokens.last() {
+                cur_line = prev_line;
+                line_start = rope.line_to_char(prev_line);
+                pos = line_start + s;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            pos = 0;
+            break;
+        }
+    }
+    pos
+}
+
+/// `nvim-spider` `ge` motion: end of previous subword/token.
+pub fn spider_move_ge(rope: &Rope, mut pos: usize, count: usize, opts: SpiderOptions) -> usize {
+    if rope.len_chars() == 0 || count == 0 {
+        return pos;
+    }
+    let mut chars = Vec::with_capacity(128);
+    let mut tokens = Vec::with_capacity(32);
+    let mut cached_line: Option<usize> = None;
+    let mut cur_line = rope.char_to_line(pos.min(rope.len_chars()));
+    let mut line_start = rope.line_to_char(cur_line);
+
+    for _ in 0..count {
+        if cached_line != Some(cur_line) {
+            spider_line_tokens_from_rope(rope, cur_line, opts, &mut chars, &mut tokens);
+            cached_line = Some(cur_line);
+        }
+        let cur_col = pos.saturating_sub(line_start);
+        let idx = tokens.partition_point(|&(_, e)| e > 0 && e - 1 < cur_col);
+        if idx > 0 {
+            pos = line_start + tokens[idx - 1].1 - 1;
+            continue;
+        }
+        let mut moved = false;
+        for prev_line in (0..cur_line).rev() {
+            spider_line_tokens_from_rope(rope, prev_line, opts, &mut chars, &mut tokens);
+            cached_line = Some(prev_line);
+            if let Some(&(_, e)) = tokens.last() {
+                cur_line = prev_line;
+                line_start = rope.line_to_char(prev_line);
+                pos = line_start + e - 1;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            pos = 0;
+            break;
+        }
+    }
+    pos
+}
+
+/// `nvim-spider` operator-pending `w` range end (respecting `consistent_operator_pending` and `cw` vs `dw`).
+pub fn spider_operator_w_end(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    is_change: bool,
+    opts: SpiderOptions,
+) -> usize {
+    let len = rope.len_chars();
+    if len == 0 || pos >= len {
+        return len;
+    }
+    if !opts.consistent_operator_pending && is_change {
+        return (spider_move_e(rope, pos, count, opts) + 1).min(len);
+    }
+    let cur_line = rope.char_to_line(pos);
+    let eol = line_last_char(rope, cur_line, true);
+    let target = spider_move_w(rope, pos, count, opts);
+    if target > eol && cur_line == rope.char_to_line(pos) {
+        eol
+    } else {
+        target
+    }
+}
+
+/// Finds all camelCase / snake_case / word start positions on `line` (used by `hop.nvim` `hint_camel_case`).
+pub fn camel_case_positions(line: &str) -> Vec<usize> {
+    let opts = SpiderOptions {
+        skip_insignificant_punctuation: true,
+        consistent_operator_pending: false,
+        subword_movement: true,
+    };
+    let mut chars = Vec::with_capacity(line.len());
+    let mut tokens = Vec::with_capacity(32);
+    spider_line_tokens_into(line, opts, &mut chars, &mut tokens);
+    tokens.into_iter().map(|(s, _)| s).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,5 +1098,46 @@ mod tests {
         // Match bracket %
         assert_eq!(match_bracket(&rope, 6), Some(25));
         assert_eq!(match_bracket(&rope, 25), Some(6));
+    }
+
+    #[test]
+    fn spider_subword_motions() {
+        let rope = Rope::from_str("let myCamelCase = HTTPServer::foo_bar(123);");
+        let opts = SpiderOptions::default(); // subword=true, skip_insig_punct=false
+
+        // w: "let" -> "my" -> "Camel" -> "Case" -> "=" -> "HTTP" -> "Server" -> "::" -> "foo" -> "bar" -> "(" -> "123"
+        let p1 = spider_move_w(&rope, 0, 1, opts);
+        assert_eq!(&rope.slice(p1..p1 + 2).to_string(), "my");
+        let p2 = spider_move_w(&rope, p1, 1, opts);
+        assert_eq!(&rope.slice(p2..p2 + 5).to_string(), "Camel");
+        let p3 = spider_move_w(&rope, p2, 1, opts);
+        assert_eq!(&rope.slice(p3..p3 + 4).to_string(), "Case");
+        let p4 = spider_move_w(&rope, p3, 1, opts);
+        assert_eq!(&rope.slice(p4..p4 + 1).to_string(), "=");
+        let p5 = spider_move_w(&rope, p4, 1, opts);
+        assert_eq!(&rope.slice(p5..p5 + 4).to_string(), "HTTP");
+        let p6 = spider_move_w(&rope, p5, 1, opts);
+        assert_eq!(&rope.slice(p6..p6 + 6).to_string(), "Server");
+        let p7 = spider_move_w(&rope, p6, 1, opts);
+        assert_eq!(&rope.slice(p7..p7 + 2).to_string(), "::");
+        let p8 = spider_move_w(&rope, p7, 1, opts);
+        assert_eq!(&rope.slice(p8..p8 + 3).to_string(), "foo");
+        let p9 = spider_move_w(&rope, p8, 1, opts);
+        assert_eq!(&rope.slice(p9..p9 + 3).to_string(), "bar");
+
+        // b: "bar" -> "foo"
+        assert_eq!(spider_move_b(&rope, p9, 1, opts), p8);
+        // e: end of "my" is 'y' (p1 + 1), then end of "Camel" is 'l' (p2 + 4)
+        assert_eq!(spider_move_e(&rope, p1, 1, opts), p1 + 1);
+        assert_eq!(spider_move_e(&rope, p1 + 1, 1, opts), p2 + 4);
+        // ge: from "Case" back to end of "Camel"
+        assert_eq!(spider_move_ge(&rope, p3, 1, opts), p2 + 4);
+
+        // With skip_insignificant_punctuation = true, "::" is skipped!
+        let skip_opts = SpiderOptions {
+            skip_insignificant_punctuation: true,
+            ..opts
+        };
+        assert_eq!(spider_move_w(&rope, p6, 1, skip_opts), p8);
     }
 }

@@ -109,19 +109,19 @@ impl OilView {
         })
     }
 
-    /// Renders the directory listing into editable buffer text.
+    /// Renders the directory listing into editable buffer text (without a trailing newline).
     /// Format: `../` at top (when parent exists), then `/001 dirname/` or `/002 filename`
     /// (stable IDs allow copy/rename/move/delete).
     pub fn render_buffer_text(&self) -> String {
-        let mut out = String::new();
+        let mut lines = Vec::with_capacity(self.entries.len() + 1);
         if self.dir.parent().is_some() {
-            out.push_str("../\n");
+            lines.push("../".to_string());
         }
         for e in &self.entries {
             let suffix = if e.kind == EntryKind::Dir { "/" } else { "" };
-            out.push_str(&format!("/{:03} {}{}\n", e.id, e.name, suffix));
+            lines.push(format!("/{:03} {}{}", e.id, e.name, suffix));
         }
-        out
+        lines.join("\n")
     }
 
     /// Resolves the path of the entry on `line_idx` (for `<CR>` / `l`).
@@ -388,5 +388,21 @@ nested/fresh.rs
         assert!(view.plan_operations(&text).is_empty());
         let without_dotdot = text.strip_prefix("../\n").unwrap();
         assert!(view.plan_operations(without_dotdot).is_empty());
+    }
+
+    #[test]
+    fn oil_render_has_no_trailing_newline() {
+        let dir = tempdir().unwrap();
+        let empty_view = OilView::open(dir.path(), false).unwrap();
+        let empty_text = empty_view.render_buffer_text();
+        assert_eq!(empty_text, "../");
+        assert!(!empty_text.ends_with('\n'));
+
+        fs::write(dir.path().join("a.rs"), "").unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let view = OilView::open(dir.path(), false).unwrap();
+        let text = view.render_buffer_text();
+        assert_eq!(text, "../\n/001 sub/\n/002 a.rs");
+        assert!(!text.ends_with('\n'));
     }
 }
