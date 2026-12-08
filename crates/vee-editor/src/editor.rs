@@ -23,6 +23,7 @@ use vee_ui::{
     render_overlay, render_split_separator, render_statusline_and_cmdline, render_which_key,
 };
 
+use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
 use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
 use crate::fugitive::FugitivePrefix;
 use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
@@ -168,6 +169,7 @@ pub struct Editor {
     pub count: Option<usize>,
     pub active_register: Option<char>,
     pub registers: RegisterBank,
+    pub clipboard: Arc<dyn ClipboardBackend>,
     pub cmd_input: String,
     pub last_search: String,
     pub last_search_forward: bool,
@@ -282,6 +284,11 @@ impl Editor {
             count: None,
             active_register: None,
             registers: RegisterBank::new(),
+            clipboard: if cfg!(test) {
+                Arc::new(MemoryClipboard::default())
+            } else {
+                Arc::new(SystemClipboard::detect())
+            },
             cmd_input: String::new(),
             last_search: String::new(),
             last_search_forward: true,
@@ -4373,7 +4380,7 @@ impl Editor {
         let reg = self.active_register.take();
         match op {
             Operator::Yank => {
-                self.registers.set_yank(reg, content);
+                self.register_write_yank(reg, content);
                 self.trigger_yank_highlight(ranges);
                 self.mode = Mode::Normal;
                 // Neovim `v_y` places cursor at the start of the yanked selection
@@ -4385,7 +4392,7 @@ impl Editor {
                 }
             }
             Operator::Delete | Operator::Change => {
-                self.registers.set_delete(reg, content);
+                self.register_write_delete(reg, content);
                 let changes = ranges.into_iter().map(|(s, e)| Change::delete(s, e)).collect();
                 self.apply_tx(Transaction::from_changes(changes), "visual edit", Assoc::Before);
                 self.active_mut().cursors.collapse_selections();
@@ -5333,12 +5340,12 @@ impl Editor {
         let reg = self.active_register.take();
         match op {
             Operator::Yank => {
-                self.registers.set_yank(reg, content);
+                self.register_write_yank(reg, content);
                 self.trigger_yank_highlight(yank_ranges);
                 self.status_message = "Yanked".into();
             }
             Operator::Delete => {
-                self.registers.set_delete(reg, content);
+                self.register_write_delete(reg, content);
                 let changes: Vec<Change> = delete_ranges
                     .into_iter()
                     .filter(|(s, e)| s < e)
@@ -5356,7 +5363,7 @@ impl Editor {
                 });
             }
             Operator::Change => {
-                self.registers.set_delete(reg, content);
+                self.register_write_delete(reg, content);
                 let changes: Vec<Change> = delete_ranges
                     .into_iter()
                     .filter(|(s, e)| s < e)
@@ -5397,18 +5404,18 @@ impl Editor {
         let reg = self.active_register.take();
         match op {
             Operator::Yank => {
-                self.registers.set_yank(reg, content);
+                self.register_write_yank(reg, content);
                 self.trigger_yank_highlight(ranges);
                 self.status_message = "Yanked".into();
             }
             Operator::Delete => {
-                self.registers.set_delete(reg, content);
+                self.register_write_delete(reg, content);
                 let changes = ranges.into_iter().map(|(s, e)| Change::delete(s, e)).collect();
                 self.apply_tx(Transaction::from_changes(changes), "delete", Assoc::Before);
                 self.clamp_normal_cursors();
             }
             Operator::Change => {
-                self.registers.set_delete(reg, content);
+                self.register_write_delete(reg, content);
                 let changes = ranges.into_iter().map(|(s, e)| Change::delete(s, e)).collect();
                 self.apply_tx(Transaction::from_changes(changes), "change", Assoc::Before);
                 self.mode = Mode::Insert;
@@ -5434,10 +5441,62 @@ impl Editor {
         });
     }
 
+    fn should_sync_clipboard(&self, reg: Option<char>) -> bool {
+        match reg {
+            Some('+' | '*') => true,
+            Some('_') => false,
+            None | Some('"') => self.config.uses_system_clipboard(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn register_write_yank(&mut self, reg: Option<char>, content: RegisterContent) {
+        let sync = self.should_sync_clipboard(reg);
+        if sync {
+            self.clipboard.set(&content.text);
+            self.registers.set_yank(Some('+'), content.clone());
+        }
+        self.registers.set_yank(reg, content);
+    }
+
+    pub(crate) fn register_write_delete(&mut self, reg: Option<char>, content: RegisterContent) {
+        let sync = self.should_sync_clipboard(reg);
+        if sync {
+            self.clipboard.set(&content.text);
+            self.registers.set_delete(Some('+'), content.clone());
+        }
+        self.registers.set_delete(reg, content);
+    }
+
+    pub(crate) fn register_read(&self, reg: Option<char>) -> Option<RegisterContent> {
+        if self.should_sync_clipboard(reg) {
+            if let Some(sys_text) = self.clipboard.get() {
+                if !sys_text.is_empty() {
+                    if let Some(cached) = self.registers.get(reg) {
+                        if cached.text == sys_text {
+                            return Some(cached.clone());
+                        }
+                    }
+                    if let Some(cached_plus) = self.registers.get(Some('+')) {
+                        if cached_plus.text == sys_text {
+                            return Some(cached_plus.clone());
+                        }
+                    }
+                    return Some(if sys_text.ends_with('\n') {
+                        RegisterContent::linewise(sys_text)
+                    } else {
+                        RegisterContent::charwise(sys_text)
+                    });
+                }
+            }
+        }
+        self.registers.get(reg).cloned()
+    }
+
     fn paste(&mut self, after: bool, count: usize) {
         let count = count.max(1);
         let reg = self.active_register.take();
-        let Some(content) = self.registers.get(reg).cloned() else {
+        let Some(content) = self.register_read(reg) else {
             return;
         };
         if content.text.is_empty() {
@@ -6133,6 +6192,9 @@ impl Editor {
                     self.config.trim_trailing_whitespace = false;
                 }
                 "hide_cmdline" | "cmdheight=0" => self.config.hide_cmdline = true,
+                s if s.starts_with("clipboard=") => {
+                    self.config.clipboard = s["clipboard=".len()..].to_string();
+                }
                 "nohide_cmdline" | "cmdheight=1" => self.config.hide_cmdline = false,
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
@@ -6987,8 +7049,7 @@ impl Editor {
             None => self.active().kind.display_name(),
         };
         let content = RegisterContent::charwise(rel.clone());
-        self.registers.set_yank(Some('+'), content.clone());
-        self.registers.set_yank(None, content);
+        self.register_write_yank(Some('+'), content);
         self.status_message = format!("Yanked path: {rel}");
     }
 
@@ -7099,7 +7160,7 @@ impl Editor {
     /// WITHOUT overwriting the unnamed register with the deleted text.
     fn visual_paste_no_yank(&mut self) {
         let reg = self.active_register.take();
-        let Some(content) = self.registers.get(reg).cloned() else {
+        let Some(content) = self.register_read(reg) else {
             self.mode = Mode::Normal;
             self.active_mut().cursors.collapse_selections();
             return;
@@ -9693,5 +9754,47 @@ mod tests {
         assert!(wk_win.items.iter().any(|i| i.key == "v" && i.desc.contains("vertical")));
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         assert!(ed.active_which_key().is_none());
+    }
+
+    #[tokio::test]
+    async fn e2e_system_clipboard_unnamedplus_and_explicit_register() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("clip.txt");
+        std::fs::write(&file, "hello world\nsecond line\n").unwrap();
+
+        let shared_clip = Arc::new(MemoryClipboard::new(Some("EXTERNAL")));
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        assert!(cfg.uses_system_clipboard(), "default config should use system clipboard");
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.clipboard = shared_clip.clone();
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Plain `p` pastes directly from the external OS clipboard!
+        send_keys(&mut ed, &[key('p')]).await;
+        assert!(ed.active().text().starts_with("hEXTERNALello world"));
+
+        // 2. Plain `yy` writes directly to the OS clipboard!
+        send_keys(&mut ed, &[key('y'), key('y')]).await;
+        assert_eq!(shared_clip.get().as_deref(), Some("hEXTERNALello world\n"));
+
+        // 3. With `clipboard = "none"`, plain `y`/`p` stay internal while `"+y`/`"+p` use OS clipboard
+        ed.execute_ex_command("set clipboard=none").await;
+        assert!(!ed.config.uses_system_clipboard());
+        shared_clip.set("FROM_BROWSER");
+
+        // Plain `p` pastes the internal unnamed register, NOT "FROM_BROWSER"
+        send_keys(&mut ed, &[key('p')]).await;
+        assert!(!ed.active().text().contains("FROM_BROWSER"));
+
+        // Explicit `"+p` pastes "FROM_BROWSER" from the OS clipboard
+        send_keys(&mut ed, &[key('"'), key('+'), key('p')]).await;
+        assert!(ed.active().text().contains("FROM_BROWSER"));
     }
 }

@@ -316,6 +316,7 @@ struct EditorOverrides {
     highlight_yank: Option<bool>,
     highlight_yank_timeout_ms: Option<u64>,
     hide_cmdline: Option<bool>,
+    clipboard: Option<String>,
 }
 
 /// Invisible whitespace symbol configuration (`[listchars]` in `config.toml`),
@@ -656,6 +657,9 @@ pub struct EditorConfig {
     pub highlight_yank: bool,
     pub highlight_yank_timeout_ms: u64,
     pub hide_cmdline: bool,
+    /// System clipboard sync mode (`"unnamedplus"` | `"unnamed"` | `"none"`).
+    /// Defaults to `"unnamedplus"` matching `~/.configs/configs/nvim/lua/configs/options.lua`.
+    pub clipboard: String,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
     #[serde(default, skip_serializing)]
     editor: Option<EditorOverrides>,
@@ -715,6 +719,7 @@ impl Default for EditorConfig {
             highlight_yank: true,
             highlight_yank_timeout_ms: 200,
             hide_cmdline: true,
+            clipboard: "unnamedplus".to_string(),
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
@@ -779,8 +784,15 @@ impl EditorConfig {
             if let Some(v) = ov.hide_cmdline {
                 cfg.hide_cmdline = v;
             }
+            if let Some(v) = ov.clipboard {
+                cfg.clipboard = v;
+            }
         }
         Ok(cfg)
+    }
+
+    pub fn uses_system_clipboard(&self) -> bool {
+        crate::clipboard::ClipboardMode::parse(&self.clipboard).uses_system_by_default()
     }
 }
 
