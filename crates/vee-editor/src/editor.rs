@@ -18,11 +18,15 @@ use vee_git::{CommitOptions, GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
-use vee_ui::{HopHint, Overlay, Surface, Theme, ViewportOptions, render_buffer, render_overlay};
+use vee_ui::{
+    HopHint, Overlay, Rect, Surface, Theme, ViewportOptions, render_buffer_in_rect,
+    render_overlay, render_split_separator, render_statusline_and_cmdline,
+};
 
 use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
 use crate::fugitive::FugitivePrefix;
 use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
+use crate::window::{FocusDir, SplitDirection, SplitPlacement, WindowTree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdKind {
@@ -103,6 +107,7 @@ pub enum Pending {
     SurroundVisual { linewise: bool },
     InsertCtrlG,
     SurroundInsert { linewise: bool },
+    CtrlW,
 }
 
 /// A single jump target in an active `hop.nvim` session.
@@ -154,6 +159,8 @@ pub struct Editor {
     pub buffer_order: Vec<BufferId>,
     pub active_buffer: BufferId,
     pub previous_buffer: Option<BufferId>,
+    pub windows: WindowTree,
+    last_surface_size: (u16, u16),
     next_buf_id: usize,
 
     pub mode: Mode,
@@ -266,6 +273,8 @@ impl Editor {
             buffer_order: Vec::new(),
             active_buffer: BufferId(1),
             previous_buffer: None,
+            windows: WindowTree::new(BufferId(1)),
+            last_surface_size: (80, 24),
             next_buf_id: 1,
             mode: Mode::Normal,
             pending: Pending::None,
@@ -328,6 +337,7 @@ impl Editor {
 
         let scratch_id = ed.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
         ed.active_buffer = scratch_id;
+        ed.windows = WindowTree::new(scratch_id);
         ed.buffer_history = vec![scratch_id];
         ed.buffer_history_idx = 0;
         let start_zen = ed.config.zen.start_enabled;
@@ -347,24 +357,109 @@ impl Editor {
     }
 
     pub fn switch_buffer(&mut self, id: BufferId) {
-        if self.buffers.contains_key(&id) && self.active_buffer != id {
-            if let Some(cur) = self.buffers.get(&self.active_buffer) {
-                let pos = cur.cursors.primary().head;
-                self.record_jump(self.active_buffer, pos);
-                if self.buffer_history.is_empty() {
-                    self.buffer_history.push(self.active_buffer);
-                    self.buffer_history_idx = 0;
-                }
+        if self.buffers.contains_key(&id) {
+            if self.active_buffer != id {
+                self.record_buffer_switch(id);
             }
-            if self.buffer_history_idx + 1 < self.buffer_history.len() {
-                self.buffer_history.truncate(self.buffer_history_idx + 1);
+            self.windows.active_window_mut().buffer = id;
+        }
+    }
+
+    pub(crate) fn record_buffer_switch(&mut self, id: BufferId) {
+        if let Some(cur) = self.buffers.get(&self.active_buffer) {
+            let pos = cur.cursors.primary().head;
+            self.record_jump(self.active_buffer, pos);
+            if self.buffer_history.is_empty() {
+                self.buffer_history.push(self.active_buffer);
+                self.buffer_history_idx = 0;
             }
-            if self.buffer_history.last() != Some(&id) {
-                self.buffer_history.push(id);
-                self.buffer_history_idx = self.buffer_history.len() - 1;
-            }
+        }
+        if self.buffer_history_idx + 1 < self.buffer_history.len() {
+            self.buffer_history.truncate(self.buffer_history_idx + 1);
+        }
+        if self.buffer_history.last() != Some(&id) {
+            self.buffer_history.push(id);
+            self.buffer_history_idx = self.buffer_history.len() - 1;
+        }
+        self.previous_buffer = Some(self.active_buffer);
+        self.active_buffer = id;
+    }
+
+    pub(crate) fn sync_active_buffer_from_window(&mut self) {
+        let win_buf = self.windows.active_window().buffer;
+        if self.buffers.contains_key(&win_buf) && self.active_buffer != win_buf {
             self.previous_buffer = Some(self.active_buffer);
-            self.active_buffer = id;
+            self.active_buffer = win_buf;
+        }
+    }
+
+    fn window_content_area(&self) -> Rect {
+        let (w, h) = self.last_surface_size;
+        let bottom_chrome = if self.config.hide_cmdline { 1 } else { 2 };
+        Rect::new(0, 0, w.max(1), h.saturating_sub(bottom_chrome).max(1))
+    }
+
+    pub fn window_split(
+        &mut self,
+        dir: SplitDirection,
+        placement: SplitPlacement,
+        buffer: Option<BufferId>,
+    ) {
+        let target_buf = buffer.unwrap_or(self.active_buffer);
+        self.windows.split(dir, placement, target_buf, 0.5);
+        if self.active_buffer != target_buf {
+            self.record_buffer_switch(target_buf);
+        }
+    }
+
+    pub fn window_focus(&mut self, dir: FocusDir) -> bool {
+        let area = self.window_content_area();
+        if self.windows.focus_direction(dir, area) {
+            self.sync_active_buffer_from_window();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn window_focus_next(&mut self) {
+        if self.windows.focus_next() {
+            self.sync_active_buffer_from_window();
+        }
+    }
+
+    pub fn window_focus_prev(&mut self) {
+        if self.windows.focus_prev() {
+            self.sync_active_buffer_from_window();
+        }
+    }
+
+    pub fn window_close(&mut self) -> bool {
+        if self.windows.close_active() {
+            self.sync_active_buffer_from_window();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn window_only(&mut self) {
+        self.windows.only();
+        self.sync_active_buffer_from_window();
+        self.status_message = "Focused current window".into();
+    }
+
+    pub fn window_equalize(&mut self) {
+        self.windows.equalize();
+    }
+
+    pub fn window_resize(&mut self, dir: SplitDirection, delta: f32) {
+        self.windows.resize(dir, delta);
+    }
+
+    pub fn window_swap(&mut self) {
+        if self.windows.swap_next() {
+            self.sync_active_buffer_from_window();
         }
     }
 
@@ -665,8 +760,19 @@ impl Editor {
         Ok(id)
     }
 
-    /// Opens the interactive `:Undotree` buffer for the currently active buffer.
+    /// Opens the interactive `:Undotree` buffer in a vertical split on the left.
     pub fn open_undotree(&mut self) -> BufferId {
+        // If an undotree window is already open, focus it.
+        if let Some(existing_win) = self.windows.find_window(|w| {
+            self.buffers
+                .get(&w.buffer)
+                .is_some_and(|b| matches!(b.kind, BufferKind::UndoTree { .. }))
+        }) {
+            let id = self.windows.windows[&existing_win].buffer;
+            self.windows.active = existing_win;
+            self.sync_active_buffer_from_window();
+            return id;
+        }
         let target_id = self.active_buffer;
         let (text, mapping) = self.buffers[&target_id].undo_tree.render_tree();
         let id = self.create_buffer(BufferKind::UndoTree { target: target_id }, &text);
@@ -674,8 +780,46 @@ impl Editor {
             b.readonly = true;
         }
         self.undotree_maps.insert(id, (target_id, mapping));
-        self.switch_buffer(id);
+        self.windows
+            .split_root(SplitDirection::Vertical, SplitPlacement::Before, id, 0.28);
+        self.record_buffer_switch(id);
         id
+    }
+
+    /// Toggles the `:Undotree` left vertical split (`<leader>u`).
+    pub fn toggle_undotree(&mut self) {
+        if let Some(existing_win) = self.windows.find_window(|w| {
+            self.buffers
+                .get(&w.buffer)
+                .is_some_and(|b| matches!(b.kind, BufferKind::UndoTree { .. }))
+        }) {
+            if self.windows.close_window(existing_win) {
+                self.sync_active_buffer_from_window();
+                return;
+            }
+        }
+        self.open_undotree();
+    }
+
+    /// Toggles the Git Fugitive top split (`<leader>gg`).
+    pub fn toggle_git_status(&mut self) {
+        if let Some(existing_win) = self.windows.find_window(|w| {
+            self.buffers
+                .get(&w.buffer)
+                .is_some_and(|b| matches!(b.kind, BufferKind::GitStatus(_)))
+        }) {
+            if self.windows.close_window(existing_win) {
+                self.sync_active_buffer_from_window();
+                return;
+            }
+            if let Some(prev) = self.previous_buffer {
+                self.switch_buffer(prev);
+                return;
+            }
+        }
+        if let Err(e) = self.open_git_status() {
+            self.status_message = format!("Git error: {e}");
+        }
     }
 
     /// Opens the Telescope-style built-in finder overlay backed by unified buffers.
@@ -1656,6 +1800,12 @@ impl Editor {
                         }
                     }
                 }
+                KeyAction::OilSelectVsplit => {
+                    self.oil_select_in_split(SplitDirection::Vertical).await;
+                }
+                KeyAction::OilSelectSplit => {
+                    self.oil_select_in_split(SplitDirection::Horizontal).await;
+                }
                 KeyAction::OilParent => self.open_oil_parent_of_active(),
                 KeyAction::OilOpenCwd => {
                     let show = self
@@ -1711,15 +1861,7 @@ impl Editor {
                 KeyAction::FindDocumentSymbols => self.lsp_document_symbols().await,
                 KeyAction::FindGitCommits => self.open_finder(PickerKind::GitCommits),
                 KeyAction::FindCurrentBuffer => self.open_finder(PickerKind::CurrentBuffer),
-                KeyAction::ToggleGitStatus => {
-                    if matches!(self.active().kind, BufferKind::GitStatus(_)) {
-                        if let Some(prev) = self.previous_buffer {
-                            self.switch_buffer(prev);
-                        }
-                    } else if let Err(e) = self.open_git_status() {
-                        self.status_message = format!("Git error: {e}");
-                    }
-                }
+                KeyAction::ToggleGitStatus => self.toggle_git_status(),
                 KeyAction::ToggleGitDiff => {
                     if matches!(self.active().kind, BufferKind::GitDiff { .. }) {
                         if let Some(prev) = self.previous_buffer {
@@ -1787,12 +1929,36 @@ impl Editor {
                 KeyAction::MulticursorPrevPrimary => self.active_mut().cursors.select_prev_primary(),
                 KeyAction::MulticursorNextPrimary => self.active_mut().cursors.select_next_primary(),
                 KeyAction::MulticursorDeletePrimary => self.active_mut().cursors.remove_primary(),
-                KeyAction::OpenUndotree => {
-                    self.open_undotree();
-                }
+                KeyAction::OpenUndotree => self.toggle_undotree(),
                 KeyAction::ToggleZenMode => self.toggle_zen_mode(),
                 KeyAction::CloseAllBuffers => self.close_all_buffers(),
                 KeyAction::YankRelativePath => self.yank_relative_path(),
+                KeyAction::WindowFocusLeft => {
+                    self.window_focus(FocusDir::Left);
+                }
+                KeyAction::WindowFocusDown => {
+                    self.window_focus(FocusDir::Down);
+                }
+                KeyAction::WindowFocusUp => {
+                    self.window_focus(FocusDir::Up);
+                }
+                KeyAction::WindowFocusRight => {
+                    self.window_focus(FocusDir::Right);
+                }
+                KeyAction::WindowSplitHorizontal => {
+                    self.window_split(SplitDirection::Horizontal, SplitPlacement::After, None);
+                }
+                KeyAction::WindowSplitVertical => {
+                    self.window_split(SplitDirection::Vertical, SplitPlacement::After, None);
+                }
+                KeyAction::WindowClose => {
+                    self.window_close();
+                }
+                KeyAction::WindowOnly => self.window_only(),
+                KeyAction::WindowNext => self.window_focus_next(),
+                KeyAction::WindowPrev => self.window_focus_prev(),
+                KeyAction::WindowEqualize => self.window_equalize(),
+                KeyAction::WindowSwap => self.window_swap(),
                 KeyAction::SurroundNormal => {
                     self.pending = Pending::SurroundAddMotion { linewise: false };
                 }
@@ -2179,6 +2345,19 @@ impl Editor {
                             motion::match_bracket(rope, c.head).unwrap_or(c.head)
                         });
                     }
+                    // User Neovim window navigation: `gh`/`gj`/`gk`/`gl` -> `<C-w>h/j/k/l`
+                    KeyCode::Char('h') => {
+                        self.window_focus(FocusDir::Left);
+                    }
+                    KeyCode::Char('j') => {
+                        self.window_focus(FocusDir::Down);
+                    }
+                    KeyCode::Char('k') => {
+                        self.window_focus(FocusDir::Up);
+                    }
+                    KeyCode::Char('l') => {
+                        self.window_focus(FocusDir::Right);
+                    }
                     // Neovim `gd` -> Definition, `gR` -> References, `gf` -> open file under cursor
                     KeyCode::Char('d') => self.lsp_goto_definition().await,
                     KeyCode::Char('R') | KeyCode::Char('r') => self.lsp_references().await,
@@ -2188,8 +2367,6 @@ impl Editor {
                     // Neovim multicursor `gV` -> restore previously cleared cursors
                     KeyCode::Char('V') => self.multicursor_restore(),
                     KeyCode::Char('q') => self.format_active_buffer().await,
-                    // Neovim `gh/gj/gk/gl` -> window navigation (single-viewport no-op)
-                    KeyCode::Char('h') | KeyCode::Char('j') | KeyCode::Char('k') | KeyCode::Char('l') => {}
                     KeyCode::Char('.') => {
                         if let BufferKind::Oil(dir) = self.active().kind.clone() {
                             let show = !self
@@ -2290,15 +2467,53 @@ impl Editor {
                 self.pending = Pending::None;
                 return;
             }
+            Pending::CtrlW => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('s') => {
+                        self.window_split(SplitDirection::Horizontal, SplitPlacement::After, None);
+                    }
+                    KeyCode::Char('v') => {
+                        self.window_split(SplitDirection::Vertical, SplitPlacement::After, None);
+                    }
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        self.window_focus(FocusDir::Left);
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.window_focus(FocusDir::Down);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.window_focus(FocusDir::Up);
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        self.window_focus(FocusDir::Right);
+                    }
+                    KeyCode::Char('w') => self.window_focus_next(),
+                    KeyCode::Char('W') => self.window_focus_prev(),
+                    KeyCode::Char('c') => {
+                        self.window_close();
+                    }
+                    KeyCode::Char('q') => {
+                        self.execute_ex_command("q").await;
+                    }
+                    KeyCode::Char('o') => self.window_only(),
+                    KeyCode::Char('=') => self.window_equalize(),
+                    KeyCode::Char('+') => self.window_resize(SplitDirection::Horizontal, 0.05),
+                    KeyCode::Char('-') => self.window_resize(SplitDirection::Horizontal, -0.05),
+                    KeyCode::Char('>') => self.window_resize(SplitDirection::Vertical, 0.05),
+                    KeyCode::Char('<') => self.window_resize(SplitDirection::Vertical, -0.05),
+                    KeyCode::Char('x') | KeyCode::Char('r') => self.window_swap(),
+                    _ => {}
+                }
+                return;
+            }
             Pending::Leader => {
                 self.pending = Pending::None;
                 match key.code {
                     // Oil: `<leader>o` opens parent directory of current file (or workspace root)
                     KeyCode::Char('o') => self.open_oil_parent_of_active(),
-                    // Undotree: `<leader>u`
-                    KeyCode::Char('u') => {
-                        self.open_undotree();
-                    }
+                    // Undotree: `<leader>u` (vertical split on the left)
+                    KeyCode::Char('u') => self.toggle_undotree(),
                     // Zen mode: `<leader>z`
                     KeyCode::Char('z') => self.toggle_zen_mode(),
                     // Search prefix: `<leader>s...` (fff + telescope)
@@ -2319,9 +2534,7 @@ impl Editor {
                         self.multicursor_align();
                     }
                     // Focus current buffer: `<leader><CR>` (`:only`)
-                    KeyCode::Enter => {
-                        self.status_message = "Focused current buffer".into();
-                    }
+                    KeyCode::Enter => self.window_only(),
                     _ => {}
                 }
                 return;
@@ -2344,15 +2557,7 @@ impl Editor {
             Pending::LeaderGit => {
                 self.pending = Pending::None;
                 match key.code {
-                    KeyCode::Char('g') => {
-                        if matches!(self.active().kind, BufferKind::GitStatus(_)) {
-                            if let Some(prev) = self.previous_buffer {
-                                self.switch_buffer(prev);
-                            }
-                        } else if let Err(e) = self.open_git_status() {
-                            self.status_message = format!("Git error: {e}");
-                        }
-                    }
+                    KeyCode::Char('g') => self.toggle_git_status(),
                     KeyCode::Char('d') => {
                         if matches!(self.active().kind, BufferKind::GitDiff { .. }) {
                             if let Some(prev) = self.previous_buffer {
@@ -2462,6 +2667,7 @@ impl Editor {
                 KeyCode::Char('o') => self.jump_back(),
                 KeyCode::Char('i') => self.jump_forward(),
                 KeyCode::Char('W') => self.execute_ex_command("q").await,
+                KeyCode::Char('w') => self.pending = Pending::CtrlW,
                 KeyCode::Char('r') => {
                     let count = self.take_count();
                     let mut did_redo = false;
@@ -3182,6 +3388,16 @@ impl Editor {
                     }
                     return true;
                 }
+                // `<C-s>` opens entry in vertical split (oil.lua)
+                KeyCode::Char('s') => {
+                    self.oil_select_in_split(SplitDirection::Vertical).await;
+                    return true;
+                }
+                // `<C-h>` opens entry in horizontal split (oil.lua)
+                KeyCode::Char('h') => {
+                    self.oil_select_in_split(SplitDirection::Horizontal).await;
+                    return true;
+                }
                 _ => return false,
             }
         }
@@ -3294,12 +3510,34 @@ impl Editor {
                 true
             }
             KeyCode::Char('q') => {
-                if let Some(target_id) = self.undotree_maps.get(&id).map(|(t, _)| *t) {
-                    self.switch_buffer(target_id);
+                if !self.window_close() {
+                    if let Some(target_id) = self.undotree_maps.get(&id).map(|(t, _)| *t) {
+                        self.switch_buffer(target_id);
+                    }
                 }
                 true
             }
             _ => false,
+        }
+    }
+
+    async fn oil_select_in_split(&mut self, dir: SplitDirection) {
+        let id = self.active_buffer;
+        let line = self.active().cursor_line_col(self.active().cursors.primary().head).0;
+        let text = self.active().text();
+        let target = self
+            .oil_views
+            .get(&id)
+            .and_then(|v| v.path_at_line(&text, line));
+        if let Some((path, kind)) = target {
+            if kind == EntryKind::Dir {
+                self.window_split(dir, SplitPlacement::After, None);
+                let show = self.oil_views.get(&id).map(|v| v.show_hidden).unwrap_or(true);
+                let _ = self.open_oil(&path, show);
+            } else {
+                self.window_split(dir, SplitPlacement::After, None);
+                let _ = self.open_path(&path).await;
+            }
         }
     }
 
@@ -5688,17 +5926,58 @@ impl Editor {
                 }
             }
             "q" | "quit" => {
-                if self.active().dirty {
+                if self.windows.window_count() > 1 {
+                    self.window_close();
+                } else if self.active().dirty {
                     self.status_message = "No write since last change (add ! to override)".into();
                 } else {
                     self.should_quit = true;
                 }
             }
-            "q!" | "quit!" => self.should_quit = true,
+            "q!" | "quit!" => {
+                if self.windows.window_count() > 1 {
+                    self.window_close();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            "qa" | "qall" => {
+                if self.buffers.values().any(|b| b.dirty) {
+                    self.status_message = "No write since last change (add ! to override)".into();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            "qa!" | "qall!" => self.should_quit = true,
             "wq" | "x" => {
                 self.save_active_buffer(None).await;
                 if !self.active().dirty {
-                    self.should_quit = true;
+                    if self.windows.window_count() > 1 {
+                        self.window_close();
+                    } else {
+                        self.should_quit = true;
+                    }
+                }
+            }
+            "sp" | "split" => {
+                self.window_split(SplitDirection::Horizontal, SplitPlacement::After, None);
+                if !arg.is_empty() {
+                    if let Err(e) = self.open_path(arg).await {
+                        self.status_message = format!("Error opening {arg}: {e}");
+                    }
+                }
+            }
+            "vs" | "vsp" | "vsplit" => {
+                self.window_split(SplitDirection::Vertical, SplitPlacement::After, None);
+                if !arg.is_empty() {
+                    if let Err(e) = self.open_path(arg).await {
+                        self.status_message = format!("Error opening {arg}: {e}");
+                    }
+                }
+            }
+            "clo" | "close" => {
+                if !self.window_close() {
+                    self.status_message = "Cannot close last window".into();
                 }
             }
             "e" | "edit" => {
@@ -5726,7 +6005,7 @@ impl Editor {
             "bn" | "bnext" => self.cycle_buffer(1),
             "bp" | "bprev" => self.cycle_buffer(-1),
             "%bd" => self.close_all_buffers(),
-            "only" => self.status_message = "Focused current buffer".into(),
+            "only" | "on" => self.window_only(),
             "theme" | "colorscheme" | "colo" => {
                 if arg.is_empty() {
                     self.status_message = format!(
@@ -7164,77 +7443,99 @@ impl Editor {
     }
 
     /// Ensures the viewport scroll follows the primary cursor (respecting `scrolloff`),
-    /// refreshes viewport-only Tree-sitter highlights if needed, then renders to `surface`.
+    /// refreshes viewport-only Tree-sitter highlights if needed, then renders all split windows to `surface`.
     pub fn render(&mut self, surface: &mut Surface) -> Option<(u16, u16)> {
+        self.last_surface_size = (surface.width, surface.height);
         let bottom_chrome = if self.config.hide_cmdline { 1 } else { 2 };
-        let text_h = surface.height.saturating_sub(bottom_chrome) as usize;
-        let id = self.active_buffer;
-        if text_h > 0 {
-            self.last_viewport_height = text_h;
-            let scrolloff = self.config.scrolloff.min(text_h / 2);
-            let show_signcolumn = self.config.show_signcolumn;
-            let show_line_numbers = self.config.show_line_numbers;
-            let nerd_font = self.config.nerd_font;
-            let wrap = self.config.wrap;
-            let buf = self.buffers.get_mut(&id).unwrap();
-            let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
-            if line < buf.scroll_line + scrolloff {
-                buf.scroll_line = line.saturating_sub(scrolloff);
-            } else if line + scrolloff >= buf.scroll_line + text_h {
-                buf.scroll_line = (line + scrolloff + 1).saturating_sub(text_h);
+        let content_h = surface.height.saturating_sub(bottom_chrome);
+        let content_rect = Rect::new(0, 0, surface.width, content_h);
+
+        // Keep active window bound to `self.active_buffer`
+        self.windows.active_window_mut().buffer = self.active_buffer;
+        let active_win_id = self.windows.active;
+        let (win_rects, separators) = self.windows.layout(content_rect);
+
+        // Prepare scroll & viewport-scoped syntax highlights for each visible window
+        let show_signcolumn = self.config.show_signcolumn;
+        let show_line_numbers = self.config.show_line_numbers;
+        let nerd_font = self.config.nerd_font;
+        let wrap = self.config.wrap;
+        let cfg_scrolloff = self.config.scrolloff;
+
+        for &(win_id, rect) in &win_rects {
+            let text_h = rect.height as usize;
+            if text_h == 0 {
+                continue;
             }
-
-            // Compute gutter width matching `vee_ui::render_buffer` for horizontal scroll / wrap clamping
-            let is_oil = matches!(buf.kind, BufferKind::Oil(_));
-            let sign_w: usize = if show_signcolumn { 2 } else { 0 };
-            let num_digits = buf.line_count().to_string().len().max(3);
-            let linenr_w: usize = if show_line_numbers { num_digits + 1 } else { 0 };
-            let icon_w: usize = if is_oil && nerd_font { 3 } else { 0 };
-            let gutter_w = sign_w + linenr_w + icon_w;
-            let text_w = (surface.width as usize).saturating_sub(gutter_w).max(1);
-            self.last_viewport_text_width = text_w;
-
-            if wrap && !is_oil {
-                buf.scroll_col = 0;
-                // Ensure wrapped lines above `line` do not push the cursor off the bottom of the viewport
-                while buf.scroll_line < line {
-                    let mut rows_needed = 0usize;
-                    for l in buf.scroll_line..=line {
-                        let line_len = buf
-                            .rope
-                            .line(l)
-                            .len_chars()
-                            .saturating_sub(usize::from(l + 1 < buf.rope.len_lines()));
-                        let visual_rows = if l == line {
-                            (col / text_w) + 1
-                        } else {
-                            line_len.max(1).div_ceil(text_w)
-                        };
-                        rows_needed += visual_rows;
-                    }
-                    if rows_needed <= text_h {
-                        break;
-                    }
-                    buf.scroll_line += 1;
+            let buf_id = self.windows.windows[&win_id].buffer;
+            let Some(buf) = self.buffers.get_mut(&buf_id) else {
+                continue;
+            };
+            let is_focused = win_id == active_win_id;
+            if is_focused {
+                self.last_viewport_height = text_h;
+                let scrolloff = cfg_scrolloff.min(text_h / 2);
+                let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
+                if line < buf.scroll_line + scrolloff {
+                    buf.scroll_line = line.saturating_sub(scrolloff);
+                } else if line + scrolloff >= buf.scroll_line + text_h {
+                    buf.scroll_line = (line + scrolloff + 1).saturating_sub(text_h);
                 }
-            } else {
-                let conceal = if is_oil {
-                    Self::oil_line_prefix_len(&buf.rope, line)
+
+                let is_oil = matches!(buf.kind, BufferKind::Oil(_));
+                let sign_w: usize = if show_signcolumn { 2 } else { 0 };
+                let num_digits = buf.line_count().to_string().len().max(3);
+                let linenr_w: usize = if show_line_numbers { num_digits + 1 } else { 0 };
+                let icon_w: usize = if is_oil && nerd_font { 3 } else { 0 };
+                let gutter_w = sign_w + linenr_w + icon_w;
+                let text_w = (rect.width as usize).saturating_sub(gutter_w).max(1);
+                self.last_viewport_text_width = text_w;
+
+                if wrap && !is_oil {
+                    buf.scroll_col = 0;
+                    while buf.scroll_line < line {
+                        let mut rows_needed = 0usize;
+                        for l in buf.scroll_line..=line {
+                            let line_len = buf
+                                .rope
+                                .line(l)
+                                .len_chars()
+                                .saturating_sub(usize::from(l + 1 < buf.rope.len_lines()));
+                            let visual_rows = if l == line {
+                                (col / text_w) + 1
+                            } else {
+                                line_len.max(1).div_ceil(text_w)
+                            };
+                            rows_needed += visual_rows;
+                        }
+                        if rows_needed <= text_h {
+                            break;
+                        }
+                        buf.scroll_line += 1;
+                    }
                 } else {
-                    0
-                };
-                let visible_col = col.saturating_sub(conceal);
-                if visible_col < buf.scroll_col {
-                    buf.scroll_col = visible_col;
-                } else if visible_col >= buf.scroll_col + text_w {
-                    buf.scroll_col = (visible_col + 1).saturating_sub(text_w);
+                    let conceal = if is_oil {
+                        Self::oil_line_prefix_len(&buf.rope, line)
+                    } else {
+                        0
+                    };
+                    let visible_col = col.saturating_sub(conceal);
+                    if visible_col < buf.scroll_col {
+                        buf.scroll_col = visible_col;
+                    } else if visible_col >= buf.scroll_col + text_w {
+                        buf.scroll_col = (visible_col + 1).saturating_sub(text_w);
+                    }
+                }
+                if let Some(w) = self.windows.windows.get_mut(&win_id) {
+                    w.scroll_line = buf.scroll_line;
+                    w.scroll_col = buf.scroll_col;
                 }
             }
 
             // Lazily highlight ONLY the visible viewport byte range when version/scroll changed!
             let key = (buf.version, buf.scroll_line, text_h);
-            if self.highlight_cache.get(&id) != Some(&key) {
-                if let Some(state) = self.syntax_states.get_mut(&id) {
+            if self.highlight_cache.get(&buf_id) != Some(&key) {
+                if let Some(state) = self.syntax_states.get_mut(&buf_id) {
                     let start_line = buf.scroll_line.min(buf.rope.len_lines().saturating_sub(1));
                     let end_line = (buf.scroll_line + text_h).min(buf.rope.len_lines());
                     let start_byte = buf.rope.line_to_byte(start_line);
@@ -7249,9 +7550,9 @@ impl Editor {
                         start_byte..end_byte,
                     );
                 } else {
-                    self.refresh_git_buffer_highlights(id);
+                    self.refresh_git_buffer_highlights(buf_id);
                 }
-                self.highlight_cache.insert(id, key);
+                self.highlight_cache.insert(buf_id, key);
             }
         }
 
@@ -7369,7 +7670,22 @@ impl Editor {
             (cx, surface.height.saturating_sub(1))
         });
 
-        let cursor_pos = render_buffer(surface, self.active(), &self.theme, &opts);
+        let mut cursor_pos = None;
+        for &(win_id, rect) in &win_rects {
+            let buf_id = self.windows.windows[&win_id].buffer;
+            let Some(buf) = self.buffers.get(&buf_id) else {
+                continue;
+            };
+            let is_focused = win_id == active_win_id;
+            let pos = render_buffer_in_rect(surface, rect, buf, &self.theme, &opts, is_focused);
+            if is_focused {
+                cursor_pos = pos;
+            }
+        }
+        for sep in &separators {
+            render_split_separator(surface, sep.x, sep.y, sep.len, sep.vertical, &self.theme);
+        }
+        render_statusline_and_cmdline(surface, self.active(), &self.theme, &opts);
 
         if let Some(overlay) = &self.overlay {
             render_overlay(surface, overlay, &self.theme);
@@ -9226,5 +9542,84 @@ mod tests {
         // `s` in Visual mode must still trigger surround visual (`viws"`)
         send_keys(&mut ed, &[key('v'), key('i'), key('w'), key('s'), key('"')]).await;
         assert!(ed.active().text().contains("\"epsilon\""));
+    }
+
+    #[tokio::test]
+    async fn e2e_window_splits_undotree_left_and_fugitive_top() {
+        let dir = tempdir().unwrap();
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        std::fs::write(&file_a, "alpha\n").unwrap();
+        std::fs::write(&file_b, "beta\n").unwrap();
+
+        // Initialize a tiny git repo so Fugitive works
+        let _ = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let id_a = ed.open_path(&file_a).await.unwrap();
+        let mut surf = Surface::new(100, 30);
+        ed.render(&mut surf);
+
+        // 1. `<C-w>v` creates a vertical split and focuses the new right pane
+        send_keys(&mut ed, &[ctrl('w'), key('v')]).await;
+        assert_eq!(ed.windows.window_count(), 2);
+        let id_b = ed.open_path(&file_b).await.unwrap();
+        assert_eq!(ed.active_buffer, id_b);
+        ed.render(&mut surf);
+
+        // `gh` focuses left pane (id_a); `gl` focuses right pane (id_b)
+        send_keys(&mut ed, &[key('g'), key('h')]).await;
+        assert_eq!(ed.active_buffer, id_a);
+        send_keys(&mut ed, &[key('g'), key('l')]).await;
+        assert_eq!(ed.active_buffer, id_b);
+
+        // `:q` closes the active split without quitting the editor
+        ed.execute_ex_command("q").await;
+        assert!(!ed.should_quit);
+        assert_eq!(ed.windows.window_count(), 1);
+        assert_eq!(ed.active_buffer, id_a);
+
+        // 2. `<leader>u` opens Undotree in a vertical split on the left
+        send_keys(&mut ed, &[key(' '), key('u')]).await;
+        assert_eq!(ed.windows.window_count(), 2);
+        assert!(matches!(ed.active().kind, BufferKind::UndoTree { .. }));
+        let (rects, seps) = ed.windows.layout(Rect::new(0, 0, 100, 29));
+        assert_eq!(seps.len(), 1);
+        assert!(seps[0].vertical, "Undotree split must be vertical");
+        let undo_rect = rects.iter().find(|&&(id, _)| id == ed.windows.active).unwrap().1;
+        assert_eq!(undo_rect.x, 0, "Undotree must open on the left");
+
+        // Pressing `<leader>u` again toggles Undotree split closed
+        send_keys(&mut ed, &[key(' '), key('u')]).await;
+        assert_eq!(ed.windows.window_count(), 1);
+        assert_eq!(ed.active_buffer, id_a);
+
+        // 3. `<leader>gg` opens Git Fugitive in a horizontal split on top
+        send_keys(&mut ed, &[key(' '), key('g'), key('g')]).await;
+        assert_eq!(ed.windows.window_count(), 2);
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+        let (rects, seps) = ed.windows.layout(Rect::new(0, 0, 100, 29));
+        assert_eq!(seps.len(), 1);
+        assert!(!seps[0].vertical, "Fugitive split must be horizontal");
+        let git_rect = rects.iter().find(|&&(id, _)| id == ed.windows.active).unwrap().1;
+        assert_eq!(git_rect.y, 0, "Fugitive must open on top");
+
+        // `gj` moves focus down to the file buffer; `<leader><CR>` (`:only`) closes other splits
+        ed.render(&mut surf);
+        send_keys(&mut ed, &[key('g'), key('j')]).await;
+        assert_eq!(ed.active_buffer, id_a);
+        send_keys(&mut ed, &[key(' '), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.windows.window_count(), 1);
+        assert_eq!(ed.active_buffer, id_a);
     }
 }

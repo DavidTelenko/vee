@@ -273,7 +273,48 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
     }
 }
 
-/// Renders the active `Buffer` into `surface` (leaving bottom 2 rows for statusline + cmdline).
+/// Screen rectangle for split panes and overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Rect {
+    pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Renders a 1-cell vertical (`│`) or horizontal (`─`) separator between split panes.
+pub fn render_split_separator(
+    surface: &mut Surface,
+    x: u16,
+    y: u16,
+    len: u16,
+    vertical: bool,
+    theme: &Theme,
+) {
+    let style = theme.float_border;
+    if vertical {
+        for dy in 0..len {
+            surface.set(x, y + dy, '│', style);
+        }
+    } else {
+        for dx in 0..len {
+            surface.set(x + dx, y, '─', style);
+        }
+    }
+}
+
+/// Renders the active `Buffer` into `surface` (leaving bottom 1 or 2 rows for statusline + cmdline).
 /// Returns the terminal `(x, y)` of the primary cursor if visible.
 pub fn render_buffer(
     surface: &mut Surface,
@@ -288,25 +329,51 @@ pub fn render_buffer(
         return None;
     }
 
-    let text_height = if opts.hide_cmdline {
-        (h - 1) as usize
-    } else {
-        (h - 2) as usize
-    };
+    let text_height = if opts.hide_cmdline { h - 1 } else { h - 2 };
+    let pos = render_buffer_in_rect(
+        surface,
+        Rect::new(0, 0, w, text_height),
+        buf,
+        theme,
+        opts,
+        true,
+    );
+    render_statusline_and_cmdline(surface, buf, theme, opts);
+    pos
+}
+
+/// Renders a `Buffer` inside an arbitrary `Rect` (for split panes).
+/// Returns the terminal `(x, y)` of the primary cursor if `is_focused` and visible.
+pub fn render_buffer_in_rect(
+    surface: &mut Surface,
+    rect: Rect,
+    buf: &Buffer,
+    theme: &Theme,
+    opts: &ViewportOptions,
+    is_focused: bool,
+) -> Option<(u16, u16)> {
+    let ox = rect.x;
+    let oy = rect.y;
+    let w = rect.width;
+    let text_height = rect.height as usize;
+    if w == 0 || text_height == 0 {
+        return None;
+    }
+    let max_x = ox + w;
     let total_lines = buf.line_count();
-    let (primary_line, primary_col) = buf.cursor_line_col(buf.cursors.primary().head);
+    let (primary_line, _primary_col) = buf.cursor_line_col(buf.cursors.primary().head);
 
     let is_oil = matches!(buf.kind, BufferKind::Oil(_));
     let sign_w: u16 = if opts.show_signcolumn { 2 } else { 0 };
     let num_digits = total_lines.to_string().len().max(3) as u16;
     let linenr_end: u16 = sign_w + if opts.show_line_numbers { num_digits + 1 } else { 0 };
     let icon_w: u16 = if is_oil && opts.nerd_font { 3 } else { 0 };
-    let gutter_w: u16 = linenr_end + icon_w;
+    let gutter_w: u16 = (linenr_end + icon_w).min(w);
 
     let mut primary_screen_pos = None;
 
-    // Precompute selection ranges for visual mode
-    let selections: Vec<(usize, usize)> = if opts.is_visual || opts.is_visual_line {
+    // Precompute selection ranges for visual mode (only in focused pane)
+    let selections: Vec<(usize, usize)> = if is_focused && (opts.is_visual || opts.is_visual_line) {
         buf.cursors.cursors().iter().map(|c| c.range()).collect()
     } else {
         Vec::new()
@@ -329,17 +396,17 @@ pub fn render_buffer(
     let mut line_idx = buf.scroll_line;
 
     while screen_row < text_height {
-        let mut y = screen_row as u16;
+        let mut y = oy + screen_row as u16;
 
         if line_idx >= total_lines {
-            surface.set(0, y, '~', theme.line_nr);
+            surface.set(ox, y, '~', theme.line_nr);
             screen_row += 1;
             line_idx += 1;
             continue;
         }
 
         // 1. Signcolumn: col 0 = git sign, col 1 = diagnostic icon
-        if opts.show_signcolumn {
+        if opts.show_signcolumn && w >= 2 {
             if let Some(sign) = buf.git_signs.get(&line_idx) {
                 let (ch, st) = match sign {
                     GitSignKind::Added => ('│', theme.git_add),
@@ -348,7 +415,7 @@ pub fn render_buffer(
                     GitSignKind::TopDeleted => ('‾', theme.git_delete),
                     GitSignKind::ChangeDelete => ('~', theme.git_change),
                 };
-                surface.set(0, y, ch, st);
+                surface.set(ox, y, ch, st);
             }
             if !buf.diagnostics.is_empty() {
                 if let Some(diag) = buf
@@ -363,25 +430,25 @@ pub fn render_buffer(
                         DiagnosticSeverity::Info => ('I', theme.diag_info),
                         DiagnosticSeverity::Hint => ('H', theme.diag_hint),
                     };
-                    surface.set(1, y, ch, st);
+                    surface.set(ox + 1, y, ch, st);
                 }
             }
         }
 
         // 2. Line numbers
-        if opts.show_line_numbers {
+        if opts.show_line_numbers && sign_w < w {
             let num = if opts.relative_line_numbers && line_idx != primary_line {
                 line_idx.abs_diff(primary_line)
             } else {
                 line_idx + 1
             };
-            let style = if line_idx == primary_line {
+            let style = if is_focused && line_idx == primary_line {
                 theme.line_nr_active
             } else {
                 theme.line_nr
             };
             let label = format!("{:>width$} ", num, width = num_digits as usize);
-            surface.put_str(sign_w, y, &label, style, linenr_end);
+            surface.put_str(ox + sign_w, y, &label, style, (ox + linenr_end).min(max_x));
         }
 
         // 3. Buffer text + O(1) amortized syntax highlights + O(1) amortized multi-cursors (zero String alloc!)
@@ -416,12 +483,12 @@ pub fn render_buffer(
                 bg: theme.normal.bg,
                 ..Style::default()
             };
-            surface.set(linenr_end, y, dev_icon.glyph, icon_style);
+            surface.set(ox + linenr_end, y, dev_icon.glyph, icon_style);
             if linenr_end + 1 < w {
-                surface.set(linenr_end + 1, y, ' ', icon_style);
+                surface.set(ox + linenr_end + 1, y, ' ', icon_style);
             }
             if linenr_end + 2 < w {
-                surface.set(linenr_end + 2, y, ' ', theme.normal);
+                surface.set(ox + linenr_end + 2, y, ' ', theme.normal);
             }
         }
 
@@ -437,7 +504,8 @@ pub fn render_buffer(
         // snap its visual indicator onto the first visible cell of the line.
         let mut concealed_cursor_is_primary: Option<bool> = None;
 
-        let line_visual_selected = opts.is_visual_line
+        let line_visual_selected = is_focused
+            && opts.is_visual_line
             && selections.iter().any(|&(s, e)| {
                 let sl = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
                 let el = buf.rope.char_to_line(e.min(buf.rope.len_chars()));
@@ -464,13 +532,15 @@ pub fn render_buffer(
             }
             let abs_char = line_start_char + char_offset;
             if char_offset < conceal_chars {
-                while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
-                    cursor_idx += 1;
-                }
-                if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
-                    let is_prim = cursor_idx == primary_idx;
-                    if concealed_cursor_is_primary != Some(true) {
-                        concealed_cursor_is_primary = Some(is_prim);
+                if is_focused {
+                    while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
+                        cursor_idx += 1;
+                    }
+                    if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
+                        let is_prim = cursor_idx == primary_idx;
+                        if concealed_cursor_is_primary != Some(true) {
+                            concealed_cursor_is_primary = Some(is_prim);
+                        }
                     }
                 }
                 byte_offset += ch.len_utf8();
@@ -483,7 +553,7 @@ pub fn render_buffer(
                     line_clipped_bottom = true;
                     break;
                 }
-                y = screen_row as u16;
+                y = oy + screen_row as u16;
                 x = gutter_w;
             }
             let in_view = if wrap {
@@ -496,7 +566,8 @@ pub fn render_buffer(
                 while span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
                     span_idx += 1;
                 }
-                let mut style = if !opts.hop_hints.is_empty() && opts.hop_dim_unmatched {
+                let mut style = if is_focused && !opts.hop_hints.is_empty() && opts.hop_dim_unmatched
+                {
                     theme.hop_unmatched
                 } else if span_idx < highlights.len()
                     && byte_offset >= highlights[span_idx].start_byte
@@ -516,7 +587,8 @@ pub fn render_buffer(
 
                 // Visual selection highlight
                 if line_visual_selected
-                    || (!opts.is_visual_line
+                    || (is_focused
+                        && !opts.is_visual_line
                         && !selections.is_empty()
                         && selections
                             .iter()
@@ -526,7 +598,8 @@ pub fn render_buffer(
                 }
 
                 // Temporary highlight ranges (yank flash / incremental search matches)
-                if !opts.highlight_ranges.is_empty()
+                if is_focused
+                    && !opts.highlight_ranges.is_empty()
                     && opts
                         .highlight_ranges
                         .iter()
@@ -536,35 +609,36 @@ pub fn render_buffer(
                 }
 
                 // Advance sorted cursor sweep pointer in O(1) amortized time
-                while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
-                    cursor_idx += 1;
-                }
-                if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
-                    if cursor_idx == primary_idx {
-                        if opts.cursor_is_block {
-                            style = theme.cursor_primary;
-                        }
-                        primary_screen_pos = Some((x, y));
-                    } else {
-                        style = theme.cursor_secondary;
+                let mut is_primary_block_cursor = false;
+                if is_focused {
+                    while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
+                        cursor_idx += 1;
                     }
-                } else if visible_col == 0
-                    && let Some(is_prim) = concealed_cursor_is_primary.take()
-                {
-                    if is_prim {
-                        if opts.cursor_is_block {
-                            style = theme.cursor_primary;
+                    if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
+                        if cursor_idx == primary_idx {
+                            if opts.cursor_is_block {
+                                style = theme.cursor_primary;
+                                is_primary_block_cursor = true;
+                            }
+                            primary_screen_pos = Some((ox + x, y));
+                        } else {
+                            style = theme.cursor_secondary;
                         }
-                        primary_screen_pos = Some((x, y));
-                    } else {
-                        style = theme.cursor_secondary;
+                    } else if visible_col == 0
+                        && let Some(is_prim) = concealed_cursor_is_primary.take()
+                    {
+                        if is_prim {
+                            if opts.cursor_is_block {
+                                style = theme.cursor_primary;
+                                is_primary_block_cursor = true;
+                            }
+                            primary_screen_pos = Some((ox + x, y));
+                        } else {
+                            style = theme.cursor_secondary;
+                        }
                     }
                 }
 
-                let is_primary_block_cursor = cursor_idx < cursors.len()
-                    && cursors[cursor_idx].head == abs_char
-                    && cursor_idx == primary_idx
-                    && opts.cursor_is_block;
                 let (display_ch, cell_style) = if show_invis {
                     match ch {
                         ' ' => {
@@ -599,7 +673,7 @@ pub fn render_buffer(
                     let display_ch = if ch == '\t' { ' ' } else { ch };
                     (display_ch, style)
                 };
-                surface.set(x, y, display_ch, cell_style);
+                surface.set(ox + x, y, display_ch, cell_style);
                 x += 1;
             }
             byte_offset += ch.len_utf8();
@@ -609,38 +683,40 @@ pub fn render_buffer(
 
         // Render cursors positioned at end-of-line (e.g., empty line or Insert mode EOL)
         if !line_clipped_bottom {
-            let eol_char = line_start_char + char_offset;
-            while cursor_idx < cursors.len() && cursors[cursor_idx].head < eol_char {
-                cursor_idx += 1;
-            }
-            if cursor_idx < cursors.len() && cursors[cursor_idx].head == eol_char {
-                if wrap && x >= w {
-                    if screen_row + 1 < text_height {
-                        screen_row += 1;
-                        y = screen_row as u16;
-                        x = gutter_w;
-                    }
+            if is_focused {
+                let eol_char = line_start_char + char_offset;
+                while cursor_idx < cursors.len() && cursors[cursor_idx].head < eol_char {
+                    cursor_idx += 1;
                 }
-                if x < w {
-                    if cursor_idx == primary_idx {
-                        if opts.cursor_is_block {
-                            surface.set(x, y, ' ', theme.cursor_primary);
+                if cursor_idx < cursors.len() && cursors[cursor_idx].head == eol_char {
+                    if wrap && x >= w {
+                        if screen_row + 1 < text_height {
+                            screen_row += 1;
+                            y = oy + screen_row as u16;
+                            x = gutter_w;
                         }
-                        primary_screen_pos = Some((x, y));
+                    }
+                    if x < w {
+                        if cursor_idx == primary_idx {
+                            if opts.cursor_is_block {
+                                surface.set(ox + x, y, ' ', theme.cursor_primary);
+                            }
+                            primary_screen_pos = Some((ox + x, y));
+                        } else {
+                            surface.set(ox + x, y, ' ', theme.cursor_secondary);
+                        }
+                    }
+                } else if let Some(is_prim) = concealed_cursor_is_primary.take()
+                    && x < w
+                {
+                    if is_prim {
+                        if opts.cursor_is_block {
+                            surface.set(ox + x, y, ' ', theme.cursor_primary);
+                        }
+                        primary_screen_pos = Some((ox + x, y));
                     } else {
-                        surface.set(x, y, ' ', theme.cursor_secondary);
+                        surface.set(ox + x, y, ' ', theme.cursor_secondary);
                     }
-                }
-            } else if let Some(is_prim) = concealed_cursor_is_primary.take()
-                && x < w
-            {
-                if is_prim {
-                    if opts.cursor_is_block {
-                        surface.set(x, y, ' ', theme.cursor_primary);
-                    }
-                    primary_screen_pos = Some((x, y));
-                } else {
-                    surface.set(x, y, ' ', theme.cursor_secondary);
                 }
             }
 
@@ -655,7 +731,7 @@ pub fn render_buffer(
                             DiagnosticSeverity::Hint => theme.diag_hint,
                         };
                         let msg = format!("  ■ {}", diag.message);
-                        surface.put_str(x + 1, y, &msg, st, w);
+                        surface.put_str(ox + x + 1, y, &msg, st, max_x);
                     }
                 }
             }
@@ -664,8 +740,8 @@ pub fn render_buffer(
         line_idx += 1;
     }
 
-    // 3b. Render `hop.nvim` jump hint overlays
-    if !opts.hop_hints.is_empty() {
+    // 3b. Render `hop.nvim` jump hint overlays (only in focused pane)
+    if is_focused && !opts.hop_hints.is_empty() {
         for hint in &opts.hop_hints {
             if hint.line < buf.scroll_line || hint.line >= buf.scroll_line + text_height {
                 continue;
@@ -673,23 +749,41 @@ pub fn render_buffer(
             if hint.col < buf.scroll_col {
                 continue;
             }
-            let y = (hint.line - buf.scroll_line) as u16;
+            let y = oy + (hint.line - buf.scroll_line) as u16;
             let x0 = gutter_w + (hint.col - buf.scroll_col) as u16;
             let chars: Vec<char> = hint.label.chars().collect();
             if chars.len() == 1 {
                 if x0 < w {
-                    surface.set(x0, y, chars[0], theme.hop_next_key);
+                    surface.set(ox + x0, y, chars[0], theme.hop_next_key);
                 }
             } else if chars.len() >= 2 {
                 if x0 < w {
-                    surface.set(x0, y, chars[0], theme.hop_next_key1);
+                    surface.set(ox + x0, y, chars[0], theme.hop_next_key1);
                 }
                 if x0 + 1 < w {
-                    surface.set(x0 + 1, y, chars[1], theme.hop_next_key2);
+                    surface.set(ox + x0 + 1, y, chars[1], theme.hop_next_key2);
                 }
             }
         }
     }
+
+    primary_screen_pos
+}
+
+/// Renders the global bottom statusline and command-line / message line.
+pub fn render_statusline_and_cmdline(
+    surface: &mut Surface,
+    buf: &Buffer,
+    theme: &Theme,
+    opts: &ViewportOptions,
+) {
+    let w = surface.width;
+    let h = surface.height;
+    let min_h = if opts.hide_cmdline { 2 } else { 3 };
+    if w == 0 || h < min_h {
+        return;
+    }
+    let (primary_line, primary_col) = buf.cursor_line_col(buf.cursors.primary().head);
 
     if opts.hide_cmdline {
         let bottom_y = h - 1;
@@ -713,8 +807,6 @@ pub fn render_buffer(
             surface.put_str(0, cmd_y, &opts.status_message, theme.cmdline, w);
         }
     }
-
-    primary_screen_pos
 }
 
 fn render_statusline(

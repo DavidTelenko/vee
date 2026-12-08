@@ -102,6 +102,8 @@ pub enum KeyAction {
     // Oil
     OpenOil,
     OilSelect,
+    OilSelectVsplit,
+    OilSelectSplit,
     OilParent,
     OilOpenCwd,
     OilCd,
@@ -168,6 +170,20 @@ pub enum KeyAction {
     CloseAllBuffers,
     YankRelativePath,
 
+    // Window splits & navigation
+    WindowFocusLeft,
+    WindowFocusDown,
+    WindowFocusUp,
+    WindowFocusRight,
+    WindowSplitHorizontal,
+    WindowSplitVertical,
+    WindowClose,
+    WindowOnly,
+    WindowNext,
+    WindowPrev,
+    WindowEqualize,
+    WindowSwap,
+
     // nvim-surround
     SurroundNormal,
     SurroundNormalCur,
@@ -229,6 +245,8 @@ impl KeyAction {
 
             "open_oil" | "oil" => Self::OpenOil,
             "oil_select" => Self::OilSelect,
+            "oil_select_vsplit" => Self::OilSelectVsplit,
+            "oil_select_split" => Self::OilSelectSplit,
             "oil_parent" => Self::OilParent,
             "oil_open_cwd" => Self::OilOpenCwd,
             "oil_cd" | "oil_set_root" | "oil_tcd" => Self::OilCd,
@@ -289,6 +307,19 @@ impl KeyAction {
             "toggle_zen_mode" | "zen_mode" => Self::ToggleZenMode,
             "close_all_buffers" => Self::CloseAllBuffers,
             "yank_relative_path" => Self::YankRelativePath,
+
+            "window_focus_left" | "wincmd_h" => Self::WindowFocusLeft,
+            "window_focus_down" | "wincmd_j" => Self::WindowFocusDown,
+            "window_focus_up" | "wincmd_k" => Self::WindowFocusUp,
+            "window_focus_right" | "wincmd_l" => Self::WindowFocusRight,
+            "window_split_horizontal" | "split" | "hsplit" => Self::WindowSplitHorizontal,
+            "window_split_vertical" | "vsplit" => Self::WindowSplitVertical,
+            "window_close" | "wincmd_c" => Self::WindowClose,
+            "window_only" | "only" => Self::WindowOnly,
+            "window_next" | "wincmd_w" => Self::WindowNext,
+            "window_prev" | "wincmd_W" => Self::WindowPrev,
+            "window_equalize" => Self::WindowEqualize,
+            "window_swap" => Self::WindowSwap,
 
             "surround_normal" => Self::SurroundNormal,
             "surround_normal_cur" => Self::SurroundNormalCur,

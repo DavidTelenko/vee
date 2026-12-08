@@ -19,6 +19,8 @@ use vee_git::{
 };
 use vee_ui::Overlay;
 
+use crate::window::{FocusDir, SplitDirection, SplitPlacement};
+
 use crate::editor::{CmdKind, Editor, Mode, Pending};
 
 /// Multi-key prefix states for `vim-fugitive` buffers.
@@ -79,7 +81,14 @@ impl Editor {
                     b.highlights = hl;
                 }
             }
-            self.switch_buffer(id);
+            if let Some(existing_win) = self.windows.find_window(|w| w.buffer == id) {
+                self.windows.active = existing_win;
+                self.sync_active_buffer_from_window();
+            } else {
+                self.windows
+                    .split_root(SplitDirection::Horizontal, SplitPlacement::Before, id, 0.35);
+                self.record_buffer_switch(id);
+            }
             return Ok(id);
         }
 
@@ -97,7 +106,9 @@ impl Editor {
             }
         }
         self.git_status_views.insert(id, (view, line_info));
-        self.switch_buffer(id);
+        self.windows
+            .split_root(SplitDirection::Horizontal, SplitPlacement::Before, id, 0.35);
+        self.record_buffer_switch(id);
         Ok(id)
     }
 
@@ -507,8 +518,10 @@ impl Editor {
 
             // Close (`q`)
             KeyCode::Char('q') => {
-                if let Some(prev) = self.previous_buffer {
-                    self.switch_buffer(prev);
+                if !self.window_close() {
+                    if let Some(prev) = self.previous_buffer {
+                        self.switch_buffer(prev);
+                    }
                 }
                 true
             }
@@ -1186,9 +1199,23 @@ impl Editor {
                 let count = raw_count.unwrap_or(1);
                 match key.code {
                     KeyCode::Char('q') => {
-                        if let Some(prev) = self.previous_buffer {
-                            self.switch_buffer(prev);
+                        if !self.window_close() {
+                            if let Some(prev) = self.previous_buffer {
+                                self.switch_buffer(prev);
+                            }
                         }
+                    }
+                    KeyCode::Char('h') => {
+                        self.window_focus(FocusDir::Left);
+                    }
+                    KeyCode::Char('j') => {
+                        self.window_focus(FocusDir::Down);
+                    }
+                    KeyCode::Char('k') => {
+                        self.window_focus(FocusDir::Up);
+                    }
+                    KeyCode::Char('l') => {
+                        self.window_focus(FocusDir::Right);
                     }
                     KeyCode::Char('?') => self.show_fugitive_help_overlay(),
                     KeyCode::Char('O') => {
