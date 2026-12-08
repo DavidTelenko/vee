@@ -5002,6 +5002,8 @@ impl Editor {
                 "notrim" | "notrim_trailing_whitespace" => {
                     self.config.trim_trailing_whitespace = false;
                 }
+                "hide_cmdline" | "cmdheight=0" => self.config.hide_cmdline = true,
+                "nohide_cmdline" | "cmdheight=1" => self.config.hide_cmdline = false,
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
             "trim" | "TrimWhitespace" => {
@@ -6294,7 +6296,8 @@ impl Editor {
     /// Ensures the viewport scroll follows the primary cursor (respecting `scrolloff`),
     /// refreshes viewport-only Tree-sitter highlights if needed, then renders to `surface`.
     pub fn render(&mut self, surface: &mut Surface) -> Option<(u16, u16)> {
-        let text_h = surface.height.saturating_sub(2) as usize;
+        let bottom_chrome = if self.config.hide_cmdline { 1 } else { 2 };
+        let text_h = surface.height.saturating_sub(bottom_chrome) as usize;
         let id = self.active_buffer;
         if text_h > 0 {
             self.last_viewport_height = text_h;
@@ -6480,6 +6483,7 @@ impl Editor {
             highlight_ranges,
             relative_path,
             lsp_clients,
+            hide_cmdline: self.config.hide_cmdline,
             lualine: self.config.lualine.to_options(),
         };
 
@@ -7726,5 +7730,49 @@ mod tests {
         .await;
         assert_eq!(ed.active().cursors.primary().head, first_needle);
         assert!(ed.incsearch_matches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn e2e_hide_cmdline_replaces_lualine_on_colon() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("cmdline.txt");
+        std::fs::write(&file, "line1\nline2\nline3\nline4\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        ed.config.hide_cmdline = true;
+        ed.config.show_line_numbers = false;
+        ed.config.show_signcolumn = false;
+
+        // 5-row surface: rows 0..4 hold 4 lines of text, row 4 (bottom) holds lualine!
+        let mut surface = Surface::new(40, 5);
+        let _ = ed.render(&mut surface);
+        assert_eq!(surface.cell_at(0, 3).unwrap().ch, 'l'); // line4 on row 3
+        let bottom_row_normal: String = (0..40)
+            .map(|x| surface.cell_at(x, 4).unwrap().ch)
+            .collect();
+        assert!(bottom_row_normal.contains("cmdline.txt"));
+
+        // Press `:w` -> row 4 now shows `:w`, replacing lualine!
+        send_keys(&mut ed, &[key(':'), key('w')]).await;
+        let mut surface_cmd = Surface::new(40, 5);
+        let cursor = ed.render(&mut surface_cmd);
+        assert_eq!(surface_cmd.cell_at(0, 4).unwrap().ch, ':');
+        assert_eq!(surface_cmd.cell_at(1, 4).unwrap().ch, 'w');
+        assert_eq!(cursor, Some((2, 4)));
+
+        // Press Esc -> lualine returns on row 4!
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        let mut surface_after = Surface::new(40, 5);
+        let _ = ed.render(&mut surface_after);
+        let bottom_row_after: String = (0..40)
+            .map(|x| surface_after.cell_at(x, 4).unwrap().ch)
+            .collect();
+        assert!(bottom_row_after.contains("cmdline.txt"));
     }
 }

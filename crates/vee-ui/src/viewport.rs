@@ -188,6 +188,9 @@ pub struct ViewportOptions {
     pub highlight_ranges: Vec<(usize, usize)>,
     pub relative_path: Option<String>,
     pub lsp_clients: Vec<String>,
+    /// When `true`, hide the dedicated bottom command-line row (`cmdheight = 0`) and
+    /// render lualine on row `h - 1`, replacing it with the command line when `:` / `/` / `?` is active.
+    pub hide_cmdline: bool,
     pub lualine: LualineOptions,
 }
 
@@ -213,6 +216,7 @@ impl Default for ViewportOptions {
             highlight_ranges: Vec::new(),
             relative_path: None,
             lsp_clients: Vec::new(),
+            hide_cmdline: false,
             lualine: LualineOptions::default(),
         }
     }
@@ -269,11 +273,16 @@ pub fn render_buffer(
 ) -> Option<(u16, u16)> {
     let w = surface.width;
     let h = surface.height;
-    if w == 0 || h < 3 {
+    let min_h = if opts.hide_cmdline { 2 } else { 3 };
+    if w == 0 || h < min_h {
         return None;
     }
 
-    let text_height = (h - 2) as usize;
+    let text_height = if opts.hide_cmdline {
+        (h - 1) as usize
+    } else {
+        (h - 2) as usize
+    };
     let total_lines = buf.line_count();
     let (primary_line, primary_col) = buf.cursor_line_col(buf.cursors.primary().head);
 
@@ -671,15 +680,27 @@ pub fn render_buffer(
         }
     }
 
-    // 4. Statusline (row h - 2)
-    render_statusline(surface, buf, theme, opts, primary_line, primary_col);
+    if opts.hide_cmdline {
+        let bottom_y = h - 1;
+        if let Some(cmd) = &opts.cmdline {
+            for x in 0..w {
+                surface.set(x, bottom_y, ' ', theme.cmdline);
+            }
+            surface.put_str(0, bottom_y, cmd, theme.cmdline, w);
+        } else {
+            render_statusline(surface, buf, theme, opts, primary_line, primary_col, bottom_y);
+        }
+    } else {
+        // 4. Statusline (row h - 2)
+        render_statusline(surface, buf, theme, opts, primary_line, primary_col, h - 2);
 
-    // 5. Command-line / message line (row h - 1)
-    let cmd_y = h - 1;
-    if let Some(cmd) = &opts.cmdline {
-        surface.put_str(0, cmd_y, cmd, theme.cmdline, w);
-    } else if !opts.status_message.is_empty() {
-        surface.put_str(0, cmd_y, &opts.status_message, theme.cmdline, w);
+        // 5. Command-line / message line (row h - 1)
+        let cmd_y = h - 1;
+        if let Some(cmd) = &opts.cmdline {
+            surface.put_str(0, cmd_y, cmd, theme.cmdline, w);
+        } else if !opts.status_message.is_empty() {
+            surface.put_str(0, cmd_y, &opts.status_message, theme.cmdline, w);
+        }
     }
 
     primary_screen_pos
@@ -692,13 +713,13 @@ fn render_statusline(
     opts: &ViewportOptions,
     line: usize,
     col: usize,
+    y: u16,
 ) {
     if opts.lualine.enabled {
-        render_lualine(surface, buf, theme, opts, line, col);
+        render_lualine(surface, buf, theme, opts, line, col, y);
         return;
     }
     let w = surface.width;
-    let y = surface.height - 2;
     for x in 0..w {
         surface.set(x, y, ' ', theme.statusline);
     }

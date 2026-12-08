@@ -18,6 +18,7 @@ enable_lsp = true
 wrap = false
 highlight_yank = true
 highlight_yank_timeout_ms = 200
+hide_cmdline = true
 
 # Per-mode terminal cursor shapes (like Neovim `guicursor`: "block" | "bar" | "underline" | "blinking_bar" ...)
 [cursor]

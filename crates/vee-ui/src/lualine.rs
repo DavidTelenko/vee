@@ -425,7 +425,7 @@ fn build_section(
     out
 }
 
-/// Renders the `lualine.nvim`-style statusline onto row `surface.height - 2`.
+/// Renders the `lualine.nvim`-style statusline onto row `y`.
 pub fn render_lualine(
     surface: &mut Surface,
     buf: &Buffer,
@@ -433,9 +433,12 @@ pub fn render_lualine(
     opts: &ViewportOptions,
     line: usize,
     col: usize,
+    y: u16,
 ) {
     let w = surface.width;
-    let y = surface.height - 2;
+    if w == 0 || y >= surface.height {
+        return;
+    }
     let styles = gruvbox_mode_styles(&opts.mode_name);
     let ll = &opts.lualine;
     let use_icons = ll.icons_enabled && opts.nerd_font;
@@ -551,7 +554,8 @@ mod tests {
 
         let mut surface = Surface::new(100, 10);
         let theme = Theme::gruvbox();
-        render_lualine(&mut surface, &buf, &theme, &opts, 0, 4);
+        let y = surface.height - 2;
+        render_lualine(&mut surface, &buf, &theme, &opts, 0, 4, y);
 
         let y = 8;
         let row: String = (0..100)

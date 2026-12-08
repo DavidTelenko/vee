@@ -312,6 +312,7 @@ struct EditorOverrides {
     wrap: Option<bool>,
     highlight_yank: Option<bool>,
     highlight_yank_timeout_ms: Option<u64>,
+    hide_cmdline: Option<bool>,
 }
 
 /// Invisible whitespace symbol configuration (`[listchars]` in `config.toml`),
@@ -367,6 +368,7 @@ pub struct EditorConfig {
     pub wrap: bool,
     pub highlight_yank: bool,
     pub highlight_yank_timeout_ms: u64,
+    pub hide_cmdline: bool,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
     #[serde(default, skip_serializing)]
     editor: Option<EditorOverrides>,
@@ -413,6 +415,7 @@ impl Default for EditorConfig {
             wrap: false,
             highlight_yank: true,
             highlight_yank_timeout_ms: 200,
+            hide_cmdline: false,
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
@@ -469,6 +472,9 @@ impl EditorConfig {
             }
             if let Some(v) = ov.highlight_yank_timeout_ms {
                 cfg.highlight_yank_timeout_ms = v;
+            }
+            if let Some(v) = ov.hide_cmdline {
+                cfg.hide_cmdline = v;
             }
         }
         Ok(cfg)
