@@ -1,11 +1,13 @@
-# Plan: Support Reloading Externally Modified Buffers (`:e`, `:e!`, `:checktime`, Auto-Reload)
+# Plan: Multicursor Keybindings Matching User's `multicursors.lua`
 
-1. Track per-buffer file modification timestamps (`buffer_mtimes: HashMap<BufferId, SystemTime>`) in `Editor` (`crates/vee-editor/src/editor.rs`), updated on `open_path`, `save_active_buffer`, and `reload_buffer`.
-2. Add `Editor::reload_buffer(&mut self, id: BufferId, force: bool) -> bool`:
-   - Refuses to discard unsaved changes unless `force == true` (`:e!`).
-   - Reloads file text from disk, clamps cursors, resets `dirty`, refreshes Tree-sitter syntax, git signs, and notifies LSP.
-3. Add `Editor::check_external_modifications(&mut self, force_check: bool)`:
-   - Checks active file buffer mtime (throttled to ~1s in `poll_lsp_events`, immediate on `:checktime` or `open_path` buffer reuse).
-   - Auto-reloads when buffer is clean; warns user to use `:e!` when buffer has unsaved edits.
-4. Wire `:e` (no-arg reload), `:e!` (force reload), and `:checktime` in `execute_ex_command`.
-5. Add an E2E test verifying external modification reload via `:e`, `:e!` (when dirty), and `:checktime` (auto-reload when clean).
+1. Add `saved_multicursors: Option<(BufferId, CursorSet)>` to `Editor` so clearing cursors with `<Esc>` can be restored via `gV`.
+2. Add multicursor operations to `crates/vee-editor/src/editor.rs`:
+   - `multicursor_add_for_visual_selection()` (`ga` in Visual mode): places a cursor on every line spanned by the visual selection and switches to Normal mode.
+   - `multicursor_restore()` (`gV`): restores previously cleared multicursors.
+   - `multicursor_visual_insert(append: bool)` (`I` / `A` in Visual mode): enters Insert mode at the start or end of every visual selection / selected line.
+   - `multicursor_cycle_primary(delta: isize)` (`<Left>` / `<Right>` when `is_multi()`).
+   - `multicursor_delete_primary()` (`<leader>x` when `is_multi()`).
+   - `multicursor_align()` (`<leader>a` when `is_multi()`): inserts spaces so all cursors align to the rightmost cursor column.
+3. Wire the multicursor keymap layer in Normal & Visual modes (`<Up>`/`<Down>` add vertical cursor, `<Left>`/`<Right>` cycle primary, `<leader>x` delete cursor, `<leader>a` align cursors, `<Esc>` save & clear, `ga`, `gV`, `gA`, `]s`/`[s`/`]n`/`[n`, `I`/`A`).
+4. Add corresponding `KeyAction`s in `crates/vee-editor/src/keymap.rs` and document them in `runtime/config.toml`.
+5. Add an E2E test verifying `ga` on a multi-line visual selection, simultaneous typing, `<Esc>` + `gV` restore, `<leader>x` delete cursor, `<leader>a` align, and Visual `I`/`A`.

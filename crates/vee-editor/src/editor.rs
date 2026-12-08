@@ -162,6 +162,7 @@ pub struct Editor {
     pub buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>,
     pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
     last_mtime_check: std::time::Instant,
+    pub saved_multicursors: Option<(BufferId, CursorSet)>,
     pub zen_mode: bool,
     saved_line_numbers: bool,
     saved_signcolumn: bool,
@@ -258,6 +259,7 @@ impl Editor {
             buffer_jumplists: HashMap::new(),
             buffer_mtimes: HashMap::new(),
             last_mtime_check: std::time::Instant::now(),
+            saved_multicursors: None,
             zen_mode: false,
             saved_line_numbers,
             saved_signcolumn,
@@ -1590,6 +1592,9 @@ impl Editor {
                 KeyAction::MulticursorSkipNext => self.multicursor_skip_occurrence(true),
                 KeyAction::MulticursorSkipPrev => self.multicursor_skip_occurrence(false),
                 KeyAction::MulticursorAddAll => self.multicursor_add_all_occurrences(),
+                KeyAction::MulticursorAddVisual => self.multicursor_add_for_visual_selection(),
+                KeyAction::MulticursorRestore => self.multicursor_restore(),
+                KeyAction::MulticursorAlign => self.multicursor_align(),
                 KeyAction::MulticursorToggle => {
                     if self.active().cursors.is_multi() {
                         self.active_mut().cursors.collapse_to_primary();
@@ -1881,6 +1886,8 @@ impl Editor {
                     KeyCode::Char('f') => self.open_file_under_cursor().await,
                     // Neovim multicursor `gA` -> match all occurrences of word under cursor
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
+                    // Neovim multicursor `gV` -> restore previously cleared cursors
+                    KeyCode::Char('V') => self.multicursor_restore(),
                     KeyCode::Char('q') => self.format_active_buffer().await,
                     // Neovim `gh/gj/gk/gl` -> window navigation (single-viewport no-op)
                     KeyCode::Char('h') | KeyCode::Char('j') | KeyCode::Char('k') | KeyCode::Char('l') => {}
@@ -1955,6 +1962,10 @@ impl Editor {
                     KeyCode::Char('x') if self.active().cursors.is_multi() => {
                         self.active_mut().cursors.remove_primary();
                         self.status_message = format!("{} cursors active", self.active().cursors.len());
+                    }
+                    // Multicursor align cursors: `<leader>a`
+                    KeyCode::Char('a') if self.active().cursors.is_multi() => {
+                        self.multicursor_align();
                     }
                     // Focus current buffer: `<leader><CR>` (`:only`)
                     KeyCode::Enter => {
@@ -2261,10 +2272,28 @@ impl Editor {
         let has_explicit_count = self.count.is_some();
         let count = self.take_count();
         match key.code {
-            // Collapse multicursors on <Esc>
+            // Collapse multicursors on <Esc> (saving them for `gV` restore)
             KeyCode::Esc => {
+                if self.active().cursors.is_multi() {
+                    self.saved_multicursors =
+                        Some((self.active_buffer, self.active().cursors.clone()));
+                }
                 self.active_mut().cursors.collapse_to_primary();
                 self.status_message.clear();
+            }
+
+            // Multicursor keymap layer (multicursors.lua): arrows cycle/add cursors when multiple cursors active
+            KeyCode::Left if self.active().cursors.is_multi() => {
+                self.multicursor_cycle_primary(-1);
+            }
+            KeyCode::Right if self.active().cursors.is_multi() => {
+                self.multicursor_cycle_primary(1);
+            }
+            KeyCode::Up if self.active().cursors.is_multi() => {
+                self.multicursor_add_vertical(-1);
+            }
+            KeyCode::Down if self.active().cursors.is_multi() => {
+                self.multicursor_add_vertical(1);
             }
 
             // Basic Neovim motions (applied simultaneously to ALL cursors!)
@@ -3146,6 +3175,8 @@ impl Editor {
                 let count = self.take_count();
                 match key.code {
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
+                    KeyCode::Char('a') => self.multicursor_add_for_visual_selection(),
+                    KeyCode::Char('V') => self.multicursor_restore(),
                     KeyCode::Char('m') => {
                         self.move_visual_heads(|rope, c| {
                             motion::match_bracket(rope, c.head).unwrap_or(c.head)
@@ -3474,6 +3505,12 @@ impl Editor {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_start_char(rope, l)
                 });
+            }
+            KeyCode::Char('I') if self.mode != Mode::VisualBlock => {
+                self.multicursor_visual_insert(false)
+            }
+            KeyCode::Char('A') if self.mode != Mode::VisualBlock => {
+                self.multicursor_visual_insert(true)
             }
             KeyCode::Tab => self.jump_forward(),
             KeyCode::Char('G') => {
@@ -4441,6 +4478,145 @@ impl Editor {
         let pos = (start + col).min(end);
         self.active_mut().cursors.add_cursor(Cursor::point(pos));
         self.status_message = format!("{} cursors active", self.active().cursors.len());
+    }
+
+    /// Visual `ga` (multicursor.nvim `addCursorOperator`): places a cursor on every line
+    /// spanned by the visual selection and exits to Normal mode with all cursors active.
+    pub fn multicursor_add_for_visual_selection(&mut self) {
+        let buf = self.active();
+        let (s, e) = buf.cursors.primary().range();
+        let len = buf.rope.len_chars();
+        let start_line = buf.rope.char_to_line(s.min(len));
+        let end_line = buf.rope.char_to_line(e.min(len));
+        let start_col = s.saturating_sub(buf.rope.line_to_char(start_line));
+        let is_vline = self.mode == Mode::VisualLine;
+
+        let mut cursors = Vec::new();
+        for line in start_line..=end_line {
+            let ls = motion::line_start_char(&buf.rope, line);
+            let le = motion::line_last_char(&buf.rope, line, false);
+            let pos = if is_vline {
+                motion::line_first_non_blank(&buf.rope, line)
+            } else {
+                (ls + start_col).min(le)
+            };
+            cursors.push(Cursor::point(pos));
+        }
+        if !cursors.is_empty() {
+            self.active_mut().cursors = CursorSet::from_cursors(cursors, 0);
+            self.mode = Mode::Normal;
+            self.status_message = format!("{} cursors active", self.active().cursors.len());
+        }
+    }
+
+    /// Visual `I` / `A` (`mc.insertVisual` / `mc.appendVisual`): enters Insert mode at the
+    /// start or end of each visual selection (or each selected line in VisualLine mode).
+    pub fn multicursor_visual_insert(&mut self, append: bool) {
+        let is_vline = self.mode == Mode::VisualLine;
+        let cursors: Vec<Cursor> = {
+            let buf = self.active();
+            let len = buf.rope.len_chars();
+            if is_vline && !buf.cursors.is_multi() {
+                let (s, e) = buf.cursors.primary().range();
+                let start_line = buf.rope.char_to_line(s.min(len));
+                let end_line = buf.rope.char_to_line(e.min(len));
+                (start_line..=end_line)
+                    .map(|line| {
+                        let pos = if append {
+                            motion::line_last_char(&buf.rope, line, true)
+                        } else {
+                            motion::line_first_non_blank(&buf.rope, line)
+                        };
+                        Cursor::point(pos)
+                    })
+                    .collect()
+            } else {
+                buf.cursors
+                    .cursors()
+                    .iter()
+                    .map(|c| {
+                        let (s, e) = c.range();
+                        let pos = if append {
+                            (e + 1).min(len)
+                        } else {
+                            s.min(len)
+                        };
+                        Cursor::point(pos)
+                    })
+                    .collect()
+            }
+        };
+        if !cursors.is_empty() {
+            self.active_mut().cursors = CursorSet::from_cursors(cursors, 0);
+            self.mode = Mode::Insert;
+            self.start_edit_recording(KeyEvent::new(
+                KeyCode::Char(if append { 'A' } else { 'I' }),
+                KeyModifiers::SHIFT,
+            ));
+        }
+    }
+
+    /// `gV` (`mc.restoreCursors`): restores the last cleared multicursor set for this buffer.
+    pub fn multicursor_restore(&mut self) {
+        if let Some((bid, saved)) = self.saved_multicursors.clone()
+            && bid == self.active_buffer
+        {
+            let max_pos = self.active().rope.len_chars();
+            let mut restored = saved;
+            restored.clamp_all(max_pos);
+            self.active_mut().cursors = restored;
+            self.mode = Mode::Normal;
+            self.status_message = format!("Restored {} cursors", self.active().cursors.len());
+        }
+    }
+
+    /// `<Left>` / `<Right>` in multicursor layer (`mc.prevCursor` / `mc.nextCursor`).
+    pub fn multicursor_cycle_primary(&mut self, delta: isize) {
+        let len = self.active().cursors.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self.active().cursors.primary_index();
+        let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
+        let all = self.active().cursors.cursors().to_vec();
+        self.active_mut().cursors = CursorSet::from_cursors(all, next);
+    }
+
+    /// `<leader>a` in multicursor layer (`mc.alignCursors`): pads spaces so all cursors
+    /// align to the rightmost cursor column.
+    pub fn multicursor_align(&mut self) {
+        if !self.active().cursors.is_multi() {
+            return;
+        }
+        let changes: Vec<Change> = {
+            let buf = self.active();
+            let cols: Vec<(usize, usize)> = buf
+                .cursors
+                .cursors()
+                .iter()
+                .map(|c| {
+                    let (_, col) = buf.cursor_line_col(c.head);
+                    (c.head, col)
+                })
+                .collect();
+            let max_col = cols.iter().map(|&(_, col)| col).max().unwrap_or(0);
+            cols.into_iter()
+                .filter_map(|(pos, col)| {
+                    if col < max_col {
+                        Some(Change::insert(pos, " ".repeat(max_col - col)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if !changes.is_empty() {
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                "align cursors",
+                Assoc::After,
+            );
+        }
     }
 
     async fn handle_command_key(&mut self, key: KeyEvent, kind: CmdKind) {
@@ -6513,6 +6689,51 @@ mod tests {
         ed.execute_ex_command("e!").await;
         assert_eq!(ed.active().text(), "updated_v2\n");
         assert!(!ed.active().dirty);
+    }
+
+    #[tokio::test]
+    async fn e2e_multicursor_neovim_keybindings_ga_restore_align_and_visual_insert() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("mc.txt");
+        std::fs::write(&file, "a = 1\nbb = 2\nccc = 3\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Visual-line select all 3 lines (`V2j`) and press `ga` -> 3 cursors on lines 0, 1, 2
+        send_keys(&mut ed, &[key('V'), key('j'), key('j'), key('g'), key('a')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().cursors.len(), 3);
+
+        // 2. Insert `let ` simultaneously at all 3 cursors
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                key('l'),
+                key('e'),
+                key('t'),
+                key(' '),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "let a = 1\nlet bb = 2\nlet ccc = 3\n");
+
+        // 3. `<Esc>` clears cursors; `gV` restores all 3 cursors!
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().cursors.len(), 1);
+        send_keys(&mut ed, &[key('g'), key('V')]).await;
+        assert_eq!(ed.active().cursors.len(), 3);
+
+        // 4. Move all 3 cursors onto `=` (`f=`) and align with `<leader>a`
+        send_keys(&mut ed, &[key('f'), key('='), key(' '), key('a')]).await;
+        assert_eq!(
+            ed.active().text(),
+            "let a   = 1\nlet bb  = 2\nlet ccc = 3\n"
+        );
     }
 
     #[tokio::test]
