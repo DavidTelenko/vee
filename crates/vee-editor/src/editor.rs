@@ -6910,13 +6910,13 @@ mod tests {
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
         let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
-        assert!(!ed.config.wrap);
-        ed.execute_ex_command("set wrap").await;
         assert!(ed.config.wrap);
         ed.execute_ex_command("set nowrap").await;
         assert!(!ed.config.wrap);
-        ed.execute_ex_command("set wrap!").await;
+        ed.execute_ex_command("set wrap").await;
         assert!(ed.config.wrap);
+        ed.execute_ex_command("set wrap!").await;
+        assert!(!ed.config.wrap);
     }
 
     #[tokio::test]
@@ -7661,14 +7661,16 @@ mod tests {
         );
         ed.open_path(&file).await.unwrap();
 
-        // Disabled by default -> :w preserves trailing whitespace
+        // Disable via `:set notrim` -> `:w` preserves trailing whitespace
+        assert!(ed.config.trim_trailing_whitespace);
+        ed.execute_ex_command("set notrim").await;
         ed.execute_ex_command("w").await;
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "hello   \nworld\t \n  indented  \n"
         );
 
-        // Enable -> :w strips trailing spaces/tabs while preserving leading indentation
+        // Re-enable -> `:w` strips trailing spaces/tabs while preserving leading indentation
         ed.execute_ex_command("set trim").await;
         ed.execute_ex_command("w").await;
         assert_eq!(
