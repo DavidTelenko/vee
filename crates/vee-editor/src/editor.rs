@@ -703,9 +703,13 @@ impl Editor {
         Ok(id)
     }
 
-    /// Reloads a file buffer from disk (`:e` / `:e!`).
-    /// When `force == false`, refuses if the buffer has unsaved local edits.
+    /// Reloads a file buffer from disk, or refreshes a Fugitive view buffer (`:e` / `:e!`).
+    /// When `force == false`, refuses if a file buffer has unsaved local edits.
     pub fn reload_buffer(&mut self, id: BufferId, force: bool) -> bool {
+        if let Some(ok) = self.reload_fugitive_buffer(id) {
+            self.highlight_cache.remove(&id);
+            return ok;
+        }
         let Some(buf) = self.buffers.get(&id) else {
             return false;
         };
@@ -10316,6 +10320,68 @@ mod tests {
         assert_eq!(ed.active().kind.file_path(), Some(file_b.as_path()));
         // Top window still holds the Fugitive GitStatus buffer
         assert_eq!(ed.windows.windows[&fugitive_win].buffer, fugitive_buf);
+    }
+
+    #[tokio::test]
+    async fn e2e_fugitive_edit_command_refreshes_current_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vee_git::run_git(root, &["init"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+        let file_a = root.join("a.txt");
+        std::fs::write(&file_a, "alpha\n").unwrap();
+        vee_git::run_git(root, &["add", "a.txt"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "add a"]).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file_a).await.unwrap();
+
+        // 1. Open Fugitive status window
+        ed.execute_ex_command("Git").await;
+        let fugitive_buf = ed.active_buffer;
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+        assert!(!ed.active().text().contains("new_file.txt"));
+
+        // Make external repo changes, then issue `:e` in the Fugitive status window
+        std::fs::write(root.join("new_file.txt"), "hello\n").unwrap();
+        std::fs::write(&file_a, "alpha\nbeta\n").unwrap();
+        ed.execute_ex_command("e").await;
+
+        assert_eq!(ed.active_buffer, fugitive_buf);
+        let status_text = ed.active().text();
+        assert!(
+            status_text.contains("new_file.txt"),
+            "Expected `:e` to refresh GitStatus with new untracked file:\n{status_text}"
+        );
+        assert!(
+            status_text.contains("a.txt"),
+            "Expected `:e` to refresh GitStatus with modified file:\n{status_text}"
+        );
+        assert_eq!(ed.status_message, "Refreshed git status");
+
+        // Stage externally and verify `:e!` refreshes as well
+        vee_git::run_git(root, &["add", "new_file.txt"]).unwrap();
+        ed.execute_ex_command("e!").await;
+        assert!(ed.active().text().contains("Staged (1)"));
+
+        // 2. Open `:Git diff` and verify `:e` updates the diff view in place
+        ed.execute_ex_command("Git diff").await;
+        let diff_buf = ed.active_buffer;
+        assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
+        assert!(ed.active().text().contains("+beta"));
+
+        std::fs::write(&file_a, "alpha\ngamma\n").unwrap();
+        ed.execute_ex_command("e").await;
+        assert_eq!(ed.active_buffer, diff_buf);
+        let diff_text = ed.active().text();
+        assert!(
+            diff_text.contains("+gamma") && !diff_text.contains("+beta"),
+            "Expected `:e` to refresh GitDiff:\n{diff_text}"
+        );
     }
 
     #[tokio::test]

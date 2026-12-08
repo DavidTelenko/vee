@@ -125,27 +125,187 @@ impl Editor {
     }
 
     pub(crate) fn refresh_fugitive_status_buffer(&mut self, id: BufferId) {
+        let _ = self.try_refresh_fugitive_status_buffer(id);
+    }
+
+    fn try_refresh_fugitive_status_buffer(&mut self, id: BufferId) -> Result<()> {
         let cur_line = self
             .buffers
             .get(&id)
             .map(|b| b.cursor_line_col(b.cursors.primary().head).0)
             .unwrap_or(0);
+        let mut refreshed_root = None;
         if let Some((view, info)) = self.git_status_views.get_mut(&id) {
-            if view.refresh().is_ok() {
-                let (txt, new_info) = view.render();
-                let hl = highlight_fugitive_status(&txt);
-                *info = new_info;
-                if let Some(b) = self.buffers.get_mut(&id) {
-                    b.set_virtual_content(&txt);
-                    b.highlights = hl;
-                    let target_line = cur_line.min(b.rope.len_lines().saturating_sub(1));
-                    let ch = b.rope.line_to_char(target_line);
-                    b.cursors = CursorSet::single(Cursor::point(ch));
-                }
+            view.refresh()?;
+            refreshed_root = Some(view.repo_root.clone());
+            let (txt, new_info) = view.render();
+            let hl = highlight_fugitive_status(&txt);
+            *info = new_info;
+            if let Some(b) = self.buffers.get_mut(&id) {
+                b.set_virtual_content(&txt);
+                b.highlights = hl;
+                let target_line = cur_line.min(b.rope.len_lines().saturating_sub(1));
+                let ch = b.rope.line_to_char(target_line);
+                b.cursors = CursorSet::single(Cursor::point(ch));
             }
         }
-        if let Some(root) = self.git_root.clone() {
+        if let Some(root) = refreshed_root.or_else(|| self.git_root.clone()) {
             self.git_branch = vee_git::current_branch(&root);
+        }
+        Ok(())
+    }
+
+    fn update_virtual_buffer_preserving_line(
+        &mut self,
+        id: BufferId,
+        text: &str,
+        highlights: Vec<vee_core::HighlightSpan>,
+    ) {
+        let cur_line = self
+            .buffers
+            .get(&id)
+            .map(|b| b.cursor_line_col(b.cursors.primary().head).0)
+            .unwrap_or(0);
+        if let Some(b) = self.buffers.get_mut(&id) {
+            b.set_virtual_content(text);
+            b.highlights = highlights;
+            let target_line = cur_line.min(b.rope.len_lines().saturating_sub(1));
+            let ch = b.rope.line_to_char(target_line);
+            b.cursors = CursorSet::single(Cursor::point(ch));
+        }
+    }
+
+    /// Reloads a Fugitive view buffer in place (`:e` / `:e!`).
+    /// Returns `None` if `id` is not a reloadable Fugitive buffer.
+    pub(crate) fn reload_fugitive_buffer(&mut self, id: BufferId) -> Option<bool> {
+        let kind = self.buffers.get(&id)?.kind.clone();
+        match kind {
+            BufferKind::GitStatus(_) => match self.try_refresh_fugitive_status_buffer(id) {
+                Ok(()) => {
+                    self.status_message = "Refreshed git status".into();
+                    Some(true)
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to refresh git status: {e}");
+                    Some(false)
+                }
+            },
+            BufferKind::GitBlame {
+                path,
+                repo_root,
+                rev,
+            } => match git_blame_at(&repo_root, &path, rev.as_deref(), &[]) {
+                Ok(out) => {
+                    let hl = highlight_git_blame(&out);
+                    self.update_virtual_buffer_preserving_line(id, &out, hl);
+                    self.status_message = "Refreshed git blame".into();
+                    Some(true)
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to refresh git blame: {e}");
+                    Some(false)
+                }
+            },
+            BufferKind::GitLog { repo_root } => match git_log_args(&repo_root, &[]) {
+                Ok(out) => {
+                    let hl = highlight_git_log(&out);
+                    self.update_virtual_buffer_preserving_line(id, &out, hl);
+                    self.status_message = "Refreshed git log".into();
+                    Some(true)
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to refresh git log: {e}");
+                    Some(false)
+                }
+            },
+            BufferKind::GitGrep { query, repo_root } => {
+                let args: Vec<&str> = query.split_whitespace().collect();
+                match git_grep(&repo_root, &args) {
+                    Ok(out) => {
+                        let hl = highlight_git_grep(&out);
+                        self.update_virtual_buffer_preserving_line(id, &out, hl);
+                        self.status_message = "Refreshed git grep".into();
+                        Some(true)
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to refresh git grep: {e}");
+                        Some(false)
+                    }
+                }
+            }
+            BufferKind::GitDiff { title, repo_root } => {
+                let res = if title.is_empty() || title == "repo" {
+                    git_diff(&repo_root, None)
+                } else {
+                    let candidate = repo_root.join(&title);
+                    if candidate.exists() {
+                        git_diff(&repo_root, Some(&candidate))
+                    } else {
+                        let mut args = vec!["diff"];
+                        args.extend(title.split_whitespace());
+                        run_git(&repo_root, &args)
+                    }
+                };
+                match res {
+                    Ok(out) => {
+                        let text = if out.trim().is_empty() {
+                            "(no diff)\n".to_string()
+                        } else {
+                            out
+                        };
+                        let hl = highlight_git_diff(&text);
+                        self.update_virtual_buffer_preserving_line(id, &text, hl);
+                        self.status_message = "Refreshed git diff".into();
+                        Some(true)
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to refresh git diff: {e}");
+                        Some(false)
+                    }
+                }
+            }
+            BufferKind::GitObject { spec, repo_root } => {
+                let res = if let Some(rest) = spec.strip_prefix("git ") {
+                    let tokens: Vec<&str> = rest.split_whitespace().collect();
+                    run_git(&repo_root, &tokens).map(|out| {
+                        let is_diff = out.contains("diff --git ") || out.contains("@@ ");
+                        (out, is_diff)
+                    })
+                } else {
+                    resolve_fugitive_object(&repo_root, &spec, None).and_then(|resolved| {
+                        match resolved {
+                            ResolvedFugitiveObject::GitObject {
+                                content,
+                                is_diff_or_commit,
+                                ..
+                            } => Ok((content, is_diff_or_commit)),
+                            ResolvedFugitiveObject::WorktreeFile(path) => {
+                                Ok((std::fs::read_to_string(path)?, false))
+                            }
+                            ResolvedFugitiveObject::Status => {
+                                git_show(&repo_root, &spec).map(|out| (out, true))
+                            }
+                        }
+                    })
+                };
+                match res {
+                    Ok((content, is_diff)) => {
+                        let hl = if is_diff {
+                            highlight_git_diff(&content)
+                        } else {
+                            Vec::new()
+                        };
+                        self.update_virtual_buffer_preserving_line(id, &content, hl);
+                        self.status_message = "Refreshed git object".into();
+                        Some(true)
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to refresh git object: {e}");
+                        Some(false)
+                    }
+                }
+            }
+            _ => None,
         }
     }
 
