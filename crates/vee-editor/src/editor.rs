@@ -174,6 +174,10 @@ pub struct Editor {
     last_viewport_text_width: usize,
     /// Temporary highlight-on-yank overlay: `(buffer_id, char_ranges, expires_at)`.
     pub yank_highlight: Option<(BufferId, Vec<(usize, usize)>, std::time::Instant)>,
+    /// Saved cursor & scroll position before incremental search (`/` or `?`) for Esc restoration.
+    search_origin: Option<(BufferId, CursorSet, usize, usize)>,
+    /// Live match char ranges highlighted while typing a `/` or `?` search query.
+    pub incsearch_matches: Vec<(usize, usize)>,
 
     // Subsystem state
     pub oil_views: HashMap<BufferId, OilView>,
@@ -273,6 +277,8 @@ impl Editor {
             last_viewport_height: 30,
             last_viewport_text_width: 80,
             yank_highlight: None,
+            search_origin: None,
+            incsearch_matches: Vec::new(),
             oil_views: HashMap::new(),
             pending_oil_ops: None,
             git_root,
@@ -2829,10 +2835,12 @@ impl Editor {
             }
             KeyCode::Char('/') => {
                 self.cmd_input.clear();
+                self.begin_incsearch();
                 self.mode = Mode::Command(CmdKind::SearchForward);
             }
             KeyCode::Char('?') => {
                 self.cmd_input.clear();
+                self.begin_incsearch();
                 self.mode = Mode::Command(CmdKind::SearchBackward);
             }
             KeyCode::Char('n') => self.search_next(self.last_search_forward),
@@ -4794,17 +4802,30 @@ impl Editor {
                 }
                 self.cmd_input.pop();
             }
+            match kind {
+                CmdKind::SearchForward => self.update_incsearch(true),
+                CmdKind::SearchBackward => self.update_incsearch(false),
+                _ => {}
+            }
             return;
         }
 
         match key.code {
             KeyCode::Esc => {
                 self.cmd_input.clear();
+                self.cancel_incsearch();
                 self.mode = Mode::Normal;
             }
             KeyCode::Backspace => {
                 if self.cmd_input.pop().is_none() {
+                    self.cancel_incsearch();
                     self.mode = Mode::Normal;
+                } else {
+                    match kind {
+                        CmdKind::SearchForward => self.update_incsearch(true),
+                        CmdKind::SearchBackward => self.update_incsearch(false),
+                        _ => {}
+                    }
                 }
             }
             KeyCode::Enter => {
@@ -4813,14 +4834,10 @@ impl Editor {
                 match kind {
                     CmdKind::Ex => self.execute_ex_command(&input).await,
                     CmdKind::SearchForward => {
-                        self.last_search = input;
-                        self.last_search_forward = true;
-                        self.search_next(true);
+                        self.confirm_incsearch(input, true);
                     }
                     CmdKind::SearchBackward => {
-                        self.last_search = input;
-                        self.last_search_forward = false;
-                        self.search_next(false);
+                        self.confirm_incsearch(input, false);
                     }
                     CmdKind::HopPattern { for_visual } => {
                         if !input.is_empty() {
@@ -4829,7 +4846,14 @@ impl Editor {
                     }
                 }
             }
-            KeyCode::Char(c) => self.cmd_input.push(c),
+            KeyCode::Char(c) => {
+                self.cmd_input.push(c);
+                match kind {
+                    CmdKind::SearchForward => self.update_incsearch(true),
+                    CmdKind::SearchBackward => self.update_incsearch(false),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -6068,6 +6092,98 @@ impl Editor {
         }
     }
 
+    fn begin_incsearch(&mut self) {
+        let id = self.active_buffer;
+        let buf = self.active();
+        self.search_origin = Some((id, buf.cursors.clone(), buf.scroll_line, buf.scroll_col));
+        self.incsearch_matches.clear();
+    }
+
+    fn cancel_incsearch(&mut self) {
+        self.incsearch_matches.clear();
+        if let Some((bid, cursors, scroll_line, scroll_col)) = self.search_origin.take()
+            && let Some(buf) = self.buffers.get_mut(&bid)
+        {
+            buf.cursors = cursors;
+            buf.scroll_line = scroll_line;
+            buf.scroll_col = scroll_col;
+        }
+    }
+
+    fn update_incsearch(&mut self, forward: bool) {
+        self.incsearch_matches.clear();
+        if self.cmd_input.is_empty() {
+            if let Some((bid, cursors, scroll_line, scroll_col)) = &self.search_origin
+                && let Some(buf) = self.buffers.get_mut(bid)
+            {
+                buf.cursors = cursors.clone();
+                buf.scroll_line = *scroll_line;
+                buf.scroll_col = *scroll_col;
+            }
+            return;
+        }
+
+        let matches = motion::find_all_occurrences(&self.active().rope, &self.cmd_input);
+        let origin_pos = self
+            .search_origin
+            .as_ref()
+            .filter(|(bid, _, _, _)| *bid == self.active_buffer)
+            .map(|(_, cs, _, _)| cs.primary().head)
+            .unwrap_or_else(|| self.active().cursors.primary().head);
+
+        let target = if forward {
+            matches
+                .iter()
+                .find(|&&(s, _)| s >= origin_pos)
+                .or_else(|| matches.first())
+                .copied()
+        } else {
+            matches
+                .iter()
+                .rev()
+                .find(|&&(s, _)| s < origin_pos)
+                .or_else(|| matches.last())
+                .copied()
+        };
+
+        self.incsearch_matches = matches;
+        if let Some((s, _)) = target {
+            self.active_mut().cursors = CursorSet::single(Cursor::point(s));
+        } else if let Some((bid, cursors, scroll_line, scroll_col)) = &self.search_origin
+            && let Some(buf) = self.buffers.get_mut(bid)
+        {
+            buf.cursors = cursors.clone();
+            buf.scroll_line = *scroll_line;
+            buf.scroll_col = *scroll_col;
+        }
+    }
+
+    fn confirm_incsearch(&mut self, input: String, forward: bool) {
+        let origin = self.search_origin.take();
+        self.incsearch_matches.clear();
+        if input.is_empty() {
+            if let Some((bid, cursors, scroll_line, scroll_col)) = origin
+                && let Some(buf) = self.buffers.get_mut(&bid)
+            {
+                buf.cursors = cursors;
+                buf.scroll_line = scroll_line;
+                buf.scroll_col = scroll_col;
+            }
+            return;
+        }
+        // Restore origin momentarily so `search_next` records jump from origin and advances from it
+        if let Some((bid, cursors, scroll_line, scroll_col)) = origin
+            && let Some(buf) = self.buffers.get_mut(&bid)
+        {
+            buf.cursors = cursors;
+            buf.scroll_line = scroll_line;
+            buf.scroll_col = scroll_col;
+        }
+        self.last_search = input;
+        self.last_search_forward = forward;
+        self.search_next(forward);
+    }
+
     fn search_next(&mut self, forward: bool) {
         if self.last_search.is_empty() {
             return;
@@ -6338,6 +6454,10 @@ impl Editor {
             } else {
                 self.yank_highlight = None;
             }
+        }
+
+        if !self.incsearch_matches.is_empty() {
+            highlight_ranges.extend(self.incsearch_matches.iter().copied());
         }
 
         let opts = ViewportOptions {
@@ -7561,5 +7681,50 @@ mod tests {
         ed.config.highlight_yank = false;
         send_keys(&mut ed, &[key('y'), key('y')]).await;
         assert!(ed.yank_highlight.is_none());
+    }
+
+    #[tokio::test]
+    async fn e2e_incremental_search_highlights_and_jumps_as_you_type() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("incsearch.txt");
+        std::fs::write(&file, "alpha beta\ngamma needle delta\nneedle again\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        assert_eq!(ed.active().cursors.primary().head, 0);
+
+        // Type `/nee` without pressing Enter -> live matches populated and cursor previews first match!
+        send_keys(&mut ed, &[key('/'), key('n'), key('e'), key('e')]).await;
+        assert_eq!(ed.incsearch_matches.len(), 2);
+        let first_needle = "alpha beta\ngamma ".len();
+        assert_eq!(ed.active().cursors.primary().head, first_needle);
+
+        // Press Esc -> restores cursor back to 0 and clears live matches
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().cursors.primary().head, 0);
+        assert!(ed.incsearch_matches.is_empty());
+
+        // Type `/needle<Enter>` -> confirms jump to first match
+        send_keys(
+            &mut ed,
+            &[
+                key('/'),
+                key('n'),
+                key('e'),
+                key('e'),
+                key('d'),
+                key('l'),
+                key('e'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().cursors.primary().head, first_needle);
+        assert!(ed.incsearch_matches.is_empty());
     }
 }
