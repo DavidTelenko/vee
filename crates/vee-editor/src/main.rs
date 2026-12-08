@@ -25,7 +25,12 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(stdout(), cursor::Show, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout(),
+            cursor::SetCursorStyle::DefaultUserShape,
+            cursor::Show,
+            LeaveAlternateScreen
+        );
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -52,11 +57,23 @@ async fn main() -> Result<()> {
     let (w, h) = terminal::size()?;
     let mut surface = Surface::new(w, h);
     let mut out = stdout();
+    let mut last_cursor_shape = None;
 
     loop {
         editor.poll_lsp_events();
-        let _cursor_pos = editor.render(&mut surface);
+        let cursor_pos = editor.render(&mut surface);
         surface.flush(&mut out)?;
+
+        let desired_shape = editor.desired_cursor_shape();
+        if last_cursor_shape != Some(desired_shape) {
+            execute!(out, desired_shape.to_crossterm())?;
+            last_cursor_shape = Some(desired_shape);
+        }
+        if let Some((cx, cy)) = cursor_pos {
+            execute!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+        } else {
+            execute!(out, cursor::Hide)?;
+        }
 
         if editor.should_quit {
             break;

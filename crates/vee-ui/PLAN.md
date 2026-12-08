@@ -1,10 +1,6 @@
-# Plan: Lualine Statusline with Devicons & Gruvbox Theme
+# Plan: Configurable Insert-Mode Line Cursor (Neovim `guicursor`-style)
 
-1. Add `crates/vee-ui/src/lualine.rs` implementing a modular `lualine.nvim`-style 6-section statusline (`a`, `b`, `c` left; `x`, `y`, `z` right):
-   - Configurable section/component separators (`left = ""`, `right = ""` by default), icons toggle, single-char mode option, filename path style + modified/readonly symbols (``/``), diff symbols (` `/` `/` `), lsp_status icon/done/ignore_lsp (``/``).
-   - Built-in components: `mode`, `diagnostics`, `filename` (with `nvim-web-devicons` colored icon from `icons::file_icon`/`icons::directory_icon`), `lsp_status`, `diff`, `location`, `branch`, `filetype`, `progress`, `multicursor`.
-   - Exact Gruvbox lualine per-mode palette matching `~/.configs/configs/nvim/lua/helpers/lualine/themes/gruvbox.lua`, with proper powerline separator fg/bg transitions and empty-section collapsing.
-2. Expose `LualineOptions` in `ViewportOptions` and delegate `render_statusline` in `crates/vee-ui/src/viewport.rs` to `lualine::render_lualine`.
-3. Add `[lualine]` configuration to `crates/vee-editor/src/config.rs` and `runtime/config.toml` mirroring `~/.configs/configs/nvim/lua/plugins/core/lualine.lua`.
-4. Pass `relative_path`, active `lsp_clients`, and `lualine` options from `Editor::render`.
-5. Add unit tests verifying devicon rendering, section separators, mode colors, diagnostics, diff counts, and LSP status.
+1. Add `CursorShape` (`Block`, `Bar`, `Underline`, `BlinkingBlock`, `BlinkingBar`, `BlinkingUnderline`) and `CursorShapeConfig` (`[cursor]` in `config.toml`) to `crates/vee-editor/src/config.rs`, defaulting to `normal = "block"`, `insert = "bar"`, `visual = "block"`, `replace = "underline"`, `command = "bar"`.
+2. Add `cursor_is_block: bool` to `ViewportOptions` in `crates/vee-ui/src/viewport.rs` so that when the active mode uses a bar/underline terminal cursor (e.g. Insert mode), the primary cursor cell is NOT painted as a solid block (while secondary multicursors remain highlighted).
+3. Add `Editor::desired_cursor_shape(&self) -> CursorShape` in `crates/vee-editor/src/editor.rs`, and update `crates/vee-editor/src/main.rs` to apply `crossterm::cursor::SetCursorStyle`, `MoveTo`, and `Show` for the active cursor (and restore `DefaultUserShape` on exit).
+4. Document `[cursor]` in `runtime/config.toml` and add unit tests for cursor shape parsing and insert-mode rendering.

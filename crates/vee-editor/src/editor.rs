@@ -18,7 +18,7 @@ use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{HopHint, Overlay, Surface, Theme, ViewportOptions, render_buffer, render_overlay};
 
-use crate::config::{EditorConfig, LanguagesConfig};
+use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
 use crate::fugitive::FugitivePrefix;
 use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
 
@@ -5517,6 +5517,21 @@ impl Editor {
         }
     }
 
+    /// Returns the configured terminal cursor shape for the current editor mode.
+    pub fn desired_cursor_shape(&self) -> CursorShape {
+        if self.finder.is_some() {
+            return CursorShape::parse(&self.config.cursor.insert);
+        }
+        let raw = match self.mode {
+            Mode::Insert => &self.config.cursor.insert,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => &self.config.cursor.visual,
+            Mode::Replace => &self.config.cursor.replace,
+            Mode::Command(_) => &self.config.cursor.command,
+            Mode::Normal => &self.config.cursor.normal,
+        };
+        CursorShape::parse(raw)
+    }
+
     /// Ensures the viewport scroll follows the primary cursor (respecting `scrolloff`),
     /// refreshes viewport-only Tree-sitter highlights if needed, then renders to `surface`.
     pub fn render(&mut self, surface: &mut Surface) -> Option<(u16, u16)> {
@@ -5629,6 +5644,7 @@ impl Editor {
             is_visual: matches!(self.mode, Mode::Visual | Mode::VisualBlock),
             is_visual_line: self.mode == Mode::VisualLine,
             is_insert: self.mode == Mode::Insert,
+            cursor_is_block: self.desired_cursor_shape().is_block(),
             git_branch: self.git_branch.clone(),
             status_message: self.status_message.clone(),
             cmdline,
@@ -5639,13 +5655,19 @@ impl Editor {
             lualine: self.config.lualine.to_options(),
         };
 
+        let cmdline_cursor = opts.cmdline.as_ref().map(|c| {
+            let cx = (c.chars().count() as u16).min(surface.width.saturating_sub(1));
+            (cx, surface.height.saturating_sub(1))
+        });
+
         let cursor_pos = render_buffer(surface, self.active(), &self.theme, &opts);
 
         if let Some(overlay) = &self.overlay {
             render_overlay(surface, overlay, &self.theme);
+            return None;
         }
 
-        cursor_pos
+        cmdline_cursor.or(cursor_pos)
     }
 }
 
@@ -5969,6 +5991,33 @@ mod tests {
         // Ctrl+U clears the prompt
         send_keys(&mut ed, &[ctrl('u')]).await;
         assert_eq!(prompt(&ed), "");
+    }
+
+    #[tokio::test]
+    async fn e2e_insert_mode_uses_configurable_line_cursor_shape() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::from_toml_str(
+            r#"
+            [cursor]
+            normal = "block"
+            insert = "line"
+            replace = "underline"
+            "#,
+        )
+        .unwrap();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
+
+        send_keys(&mut ed, &[key('i')]).await;
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Bar);
+        assert!(!ed.desired_cursor_shape().is_block());
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
+
+        send_keys(&mut ed, &[key('R')]).await;
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Underline);
     }
 
     #[tokio::test]

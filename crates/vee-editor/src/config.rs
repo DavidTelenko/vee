@@ -220,6 +220,69 @@ impl LualineConfig {
     }
 }
 
+/// Terminal cursor shape (mirrors Neovim `guicursor` shapes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
+    BlinkingBlock,
+    BlinkingBar,
+    BlinkingUnderline,
+}
+
+impl CursorShape {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bar" | "line" | "beam" | "ver" | "steady_bar" => Self::Bar,
+            "underline" | "hor" | "steady_underline" => Self::Underline,
+            "blinking_block" | "blink_block" => Self::BlinkingBlock,
+            "blinking_bar" | "blinking_line" | "blink_bar" | "blink_line" => Self::BlinkingBar,
+            "blinking_underline" | "blink_underline" => Self::BlinkingUnderline,
+            _ => Self::Block,
+        }
+    }
+
+    pub fn is_block(self) -> bool {
+        matches!(self, Self::Block | Self::BlinkingBlock)
+    }
+
+    pub fn to_crossterm(self) -> crossterm::cursor::SetCursorStyle {
+        use crossterm::cursor::SetCursorStyle;
+        match self {
+            Self::Block => SetCursorStyle::SteadyBlock,
+            Self::Bar => SetCursorStyle::SteadyBar,
+            Self::Underline => SetCursorStyle::SteadyUnderScore,
+            Self::BlinkingBlock => SetCursorStyle::BlinkingBlock,
+            Self::BlinkingBar => SetCursorStyle::BlinkingBar,
+            Self::BlinkingUnderline => SetCursorStyle::BlinkingUnderScore,
+        }
+    }
+}
+
+/// Per-mode terminal cursor shapes (`[cursor]` in `config.toml`), like Neovim's `guicursor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CursorShapeConfig {
+    pub normal: String,
+    pub insert: String,
+    pub visual: String,
+    pub replace: String,
+    pub command: String,
+}
+
+impl Default for CursorShapeConfig {
+    fn default() -> Self {
+        Self {
+            normal: "block".to_string(),
+            insert: "bar".to_string(),
+            visual: "block".to_string(),
+            replace: "underline".to_string(),
+            command: "bar".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct EditorOverrides {
@@ -268,6 +331,9 @@ pub struct EditorConfig {
     /// `lualine.nvim`-style statusline settings (`[lualine]`).
     #[serde(default)]
     pub lualine: LualineConfig,
+    /// Per-mode terminal cursor shapes (`[cursor]`).
+    #[serde(default)]
+    pub cursor: CursorShapeConfig,
 }
 
 impl Default for EditorConfig {
@@ -290,6 +356,7 @@ impl Default for EditorConfig {
             spider: SpiderConfig::default(),
             hop: HopConfig::default(),
             lualine: LualineConfig::default(),
+            cursor: CursorShapeConfig::default(),
         }
     }
 }

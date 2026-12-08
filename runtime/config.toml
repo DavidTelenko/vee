@@ -15,6 +15,14 @@ leader = " "
 format_on_save = false
 enable_lsp = true
 
+# Per-mode terminal cursor shapes (like Neovim `guicursor`: "block" | "bar" | "underline" | "blinking_bar" ...)
+[cursor]
+normal = "block"
+insert = "bar"
+visual = "block"
+replace = "underline"
+command = "bar"
+
 # Zen mode settings (inferred from ~/.configs/configs/nvim/lua/helpers/zen.lua)
 [zen]
 start_enabled = false

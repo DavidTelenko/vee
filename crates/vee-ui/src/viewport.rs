@@ -96,6 +96,9 @@ pub struct ViewportOptions {
     pub is_visual: bool,
     pub is_visual_line: bool,
     pub is_insert: bool,
+    /// When `true`, paint the primary cursor cell with `theme.cursor_primary` block highlight.
+    /// When `false` (e.g. Insert mode bar/line cursor), rely on the terminal's hardware cursor shape.
+    pub cursor_is_block: bool,
     pub git_branch: Option<String>,
     pub status_message: String,
     pub cmdline: Option<String>,
@@ -117,6 +120,7 @@ impl Default for ViewportOptions {
             is_visual: false,
             is_visual_line: false,
             is_insert: false,
+            cursor_is_block: true,
             git_branch: None,
             status_message: String::new(),
             cmdline: None,
@@ -389,7 +393,9 @@ pub fn render_buffer(
                 }
                 if cursor_idx < cursors.len() && cursors[cursor_idx].head == abs_char {
                     if cursor_idx == primary_idx {
-                        style = theme.cursor_primary;
+                        if opts.cursor_is_block {
+                            style = theme.cursor_primary;
+                        }
                         primary_screen_pos = Some((x, y));
                     } else {
                         style = theme.cursor_secondary;
@@ -398,7 +404,9 @@ pub fn render_buffer(
                     && let Some(is_prim) = concealed_cursor_is_primary.take()
                 {
                     if is_prim {
-                        style = theme.cursor_primary;
+                        if opts.cursor_is_block {
+                            style = theme.cursor_primary;
+                        }
                         primary_screen_pos = Some((x, y));
                     } else {
                         style = theme.cursor_secondary;
@@ -421,7 +429,9 @@ pub fn render_buffer(
         }
         if cursor_idx < cursors.len() && cursors[cursor_idx].head == eol_char && x < w {
             if cursor_idx == primary_idx {
-                surface.set(x, y, ' ', theme.cursor_primary);
+                if opts.cursor_is_block {
+                    surface.set(x, y, ' ', theme.cursor_primary);
+                }
                 primary_screen_pos = Some((x, y));
             } else {
                 surface.set(x, y, ' ', theme.cursor_secondary);
@@ -430,7 +440,9 @@ pub fn render_buffer(
             && x < w
         {
             if is_prim {
-                surface.set(x, y, ' ', theme.cursor_primary);
+                if opts.cursor_is_block {
+                    surface.set(x, y, ' ', theme.cursor_primary);
+                }
                 primary_screen_pos = Some((x, y));
             } else {
                 surface.set(x, y, ' ', theme.cursor_secondary);
