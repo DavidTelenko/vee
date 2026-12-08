@@ -43,42 +43,78 @@
 "keyword" = { fg = "bright_red" }
 "keyword.control" = { fg = "bright_red" }
 "keyword.control.import" = { fg = "bright_aqua" }
+"keyword.import" = { fg = "bright_aqua" }
 "keyword.directive" = { fg = "bright_aqua" }
 "keyword.operator" = { fg = "bright_red" }
 "keyword.storage" = { fg = "bright_red" }
+"keyword.return" = { fg = "bright_red" }
+"keyword.conditional" = { fg = "bright_red" }
+"keyword.repeat" = { fg = "bright_red" }
+"keyword.exception" = { fg = "bright_red" }
+"keyword.function" = { fg = "bright_red" }
+"keyword.type" = { fg = "bright_red" }
+"keyword.coroutine" = { fg = "bright_red" }
 
 "function" = { fg = "bright_green", modifiers = ["bold"] }
+"function.call" = { fg = "bright_green", modifiers = ["bold"] }
 "function.builtin" = { fg = "bright_orange", modifiers = ["bold"] }
 "function.macro" = { fg = "bright_aqua" }
 "function.method" = { fg = "bright_green", modifiers = ["bold"] }
 
 "type" = { fg = "bright_yellow" }
 "type.builtin" = { fg = "bright_yellow" }
+"type.definition" = { fg = "bright_yellow" }
 "constructor" = { fg = "bright_yellow" }
 "namespace" = { fg = "bright_aqua" }
 "module" = { fg = "bright_aqua" }
+"module.builtin" = { fg = "bright_orange" }
 
 "string" = { fg = "bright_green" }
+"string.escape" = { fg = "bright_orange" }
+"string.regexp" = { fg = "bright_orange" }
 "string.special" = { fg = "bright_orange" }
+"string.documentation" = { fg = "gray" }
+"character" = { fg = "bright_purple" }
+"character.special" = { fg = "bright_orange" }
+"number" = { fg = "bright_purple" }
+"number.float" = { fg = "bright_purple" }
+"boolean" = { fg = "bright_purple" }
 "constant" = { fg = "bright_purple" }
 "constant.builtin" = { fg = "bright_purple" }
+"constant.macro" = { fg = "bright_aqua" }
 "constant.character" = { fg = "bright_purple" }
 "constant.numeric" = { fg = "bright_purple" }
 
 "comment" = { fg = "gray" }
+"comment.documentation" = { fg = "gray" }
+"comment.todo" = { fg = "bright_yellow", modifiers = ["bold"] }
+"comment.warning" = { fg = "bright_orange", modifiers = ["bold"] }
+"comment.error" = { fg = "bright_red", modifiers = ["bold"] }
+"comment.note" = { fg = "bright_blue", modifiers = ["bold"] }
 "operator" = { fg = "bright_orange" }
 "punctuation" = { fg = "bright_orange" }
 "punctuation.delimiter" = { fg = "bright_orange" }
 "punctuation.bracket" = { fg = "bright_orange" }
+"punctuation.special" = { fg = "bright_orange" }
 
 "variable" = { fg = "light1" }
 "variable.builtin" = { fg = "bright_orange" }
 "variable.parameter" = { fg = "bright_blue" }
+"variable.member" = { fg = "bright_blue" }
 "variable.other.member" = { fg = "bright_blue" }
 "property" = { fg = "bright_blue" }
 "attribute" = { fg = "bright_aqua" }
+"attribute.builtin" = { fg = "bright_aqua" }
 "tag" = { fg = "bright_orange" }
+"tag.attribute" = { fg = "bright_blue" }
+"tag.delimiter" = { fg = "bright_orange" }
+"tag.builtin" = { fg = "bright_orange" }
 "label" = { fg = "bright_red" }
+"markup.heading" = { fg = "bright_green", modifiers = ["bold"] }
+"markup.strong" = { fg = "light1", modifiers = ["bold"] }
+"markup.link" = { fg = "bright_blue", modifiers = ["underlined"] }
+"markup.raw" = { fg = "bright_aqua" }
+"markup.list" = { fg = "bright_orange" }
 
 [palette]
 bg = "#000000"

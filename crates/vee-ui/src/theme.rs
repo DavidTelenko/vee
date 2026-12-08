@@ -260,6 +260,12 @@ impl Theme {
             "fugitive.blame.hash.5" => &["tag", "operator"],
             "diff.hunk" => &["function.macro", "diff.delta", "attribute"],
             "diff.header" => &["keyword.directive", "label", "comment"],
+            "variable.member" => &["variable.other.member", "property"],
+            "keyword.import" => &["keyword.control.import", "keyword"],
+            "string.escape" | "string.regexp" => &["string.special", "constant.character"],
+            "character.special" => &["string.special", "constant.character"],
+            "constant.macro" => &["function.macro", "constant"],
+            "module.builtin" => &["variable.builtin", "namespace"],
             _ => &[],
         };
         for scope in exact_fallback {

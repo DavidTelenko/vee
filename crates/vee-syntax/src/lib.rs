@@ -7,8 +7,8 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Result, anyhow};
 use ropey::Rope;
 use tree_sitter::{
-    InputEdit, Language, Node, Parser, Point, Query, QueryCursor, StreamingIterator, TextProvider,
-    Tree,
+    InputEdit, Language, Node, Parser, Point, Query, QueryCursor, QueryMatch, QueryPredicateArg,
+    StreamingIterator, TextProvider, Tree,
 };
 use vee_core::{ByteEdit, HighlightSpan};
 
@@ -128,9 +128,71 @@ impl<'a> TextProvider<&'a [u8]> for RopeTextProvider<'a> {
     }
 }
 
-/// Maps any Tree-sitter capture name to a static root category to avoid per-span `String` allocations.
+/// Maps any `nvim-treesitter` capture name to a static `&'static str`, preserving
+/// hierarchical sub-captures so themes can color parameters, fields, macros, builtins,
+/// imports, escape sequences, doc comments, and markup distinctly (matching Neovim).
 #[inline]
 fn intern_capture(name: &str) -> &'static str {
+    // Exact / multi-segment `nvim-treesitter` captures first
+    match name {
+        "variable.parameter" | "variable.parameter.builtin" => return "variable.parameter",
+        "variable.member" => return "variable.member",
+        "variable.builtin" => return "variable.builtin",
+        "function.builtin" => return "function.builtin",
+        "function.macro" => return "function.macro",
+        "function.method" | "function.method.call" => return "function.method",
+        "function.call" => return "function.call",
+        "type.builtin" => return "type.builtin",
+        "type.definition" => return "type.definition",
+        "constant.builtin" => return "constant.builtin",
+        "constant.macro" => return "constant.macro",
+        "string.escape" => return "string.escape",
+        "string.regexp" => return "string.regexp",
+        "string.special" | "string.special.symbol" | "string.special.url" | "string.special.path" => {
+            return "string.special";
+        }
+        "string.documentation" => return "string.documentation",
+        "character.special" => return "character.special",
+        "number.float" => return "number.float",
+        "keyword.import" => return "keyword.import",
+        "keyword.directive" | "keyword.directive.define" => return "keyword.directive",
+        "keyword.return" => return "keyword.return",
+        "keyword.operator" => return "keyword.operator",
+        "keyword.conditional" | "keyword.conditional.ternary" => return "keyword.conditional",
+        "keyword.repeat" => return "keyword.repeat",
+        "keyword.exception" => return "keyword.exception",
+        "keyword.function" => return "keyword.function",
+        "keyword.modifier" | "keyword.storage" => return "keyword.storage",
+        "keyword.type" => return "keyword.type",
+        "keyword.coroutine" => return "keyword.coroutine",
+        "punctuation.bracket" => return "punctuation.bracket",
+        "punctuation.delimiter" => return "punctuation.delimiter",
+        "punctuation.special" => return "punctuation.special",
+        "comment.documentation" => return "comment.documentation",
+        "comment.error" => return "comment.error",
+        "comment.warning" => return "comment.warning",
+        "comment.todo" => return "comment.todo",
+        "comment.note" => return "comment.note",
+        "module.builtin" => return "module.builtin",
+        "attribute.builtin" => return "attribute.builtin",
+        "tag.attribute" => return "tag.attribute",
+        "tag.delimiter" => return "tag.delimiter",
+        "tag.builtin" => return "tag.builtin",
+        "markup.heading" | "markup.heading.1" | "markup.heading.2" | "markup.heading.3"
+        | "markup.heading.4" | "markup.heading.5" | "markup.heading.6" => return "markup.heading",
+        "markup.strong" => return "markup.strong",
+        "markup.italic" => return "markup.italic",
+        "markup.link" | "markup.link.label" | "markup.link.url" => return "markup.link",
+        "markup.raw" | "markup.raw.block" => return "markup.raw",
+        "markup.list" | "markup.list.checked" | "markup.list.unchecked" => return "markup.list",
+        "diff.plus" => return "diff.plus",
+        "diff.minus" => return "diff.minus",
+        "diff.delta" => return "diff.delta",
+        // Non-visual directives emitted by nvim-treesitter
+        "spell" | "nospell" | "none" | "conceal" => return "",
+        _ => {}
+    }
+
     let root = name.split('.').next().unwrap_or(name);
     match root {
         "keyword" => "keyword",
@@ -160,8 +222,336 @@ fn intern_capture(name: &str) -> &'static str {
         "parameter" => "parameter",
         "tag" => "tag",
         "label" => "label",
+        "markup" => "markup",
+        "diff" => "diff",
         _ => "",
     }
+}
+
+/// Lightweight Lua pattern matcher supporting the subset used by `nvim-treesitter`
+/// `#lua-match?` predicates: `^`, `$`, `.`, `*`, `+`, `?`, `[...]` / `[^...]`, and `%d`/`%u`/`%l`/`%a`/`%w`/`%s`/`%%`.
+fn lua_pattern_match(text: &str, pat: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pat.chars().collect();
+    let anchored_start = p.first() == Some(&'^');
+    let p_slice = if anchored_start { &p[1..] } else { &p[..] };
+    if anchored_start {
+        lua_match_here(&t, 0, p_slice, 0)
+    } else {
+        (0..=t.len()).any(|start| lua_match_here(&t, start, p_slice, 0))
+    }
+}
+
+fn lua_class_matches(class_ch: char, c: char) -> bool {
+    match class_ch {
+        'd' => c.is_ascii_digit(),
+        'u' => c.is_ascii_uppercase(),
+        'l' => c.is_ascii_lowercase(),
+        'a' => c.is_ascii_alphabetic(),
+        'w' => c.is_ascii_alphanumeric(),
+        's' => c.is_ascii_whitespace(),
+        'p' => c.is_ascii_punctuation(),
+        other => c == other,
+    }
+}
+
+/// Parses a single Lua pattern atom starting at `p[pi]`, returning `(next_pi, matcher)`.
+fn parse_lua_atom(p: &[char], pi: usize) -> Option<(usize, impl Fn(char) -> bool + '_)> {
+    let ch = *p.get(pi)?;
+    let (next_pi, kind) = match ch {
+        '.' => (pi + 1, 0u8),
+        '%' => (pi + 2, 1u8),
+        '[' => {
+            let mut j = pi + 1;
+            if j < p.len() && p[j] == '^' {
+                j += 1;
+            }
+            if j < p.len() && p[j] == ']' {
+                j += 1;
+            }
+            while j < p.len() && p[j] != ']' {
+                if p[j] == '%' && j + 1 < p.len() {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            let end = if j < p.len() { j + 1 } else { j };
+            (end, 2u8)
+        }
+        _ => (pi + 1, 3u8),
+    };
+    let atom_slice = &p[pi..next_pi.min(p.len())];
+    Some((next_pi, move |c: char| match kind {
+        0 => true,
+        1 => atom_slice
+            .get(1)
+            .is_some_and(|&cc| lua_class_matches(cc, c)),
+        2 => {
+            if atom_slice.len() < 2 {
+                return false;
+            }
+            let inner_end = if atom_slice.last() == Some(&']') {
+                atom_slice.len() - 1
+            } else {
+                atom_slice.len()
+            };
+            let mut inner = &atom_slice[1..inner_end];
+            let negated = inner.first() == Some(&'^');
+            if negated {
+                inner = &inner[1..];
+            }
+            let mut matched = false;
+            let mut i = 0;
+            while i < inner.len() {
+                if inner[i] == '%' && i + 1 < inner.len() {
+                    if lua_class_matches(inner[i + 1], c) {
+                        matched = true;
+                        break;
+                    }
+                    i += 2;
+                } else if i + 2 < inner.len() && inner[i + 1] == '-' {
+                    if c >= inner[i] && c <= inner[i + 2] {
+                        matched = true;
+                        break;
+                    }
+                    i += 3;
+                } else {
+                    if c == inner[i] {
+                        matched = true;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if negated { !matched } else { matched }
+        }
+        _ => atom_slice.first() == Some(&c),
+    }))
+}
+
+fn lua_match_here(t: &[char], ti: usize, p: &[char], pi: usize) -> bool {
+    if pi >= p.len() {
+        return true;
+    }
+    if p[pi] == '$' && pi + 1 == p.len() {
+        return ti == t.len();
+    }
+    let Some((after_atom, atom_fn)) = parse_lua_atom(p, pi) else {
+        return false;
+    };
+    match p.get(after_atom) {
+        Some('*') => {
+            let mut end = ti;
+            while end < t.len() && atom_fn(t[end]) {
+                end += 1;
+            }
+            for k in (ti..=end).rev() {
+                if lua_match_here(t, k, p, after_atom + 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        Some('+') => {
+            if ti >= t.len() || !atom_fn(t[ti]) {
+                return false;
+            }
+            let mut end = ti + 1;
+            while end < t.len() && atom_fn(t[end]) {
+                end += 1;
+            }
+            for k in ((ti + 1)..=end).rev() {
+                if lua_match_here(t, k, p, after_atom + 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        Some('?') => {
+            if ti < t.len() && atom_fn(t[ti]) && lua_match_here(t, ti + 1, p, after_atom + 1) {
+                return true;
+            }
+            lua_match_here(t, ti, p, after_atom + 1)
+        }
+        _ => ti < t.len() && atom_fn(t[ti]) && lua_match_here(t, ti + 1, p, after_atom),
+    }
+}
+
+/// Evaluates `nvim-treesitter` general predicates (`#any-of?`, `#not-any-of?`, `#lua-match?`,
+/// `#not-lua-match?`, `#contains?`, `#has-ancestor?`, `#not-has-ancestor?`, `#not-has-parent?`).
+fn eval_general_predicates(query: &Query, mat: &QueryMatch<'_, '_>, rope: &Rope) -> bool {
+    let preds = query.general_predicates(mat.pattern_index);
+    if preds.is_empty() {
+        return true;
+    }
+    for pred in preds {
+        let op = pred.operator.as_ref();
+        let args = pred.args.as_ref();
+        let Some(QueryPredicateArg::Capture(cap_id)) = args.first() else {
+            continue;
+        };
+        let Some(node) = mat
+            .captures
+            .iter()
+            .find(|c| c.index == *cap_id)
+            .map(|c| c.node)
+        else {
+            continue;
+        };
+
+        match op {
+            "any-of?" | "not-any-of?" => {
+                let s = node.start_byte().min(rope.len_bytes());
+                let e = node.end_byte().min(rope.len_bytes());
+                let text = rope.byte_slice(s..e).to_string();
+                let found = args[1..].iter().any(|a| match a {
+                    QueryPredicateArg::String(val) => val.as_ref() == text.as_str(),
+                    _ => false,
+                });
+                if (op == "any-of?" && !found) || (op == "not-any-of?" && found) {
+                    return false;
+                }
+            }
+            "lua-match?" | "not-lua-match?" => {
+                if let Some(QueryPredicateArg::String(pat)) = args.get(1) {
+                    let s = node.start_byte().min(rope.len_bytes());
+                    let e = node.end_byte().min(rope.len_bytes());
+                    let text = rope.byte_slice(s..e).to_string();
+                    let matched = lua_pattern_match(&text, pat.as_ref());
+                    if (op == "lua-match?" && !matched) || (op == "not-lua-match?" && matched) {
+                        return false;
+                    }
+                }
+            }
+            "contains?" | "not-contains?" => {
+                let s = node.start_byte().min(rope.len_bytes());
+                let e = node.end_byte().min(rope.len_bytes());
+                let text = rope.byte_slice(s..e).to_string();
+                let all_found = args[1..].iter().all(|a| match a {
+                    QueryPredicateArg::String(sub) => text.contains(sub.as_ref()),
+                    _ => true,
+                });
+                if (op == "contains?" && !all_found) || (op == "not-contains?" && all_found) {
+                    return false;
+                }
+            }
+            "has-ancestor?" | "not-has-ancestor?" => {
+                let mut cur = node.parent();
+                let mut found = false;
+                while let Some(p) = cur {
+                    let k = p.kind();
+                    if args[1..].iter().any(|a| match a {
+                        QueryPredicateArg::String(kind) => kind.as_ref() == k,
+                        _ => false,
+                    }) {
+                        found = true;
+                        break;
+                    }
+                    cur = p.parent();
+                }
+                if (op == "has-ancestor?" && !found) || (op == "not-has-ancestor?" && found) {
+                    return false;
+                }
+            }
+            "has-parent?" | "not-has-parent?" => {
+                let parent_kind = node.parent().map(|p| p.kind());
+                let found = parent_kind.is_some_and(|pk| {
+                    args[1..].iter().any(|a| match a {
+                        QueryPredicateArg::String(kind) => kind.as_ref() == pk,
+                        _ => false,
+                    })
+                });
+                if (op == "has-parent?" && !found) || (op == "not-has-parent?" && found) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Flattens overlapping Tree-sitter captures into strictly sorted, non-overlapping spans.
+/// Matches `nvim-treesitter` precedence:
+/// - For identical byte ranges, the later query pattern/capture wins (e.g. `@function.call` overrides `@variable`).
+/// - For nested ranges, the inner capture overrides the enclosing capture (e.g. `@string.escape` inside `@string`).
+fn resolve_overlapping_spans(mut raw: Vec<(usize, usize, usize, &'static str)>) -> Vec<HighlightSpan> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    // Sort by start ASC, end DESC (outer before inner), order ASC (later pattern last)
+    raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+
+    // Deduplicate identical (start, end), keeping the LAST (highest precedence) capture
+    let mut dedup: Vec<(usize, usize, &'static str)> = Vec::with_capacity(raw.len());
+    for (s, e, _ord, cap) in raw {
+        if let Some(last) = dedup.last_mut()
+            && last.0 == s
+            && last.1 == e
+        {
+            last.2 = cap;
+        } else {
+            dedup.push((s, e, cap));
+        }
+    }
+
+    // Sweep with an active stack to produce strictly non-overlapping spans
+    let mut out: Vec<HighlightSpan> = Vec::with_capacity(dedup.len());
+    let mut stack: Vec<(usize, &'static str)> = Vec::with_capacity(8); // (end_byte, capture)
+    let mut cursor = 0usize;
+
+    for (s, e, cap) in dedup {
+        // Close any enclosing spans that finish at or before `s`
+        while let Some(&(top_end, top_cap)) = stack.last() {
+            if top_end <= s {
+                stack.pop();
+                if cursor < top_end {
+                    out.push(HighlightSpan {
+                        start_byte: cursor,
+                        end_byte: top_end,
+                        capture: Cow::Borrowed(top_cap),
+                    });
+                    cursor = top_end;
+                }
+            } else {
+                break;
+            }
+        }
+        // Emit prefix of currently active enclosing span up to `s`
+        if let Some(&(_, top_cap)) = stack.last()
+            && cursor < s
+        {
+            out.push(HighlightSpan {
+                start_byte: cursor,
+                end_byte: s,
+                capture: Cow::Borrowed(top_cap),
+            });
+        }
+        cursor = cursor.max(s);
+        // Clamp against any partial overlap so stack ends remain monotonic
+        if let Some(&(top_end, _)) = stack.last()
+            && e > top_end
+        {
+            // Rare partial overlap: just extend up to `e` after closing or keep inner priority
+            stack.push((e, cap));
+        } else {
+            stack.push((e, cap));
+        }
+    }
+
+    while let Some((top_end, top_cap)) = stack.pop() {
+        if cursor < top_end {
+            out.push(HighlightSpan {
+                start_byte: cursor,
+                end_byte: top_end,
+                capture: Cow::Borrowed(top_cap),
+            });
+            cursor = top_end;
+        }
+    }
+
+    out
 }
 
 /// Lazy registry of bundled Tree-sitter grammars + `nvim-treesitter` queries
@@ -390,29 +780,31 @@ impl SyntaxState {
 
         self.query_cursor.set_byte_range(byte_range);
         let provider = RopeTextProvider(rope);
-        let mut spans = Vec::new();
+        let mut raw: Vec<(usize, usize, usize, &'static str)> = Vec::new();
+        let mut order = 0usize;
 
         let mut captures =
             self.query_cursor
                 .captures(&grammar.highlights_query, tree.root_node(), provider);
         while let Some((mat, cap_idx)) = captures.next() {
+            if !eval_general_predicates(&grammar.highlights_query, mat, rope) {
+                continue;
+            }
             let cap = mat.captures[*cap_idx];
             let name = grammar.capture_names_static[cap.index as usize];
             if name.is_empty() {
                 continue;
             }
             let node = cap.node;
-            spans.push(HighlightSpan {
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-                capture: Cow::Borrowed(name),
-            });
+            let s = node.start_byte();
+            let e = node.end_byte();
+            if s < e {
+                raw.push((s, e, order, name));
+                order += 1;
+            }
         }
 
-        if !spans.is_sorted_by_key(|s| (s.start_byte, s.end_byte)) {
-            spans.sort_unstable_by_key(|s| (s.start_byte, s.end_byte));
-        }
-        spans
+        resolve_overlapping_spans(raw)
     }
 
     /// Convenience helper highlighting the entire buffer.
@@ -441,6 +833,9 @@ impl SyntaxState {
         let mut best: Option<(usize, usize)> = None;
         let mut captures = self.query_cursor.captures(query, tree.root_node(), provider);
         while let Some((mat, cap_idx)) = captures.next() {
+            if !eval_general_predicates(&grammar.highlights_query, mat, rope) {
+                continue;
+            }
             let cap = mat.captures[*cap_idx];
             if capture_names[cap.index as usize] != capture_name {
                 continue;
@@ -519,5 +914,46 @@ mod tests {
         // Verify `; inherits:` resolved ecma/jsx for tsx
         let tsx_resolved = resolve_inherits("tsx", None, &mut Vec::new()).unwrap();
         assert!(tsx_resolved.contains("@tag") || tsx_resolved.contains("jsx"));
+    }
+
+    #[test]
+    fn rust_highlights_preserve_subcaptures_and_resolve_overlaps() {
+        let reg = SyntaxRegistry::new();
+        let src = "use std::io;\nfn foo(arg: usize) {\n    println!(\"hi\\n\");\n    let _ = foo(arg);\n}\n";
+        let rope = Rope::from_str(src);
+        let mut state = SyntaxState::new("rust", &reg).unwrap();
+        state.parse_full(&rope);
+        let spans = state.highlights(&rope, &reg);
+
+        // Spans must be strictly sorted and non-overlapping
+        for win in spans.windows(2) {
+            assert!(
+                win[0].end_byte <= win[1].start_byte,
+                "overlapping spans: {:?} vs {:?}",
+                win[0],
+                win[1]
+            );
+        }
+
+        let cap_of = |needle: &str| -> Option<&str> {
+            let start = src.find(needle)?;
+            spans
+                .iter()
+                .find(|s| s.start_byte <= start && start < s.end_byte)
+                .map(|s| s.capture.as_ref())
+        };
+
+        assert_eq!(cap_of("use"), Some("keyword.import"));
+        assert_eq!(cap_of("arg"), Some("variable.parameter"));
+        assert_eq!(cap_of("usize"), Some("type.builtin"));
+        assert_eq!(cap_of("println"), Some("function.macro"));
+        assert_eq!(cap_of("\\n"), Some("string.escape"));
+        // Call to `foo(arg)` must highlight as function.call, NOT plain variable
+        let call_start = src.rfind("foo").unwrap();
+        let call_cap = spans
+            .iter()
+            .find(|s| s.start_byte <= call_start && call_start < s.end_byte)
+            .map(|s| s.capture.as_ref());
+        assert_eq!(call_cap, Some("function.call"));
     }
 }
