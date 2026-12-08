@@ -5759,6 +5759,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_spider_enabled_by_default_moves_by_subwords() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("camel.rs");
+        std::fs::write(&file, "camelCase_snake_word\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        assert!(cfg.spider.enabled);
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        // `w` moves from `camel` -> `Case` (col 5) -> `_` (col 9) -> `snake` (col 10)
+        send_keys(&mut ed, &[key('w')]).await;
+        assert_eq!(ed.active().cursors.primary().head, 5);
+        send_keys(&mut ed, &[key('b')]).await;
+        assert_eq!(ed.active().cursors.primary().head, 0);
+        // `dw` deletes only `camel`, leaving `Case_snake_word`
+        send_keys(&mut ed, &[key('d'), key('w')]).await;
+        assert_eq!(ed.active().text(), "Case_snake_word\n");
+    }
+
+    #[tokio::test]
     async fn e2e_treesitter_textobject_delete_function() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("sample.rs");

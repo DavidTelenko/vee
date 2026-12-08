@@ -154,6 +154,7 @@ vim.cmd("qa!")
 async fn run_vee_case(case: &Case) -> (Vec<String>, usize, usize, String) {
     let dir = tempdir().unwrap();
     let mut cfg = EditorConfig::default();
+    cfg.spider.enabled = false;
     cfg.enable_lsp = false;
     let mut ed = Editor::new(
         dir.path().to_path_buf(),

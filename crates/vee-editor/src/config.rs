@@ -89,7 +89,7 @@ pub struct SpiderConfig {
 impl Default for SpiderConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             skip_insignificant_punctuation: false,
             consistent_operator_pending: false,
             subword_movement: true,
