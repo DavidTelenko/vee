@@ -96,7 +96,10 @@ pub enum Pending {
     SurroundAddChar { ranges: Vec<(usize, usize)>, linewise: bool },
     SurroundDelete,
     SurroundChangeTarget { linewise: bool },
-    SurroundChangeRepl { target: char, linewise: bool },
+    SurroundChangeRepl {
+        spans: Vec<vee_core::surround::SurroundSpan>,
+        linewise: bool,
+    },
     SurroundVisual { linewise: bool },
     InsertCtrlG,
     SurroundInsert { linewise: bool },
@@ -2236,14 +2239,17 @@ impl Editor {
             Pending::SurroundChangeTarget { linewise } => {
                 self.pending = Pending::None;
                 if let KeyCode::Char(target) = key.code {
-                    self.pending = Pending::SurroundChangeRepl { target, linewise };
+                    let spans = self.find_surround_spans(target);
+                    if !spans.is_empty() {
+                        self.pending = Pending::SurroundChangeRepl { spans, linewise };
+                    }
                 }
                 return;
             }
-            Pending::SurroundChangeRepl { target, linewise } => {
+            Pending::SurroundChangeRepl { spans, linewise } => {
                 self.pending = Pending::None;
                 if let KeyCode::Char(repl) = key.code {
-                    self.apply_surround_change(target, repl, linewise);
+                    self.apply_surround_change(spans, repl, linewise);
                 }
                 return;
             }
@@ -4848,11 +4854,9 @@ impl Editor {
         }
     }
 
-    fn apply_surround_change(&mut self, target: char, repl: char, linewise: bool) {
+    fn find_surround_spans(&self, target: char) -> Vec<vee_core::surround::SurroundSpan> {
         let aliases = self.config.surround.char_aliases();
-        let (new_left, new_right) = vee_core::surround::pair_for_add(repl);
-        let spans: Vec<vee_core::surround::SurroundSpan> = self
-            .active()
+        self.active()
             .cursors
             .cursors()
             .iter()
@@ -4864,10 +4868,19 @@ impl Editor {
                     &aliases,
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    fn apply_surround_change(
+        &mut self,
+        spans: Vec<vee_core::surround::SurroundSpan>,
+        repl: char,
+        linewise: bool,
+    ) {
         if spans.is_empty() {
             return;
         }
+        let (new_left, new_right) = vee_core::surround::pair_for_add(repl);
         let mut changes = Vec::with_capacity(spans.len() * 2);
         for span in spans {
             if linewise {
@@ -7265,6 +7278,13 @@ impl Editor {
             highlight_ranges.extend(self.incsearch_matches.iter().copied());
         }
 
+        if let Pending::SurroundChangeRepl { spans, .. } = &self.pending {
+            for span in spans {
+                highlight_ranges.push((span.open_start, span.open_end));
+                highlight_ranges.push((span.close_start, span.close_end));
+            }
+        }
+
         let opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
             relative_line_numbers: self.config.relative_line_numbers,
@@ -9004,5 +9024,84 @@ mod tests {
         let parsed = EditorConfig::from_toml_str(&ref_toml).expect("runtime/config.toml must parse");
         assert!(parsed.surround.enabled);
         assert!(parsed.surround.char_aliases().contains_key(&'j'));
+    }
+
+    #[tokio::test]
+    async fn e2e_surround_change_highlights_delimiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cs_hl.txt");
+        std::fs::write(&file, "\"hello\" world\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.config.show_line_numbers = false;
+        ed.config.show_signcolumn = false;
+        ed.open_path(&file).await.unwrap();
+        // Move cursor inside the quotes (onto 'h', col 1)
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)]).await;
+
+        // Press `cs"` — should enter SurroundChangeRepl and highlight both `"` cells (col 0 and col 6)
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('"'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert!(matches!(ed.pending, Pending::SurroundChangeRepl { .. }));
+
+        let mut surface = Surface::new(80, 24);
+        ed.render(&mut surface);
+        assert_eq!(
+            surface.cell_at(0, 0).unwrap().style,
+            ed.theme.statusline_mode_visual,
+            "opening quote should be highlighted during cs"
+        );
+        assert_eq!(
+            surface.cell_at(6, 0).unwrap().style,
+            ed.theme.statusline_mode_visual,
+            "closing quote should be highlighted during cs"
+        );
+        assert_ne!(
+            surface.cell_at(2, 0).unwrap().style,
+            ed.theme.statusline_mode_visual,
+            "inner text should not be highlighted during cs"
+        );
+
+        // Press `'` to complete the change — highlight should clear and quotes should become `'`
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('\''), KeyModifiers::NONE)],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "'hello' world\n");
+        assert_eq!(ed.pending, Pending::None);
+        ed.render(&mut surface);
+        assert_ne!(
+            surface.cell_at(0, 0).unwrap().style,
+            ed.theme.statusline_mode_visual
+        );
+        assert_ne!(
+            surface.cell_at(6, 0).unwrap().style,
+            ed.theme.statusline_mode_visual
+        );
+
+        // Press `cs)` when there are no parentheses — should exit immediately to Pending::None
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char(')'), KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.pending, Pending::None);
     }
 }
