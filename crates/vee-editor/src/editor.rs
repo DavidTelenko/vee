@@ -6274,14 +6274,17 @@ mod tests {
             .0;
         assert!(ed.active().rope.line(cur_line).to_string().contains("child/"));
 
-        // `<leader>z` toggles Zen mode: hides line numbers but keeps left signcolumn (git status) visible!
-        assert!(ed.config.show_line_numbers);
-        assert!(ed.config.show_signcolumn);
-        send_keys(&mut ed, &[key(' '), key('z')]).await;
+        // Zen mode starts enabled by default: `<leader>z` toggles it off (showing line numbers) and back on!
+        assert!(ed.zen_mode);
         assert!(!ed.config.show_line_numbers);
         assert!(ed.config.show_signcolumn);
         send_keys(&mut ed, &[key(' '), key('z')]).await;
+        assert!(!ed.zen_mode);
         assert!(ed.config.show_line_numbers);
+        assert!(ed.config.show_signcolumn);
+        send_keys(&mut ed, &[key(' '), key('z')]).await;
+        assert!(ed.zen_mode);
+        assert!(!ed.config.show_line_numbers);
         assert!(ed.config.show_signcolumn);
     }
 
@@ -6341,8 +6344,10 @@ mod tests {
         assert_eq!(ed.theme.name, "default");
 
         // Built-in `<leader>z` still works via fallback even though `<leader>td` is in custom trie!
+        assert!(ed.zen_mode);
         send_keys(&mut ed, &[key(' '), key('z')]).await;
-        assert!(!ed.config.show_line_numbers);
+        assert!(!ed.zen_mode);
+        assert!(ed.config.show_line_numbers);
 
         // Insert mode `jk` -> `normal_mode`, while `ja` inserts "ja" cleanly!
         send_keys(&mut ed, &[key('i'), key('j'), key('a'), key('j'), key('k')]).await;
@@ -6443,15 +6448,18 @@ mod tests {
         }
         assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 17));
 
-        // 5. Zen mode keeps left virtual text (git status sign) visible on Surface!
+        // 5. Zen mode is enabled by default and keeps left virtual text (git status sign) visible on Surface!
         ed.active_mut().git_signs.insert(0, vee_core::GitSignKind::Added);
-        ed.toggle_zen_mode();
         assert!(ed.zen_mode);
         assert!(ed.config.show_signcolumn);
         assert!(!ed.config.show_line_numbers);
         let mut zen_surface = Surface::new(80, 10);
         ed.render(&mut zen_surface);
         assert_eq!(zen_surface.cell_at(0, 0).unwrap().ch, '│');
+        ed.toggle_zen_mode();
+        assert!(!ed.zen_mode);
+        ed.toggle_zen_mode();
+        assert!(ed.zen_mode);
     }
 
     #[tokio::test]

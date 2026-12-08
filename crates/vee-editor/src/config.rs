@@ -67,7 +67,7 @@ pub struct ZenConfig {
 impl Default for ZenConfig {
     fn default() -> Self {
         Self {
-            start_enabled: false,
+            start_enabled: true,
             show_line_numbers: false,
             show_signcolumn: true,
         }

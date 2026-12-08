@@ -1,5 +1,4 @@
-# Plan: Enable Spider.nvim Motions by Default
+# Plan: Enable Zen Mode by Default
 
-1. Change `SpiderConfig::default()` in `crates/vee-editor/src/config.rs` so `enabled = true` (matching `~/.configs/configs/nvim/lua/plugins/motions/spider.lua` and `runtime/config.toml`), so spider subword motions (`w`, `e`, `b`, `ge`) work out of the box even without a custom `~/.config/vee/config.toml`.
-2. Explicitly set `cfg.spider.enabled = false` in `crates/vee-editor/tests/neovim_parity.rs` (which compares vanilla Neovim motions without plugins).
-3. Add an E2E test verifying `Editor::new` with `EditorConfig::default()` performs spider subword motions on `camelCase` and `snake_case` identifiers in Normal, Visual, and Operator-pending modes.
+1. Set `zen.start_enabled = true` in `runtime/config.toml` and `ZenConfig::default()` in `crates/vee-editor/src/config.rs`.
+2. Update `e2e_spider_hop_and_zen_signcolumn` in `crates/vee-editor/src/editor.rs` to verify zen mode is enabled by default on startup while keeping the left signcolumn visible, and that `toggle_zen_mode()` toggles it off and back on.
