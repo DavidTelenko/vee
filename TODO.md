@@ -1,22 +1,17 @@
 # TODO
 
-## Requirements
-
-- Add yourself as coauthor to all commits
-- For each of these tasks implement small local PLAN.md, after you've finished commit the change.
-- Go methodically from one to another, don't try to mix and match tasks.
-- Benchmark changes and measure performance against helix.
-- My configs for neovim are in `~/.configs/configs/nvim/` all plugins that I reference have configs there.
-- Source code for plugins is in `/home/david/.local/share/nvim/lazy/` don't modify but feel free to peruse anything there as reference.
-- Prioritize bug resolution over feature implementation.
-- Ensure that no new bugs are introduced, test and pin behavior.
-- Do not over inflate the codebase, try to be smart and reuse code, introduce relevant abstractions.
-
-## Tasks
-
-- [ ] Ensure backspace in insert mode removes the whole block of spaces if they're treated as "tab".
-- [ ] In git `s` means stage, however I have hop binding which starts from `s` prefix, this is a collision and it behaves weird. Same can be said about surround keybindings `c` means change surround, but in fugitive it means commit prefix. In order to fix this we need to have contextual keybindings, if the buffer sets some keybinding for specific context it should take precedence, implement it as a general feature and try to refactor places where this is repeated.
-- [ ] Add `]o` and `[o` motions, to add empty line below the current line from normal mode.
-- [ ] Add action and keybinding for showing detailed error in floating popup (`<leader>e` in nvim).
-- [ ] Add extended command mode, when you press `q:` it opens new split buffer below where you can enter your command using the full force of motions, then run it by saving the buffer.
-- [ ] Add simple navigation in regular command buffer similar to insert mode navigation.
+- [ ] fix: If the buffer was closed, then git push of the file opened in buffer, git sign still lingers until I manually reload the buffer with `:w` or `:e`.
+- [ ] fix: Implement W12: Warning: File "<file>" has changed and the buffer was changed in Vim as well
+      See ":help W12" for more info.
+- [ ] fix: When git status is "changed" on the last line of the file it shows `~` instead of git sign.
+- [ ] fix: Don't let user close the editor before modified buffers are saved.
+- [ ] fix: In markdown when I press enter after `:` it should not add tab.
+- [ ] feat: add support for all devicons of languages currently supported by https://github.com/nvim-tree/nvim-web-devicons
+- [ ] feat: implement refactor features for lsps that support it, rename, extract, inline.
+- [ ] feat: Ensure backspace in insert mode removes the whole block of spaces if they're treated as "tab".
+- [ ] feat: Add `]o` and `[o` motions, to add empty line below the current line from normal mode.
+- [ ] feat: Add action and keybinding for showing detailed error in floating popup (`<leader>e` in nvim).
+- [ ] feat: Add extended command mode, when you press `q:` it opens new split buffer below where you can enter your command using the full force of motions, then run it by saving the buffer.
+- [ ] feat: Add simple navigation in regular command buffer similar to insert mode navigation.
+- [ ] feat: Add auto-save option, add configuration for it.
+- [ ] feat: undo is really cumbersome, every time I enter one letter it is a single operation, so to undo an insert operation I need to hold undo keybind for every letter entered. I think better approach would be to follow neovim's example and record each insert operation as single "get-in" "get-out" cycle, please review nvim's `:help` to get more info about it.
