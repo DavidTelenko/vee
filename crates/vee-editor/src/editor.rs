@@ -366,7 +366,17 @@ pub struct Editor {
     lsp_opened_docs: std::collections::HashSet<(String, PathBuf)>,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
     pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,
-    pub completion_items: Option<(Vec<(String, String)>, usize)>,
+    /// Active inline `nvim-cmp` completion popup state.
+    pub cmp: Option<crate::cmp::CmpState>,
+    /// Non-blocking in-flight LSP completion request `(buf_id, version, line, col, manual, rx)`.
+    cmp_lsp_pending: Option<(
+        BufferId,
+        u64,
+        usize,
+        usize,
+        bool,
+        tokio::sync::oneshot::Receiver<Vec<(String, String)>>,
+    )>,
     hover_cache: Vec<HoverCacheEntry>,
     hover_request_seq: u64,
     hover_in_flight: Option<u64>,
@@ -500,7 +510,8 @@ impl Editor {
             lsp_opened_docs: std::collections::HashSet::new(),
             lsp_events_tx,
             lsp_events_rx,
-            completion_items: None,
+            cmp: None,
+            cmp_lsp_pending: None,
             hover_cache: Vec::with_capacity(HOVER_CACHE_CAPACITY),
             hover_request_seq: 0,
             hover_in_flight: None,
@@ -1658,6 +1669,7 @@ impl Editor {
         self.hover_in_flight.is_some()
             || !self.format_in_flight.is_empty()
             || self.git_push_in_flight.is_some()
+            || self.cmp_lsp_pending.is_some()
     }
 
     /// Waits for any in-flight background formatting job for `id` to complete and applies it.
@@ -1793,6 +1805,41 @@ impl Editor {
         }
         while let Ok(ready) = self.format_ready_rx.try_recv() {
             self.handle_format_ready(ready);
+        }
+        if let Some((bid, ver, line, col, manual, mut rx)) = self.cmp_lsp_pending.take() {
+            match rx.try_recv() {
+                Ok(lsp_items) => {
+                    if self.mode == Mode::Insert
+                        && self.active_buffer == bid
+                        && self.active().version == ver
+                    {
+                        let buf = self.active();
+                        let ctx = crate::cmp::CompletionContext {
+                            rope: &buf.rope,
+                            buffer_kind: &buf.kind,
+                            workspace_root: &self.workspace_root,
+                            cursor_line: line,
+                            cursor_col: col,
+                            has_lsp: true,
+                            manual,
+                            lsp_items: &lsp_items,
+                        };
+                        let items = crate::cmp::collect_completions(&self.config.cmp, &ctx);
+                        if !items.is_empty() {
+                            self.cmp = Some(crate::cmp::CmpState { items, selected: 0 });
+                        }
+                    }
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    if self.mode == Mode::Insert
+                        && self.active_buffer == bid
+                        && self.active().version == ver
+                    {
+                        self.cmp_lsp_pending = Some((bid, ver, line, col, manual, rx));
+                    }
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            }
         }
         while let Ok(ready) = self.hover_ready_rx.try_recv() {
             if self.hover_in_flight == Some(ready.seq) {
@@ -2025,39 +2072,53 @@ impl Editor {
             return;
         }
 
-        // 4. Completion popup in Insert mode
-        if self.mode == Mode::Insert && self.completion_items.is_some() {
-            match key.code {
-                KeyCode::Down | KeyCode::Tab => {
-                    if let Some((items, sel)) = &mut self.completion_items {
-                        *sel = (*sel + 1) % items.len().max(1);
+        // 4. Inline `nvim-cmp` completion popup in Insert mode
+        if self.mode == Mode::Insert && self.cmp.is_some() {
+            let is_next = key.code == KeyCode::Down
+                || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('j'))
+                || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n'));
+            let is_prev = key.code == KeyCode::Up
+                || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('k'))
+                || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p'));
+            let is_confirm = matches!(key.code, KeyCode::Tab | KeyCode::Enter)
+                || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('y'));
+            let is_abort =
+                key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('e');
+
+            if is_next {
+                if let Some(cmp) = &mut self.cmp {
+                    cmp.selected = (cmp.selected + 1) % cmp.items.len().max(1);
+                }
+                return;
+            }
+            if is_prev {
+                if let Some(cmp) = &mut self.cmp {
+                    cmp.selected = if cmp.selected == 0 {
+                        cmp.items.len().saturating_sub(1)
+                    } else {
+                        cmp.selected - 1
+                    };
+                }
+                return;
+            }
+            if is_confirm {
+                if let Some(cmp) = self.cmp.take()
+                    && let Some(item) = cmp.items.get(cmp.selected)
+                {
+                    let is_dir_path = item.source == "path" && item.insert_text.ends_with('/');
+                    self.apply_cmp_item(item);
+                    if is_dir_path && self.config.cmp.auto_trigger {
+                        self.trigger_cmp(false).await;
                     }
-                    return;
                 }
-                KeyCode::Up => {
-                    if let Some((items, sel)) = &mut self.completion_items {
-                        *sel = if *sel == 0 {
-                            items.len().saturating_sub(1)
-                        } else {
-                            *sel - 1
-                        };
-                    }
-                    return;
-                }
-                KeyCode::Enter => {
-                    if let Some((items, sel)) = self.completion_items.take() {
-                        self.overlay = None;
-                        if let Some((label, _)) = items.get(sel) {
-                            self.insert_text_at_all_cursors(label);
-                        }
-                    }
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.completion_items = None;
-                    self.overlay = None;
-                }
-                _ => {}
+                return;
+            }
+            if is_abort {
+                self.cmp = None;
+                return;
+            }
+            if key.code == KeyCode::Esc {
+                self.cmp = None;
             }
         }
 
@@ -2216,7 +2277,7 @@ impl Editor {
                     if self.mode == Mode::Insert {
                         self.mode = Mode::Normal;
                         self.finish_edit_recording();
-                        self.completion_items = None;
+                        self.cmp = None;
                         self.overlay = None;
                         self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
                     } else {
@@ -4630,7 +4691,7 @@ impl Editor {
                     return;
                 }
                 KeyCode::Char(' ') => {
-                    self.lsp_trigger_completion().await;
+                    self.trigger_cmp(true).await;
                     return;
                 }
                 KeyCode::Left => {
@@ -4698,6 +4759,11 @@ impl Editor {
                     self.delete_word_backward_insert();
                     return;
                 }
+                // `<A-i>` -> manually trigger inline completion (cmp.lua)
+                KeyCode::Char('i') => {
+                    self.trigger_cmp(true).await;
+                    return;
+                }
                 // `<A-s>` -> save (noa update)
                 KeyCode::Char('s') => {
                     if self.active().dirty {
@@ -4713,7 +4779,7 @@ impl Editor {
             (_, KeyCode::Esc) => {
                 self.mode = Mode::Normal;
                 self.finish_edit_recording();
-                self.completion_items = None;
+                self.cmp = None;
                 self.overlay = None;
                 // Neovim convention: leaving Insert mode steps cursor 1 left if not at line start
                 self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
@@ -4792,10 +4858,23 @@ impl Editor {
                     "backspace",
                     Assoc::Before,
                 );
+                if self.cmp.is_some()
+                    && self.config.cmp.enabled
+                    && self.config.cmp.auto_trigger
+                {
+                    self.trigger_cmp(false).await;
+                }
             }
             (_, KeyCode::Char(c)) => {
                 let s = c.to_string();
                 self.insert_text_at_all_cursors(&s);
+                if self.config.cmp.enabled && self.config.cmp.auto_trigger {
+                    if c.is_alphanumeric() || matches!(c, '_' | '/' | '.' | ':' | '-' | '~') {
+                        self.trigger_cmp(false).await;
+                    } else {
+                        self.cmp = None;
+                    }
+                }
             }
             _ => {}
         }
@@ -7799,7 +7878,7 @@ impl Editor {
         self.pending_custom_keys.clear();
         self.pending_since = None;
         self.clear_cmdline_suggestions();
-        self.completion_items = None;
+        self.cmp = None;
         self.cursor_popup = None;
         self.yank_highlight = None;
         self.grapple_store = None;
@@ -8584,30 +8663,84 @@ impl Editor {
         }
     }
 
-    async fn lsp_trigger_completion(&mut self) {
-        let (Some(lang), Some(path)) = (
-            self.active().language.clone(),
-            self.active().kind.file_path().map(PathBuf::from),
-        ) else {
+    /// Evaluates fast local `cmp` sources (`path`, `buffer`) synchronously and dispatches
+    /// `lsp` completion asynchronously (non-blocking) so Insert mode typing never stalls.
+    pub async fn trigger_cmp(&mut self, manual: bool) {
+        if !self.config.cmp.enabled {
+            self.cmp = None;
+            self.cmp_lsp_pending = None;
             return;
-        };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            return;
-        };
+        }
+        let bid = self.active_buffer;
+        let ver = self.active().version;
         let (line, col) = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head);
-        if let Ok(items) = client.completion(&path, line, col).await {
-            if !items.is_empty() {
-                self.completion_items = Some((items.clone(), 0));
-                self.overlay = Some(Overlay::Completion {
-                    items,
-                    selected: 0,
-                    anchor_x: 10,
-                    anchor_y: 5,
-                });
-            }
+
+        // Immediately evaluate fast local sources (`path`, `buffer`)
+        let items = {
+            let buf = self.active();
+            let ctx = crate::cmp::CompletionContext {
+                rope: &buf.rope,
+                buffer_kind: &buf.kind,
+                workspace_root: &self.workspace_root,
+                cursor_line: line,
+                cursor_col: col,
+                has_lsp: false,
+                manual,
+                lsp_items: &[],
+            };
+            crate::cmp::collect_completions(&self.config.cmp, &ctx)
+        };
+
+        if items.is_empty() {
+            self.cmp = None;
+        } else {
+            self.cmp = Some(crate::cmp::CmpState { items, selected: 0 });
         }
+
+        // Dispatch non-blocking LSP completion request if an LSP client is attached
+        self.cmp_lsp_pending = None;
+        let lsp_enabled = self
+            .config
+            .cmp
+            .sources
+            .iter()
+            .any(|s| s.enabled && matches!(s.name.as_str(), "lsp" | "nvim_lsp"));
+        if lsp_enabled
+            && let (Some(lang), Some(path)) = (
+                self.active().language.clone(),
+                self.active().kind.file_path().map(PathBuf::from),
+            )
+            && let Some(client) = self.lsp_clients.get(&lang).cloned()
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.cmp_lsp_pending = Some((bid, ver, line, col, manual, rx));
+            tokio::spawn(async move {
+                if let Ok(items) = client.completion(&path, line, col).await {
+                    let _ = tx.send(items);
+                }
+            });
+        }
+    }
+
+    fn apply_cmp_item(&mut self, item: &crate::cmp::CompletionItem) {
+        let replace_len = item.replace_len;
+        let changes: Vec<Change> = self
+            .active()
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| {
+                let start = c.head.saturating_sub(replace_len);
+                Change::new(start, c.head, item.insert_text.clone())
+            })
+            .collect();
+        self.apply_tx(
+            Transaction::from_changes(changes),
+            "complete",
+            Assoc::After,
+        );
     }
 
     // ========================================================================
@@ -9862,6 +9995,20 @@ impl Editor {
         if let Some(overlay) = &self.overlay {
             render_overlay(surface, overlay, &self.theme);
             return None;
+        }
+
+        if self.mode == Mode::Insert
+            && let Some(cmp) = &self.cmp
+            && !cmp.items.is_empty()
+        {
+            let (ax, ay) = cursor_pos.unwrap_or((0, 0));
+            let cmp_overlay = Overlay::Completion {
+                items: cmp.to_overlay_items(),
+                selected: cmp.selected,
+                anchor_x: ax,
+                anchor_y: ay,
+            };
+            render_overlay(surface, &cmp_overlay, &self.theme);
         }
 
         if let Some(popup) = self.cursor_popup.clone() {
@@ -15536,5 +15683,62 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.active_mut().cursors = CursorSet::single(Cursor::point(ach3));
         send_keys(&mut ed, &[key(' '), key('7'), key('u')]).await;
         assert!(root.join("pkg/pkg/sub/lib.rs").is_file());
+    }
+
+    #[tokio::test]
+    async fn e2e_cmp_inline_completions_buffer_path_and_tab_confirm() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/logo.svg"), "<svg/>").unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "let super_variable_name = 42;\n").unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Open a new line and type `sup` -> auto-triggers `buffer` source completion
+        send_keys(&mut ed, &[key('o'), key('s'), key('u'), key('p')]).await;
+        assert_eq!(ed.mode, Mode::Insert);
+        let cmp = ed.cmp.as_ref().expect("expected inline cmp popup for `sup`");
+        assert_eq!(cmp.items[0].label, "super_variable_name");
+        assert_eq!(cmp.items[0].source, "buffer");
+
+        // 2. Press `<Tab>` to confirm -> replaces `sup` with `super_variable_name`
+        ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .await;
+        assert!(ed.cmp.is_none());
+        assert!(ed.active().text().contains("\nsuper_variable_name"));
+
+        // 3. Type ` ./ass` -> auto-triggers `path` source with `assets/`
+        send_keys(
+            &mut ed,
+            &[key(' '), key('.'), key('/'), key('a'), key('s'), key('s')],
+        )
+        .await;
+        let cmp_dir = ed.cmp.as_ref().expect("expected path completion for ./ass");
+        assert_eq!(cmp_dir.items[0].source, "path");
+        assert_eq!(cmp_dir.items[0].label, "assets/");
+
+        // Confirm `assets/` with `<Tab>` -> immediately re-triggers for contents inside `assets/`!
+        ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .await;
+        let cmp_inner = ed
+            .cmp
+            .as_ref()
+            .expect("expected path completion inside assets/");
+        assert_eq!(cmp_inner.items[0].label, "logo.svg");
+        ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .await;
+        assert!(
+            ed.active()
+                .text()
+                .contains("super_variable_name ./assets/logo.svg")
+        );
     }
 }

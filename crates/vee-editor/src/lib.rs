@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod cmp;
 pub mod config;
 pub mod editor;
 pub mod fugitive;

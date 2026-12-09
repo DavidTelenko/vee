@@ -14,7 +14,7 @@
 
 ## Tasks
 
-- [ ] cmp: Implement support for inline code completions replicate https://github.com/hrsh7th/nvim-cmp plugin. Implement similar completion source based config. There should be built-in sources - lsp, paths (real path completions), local buffer words. Sources should be ranked based on buffer the completion is currently showed in and where it is relevant.
+- [x] cmp: Implement support for inline code completions replicate https://github.com/hrsh7th/nvim-cmp plugin. Implement similar completion source based config. There should be built-in sources - lsp, paths (real path completions), local buffer words. Sources should be ranked based on buffer the completion is currently showed in and where it is relevant.
 - [x] oil: Ensure that oil does not create any files, directories and symlinks that already exist and not tries to create duplicate files and reports it right away.
 - [x] oil: Ensure that you cannot enter buffer of a file which is not yet created.
 - [x] oil: When in multicursor or visual mode disable h and l as open close and fallback to default motions.

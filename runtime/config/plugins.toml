@@ -75,3 +75,28 @@ preview_position = "right"      # "right" | "left" | "top" | "bottom" | "none"
 preview_size = 0.4              # 0.0..=0.85 fraction for preview pane
 flex_size = 100                 # stack preview vertically when width < flex_size (0 to disable)
 border = "rounded"              # "rounded" | "plain" | "double" | "none"
+
+# Inline code completions (replicates nvim-cmp source groups & priorities).
+[cmp]
+enabled = true
+auto_trigger = true
+min_keyword_length = 1
+max_items = 20
+
+[[cmp.sources]]
+name = "lsp"
+group_index = 1
+priority = 1000
+keyword_length = 1
+
+[[cmp.sources]]
+name = "path"
+group_index = 2
+priority = 700
+keyword_length = 0
+
+[[cmp.sources]]
+name = "buffer"
+group_index = 2
+priority = 500
+keyword_length = 2

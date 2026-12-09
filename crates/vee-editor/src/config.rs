@@ -938,6 +938,88 @@ pub struct EditorConfig {
     /// `grapple.nvim` per-branch quick list (`[grapple]`).
     #[serde(default)]
     pub grapple: GrappleConfig,
+    /// `nvim-cmp` inline code completion settings & sources (`[cmp]`).
+    #[serde(default)]
+    pub cmp: CmpConfig,
+}
+
+/// Configuration for a single `nvim-cmp` completion source (`[[cmp.sources]]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CmpSourceConfig {
+    /// Built-in source name: `"lsp"` (or `"nvim_lsp"`), `"path"`, `"buffer"`.
+    pub name: String,
+    /// Source group index (lower = higher priority, matching `nvim-cmp`).
+    pub group_index: usize,
+    /// Relative priority within the same group (higher = ranked first).
+    pub priority: i32,
+    /// Optional override for minimum keyword length before auto-triggering this source.
+    pub keyword_length: Option<usize>,
+    /// Optional cap on items contributed by this source.
+    pub max_item_count: Option<usize>,
+    /// Enable/disable this source without removing it from config.
+    pub enabled: bool,
+}
+
+impl Default for CmpSourceConfig {
+    fn default() -> Self {
+        Self {
+            name: "buffer".to_string(),
+            group_index: 2,
+            priority: 500,
+            keyword_length: None,
+            max_item_count: None,
+            enabled: true,
+        }
+    }
+}
+
+/// `nvim-cmp` style inline completion configuration (`[cmp]` in `config.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CmpConfig {
+    pub enabled: bool,
+    pub auto_trigger: bool,
+    pub min_keyword_length: usize,
+    pub max_items: usize,
+    pub sources: Vec<CmpSourceConfig>,
+}
+
+impl Default for CmpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_trigger: true,
+            min_keyword_length: 1,
+            max_items: 20,
+            sources: vec![
+                CmpSourceConfig {
+                    name: "lsp".to_string(),
+                    group_index: 1,
+                    priority: 1000,
+                    keyword_length: Some(1),
+                    max_item_count: None,
+                    enabled: true,
+                },
+                CmpSourceConfig {
+                    name: "path".to_string(),
+                    group_index: 2,
+                    priority: 700,
+                    keyword_length: Some(0),
+                    max_item_count: None,
+                    enabled: true,
+                },
+                CmpSourceConfig {
+                    name: "buffer".to_string(),
+                    group_index: 2,
+                    priority: 500,
+                    keyword_length: Some(2),
+                    max_item_count: None,
+                    enabled: true,
+                },
+            ],
+        }
+    }
 }
 
 impl Default for EditorConfig {
@@ -978,6 +1060,7 @@ impl Default for EditorConfig {
             format: FormatConfig::default(),
             which_key: WhichKeyConfig::default(),
             grapple: GrappleConfig::default(),
+            cmp: CmpConfig::default(),
         }
     }
 }

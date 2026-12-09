@@ -1,16 +1,20 @@
-# Plan: Layout-Independent Direct Keycode Input (Kitty Protocol + Fallback)
+# Plan: `nvim-cmp` Style Inline Code Completion Engine
 
-1. Create `crates/vee-editor/src/keyboard.rs`:
-   - Define `KeyInput { event: KeyEvent, base_code: Option<KeyCode> }` (with `From<KeyEvent>`).
-   - Implement Kitty Keyboard Protocol CSI-u parser (`parse_kitty_csi_u`) that preserves the 3rd `base_layout_key` codepoint field (`CSI key:shifted:base ; mods:event_type ; text u`), which `crossterm 0.29` currently drops.
-   - Implement `resolve_command_key(input: KeyInput) -> KeyEvent`:
-     - Uses `base_code` (shifted via `shift_us_qwerty` when `SHIFT` is held) so commands/motions work on ANY keyboard layout (Ukrainian, Russian, Greek, Hebrew, Arabic, German, French, etc.) without per-language mapping tables.
-     - Falls back to a compact Cyrillic (Ukrainian/Russian ЙЦУКЕН -> US-QWERTY) table for non-Kitty terminals (e.g. tmux/SSH/xterm).
-   - Implement `parse_next_terminal_key(buf: &mut Vec<u8>) -> Option<KeyInput>` to parse CSI-u, CSI special keys, SS3, Alt+key, Ctrl+key, and UTF-8 sequences from stdin when Kitty keyboard enhancement is active.
-2. In `crates/vee-editor/src/editor.rs`:
-   - Add `Editor::handle_key_input(&mut self, input: KeyInput)` that resolves command/motion keys via `resolve_command_key` in Normal/Visual/Operator/Confirm modes (and for Ctrl/Alt combos in Insert/Command/Finder), while preserving literal typed characters in Insert/Replace/Command/Finder and `f`/`F`/`t`/`T`/`r` char-target pending states.
-   - Route `Editor::handle_key(&mut self, key: KeyEvent)` through `handle_key_input`.
-3. In `src/main.rs`:
-   - Detect Kitty keyboard enhancement support on startup; when supported, push `DISAMBIGUATE_ESCAPE_CODES | REPORT_ALTERNATE_KEYS | REPORT_ALL_KEYS_AS_ESCAPE_CODES` (`CSI > 13 u`) and pop (`CSI < u`) on `TerminalGuard::drop`, reading stdin through `parse_next_terminal_key` (falling back to `crossterm::event::read()` on non-Kitty terminals).
-4. Add unit tests in `keyboard.rs` and E2E test `e2e_layout_independent_keycode_commands_and_insert` in `editor.rs`.
+1. Configuration (`crates/vee-editor/src/config.rs` & `runtime/config/plugins.toml`):
+   - Add `CmpConfig` and `CmpSourceConfig` (`name`, `group_index`, `priority`, `keyword_length`, `max_item_count`, `enabled`) under `[cmp]` in `config.toml`, with sensible defaults (`lsp`, `path`, `buffer`).
+2. Completion Engine (`crates/vee-editor/src/cmp.rs`, exported from `lib.rs`):
+   - Implement `CompletionItem`, `CompletionContext`, `CmpState`, and `collect_completions`:
+     - **`lsp` source**: queries attached LSP client (`client.completion`) for file buffers.
+     - **`path` source**: detects filesystem path prefixes (`./`, `../`, `/`, `~/`, `dir/...`) and completes real directory entries (appending `/` for directories) relative to the active file's parent directory, Oil directory, or workspace root.
+     - **`buffer` source**: collects local buffer identifier words (bounded scan for O(1) latency on huge files), ranked by prefix/fuzzy match quality and line proximity to the cursor.
+   - Context-aware source ranking:
+     - Boosts `path` above `lsp`/`buffer` when typing a filesystem path or inside an Oil buffer.
+     - Ranks `lsp` highest in code buffers with an attached LSP client, falling back cleanly to `buffer` in non-LSP/Markdown/GitCommit/Scratch buffers.
+     - Deduplicates by label (keeping highest-ranked source) and ranks by `(effective_priority, match_score, label)`.
+3. Editor Integration (`crates/vee-editor/src/editor.rs`):
+   - Replace `completion_items` tuple with `pub cmp: Option<CmpState>`.
+   - Auto-trigger/update inline completions as the user types or backspaces in Insert mode (respecting `cmp.enabled` and `cmp.auto_trigger`), plus manual trigger via `<C-Space>` / `<A-i>`.
+   - Support user's `cmp.lua` keybindings when popup is visible: `<Tab>` / `<CR>` confirm (replacing the exact typed prefix length), `<Down>` / `<A-j>` / `<C-n>` next, `<Up>` / `<A-k>` / `<C-p>` prev, `<C-e>` abort.
+   - Anchor `Overlay::Completion` to the real rendered cursor `(cx, cy)` in `Editor::render` instead of hardcoded `(10, 5)`.
+4. Add unit tests in `cmp.rs` and E2E tests in `editor.rs` covering `buffer`, `path`, `lsp` sources, context-aware ranking, prefix replacement on `<Tab>` confirm, and `[cmp]` TOML config parsing.
 5. Run workspace tests and Helix benchmark, mark item done in `TODO.md`, and commit with co-author.
