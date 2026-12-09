@@ -23,7 +23,7 @@ impl TerminalGuard {
         terminal::enable_raw_mode()?;
         let mut out = stdout();
         execute!(out, EnterAlternateScreen, cursor::Hide)?;
-        let kitty_keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        let kitty_keyboard = probe_kitty_keyboard_support(&mut out);
         if kitty_keyboard {
             // Enable Kitty Keyboard Protocol:
             // 1 (DISAMBIGUATE_ESCAPE_CODES) | 4 (REPORT_ALTERNATE_KEYS) | 8 (REPORT_ALL_KEYS_AS_ESCAPE_CODES) = 13
@@ -32,6 +32,27 @@ impl TerminalGuard {
             let _ = out.flush();
         }
         Ok(Self { kitty_keyboard })
+    }
+}
+
+/// Fast non-blocking probe for Kitty Keyboard Protocol support (`CSI ? u`).
+/// Avoids crossterm's 2-second blocking timeout on non-Kitty terminals / PTYs.
+fn probe_kitty_keyboard_support(out: &mut std::io::Stdout) -> bool {
+    #[cfg(unix)]
+    {
+        if out.write_all(b"\x1b[?u").is_err() || out.flush().is_err() {
+            return false;
+        }
+        let mut resp = Vec::with_capacity(32);
+        if let Ok(true) = poll_stdin_bytes(&mut resp, 25) {
+            return resp.starts_with(b"\x1b[?") && resp.ends_with(b"u");
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = out;
+        terminal::supports_keyboard_enhancement().unwrap_or(false)
     }
 }
 

@@ -1977,7 +1977,16 @@ impl Editor {
     /// Layout-independent key event entry point (supports Kitty `base_layout_key` + fallback).
     pub async fn handle_key_input(&mut self, input: crate::keyboard::KeyInput) {
         let expects_literal_char = self.finder.is_some()
-            || matches!(self.mode, Mode::Insert | Mode::Replace | Mode::Command(_))
+            || matches!(
+                self.mode,
+                Mode::Insert
+                    | Mode::Replace
+                    | Mode::Command(
+                        CmdKind::SearchForward
+                            | CmdKind::SearchBackward
+                            | CmdKind::HopPattern { .. }
+                    )
+            )
             || matches!(
                 self.pending,
                 Pending::FindChar { .. } | Pending::ReplaceChar | Pending::HopChar1 { .. }
@@ -15849,6 +15858,28 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         let colon_ua = parse_kitty_csi_u(b"\x1b[1078:1046:59;2u").unwrap();
         ed.handle_key_input(colon_ua).await;
         assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+
+        // 7. In Ex command line (`:`), non-English keys echo English keys by keycode:
+        //    Kitty CSI-u Ukrainian 'ц' (U+0446 = 1094) on physical 'w' (119) -> 'w'
+        //    Fallback Cyrillic 'й' (without Kitty base_code) -> 'q'
+        let ua_w = parse_kitty_csi_u(b"\x1b[1094::119u").unwrap();
+        ed.handle_key_input(ua_w).await;
+        ed.handle_key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE))
+            .await;
+        assert_eq!(
+            ed.cmd_input, "wq",
+            "Ex command line must echo English keys by keycode in non-English layouts"
+        );
+        ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.mode, Mode::Normal);
+
+        // 8. In Search mode (`/`), literal non-English characters are still preserved
+        ed.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.mode, Mode::Command(CmdKind::SearchForward));
+        ed.handle_key_input(ua_o).await;
+        assert_eq!(ed.cmd_input, "о");
     }
 
     #[tokio::test]

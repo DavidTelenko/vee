@@ -18,4 +18,4 @@
 - [x] fugitive: discard file on `X` does not work. I think it collides with reset mapping in config.toml.
 - [x] hop: it offsets all symbols in the browser.
 - [x] implement autopairs plugin like in neovim, add additional feature, when you press enter in brackets or in treesitter block context automatically insert relevant spacer (spaces or tabs depending on the current file formatting)
-- [ ] when in non-english keyboard layout, echo english keys by keycode in the command line
+- [x] when in non-english keyboard layout, echo english keys by keycode in the command line
