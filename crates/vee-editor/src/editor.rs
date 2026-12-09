@@ -1924,8 +1924,33 @@ impl Editor {
         }
     }
 
+    /// Layout-independent key event entry point (supports Kitty `base_layout_key` + fallback).
+    pub async fn handle_key_input(&mut self, input: crate::keyboard::KeyInput) {
+        let expects_literal_char = self.finder.is_some()
+            || matches!(self.mode, Mode::Insert | Mode::Replace | Mode::Command(_))
+            || matches!(
+                self.pending,
+                Pending::FindChar { .. } | Pending::ReplaceChar | Pending::HopChar1 { .. }
+            );
+        let has_cmd_modifier = input
+            .event
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let key = if !expects_literal_char || has_cmd_modifier {
+            crate::keyboard::resolve_command_key(input)
+        } else {
+            input.event
+        };
+        self.handle_key_resolved(key).await;
+    }
+
     /// Main key event dispatcher (strictly Neovim modal philosophy).
     pub async fn handle_key(&mut self, key: KeyEvent) {
+        self.handle_key_input(crate::keyboard::KeyInput::from(key))
+            .await;
+    }
+
+    async fn handle_key_resolved(&mut self, key: KeyEvent) {
         // 0. Active `hop.nvim` jump session intercepts keys first
         if self.hop.is_some() {
             self.handle_hop_key(key);
@@ -15114,5 +15139,70 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.execute_ex_command("!touch from_bang.txt").await;
         assert!(root.join("from_bang.txt").is_file());
         assert!(ed.active().text().contains("from_bang.txt"));
+    }
+
+    #[tokio::test]
+    async fn e2e_layout_independent_keycode_commands_and_insert() {
+        use crate::keyboard::{KeyInput, parse_kitty_csi_u};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("layout.txt");
+        std::fs::write(&file, "line1\nline2\nline3\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Kitty CSI-u: Greek 'ξ' on physical 'j' moves down 1 line (no Greek table needed!)
+        let greek_j = parse_kitty_csi_u(b"\x1b[958::106u").unwrap();
+        ed.handle_key_input(greek_j).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            1
+        );
+
+        // 2. Fallback Cyrillic without Kitty base_code: 'о' -> 'j' moves to line 2
+        ed.handle_key(KeyEvent::new(KeyCode::Char('о'), KeyModifiers::NONE))
+            .await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            2
+        );
+
+        // 3. Kitty CSI-u: Ukrainian 'ш' (U+0448 = 1096) on physical 'i' (105) enters Insert mode
+        let ua_i = parse_kitty_csi_u(b"\x1b[1096::105u").unwrap();
+        ed.handle_key_input(ua_i).await;
+        assert_eq!(ed.mode, Mode::Insert);
+
+        // 4. Inside Insert mode, typing Ukrainian 'о' inserts literal 'о' (NOT 'j'!)
+        let ua_o = parse_kitty_csi_u(b"\x1b[1086::106u").unwrap();
+        ed.handle_key_input(ua_o).await;
+        assert!(ed.active().text().contains("оline3"));
+
+        // 5. Ctrl+h (delete word backward) on Ukrainian layout ('р' on physical 'h') still works in Insert mode
+        let ctrl_h_ua = KeyInput::new(
+            KeyEvent::new(KeyCode::Char('р'), KeyModifiers::CONTROL),
+            Some(KeyCode::Char('h')),
+        );
+        ed.handle_key_input(ctrl_h_ua).await;
+        assert!(!ed.active().text().contains("оline3"));
+
+        // Exit Insert mode with Esc
+        ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.mode, Mode::Normal);
+
+        // 6. Shifted Ukrainian 'Ж' on physical ';' enters Ex command mode (`:`)
+        let colon_ua = parse_kitty_csi_u(b"\x1b[1078:1046:59;2u").unwrap();
+        ed.handle_key_input(colon_ua).await;
+        assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
     }
 }

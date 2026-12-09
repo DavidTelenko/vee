@@ -11,21 +11,36 @@ use crossterm::{
 };
 use vee_editor::config::{EditorConfig, LanguagesConfig, try_load_config};
 use vee_editor::editor::{Editor, resolve_restart_exe};
+use vee_editor::keyboard::{KeyInput, parse_next_terminal_key};
 use vee_ui::Surface;
 
-struct TerminalGuard;
+struct TerminalGuard {
+    kitty_keyboard: bool,
+}
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
         terminal::enable_raw_mode()?;
-        execute!(stdout(), EnterAlternateScreen, cursor::Hide)?;
-        Ok(Self)
+        let mut out = stdout();
+        execute!(out, EnterAlternateScreen, cursor::Hide)?;
+        let kitty_keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        if kitty_keyboard {
+            // Enable Kitty Keyboard Protocol:
+            // 1 (DISAMBIGUATE_ESCAPE_CODES) | 4 (REPORT_ALTERNATE_KEYS) | 8 (REPORT_ALL_KEYS_AS_ESCAPE_CODES) = 13
+            // so the terminal reports physical US-QWERTY base_layout_key for any language layout.
+            let _ = out.write_all(b"\x1b[>13u");
+            let _ = out.flush();
+        }
+        Ok(Self { kitty_keyboard })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = stdout();
+        if self.kitty_keyboard {
+            let _ = out.write_all(b"\x1b[<u");
+        }
         let _ = execute!(
             out,
             cursor::SetCursorStyle::DefaultUserShape,
@@ -35,6 +50,25 @@ impl Drop for TerminalGuard {
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
     }
+}
+
+#[cfg(unix)]
+fn poll_stdin_bytes(buf: &mut Vec<u8>, timeout_ms: i32) -> Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let mut tmp = [0u8; 256];
+        let n = unsafe { libc::read(libc::STDIN_FILENO, tmp.as_mut_ptr().cast(), tmp.len()) };
+        if n > 0 {
+            buf.extend_from_slice(&tmp[..n as usize]);
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[tokio::main]
@@ -51,7 +85,9 @@ async fn main() -> Result<()> {
     };
 
     let restart_plan: Option<(PathBuf, Vec<String>)> = {
-        let _guard = TerminalGuard::enter()?;
+        let guard = TerminalGuard::enter()?;
+        let kitty_keyboard = guard.kitty_keyboard;
+        let mut stdin_buf: Vec<u8> = Vec::with_capacity(256);
         let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
         if let Some(err_msg) = config_err {
             editor.status_message = err_msg;
@@ -101,10 +137,42 @@ async fn main() -> Result<()> {
             } else {
                 16
             };
+            #[cfg(unix)]
+            if kitty_keyboard {
+                if let Ok((nw, nh)) = terminal::size() {
+                    if nw != surface.width || nh != surface.height {
+                        surface.resize(nw, nh);
+                    }
+                }
+                if stdin_buf.is_empty() {
+                    let _ = poll_stdin_bytes(&mut stdin_buf, poll_ms as i32)?;
+                }
+                while !stdin_buf.is_empty() {
+                    match parse_next_terminal_key(&mut stdin_buf) {
+                        Ok(Some(key_input)) => {
+                            editor.handle_key_input(key_input).await;
+                            if editor.should_quit {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            if !poll_stdin_bytes(&mut stdin_buf, 5)? {
+                                stdin_buf.clear();
+                                break;
+                            }
+                        }
+                    }
+                }
+                if editor.should_quit {
+                    break;
+                }
+                continue;
+            }
             if event::poll(Duration::from_millis(poll_ms))? {
                 match event::read()? {
                     Event::Key(key) => {
-                        editor.handle_key(key).await;
+                        editor.handle_key_input(KeyInput::from(key)).await;
                         if editor.should_quit {
                             break;
                         }
