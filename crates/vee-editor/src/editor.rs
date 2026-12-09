@@ -2120,9 +2120,19 @@ impl Editor {
             Mode::Normal => {
                 if matches!(self.active().kind, BufferKind::Oil(_)) && !self.keymaps.oil.is_empty()
                 {
-                    let res = self.keymaps.oil.lookup(seq);
-                    if res != LookupResult::NoMatch {
-                        return res;
+                    let suppress_hl = self.active().cursors.len() > 1
+                        && matches!(
+                            seq,
+                            [KeyCombo {
+                                code: KeyCode::Char('h' | 'l'),
+                                modifiers: KeyModifiers::NONE,
+                            }]
+                        );
+                    if !suppress_hl {
+                        let res = self.keymaps.oil.lookup(seq);
+                        if res != LookupResult::NoMatch {
+                            return res;
+                        }
                     }
                 }
                 if self.is_fugitive_buffer() && !self.keymaps.fugitive.is_empty() {
@@ -4140,24 +4150,28 @@ impl Editor {
             return false;
         }
         match key.code {
-            // `<CR>` and `l` open entry (oil.lua)
-            KeyCode::Enter | KeyCode::Char('l') => {
+            // `<CR>` and `l` open entry (oil.lua); in multicursor mode `l` falls back to default motion
+            KeyCode::Enter => {
                 self.oil_select_at_cursor(None).await;
                 true
             }
-            // `h` and `-` open parent directory (oil.lua)
-            KeyCode::Char('h') | KeyCode::Char('-') => {
-                if let BufferKind::Oil(dir) = self.active().kind.clone() {
-                    if let Some(parent) = dir.parent() {
-                        let show = self
-                            .oil_views
-                            .get(&id)
-                            .map(|v| v.show_hidden)
-                            .unwrap_or(true);
-                        let child_name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-                        let _ = self.open_oil_selecting(parent, show, child_name.as_deref());
-                    }
+            KeyCode::Char('l') => {
+                if self.active().cursors.len() > 1 {
+                    return false;
                 }
+                self.oil_select_at_cursor(None).await;
+                true
+            }
+            // `h` and `-` open parent directory (oil.lua); in multicursor mode `h` falls back to default motion
+            KeyCode::Char('h') => {
+                if self.active().cursors.len() > 1 {
+                    return false;
+                }
+                self.open_oil_parent_of_active();
+                true
+            }
+            KeyCode::Char('-') => {
+                self.open_oil_parent_of_active();
                 true
             }
             // `_` opens workspace root / cwd (oil.lua)
@@ -14554,6 +14568,68 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.active_mut().cursors = CursorSet::single(Cursor::point(rch));
         ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;
+        assert_ne!(ed.active_buffer, oil_id);
+        assert!(matches!(ed.active().kind, BufferKind::File(_)));
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_disables_hl_navigation_in_multicursor_and_visual_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("alpha.txt"), "a").unwrap();
+        std::fs::write(root.join("beta.txt"), "b").unwrap();
+
+        // Include explicit [keys.oil] h/l mappings (like runtime/config/keymaps.toml)
+        let cfg: EditorConfig = toml::from_str(
+            r#"
+            [keys.oil]
+            l = "oil_select"
+            h = "oil_parent"
+            "#,
+        )
+        .unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let oil_id = ed.open_oil(root, true).unwrap();
+        let text = ed.active().text();
+        let l1 = text.lines().position(|l| l.ends_with("alpha.txt")).unwrap();
+        let l2 = text.lines().position(|l| l.ends_with("beta.txt")).unwrap();
+        let c1 = ed.active().rope.line_to_char(l1) + 5; // on 'a' of alpha.txt
+        let c2 = ed.active().rope.line_to_char(l2) + 5; // on 'b' of beta.txt
+
+        // 1. Multicursor mode: `l` and `h` must move both cursors, NOT open/close Oil
+        ed.active_mut().cursors = CursorSet::from_cursors(vec![Cursor::point(c1), Cursor::point(c2)], 0);
+        ed.handle_key(key('l')).await;
+        assert_eq!(ed.active_buffer, oil_id, "l in multicursor must stay in Oil");
+        assert_eq!(ed.active().cursors.cursors()[0].head, c1 + 1);
+        assert_eq!(ed.active().cursors.cursors()[1].head, c2 + 1);
+
+        ed.handle_key(key('h')).await;
+        assert_eq!(ed.active_buffer, oil_id, "h in multicursor must stay in Oil");
+        assert_eq!(ed.active().cursors.cursors()[0].head, c1);
+        assert_eq!(ed.active().cursors.cursors()[1].head, c2);
+
+        // 2. Visual mode: `l` and `h` must extend/shrink selection, NOT open/close Oil
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(c1));
+        ed.handle_key(key('v')).await;
+        assert_eq!(ed.mode, Mode::Visual);
+        ed.handle_key(key('l')).await;
+        assert_eq!(ed.active_buffer, oil_id, "l in visual mode must stay in Oil");
+        assert_eq!(ed.active().cursors.primary().head, c1 + 1);
+        ed.handle_key(key('h')).await;
+        assert_eq!(ed.active_buffer, oil_id, "h in visual mode must stay in Oil");
+        assert_eq!(ed.active().cursors.primary().head, c1);
+
+        // Exit visual mode -> single-cursor Normal `l` opens alpha.txt again
+        ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        ed.handle_key(key('l')).await;
         assert_ne!(ed.active_buffer, oil_id);
         assert!(matches!(ed.active().kind, BufferKind::File(_)));
     }
