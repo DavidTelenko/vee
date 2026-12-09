@@ -16201,4 +16201,75 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             "expected smart indent after Python def block opener"
         );
     }
+
+    #[tokio::test]
+    async fn e2e_hop_aligns_labels_on_wrapped_lines_and_following_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wrapped.md");
+        // Long line 0 wraps onto multiple screen rows at width 45, shifting line 1 down!
+        let content = "- [x] alpha beta gamma delta epsilon zeta eta theta iota kappa\n- [x] TARGET_WORD after wrap\n";
+        std::fs::write(&file, content).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.wrap = true;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        // Render base surface at narrow width 45 so line 0 definitely wraps
+        let mut base = vee_ui::Surface::new(45, 15);
+        ed.render(&mut base);
+
+        let find_word_pos = |surf: &vee_ui::Surface, needle: &str| -> (u16, u16) {
+            for y in 0..13u16 {
+                let row: String = (0..45u16)
+                    .map(|x| surf.cell_at(x, y).unwrap().ch)
+                    .collect();
+                if let Some(b) = row.find(needle) {
+                    return (row[..b].chars().count() as u16, y);
+                }
+            }
+            panic!("expected {needle:?} on rendered surface");
+        };
+
+        let (kappa_x, kappa_y) = find_word_pos(&base, "kappa");
+        let (target_x, target_y) = find_word_pos(&base, "TARGET_WORD");
+        assert!(kappa_y >= 1, "expected 'kappa' to wrap onto row >= 1, got y={kappa_y}");
+        assert!(
+            target_y > kappa_y,
+            "expected line 1 ('TARGET_WORD') below wrapped line 0 (y={target_y} <= {kappa_y})"
+        );
+
+        // Trigger `sd` (hop word) and verify labels sit directly on 'k' of `kappa` and 'T' of `TARGET_WORD`
+        send_keys(&mut ed, &[key('s'), key('d')]).await;
+        let hop = ed.hop.as_ref().expect("expected active hop session");
+        let kappa_col = content.lines().next().unwrap().find("kappa").unwrap();
+        let target_col = content.lines().nth(1).unwrap().find("TARGET_WORD").unwrap();
+        let kappa_label = hop
+            .targets
+            .iter()
+            .find(|t| t.line == 0 && t.col == kappa_col)
+            .expect("expected hop target on wrapped 'kappa'")
+            .label
+            .clone();
+        let target_label = hop
+            .targets
+            .iter()
+            .find(|t| t.line == 1 && t.col == target_col)
+            .expect("expected hop target on 'TARGET_WORD' below wrapped line")
+            .label
+            .clone();
+
+        let mut hop_surf = vee_ui::Surface::new(45, 15);
+        ed.render(&mut hop_surf);
+        assert_eq!(
+            hop_surf.cell_at(kappa_x, kappa_y).unwrap().ch,
+            kappa_label.chars().next().unwrap(),
+            "hop label for wrapped word 'kappa' must render at exact wrapped (x, y)"
+        );
+        assert_eq!(
+            hop_surf.cell_at(target_x, target_y).unwrap().ch,
+            target_label.chars().next().unwrap(),
+            "hop label for 'TARGET_WORD' below wrapped line must render at exact shifted y"
+        );
+    }
 }

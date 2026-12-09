@@ -454,6 +454,15 @@ pub fn render_buffer_in_rect(
     let mut cursor_idx = cursors.partition_point(|c| c.head < first_vis_char);
 
     let wrap = opts.wrap && !is_oil && gutter_w < w;
+    let sorted_hops: Vec<&HopHint> = if is_focused && !opts.hop_hints.is_empty() {
+        let mut v: Vec<&HopHint> = opts.hop_hints.iter().collect();
+        v.sort_by_key(|h| (h.line, h.col));
+        v
+    } else {
+        Vec::new()
+    };
+    let mut hop_idx = 0usize;
+    let mut resolved_hops: Vec<(u16, u16, &HopHint)> = Vec::with_capacity(sorted_hops.len());
     let mut screen_row = 0usize;
     let mut line_idx = buf.scroll_line;
 
@@ -639,6 +648,22 @@ pub fn render_buffer_in_rect(
                 visible_col >= buf.scroll_col && x < w
             };
             if in_view {
+                if !sorted_hops.is_empty() {
+                    while hop_idx < sorted_hops.len()
+                        && (sorted_hops[hop_idx].line < line_idx
+                            || (sorted_hops[hop_idx].line == line_idx
+                                && sorted_hops[hop_idx].col < char_offset))
+                    {
+                        hop_idx += 1;
+                    }
+                    while hop_idx < sorted_hops.len()
+                        && sorted_hops[hop_idx].line == line_idx
+                        && sorted_hops[hop_idx].col == char_offset
+                    {
+                        resolved_hops.push((x, y, sorted_hops[hop_idx]));
+                        hop_idx += 1;
+                    }
+                }
                 // Advance highlight sweep pointer in O(1) amortized time
                 while span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
                     span_idx += 1;
@@ -786,6 +811,24 @@ pub fn render_buffer_in_rect(
 
         // Render cursors positioned at end-of-line (e.g., empty line, Insert mode EOL, or CRLF)
         if !line_clipped_bottom {
+            if !sorted_hops.is_empty() {
+                while hop_idx < sorted_hops.len()
+                    && (sorted_hops[hop_idx].line < line_idx
+                        || (sorted_hops[hop_idx].line == line_idx
+                            && sorted_hops[hop_idx].col < char_offset))
+                {
+                    hop_idx += 1;
+                }
+                while hop_idx < sorted_hops.len()
+                    && sorted_hops[hop_idx].line == line_idx
+                    && sorted_hops[hop_idx].col == char_offset
+                {
+                    if x < w {
+                        resolved_hops.push((x, y, sorted_hops[hop_idx]));
+                    }
+                    hop_idx += 1;
+                }
+            }
             if is_focused {
                 let eol_char = line_start_char + char_offset;
                 let line_end_char = line_start_char + line_slice.len_chars();
@@ -866,40 +909,20 @@ pub fn render_buffer_in_rect(
         line_idx += 1;
     }
 
-    // 3b. Render `hop.nvim` jump hint overlays (only in focused pane)
-    if is_focused && !opts.hop_hints.is_empty() {
-        for hint in &opts.hop_hints {
-            if hint.line < buf.scroll_line || hint.line >= buf.scroll_line + text_height {
-                continue;
+    // 3b. Render `hop.nvim` jump hint overlays at their exact rendered screen coordinates
+    //     (automatically accounts for line wrapping, tabs, horizontal scroll, and Oil conceal).
+    for (x0, y, hint) in resolved_hops {
+        let chars: Vec<char> = hint.label.chars().collect();
+        if chars.len() == 1 {
+            if x0 < w {
+                surface.set(ox + x0, y, chars[0], theme.hop_next_key);
             }
-            let conceal = if is_oil && hint.line < buf.rope.len_lines() {
-                let slice = buf.rope.line(hint.line);
-                let cow: Cow<'_, str> = match slice.as_str() {
-                    Some(s) => Cow::Borrowed(s),
-                    None => Cow::Owned(slice.to_string()),
-                };
-                parse_oil_display_line(cow.trim_end_matches(['\n', '\r'])).id_prefix_bytes
-            } else {
-                0
-            };
-            let vis_col = hint.col.saturating_sub(conceal);
-            if vis_col < buf.scroll_col {
-                continue;
+        } else if chars.len() >= 2 {
+            if x0 < w {
+                surface.set(ox + x0, y, chars[0], theme.hop_next_key1);
             }
-            let y = oy + (hint.line - buf.scroll_line) as u16;
-            let x0 = gutter_w + (vis_col - buf.scroll_col) as u16;
-            let chars: Vec<char> = hint.label.chars().collect();
-            if chars.len() == 1 {
-                if x0 < w {
-                    surface.set(ox + x0, y, chars[0], theme.hop_next_key);
-                }
-            } else if chars.len() >= 2 {
-                if x0 < w {
-                    surface.set(ox + x0, y, chars[0], theme.hop_next_key1);
-                }
-                if x0 + 1 < w {
-                    surface.set(ox + x0 + 1, y, chars[1], theme.hop_next_key2);
-                }
+            if x0 + 1 < w {
+                surface.set(ox + x0 + 1, y, chars[1], theme.hop_next_key2);
             }
         }
     }
