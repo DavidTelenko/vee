@@ -174,6 +174,8 @@ pub struct Theme {
     pub hop_next_key1: Style,
     pub hop_next_key2: Style,
     pub hop_unmatched: Style,
+    pub indent_guide: Style,
+    pub indent_guide_scope: Style,
     pub scopes: HashMap<String, Style>,
 }
 
@@ -639,6 +641,25 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         },
     );
 
+    // Indent guide styles (Helix `ui.virtual.indent-guide` + active scope highlight,
+    // matching snacks.indent: NonText/dark2 for regular guides, Special/bright_orange for active scope)
+    let indent_guide = resolve_on_normal(&["ui.virtual.indent-guide"], line_nr);
+    let indent_guide_scope = resolve_on_normal(
+        &[
+            "ui.virtual.indent-guide.active",
+            "ui.virtual.indent-guide.scope",
+        ],
+        Style {
+            fg: Color::Rgb {
+                r: 0xfe,
+                g: 0x80,
+                b: 0x19,
+            },
+            bg: normal.bg,
+            ..Style::default()
+        },
+    );
+
     // Populate syntax scopes
     let mut scopes = HashMap::new();
     for (k, ps) in entries {
@@ -689,6 +710,8 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         hop_next_key1,
         hop_next_key2,
         hop_unmatched,
+        indent_guide,
+        indent_guide_scope,
         scopes,
     }
 }

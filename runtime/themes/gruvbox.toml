@@ -6,6 +6,8 @@
 "ui.text" = { fg = "light1", bg = "bg" }
 "ui.linenr" = { fg = "dark4", bg = "bg" }
 "ui.linenr.selected" = { fg = "bright_yellow", bg = "bg", modifiers = ["bold"] }
+"ui.virtual.indent-guide" = { fg = "dark2", bg = "bg" }
+"ui.virtual.indent-guide.scope" = { fg = "bright_orange", bg = "bg" }
 "ui.cursor" = { fg = "bg", bg = "light1", modifiers = ["bold"] }
 "ui.cursor.primary" = { fg = "bg", bg = "light1", modifiers = ["bold"] }
 "ui.cursor.secondary" = { fg = "bg", bg = "bright_orange", modifiers = ["bold"] }

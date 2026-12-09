@@ -189,6 +189,219 @@ impl Default for ListCharsOptions {
     }
 }
 
+/// Active indent scope range to highlight in a distinct color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndentScope {
+    /// 0-based start line of the scope (inclusive).
+    pub from: usize,
+    /// 0-based end line of the scope (inclusive).
+    pub to: usize,
+    /// Visual column (0-based) of the highlighted scope guide.
+    pub indent: usize,
+}
+
+/// Configuration for rendering vertical indent guides (`snacks.indent`-style).
+#[derive(Debug, Clone)]
+pub struct IndentGuidesOptions {
+    pub enabled: bool,
+    pub ch: char,
+    pub scope_enabled: bool,
+    pub scope_ch: char,
+    pub scope_only_current: bool,
+    /// Column step between indent guides (e.g. 2 or 4 for spaces, 1 for tabs).
+    pub indent_width: usize,
+    /// Precomputed active scope (e.g. from Tree-sitter). When `None` and `scope_enabled` is
+    /// `true`, `render_buffer_in_rect` falls back to indentation-based scope detection.
+    pub active_scope: Option<IndentScope>,
+}
+
+impl Default for IndentGuidesOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ch: '│',
+            scope_enabled: true,
+            scope_ch: '│',
+            scope_only_current: true,
+            indent_width: 4,
+            active_scope: None,
+        }
+    }
+}
+
+/// Returns `(leading_ws_cols, is_blank)` for a buffer line.
+/// Each leading `' '` or `'\t'` counts as 1 rendered column (matching `render_buffer_in_rect`).
+fn line_leading_indent(buf: &Buffer, line_idx: usize) -> (usize, bool) {
+    let line = buf.rope.line(line_idx);
+    let mut indent = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' | '\t' => indent += 1,
+            '\n' | '\r' => return (0, true),
+            _ => return (indent, false),
+        }
+    }
+    (0, true)
+}
+
+fn prev_nonblank_indent(
+    buf: &Buffer,
+    from_exclusive: usize,
+    max_scan: usize,
+) -> Option<(usize, usize)> {
+    let start = from_exclusive.saturating_sub(max_scan);
+    for l in (start..from_exclusive).rev() {
+        let (ind, is_blank) = line_leading_indent(buf, l);
+        if !is_blank {
+            return Some((l, ind));
+        }
+    }
+    None
+}
+
+fn next_nonblank_indent(
+    buf: &Buffer,
+    from_exclusive: usize,
+    total_lines: usize,
+    max_scan: usize,
+) -> Option<(usize, usize)> {
+    let end = total_lines.min(from_exclusive.saturating_add(1).saturating_add(max_scan));
+    for l in (from_exclusive + 1)..end {
+        let (ind, is_blank) = line_leading_indent(buf, l);
+        if !is_blank {
+            return Some((l, ind));
+        }
+    }
+    None
+}
+
+/// Detects the active indent scope around `(cursor_line, cursor_col)` using indentation
+/// (mirrors `snacks.scope`'s `IndentScope:find` + `with_edge`).
+pub fn detect_indent_scope(
+    buf: &Buffer,
+    cursor_line: usize,
+    cursor_col: usize,
+    indent_width: usize,
+) -> Option<IndentScope> {
+    const MAX_SCAN: usize = 500;
+    let total = buf.rope.len_lines();
+    if total == 0 || cursor_line >= total {
+        return None;
+    }
+    let _sw = indent_width.max(1);
+
+    let (raw_indent, is_blank) = line_leading_indent(buf, cursor_line);
+    let (mut line, mut indent) = if is_blank {
+        let prev = prev_nonblank_indent(buf, cursor_line, MAX_SCAN);
+        let next = next_nonblank_indent(buf, cursor_line, total, MAX_SCAN);
+        match (prev, next) {
+            (Some(p), Some(n)) => {
+                if p.1 > n.1 {
+                    p
+                } else {
+                    n
+                }
+            }
+            (Some(p), None) => p,
+            (None, Some(n)) => n,
+            (None, None) => return None,
+        }
+    } else {
+        (cursor_line, raw_indent)
+    };
+
+    let prev = prev_nonblank_indent(buf, line, MAX_SCAN);
+    let next = next_nonblank_indent(buf, line, total, MAX_SCAN);
+    let prev_i = prev.map_or(0, |(_, i)| i);
+    let next_i = next.map_or(0, |(_, i)| i);
+
+    if prev_i <= indent && next_i > indent {
+        // Cursor is on the top edge of a deeper block (e.g. `options = {`)
+        if let Some((nl, ni)) = next {
+            line = nl;
+            indent = ni;
+        }
+    } else if next_i <= indent && prev_i > indent {
+        // Cursor is on the bottom edge of a deeper block (e.g. `}`)
+        if let Some((pl, pi)) = prev {
+            line = pl;
+            indent = pi;
+        }
+    } else if next_i > indent && prev_i > indent {
+        // Between two blocks (e.g. `} else {`): prefer the block below
+        if let Some((nl, ni)) = next {
+            line = nl;
+            indent = ni;
+        }
+    }
+
+    // Cursor column narrowing (mirrors snacks.scope `cursor = true`)
+    if !is_blank && cursor_col + 1 < indent {
+        indent = (cursor_col + 1).max(1);
+    }
+
+    if indent == 0 {
+        return None;
+    }
+
+    // Expand upward while previous non-blank lines have indent >= target indent
+    let mut from = line;
+    let mut steps = 0usize;
+    while steps < MAX_SCAN {
+        let Some((pl, pi)) = prev_nonblank_indent(buf, from, MAX_SCAN) else {
+            break;
+        };
+        if pi == 0 || pi < indent {
+            break;
+        }
+        from = pl;
+        steps += 1;
+    }
+
+    // Expand downward while next non-blank lines have indent >= target indent
+    let mut to = line;
+    steps = 0;
+    while steps < MAX_SCAN {
+        let Some((nl, ni)) = next_nonblank_indent(buf, to, total, MAX_SCAN) else {
+            break;
+        };
+        if ni == 0 || ni < indent {
+            break;
+        }
+        to = nl;
+        steps += 1;
+    }
+
+    // Apply `with_edge`: include opening header line above and matching closing line below
+    let before = prev_nonblank_indent(buf, from, MAX_SCAN);
+    let after = next_nonblank_indent(buf, to, total, MAX_SCAN);
+    let scope_indent = match (before, after) {
+        (Some((_, bi)), _) if bi < indent => bi,
+        (_, Some((_, ai))) if ai < indent => ai,
+        _ => indent.saturating_sub(_sw),
+    };
+    if let Some((bl, bi)) = before
+        && bi == scope_indent
+    {
+        from = bl;
+    }
+    if let Some((al, ai)) = after
+        && ai == scope_indent
+    {
+        to = al;
+    }
+
+    if to > from {
+        Some(IndentScope {
+            from,
+            to,
+            indent: scope_indent,
+        })
+    } else {
+        None
+    }
+}
+
 /// Render options for the main single-viewport buffer display.
 #[derive(Debug, Clone)]
 pub struct ViewportOptions {
@@ -197,6 +410,7 @@ pub struct ViewportOptions {
     pub show_signcolumn: bool,
     pub nerd_font: bool,
     pub list_chars: ListCharsOptions,
+    pub indent_guides: IndentGuidesOptions,
     pub mode_name: String,
     pub is_visual: bool,
     pub is_visual_line: bool,
@@ -229,6 +443,7 @@ impl Default for ViewportOptions {
             show_signcolumn: true,
             nerd_font: true,
             list_chars: ListCharsOptions::default(),
+            indent_guides: IndentGuidesOptions::default(),
             mode_name: "NORMAL".to_string(),
             is_visual: false,
             is_visual_line: false,
@@ -418,7 +633,7 @@ pub fn render_buffer_in_rect(
     }
     let max_x = ox + w;
     let total_lines = buf.line_count();
-    let (primary_line, _primary_col) = buf.cursor_line_col(buf.cursors.primary().head);
+    let (primary_line, primary_col) = buf.cursor_line_col(buf.cursors.primary().head);
     let render_lines = if is_focused {
         total_lines.max(primary_line + 1).min(buf.rope.len_lines())
     } else {
@@ -463,6 +678,21 @@ pub fn render_buffer_in_rect(
     };
     let mut hop_idx = 0usize;
     let mut resolved_hops: Vec<(u16, u16, &HopHint)> = Vec::with_capacity(sorted_hops.len());
+    let show_indent_guides = opts.indent_guides.enabled
+        && matches!(buf.kind, BufferKind::File(_) | BufferKind::Scratch(_));
+    let indent_sw = opts.indent_guides.indent_width.max(1);
+    let active_scope: Option<IndentScope> = if show_indent_guides
+        && opts.indent_guides.scope_enabled
+        && (is_focused || !opts.indent_guides.scope_only_current)
+    {
+        opts.indent_guides
+            .active_scope
+            .or_else(|| detect_indent_scope(buf, primary_line, primary_col, indent_sw))
+    } else {
+        None
+    };
+    let mut ig_parent_indent = 0usize;
+    let mut ig_current_indent: Option<usize> = None;
     let mut screen_row = 0usize;
     let mut line_idx = buf.scroll_line;
 
@@ -585,6 +815,40 @@ pub fn render_buffer_in_rect(
 
         let mut line_clipped_bottom = false;
         let show_invis = opts.list_chars.enabled && !is_oil;
+        let (line_raw_indent, line_is_blank, line_effective_indent) = if show_indent_guides {
+            let (raw, is_blank) = line_leading_indent(buf, line_idx);
+            let bridged = if is_blank {
+                let prev_i = prev_nonblank_indent(buf, line_idx, 64).map_or(0, |(_, i)| i);
+                let next_i =
+                    next_nonblank_indent(buf, line_idx, render_lines, 64).map_or(0, |(_, i)| i);
+                let mut ind = prev_i.min(next_i);
+                if prev_i != next_i && ind > 0 {
+                    ind += indent_sw;
+                }
+                ind
+            } else {
+                raw
+            };
+            if Some(bridged) != ig_current_indent {
+                ig_parent_indent = ig_current_indent.unwrap_or(bridged);
+                ig_current_indent = Some(bridged);
+            }
+            let eff = bridged.min(ig_parent_indent + indent_sw);
+            (raw, is_blank, eff)
+        } else {
+            (0, false, 0)
+        };
+        let line_scope_col: Option<usize> = active_scope.and_then(|sc| {
+            if line_idx >= sc.from
+                && line_idx <= sc.to
+                && (line_is_blank || line_raw_indent > sc.indent)
+            {
+                Some(sc.indent)
+            } else {
+                None
+            }
+        });
+        let hop_dimmed = is_focused && !opts.hop_hints.is_empty() && opts.hop_dim_unmatched;
         let trail_start_char = if show_invis {
             let mut end = line_slice.len_chars();
             while end > 0 && matches!(line_slice.char(end - 1), '\n' | '\r') {
@@ -718,6 +982,7 @@ pub fn render_buffer_in_rect(
 
                 // Advance sorted cursor sweep pointer in O(1) amortized time
                 let mut is_primary_block_cursor = false;
+                let mut is_secondary_cursor = false;
                 if is_focused {
                     while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
                         cursor_idx += 1;
@@ -741,6 +1006,7 @@ pub fn render_buffer_in_rect(
                         primary_screen_pos = Some((ox + x, y));
                     } else if has_secondary {
                         style = theme.cursor_secondary;
+                        is_secondary_cursor = true;
                     } else if visible_col == 0
                         && let Some(is_prim) = concealed_cursor_is_primary.take()
                     {
@@ -752,11 +1018,37 @@ pub fn render_buffer_in_rect(
                             primary_screen_pos = Some((ox + x, y));
                         } else {
                             style = theme.cursor_secondary;
+                            is_secondary_cursor = true;
                         }
                     }
                 }
 
-                let (display_ch, cell_style) = if show_invis {
+                let indent_guide_cell = if show_indent_guides
+                    && matches!(ch, ' ' | '\t')
+                    && (line_is_blank || visible_col < line_raw_indent)
+                {
+                    if line_scope_col == Some(visible_col) {
+                        Some((opts.indent_guides.scope_ch, theme.indent_guide_scope.fg))
+                    } else if visible_col < line_effective_indent && visible_col % indent_sw == 0 {
+                        Some((opts.indent_guides.ch, theme.indent_guide.fg))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let (display_ch, cell_style) = if let Some((gch, gfg)) = indent_guide_cell {
+                    let mut st = style;
+                    if !is_primary_block_cursor && !is_secondary_cursor {
+                        st.fg = if hop_dimmed {
+                            theme.hop_unmatched.fg
+                        } else {
+                            gfg
+                        };
+                    }
+                    (gch, st)
+                } else if show_invis {
                     match ch {
                         ' ' => {
                             let sym = if char_offset >= trail_start_char {
@@ -807,6 +1099,46 @@ pub fn render_buffer_in_rect(
             byte_offset += ch.len_utf8();
             char_offset += 1;
             visible_col += 1;
+        }
+
+        // Render virtual indent guides on blank lines (beyond actual line characters)
+        if !line_clipped_bottom && show_indent_guides && line_is_blank {
+            let max_col = line_effective_indent.max(line_scope_col.map_or(0, |c| c + 1));
+            for col in visible_col..max_col {
+                let guide = if line_scope_col == Some(col) {
+                    Some((opts.indent_guides.scope_ch, theme.indent_guide_scope.fg))
+                } else if col < line_effective_indent && col % indent_sw == 0 {
+                    Some((opts.indent_guides.ch, theme.indent_guide.fg))
+                } else {
+                    None
+                };
+                if let Some((gch, gfg)) = guide {
+                    let sx_opt = if wrap {
+                        if col < text_w {
+                            Some(gutter_w + col as u16)
+                        } else {
+                            None
+                        }
+                    } else if col >= buf.scroll_col {
+                        let sx = gutter_w + (col - buf.scroll_col) as u16;
+                        (sx < w).then_some(sx)
+                    } else {
+                        None
+                    };
+                    if let Some(sx) = sx_opt {
+                        let mut st = theme.normal;
+                        if line_visual_selected {
+                            st.bg = theme.selection.bg;
+                        }
+                        st.fg = if hop_dimmed {
+                            theme.hop_unmatched.fg
+                        } else {
+                            gfg
+                        };
+                        surface.set(ox + sx, y, gch, st);
+                    }
+                }
+            }
         }
 
         // Render cursors positioned at end-of-line (e.g., empty line, Insert mode EOL, or CRLF)
@@ -3129,5 +3461,113 @@ mod tests {
         // Single 20-char word falls back to hard-wrap at width 10
         assert_eq!(row_str(2), "supercalif");
         assert_eq!(row_str(3), "ragilistic");
+    }
+
+    #[test]
+    fn indent_guides_render_vertical_bars_and_highlight_focused_scope() {
+        use vee_core::{Buffer, BufferId, BufferKind, Cursor, CursorSet};
+
+        let src = concat!(
+            "return {\n",            // 0 (indent 0)
+            "  'nvim-lualine',\n",   // 1 (indent 2)
+            "  opts = function()\n", // 2 (indent 2)
+            "    local file = 1\n",  // 3 (indent 4)
+            "\n",                    // 4 (blank, bridged to 4)
+            "    return {\n",        // 5 (indent 4)
+            "      options = {\n",   // 6 (indent 6) <- cursor on 'o'
+            "        icons = 1,\n",  // 7 (indent 8)
+            "        disabl = {\n",  // 8 (indent 8)
+            "          stat = 1,\n", // 9 (indent 10)
+            "        },\n",          // 10 (indent 8)
+            "        always = 1,\n", // 11 (indent 8)
+            "      },\n",            // 12 (indent 6)
+            "    }\n",               // 13 (indent 4)
+            "  end,\n",              // 14 (indent 2)
+            "}\n",                   // 15 (indent 0)
+        );
+
+        let mut buf = Buffer::new(BufferId(1), BufferKind::Scratch("lualine.lua".into()), src);
+        // Place cursor on 'o' of `options = {` (line 6, col 6)
+        let options_pos = buf.rope.line_to_char(6) + 6;
+        buf.cursors = CursorSet::single(Cursor::point(options_pos));
+
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = false; // gutter_w = 0, screen x == visual col
+        opts.list_chars.enabled = false;
+        opts.indent_guides.indent_width = 2;
+
+        let mut surface = Surface::new(40, 20);
+        render_buffer(&mut surface, &buf, &theme, &opts);
+
+        // Regular indent guides at cols 0, 2, 4 on line 6 (`      options = {`)
+        for col in [0u16, 2, 4] {
+            let cell = surface.cell_at(col, 6).unwrap();
+            assert_eq!(cell.ch, '│', "expected guide at line 6 col {col}");
+            assert_eq!(cell.style.fg, theme.indent_guide.fg);
+        }
+        // 'o' at line 6 col 6 is NOT overwritten by scope guide
+        assert_eq!(surface.cell_at(6, 6).unwrap().ch, 'o');
+
+        // Blank line 4 bridges guides at cols 0 and 2 in regular color
+        for col in [0u16, 2] {
+            let cell = surface.cell_at(col, 4).unwrap();
+            assert_eq!(cell.ch, '│', "expected bridged guide on blank line 4 col {col}");
+            assert_eq!(cell.style.fg, theme.indent_guide.fg);
+        }
+
+        // Focused scope guide at col 6 is highlighted in `theme.indent_guide_scope.fg`
+        // across all child lines of `options` (lines 7..=11)
+        for row in 7u16..=11 {
+            let scope_cell = surface.cell_at(6, row).unwrap();
+            assert_eq!(scope_cell.ch, '│', "expected scope guide at row {row} col 6");
+            assert_eq!(
+                scope_cell.style.fg, theme.indent_guide_scope.fg,
+                "row {row} col 6 should use focused scope color"
+            );
+            // Outer guides stay in regular indent_guide color
+            for outer in [0u16, 2, 4] {
+                assert_eq!(
+                    surface.cell_at(outer, row).unwrap().style.fg,
+                    theme.indent_guide.fg
+                );
+            }
+        }
+        // Inner nested guide at col 8 on line 9 (`          stat = 1,`) stays regular color
+        assert_eq!(surface.cell_at(8, 9).unwrap().ch, '│');
+        assert_eq!(surface.cell_at(8, 9).unwrap().style.fg, theme.indent_guide.fg);
+
+        // Move cursor into `disabl` (`stat = 1,` at line 9, col 10):
+        // focused scope shifts to col 8 (line 9 only), and col 6 reverts to regular guide color.
+        let stat_pos = buf.rope.line_to_char(9) + 10;
+        buf.cursors = CursorSet::single(Cursor::point(stat_pos));
+        surface.clear(theme.normal);
+        render_buffer(&mut surface, &buf, &theme, &opts);
+        assert_eq!(surface.cell_at(8, 9).unwrap().style.fg, theme.indent_guide_scope.fg);
+        assert_eq!(surface.cell_at(6, 9).unwrap().style.fg, theme.indent_guide.fg);
+
+        // Unfocused pane with scope_only_current = true: no scope guide highlighted
+        surface.clear(theme.normal);
+        render_buffer_in_rect(
+            &mut surface,
+            Rect::new(0, 0, 40, 18),
+            &buf,
+            &theme,
+            &opts,
+            false,
+        );
+        assert_eq!(surface.cell_at(8, 9).unwrap().ch, '│');
+        assert_eq!(surface.cell_at(8, 9).unwrap().style.fg, theme.indent_guide.fg);
+
+        // Oil buffer does NOT render indent guides
+        let oil_buf = Buffer::new(
+            BufferId(2),
+            BufferKind::Oil(std::path::PathBuf::from("/tmp")),
+            "/001     indented.txt\n",
+        );
+        surface.clear(theme.normal);
+        render_buffer(&mut surface, &oil_buf, &theme, &opts);
+        assert_ne!(surface.cell_at(0, 0).unwrap().ch, '│');
     }
 }

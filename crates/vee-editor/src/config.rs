@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vee_format::FormatterSpec;
 use vee_ui::{
-    BorderStyle, FinderLayout, ListCharsOptions, LualineOptions, PreviewPosition, PromptPosition,
-    ResultsOrder, Theme,
+    BorderStyle, FinderLayout, IndentGuidesOptions, ListCharsOptions, LualineOptions,
+    PreviewPosition, PromptPosition, ResultsOrder, Theme,
 };
 
 use crate::keymap::KeysConfig;
@@ -356,6 +356,49 @@ impl ListCharsConfig {
             tab: self.tab.chars().next().unwrap_or('·'),
             trail: self.trail.chars().next().unwrap_or('·'),
             nbsp: self.nbsp.chars().next().unwrap_or('+'),
+        }
+    }
+}
+
+/// Vertical indent guide configuration (`[indent]` in `config.toml`),
+/// replicating `~/.configs/configs/nvim/lua/plugins/specifics/snacks.lua` (`snacks.indent`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IndentGuidesConfig {
+    /// Enable vertical indent guides.
+    pub enabled: bool,
+    /// Character drawn for regular indent guides (default `"│"`).
+    pub char: String,
+    /// Highlight the active/focused scope's indent guide in a distinct color.
+    pub scope_enabled: bool,
+    /// Character drawn for the active scope's indent guide (default `"│"`).
+    pub scope_char: String,
+    /// Only highlight the active scope in the focused split window.
+    pub scope_only_current: bool,
+}
+
+impl Default for IndentGuidesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            char: "│".to_string(),
+            scope_enabled: true,
+            scope_char: "│".to_string(),
+            scope_only_current: true,
+        }
+    }
+}
+
+impl IndentGuidesConfig {
+    pub fn to_options(&self, default_tab_size: usize) -> IndentGuidesOptions {
+        IndentGuidesOptions {
+            enabled: self.enabled,
+            ch: self.char.chars().next().unwrap_or('│'),
+            scope_enabled: self.scope_enabled,
+            scope_ch: self.scope_char.chars().next().unwrap_or('│'),
+            scope_only_current: self.scope_only_current,
+            indent_width: default_tab_size.max(1),
+            active_scope: None,
         }
     }
 }
@@ -920,6 +963,9 @@ pub struct EditorConfig {
     /// Invisible whitespace symbols (`[listchars]`).
     #[serde(default)]
     pub listchars: ListCharsConfig,
+    /// Vertical indent guides & focused scope highlighting (`[indent]`).
+    #[serde(default)]
+    pub indent: IndentGuidesConfig,
     /// Tree-sitter languages, parser search dirs, and query search dirs (`[treesitter]`).
     #[serde(default)]
     pub treesitter: TreeSitterConfig,
@@ -1088,6 +1134,7 @@ impl Default for EditorConfig {
             lualine: LualineConfig::default(),
             cursor: CursorShapeConfig::default(),
             listchars: ListCharsConfig::default(),
+            indent: IndentGuidesConfig::default(),
             treesitter: TreeSitterConfig::default(),
             surround: SurroundConfig::default(),
             lsp: LspConfig::default(),

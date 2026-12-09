@@ -19,7 +19,7 @@ use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{
-    BorderStyle, CmdSuggestion, GrappleItem, HopHint, Overlay, Rect, Surface, Theme,
+    BorderStyle, CmdSuggestion, GrappleItem, HopHint, IndentScope, Overlay, Rect, Surface, Theme,
     ViewportOptions, cursor_popup_rect, render_buffer_in_rect, render_cmdline_suggestions,
     render_cursor_popup, render_overlay, render_split_separator, render_statusline_and_cmdline,
     render_which_key,
@@ -10330,12 +10330,13 @@ impl Editor {
             self.status_message.clone()
         };
 
-        let opts = ViewportOptions {
+        let mut opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
             relative_line_numbers: self.config.relative_line_numbers,
             show_signcolumn: self.config.show_signcolumn,
             nerd_font: self.config.nerd_font,
             list_chars: self.config.listchars.to_options(),
+            indent_guides: self.config.indent.to_options(self.config.tab_size),
             mode_name: self.mode.label().to_string(),
             is_visual: matches!(self.mode, Mode::Visual | Mode::VisualBlock),
             is_visual_line: self.mode == Mode::VisualLine,
@@ -10366,6 +10367,25 @@ impl Editor {
                 continue;
             };
             let is_focused = win_id == active_win_id;
+            if opts.indent_guides.enabled
+                && matches!(buf.kind, BufferKind::File(_) | BufferKind::Scratch(_))
+            {
+                let unit = crate::autopairs::detect_indent_unit(&buf.rope, self.config.tab_size);
+                opts.indent_guides.indent_width = if unit == "\t" { 1 } else { unit.len().max(1) };
+                opts.indent_guides.active_scope = if opts.indent_guides.scope_enabled
+                    && (is_focused || !opts.indent_guides.scope_only_current)
+                {
+                    self.syntax_states.get(&buf_id).and_then(|st| {
+                        let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
+                        st.indent_scope_at(&buf.rope, line, col)
+                            .map(|(from, to, indent)| IndentScope { from, to, indent })
+                    })
+                } else {
+                    None
+                };
+            } else {
+                opts.indent_guides.active_scope = None;
+            }
             let pos = render_buffer_in_rect(surface, rect, buf, &self.theme, &opts, is_focused);
             if is_focused {
                 cursor_pos = pos;
@@ -16733,5 +16753,76 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.active().text(),
             "fn a() {\n    m\n    let x = 1;\n    m\n}\n"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_indent_guides_and_focused_scope_color_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let lua_file = dir.path().join("lualine.lua");
+        let src = concat!(
+            "return {\n",
+            "  opts = function()\n",
+            "    return {\n",
+            "      options = {\n",
+            "        icons = true,\n",
+            "        disabl = {\n",
+            "          stat = 1,\n",
+            "        },\n",
+            "      },\n",
+            "    }\n",
+            "  end,\n",
+            "}\n",
+        );
+        std::fs::write(&lua_file, src).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.zen.start_enabled = false;
+        cfg.show_line_numbers = false;
+        cfg.show_signcolumn = false;
+        cfg.listchars.enabled = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&lua_file).await.unwrap();
+
+        // Cursor on 'o' of `options = {` (line 3, col 6)
+        let opt_pos = ed.active().rope.line_to_char(3) + 6;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(opt_pos));
+
+        let mut surface = Surface::new(60, 16);
+        ed.render(&mut surface);
+
+        // Line 4 (`        icons = true,`) has dim guides at cols 0, 2, 4 and focused scope guide at col 6
+        for col in [0u16, 2, 4] {
+            let c = surface.cell_at(col, 4).unwrap();
+            assert_eq!(c.ch, '│');
+            assert_eq!(c.style.fg, ed.theme.indent_guide.fg);
+        }
+        let scope_c = surface.cell_at(6, 4).unwrap();
+        assert_eq!(scope_c.ch, '│');
+        assert_eq!(scope_c.style.fg, ed.theme.indent_guide_scope.fg);
+
+        // Move cursor to `stat = 1,` (line 6, col 10): focused scope shifts to col 8
+        let stat_pos = ed.active().rope.line_to_char(6) + 10;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(stat_pos));
+        ed.render(&mut surface);
+        assert_eq!(surface.cell_at(8, 6).unwrap().ch, '│');
+        assert_eq!(
+            surface.cell_at(8, 6).unwrap().style.fg,
+            ed.theme.indent_guide_scope.fg
+        );
+        assert_eq!(
+            surface.cell_at(6, 6).unwrap().style.fg,
+            ed.theme.indent_guide.fg
+        );
+
+        // Disabling indent guides hides them
+        ed.config.indent.enabled = false;
+        ed.render(&mut surface);
+        assert_ne!(surface.cell_at(0, 4).unwrap().ch, '│');
+        assert_ne!(surface.cell_at(6, 4).unwrap().ch, '│');
     }
 }

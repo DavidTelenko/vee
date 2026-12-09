@@ -1290,6 +1290,140 @@ impl SyntaxState {
         }
     }
 
+    /// Returns `(from_line, to_line, indent_col)` (all 0-based) for the active Tree-sitter
+    /// indent scope at `(line, col_char)`, mirroring `snacks.scope`'s `TSScope`.
+    /// Returns `None` if no tree is parsed or no enclosing multi-line scope exists.
+    pub fn indent_scope_at(
+        &self,
+        rope: &Rope,
+        line: usize,
+        col_char: usize,
+    ) -> Option<(usize, usize, usize)> {
+        let tree = self.tree.as_ref()?;
+        let total_lines = rope.len_lines();
+        if total_lines == 0 || line >= total_lines {
+            return None;
+        }
+
+        let line_indent = |l: usize| -> (usize, usize, bool) {
+            let slice = rope.line(l);
+            let mut cols = 0usize;
+            let mut bytes = 0usize;
+            for ch in slice.chars() {
+                match ch {
+                    ' ' | '\t' => {
+                        cols += 1;
+                        bytes += ch.len_utf8();
+                    }
+                    '\n' | '\r' => return (0, 0, true),
+                    _ => return (cols, bytes, false),
+                }
+            }
+            (0, 0, true)
+        };
+
+        // Resolve target non-blank line (mirrors snacks.scope: nextnonblank, else prevnonblank)
+        let (target_line, first_non_ws_byte) = {
+            let (_, b, blank) = line_indent(line);
+            if !blank {
+                (line, b)
+            } else {
+                let mut found = None;
+                for l in (line + 1)..total_lines.min(line + 65) {
+                    let (_, lb, lblank) = line_indent(l);
+                    if !lblank {
+                        found = Some((l, lb));
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    let start = line.saturating_sub(64);
+                    for l in (start..line).rev() {
+                        let (_, lb, lblank) = line_indent(l);
+                        if !lblank {
+                            found = Some((l, lb));
+                            break;
+                        }
+                    }
+                }
+                found?
+            }
+        };
+
+        let root = tree.root_node();
+        let root_id = root.id();
+        let pt = Point::new(target_line, first_non_ws_byte);
+        let mut node = root.descendant_for_point_range(pt, pt)?;
+        if node.id() == root_id {
+            return None;
+        }
+
+        // Cursor-column adjustment: if cursor is on leading whitespace to the left of the node,
+        // walk up to the ancestor starting at or before the cursor column.
+        if target_line == line {
+            let line_slice = rope.line(line);
+            let clamped_col = col_char.min(line_slice.len_chars());
+            let cursor_byte_col = line_slice.char_to_byte(clamped_col);
+            while node.id() != root_id && node.start_position().column > cursor_byte_col {
+                match node.parent() {
+                    Some(p) if p.id() != root_id => node = p,
+                    _ => break,
+                }
+            }
+        }
+
+        fn node_line_range(n: Node<'_>, total_lines: usize) -> (usize, usize) {
+            let from = n.start_position().row;
+            let mut to = n.end_position().row;
+            if n.end_position().column == 0 && to > from {
+                to -= 1;
+            }
+            (from, to.min(total_lines.saturating_sub(1)))
+        }
+
+        fn fill_same_range<'a>(mut n: Node<'a>, root_id: usize, total_lines: usize) -> Node<'a> {
+            let (u, d) = node_line_range(n, total_lines);
+            while let Some(p) = n.parent() {
+                if p.id() == root_id {
+                    break;
+                }
+                let (pu, pd) = node_line_range(p, total_lines);
+                if pu == u && pd == d {
+                    n = p;
+                } else {
+                    break;
+                }
+            }
+            n
+        }
+
+        node = fill_same_range(node, root_id, total_lines);
+
+        // Expand upward until we reach a multi-line scope that actually has at least one
+        // interior line indented deeper than the scope's own indent column.
+        loop {
+            let (from, to) = node_line_range(node, total_lines);
+            if to > from {
+                let (from_ind, _, _) = line_indent(from);
+                let (to_ind, _, _) = line_indent(to);
+                let indent = from_ind.min(to_ind);
+                let scan_end = to.min(from + 64);
+                let has_deeper = (from..=scan_end).any(|l| {
+                    let (li, _, blank) = line_indent(l);
+                    !blank && li > indent
+                });
+                if has_deeper {
+                    return Some((from, to, indent));
+                }
+            }
+            let parent = node.parent()?;
+            if parent.id() == root_id {
+                return None;
+            }
+            node = fill_same_range(parent, root_id, total_lines);
+        }
+    }
+
     /// Extracts sorted, zero-alloc `HighlightSpan`s ONLY for `byte_range` (e.g., visible viewport).
     pub fn highlights_in_range(
         &mut self,
@@ -1679,5 +1813,46 @@ mod tests {
         assert_eq!(cap_of("42"), Some("number"));
         // YAML frontmatter receives injected YAML highlights!
         assert_eq!(cap_of("title"), Some("property"));
+    }
+
+    #[test]
+    fn indent_scope_at_detects_nested_lua_and_python_scopes() {
+        let reg = SyntaxRegistry::new();
+
+        // Lua nested tables (matching snacks.scope behavior)
+        if let Ok(mut lua_state) = SyntaxState::new("lua", &reg) {
+            let lua_src = concat!(
+                "return {\n",            // 0
+                "  opts = function()\n", // 1
+                "    return {\n",        // 2
+                "      options = {\n",   // 3
+                "        icons = 1,\n",  // 4
+                "        disabl = {\n",  // 5
+                "          stat = 1,\n", // 6
+                "        },\n",          // 7
+                "      },\n",            // 8
+                "    }\n",               // 9
+                "  end,\n",              // 10
+                "}\n",                   // 11
+            );
+            let rope = Rope::from_str(lua_src);
+            lua_state.parse_full(&rope);
+
+            // Cursor on `o` of `options = {` -> scope covers lines 3..=8 at indent 6
+            assert_eq!(lua_state.indent_scope_at(&rope, 3, 6), Some((3, 8, 6)));
+            // Cursor on `icons = 1,` -> same `options` scope (3..=8, indent 6)
+            assert_eq!(lua_state.indent_scope_at(&rope, 4, 8), Some((3, 8, 6)));
+            // Cursor on `stat = 1,` -> inner `disabl` scope (5..=7, indent 8)
+            assert_eq!(lua_state.indent_scope_at(&rope, 6, 10), Some((5, 7, 8)));
+        }
+
+        // Python indent-based blocks (no closing braces)
+        if let Ok(mut py_state) = SyntaxState::new("python", &reg) {
+            let py_src = "def foo():\n    x = 1\n    y = 2\n\ndef bar():\n    return 0\n";
+            let rope = Rope::from_str(py_src);
+            py_state.parse_full(&rope);
+            assert_eq!(py_state.indent_scope_at(&rope, 1, 4), Some((0, 2, 0)));
+            assert_eq!(py_state.indent_scope_at(&rope, 5, 4), Some((4, 5, 0)));
+        }
     }
 }

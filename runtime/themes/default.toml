@@ -4,6 +4,8 @@
 "ui.text" = { fg = "fg", bg = "bg" }
 "ui.linenr" = { fg = "linenr", bg = "bg" }
 "ui.linenr.selected" = { fg = "yellow", bg = "bg", modifiers = ["bold"] }
+"ui.virtual.indent-guide" = { fg = "linenr", bg = "bg" }
+"ui.virtual.indent-guide.scope" = { fg = "orange", bg = "bg" }
 "ui.cursor" = { fg = "bg", bg = "blue", modifiers = ["bold"] }
 "ui.cursor.primary" = { fg = "bg", bg = "blue", modifiers = ["bold"] }
 "ui.cursor.secondary" = { fg = "bg", bg = "purple", modifiers = ["bold"] }
