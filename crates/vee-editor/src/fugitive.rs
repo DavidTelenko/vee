@@ -1435,6 +1435,21 @@ impl Editor {
             }
             KeyCode::Char('X') => {
                 let raw_count = self.count.take();
+                if entries.is_empty() {
+                    let reset_commit = self.git_status_views.get(&id).and_then(|(_, info)| {
+                        (start_line..=end_line).filter_map(|l| {
+                            match info.get(l)? {
+                                StatusLineInfo::Commit(c) => Some(format!("{}^", c.hash)),
+                                _ => None,
+                            }
+                        }).last()
+                    });
+                    self.mode = Mode::Normal;
+                    if let Some(target) = reset_commit {
+                        self.populate_ex_cmdline(&format!("Git reset {target}"));
+                    }
+                    return true;
+                }
                 for e in &entries {
                     if let Some((view, _)) = self.git_status_views.get_mut(&id) {
                         let _ = view.discard_entry_with_count(e, raw_count);
@@ -2303,6 +2318,12 @@ impl Editor {
                         }
                         true
                     }
+                    KeyCode::Char('X') => {
+                        if let Some(h) = hash {
+                            self.populate_ex_cmdline(&format!("Git reset {h}^"));
+                        }
+                        true
+                    }
                     KeyCode::Char('q') => {
                         if let Some(prev) = self.previous_buffer {
                             self.switch_buffer(prev);
@@ -2332,6 +2353,12 @@ impl Editor {
                     }
                     KeyCode::Char('g') => {
                         self.pending = Pending::FugitivePrefix(FugitivePrefix::G);
+                        true
+                    }
+                    KeyCode::Char('X') => {
+                        if let Some(hash) = self.commit_hash_under_cursor(id, line) {
+                            self.populate_ex_cmdline(&format!("Git reset {hash}^"));
+                        }
                         true
                     }
                     KeyCode::Char('q') => {
@@ -2913,6 +2940,22 @@ impl Editor {
                         }
                         Err(err) => self.status_message = format!("Discard failed: {err}"),
                     }
+                }
+            }
+            StatusLineInfo::Commit(c) => {
+                self.populate_ex_cmdline(&format!("Git reset {}^", c.hash));
+            }
+            StatusLineInfo::SectionHeading {
+                section: StatusSection::Unpushed | StatusSection::Unpulled,
+                title,
+            } => {
+                let target = title
+                    .strip_prefix("Unpushed to ")
+                    .or_else(|| title.strip_prefix("Unpulled from "))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .filter(|r| !r.is_empty() && *r != "*");
+                if let Some(target_ref) = target {
+                    self.populate_ex_cmdline(&format!("Git reset {target_ref}"));
                 }
             }
             _ => {}

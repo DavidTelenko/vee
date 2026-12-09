@@ -14388,4 +14388,96 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             "editing buffer must invalidate hover cache for old version"
         );
     }
+
+    #[tokio::test]
+    async fn e2e_fugitive_builtin_x_resets_commit_and_discards_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vee_git::run_git(root, &["init", "-b", "main"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+        std::fs::write(root.join("a.txt"), "first\n").unwrap();
+        vee_git::run_git(root, &["add", "a.txt"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "first commit"]).unwrap();
+        let first_hash = vee_git::run_git(root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(root.join("a.txt"), "second\n").unwrap();
+        vee_git::run_git(root, &["add", "a.txt"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "second commit"]).unwrap();
+        let second_short = vee_git::run_git(root, &["rev-parse", "--short", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Default config (NO custom [keys.fugitive] override)
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+
+        ed.execute_ex_command("Git").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+
+        // Move cursor onto the second commit line in Recent commits
+        let commit_line = ed
+            .git_status_views
+            .get(&ed.active_buffer)
+            .unwrap()
+            .1
+            .iter()
+            .position(|li| li.commit_hash() == Some(second_short.as_str()))
+            .expect("expected second commit in Fugitive status");
+        let ch = ed.active().rope.line_to_char(commit_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(ch));
+
+        // 1. Pressing `X` on commit pre-fills `:Git reset <hash>^`
+        ed.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
+            .await;
+        assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+        assert_eq!(ed.cmd_input, format!("Git reset {second_short}^"));
+
+        // 2. Pressing <CR> executes the reset and moves HEAD back to first_hash
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        let new_head = vee_git::run_git(root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(new_head, first_hash);
+
+        // 3. Pressing `X` on the now-unstaged `a.txt` still discards file changes
+        let file_line = ed
+            .git_status_views
+            .get(&ed.active_buffer)
+            .unwrap()
+            .1
+            .iter()
+            .position(|li| li.file_entry().is_some_and(|e| e.path == "a.txt"))
+            .expect("expected unstaged a.txt after soft/mixed reset");
+        let fch = ed.active().rope.line_to_char(file_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(fch));
+        ed.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
+            .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "first\n");
+
+        // 4. Pressing `X` on a commit in `:Git log` also pre-fills `:Git reset <hash>^`
+        ed.execute_ex_command("Git log --oneline -n 5").await;
+        assert!(matches!(ed.active().kind, BufferKind::GitLog { .. }));
+        ed.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
+            .await;
+        assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+        assert!(
+            ed.cmd_input.starts_with("Git reset ") && ed.cmd_input.ends_with('^'),
+            "expected Git reset <hash>^, got {:?}",
+            ed.cmd_input
+        );
+    }
 }
