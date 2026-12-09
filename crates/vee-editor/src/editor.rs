@@ -92,6 +92,8 @@ pub enum Operator {
     Delete,
     Change,
     Yank,
+    Indent,
+    Outdent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3622,7 +3624,28 @@ impl Editor {
             return;
         }
 
-        // Prefix keys that must preserve any typed numeric count (e.g. `2yy`, `2dw`, `4gg`, `2f_`)
+        // Prefix keys that must preserve any typed numeric count (e.g. `2yy`, `2dw`, `4gg`, `2f_`, `2>>`)
+        if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
+            match key.code {
+                KeyCode::Char('>') => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Indent,
+                        op_count,
+                    };
+                    return;
+                }
+                KeyCode::Char('<') => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Outdent,
+                        op_count,
+                    };
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Char('d') => {
@@ -5528,6 +5551,12 @@ impl Editor {
             KeyCode::Char('y') => {
                 self.apply_visual_operator(Operator::Yank);
             }
+            KeyCode::Char('>') => {
+                self.apply_visual_indent(true, count);
+            }
+            KeyCode::Char('<') => {
+                self.apply_visual_indent(false, count);
+            }
             _ => {}
         }
     }
@@ -5556,6 +5585,10 @@ impl Editor {
     }
 
     fn apply_visual_operator(&mut self, op: Operator) {
+        if matches!(op, Operator::Indent | Operator::Outdent) {
+            self.apply_visual_indent(op == Operator::Indent, 1);
+            return;
+        }
         let is_line = self.mode == Mode::VisualLine;
         let buf = self.active();
         let len = buf.rope.len_chars();
@@ -5622,7 +5655,26 @@ impl Editor {
                 };
                 self.clamp_normal_cursors();
             }
+            Operator::Indent | Operator::Outdent => unreachable!(),
         }
+    }
+
+    fn apply_visual_indent(&mut self, indent: bool, shifts: usize) {
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        let line_ranges: Vec<(usize, usize)> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| {
+                let (s, e) = c.range();
+                let sl = buf.rope.char_to_line(s.min(len)).min(max_line);
+                let el = buf.rope.char_to_line(e.min(len)).min(max_line);
+                (sl, el.max(sl))
+            })
+            .collect();
+        self.apply_indent_line_ranges(indent, line_ranges, shifts);
     }
 
     fn handle_operator_motion(&mut self, op: Operator, op_count: Option<usize>, key: KeyEvent) {
@@ -5649,7 +5701,10 @@ impl Editor {
             .saturating_mul(motion_count.unwrap_or(1).max(1));
         match key.code {
             // Built-in `nvim-surround` triggers (`ys`, `yS`, `ds`, `cs`, `cS`)
-            KeyCode::Char('s') if self.config.surround.enabled => {
+            KeyCode::Char('s')
+                if self.config.surround.enabled
+                    && matches!(op, Operator::Yank | Operator::Delete | Operator::Change) =>
+            {
                 match op {
                     Operator::Yank => {
                         self.pending = Pending::SurroundAddMotion { linewise: false };
@@ -5660,10 +5715,14 @@ impl Editor {
                     Operator::Change => {
                         self.pending = Pending::SurroundChangeTarget { linewise: false };
                     }
+                    Operator::Indent | Operator::Outdent => unreachable!(),
                 }
                 return;
             }
-            KeyCode::Char('S') if self.config.surround.enabled && op != Operator::Delete => {
+            KeyCode::Char('S')
+                if self.config.surround.enabled
+                    && matches!(op, Operator::Yank | Operator::Change) =>
+            {
                 match op {
                     Operator::Yank => {
                         self.pending = Pending::SurroundAddMotion { linewise: true };
@@ -5671,7 +5730,7 @@ impl Editor {
                     Operator::Change => {
                         self.pending = Pending::SurroundChangeTarget { linewise: true };
                     }
-                    Operator::Delete => {}
+                    Operator::Delete | Operator::Indent | Operator::Outdent => unreachable!(),
                 }
                 return;
             }
@@ -5747,6 +5806,16 @@ impl Editor {
             KeyCode::Char('y') if op == Operator::Yank => {
                 self.pending = Pending::None;
                 self.apply_linewise_operator(Operator::Yank, count);
+                return;
+            }
+            KeyCode::Char('>') if op == Operator::Indent => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(Operator::Indent, count);
+                return;
+            }
+            KeyCode::Char('<') if op == Operator::Outdent => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(Operator::Outdent, count);
                 return;
             }
             // Linewise vertical motions: j, k, G, _, {, }
@@ -6535,6 +6604,10 @@ impl Editor {
         if line_ranges.is_empty() {
             return;
         }
+        if matches!(op, Operator::Indent | Operator::Outdent) {
+            self.apply_indent_line_ranges(op == Operator::Indent, line_ranges, 1);
+            return;
+        }
         let buf = self.active();
         let total_lines = buf.rope.len_lines();
         let len = buf.rope.len_chars();
@@ -6575,6 +6648,7 @@ impl Editor {
                         delete_ranges.push((line_start, slice_end));
                     }
                 }
+                Operator::Indent | Operator::Outdent => unreachable!(),
             }
         }
 
@@ -6618,6 +6692,105 @@ impl Editor {
                 }
                 self.mode = Mode::Insert;
             }
+            Operator::Indent | Operator::Outdent => unreachable!(),
+        }
+    }
+
+    fn apply_indent_line_ranges(
+        &mut self,
+        indent: bool,
+        line_ranges: Vec<(usize, usize)>,
+        shifts: usize,
+    ) {
+        if line_ranges.is_empty() {
+            return;
+        }
+        let shifts = shifts.max(1);
+        let buf = self.active();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        let indent_unit = crate::autopairs::detect_indent_unit(&buf.rope, self.config.tab_size);
+        let shiftwidth = if indent_unit == "\t" {
+            self.config.tab_size.max(1)
+        } else {
+            indent_unit.len().max(1)
+        };
+
+        let first_lines: Vec<usize> = line_ranges.iter().map(|&(sl, _)| sl.min(max_line)).collect();
+        let mut lines: Vec<usize> = Vec::new();
+        for (sl, el) in line_ranges {
+            let s = sl.min(max_line);
+            let e = el.min(max_line);
+            for line_idx in s..=e {
+                lines.push(line_idx);
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+
+        let insert_str = if indent {
+            indent_unit.repeat(shifts)
+        } else {
+            String::new()
+        };
+
+        let mut changes = Vec::new();
+        for line_idx in lines {
+            let line_start = buf.rope.line_to_char(line_idx);
+            if indent {
+                // Neovim `>` does not indent completely empty lines
+                if motion::line_last_char(&buf.rope, line_idx, true) == line_start {
+                    continue;
+                }
+                changes.push(Change::insert(line_start, insert_str.clone()));
+            } else {
+                let line_slice = buf.rope.line(line_idx);
+                let mut del_chars = 0usize;
+                let mut it = line_slice.chars().peekable();
+                for _ in 0..shifts {
+                    match it.peek().copied() {
+                        Some('\t') => {
+                            it.next();
+                            del_chars += 1;
+                        }
+                        Some(' ') => {
+                            let mut removed = 0usize;
+                            while removed < shiftwidth && it.peek().copied() == Some(' ') {
+                                it.next();
+                                removed += 1;
+                                del_chars += 1;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if del_chars > 0 {
+                    changes.push(Change::delete(line_start, line_start + del_chars));
+                }
+            }
+        }
+
+        if !changes.is_empty() {
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                if indent { "indent" } else { "outdent" },
+                Assoc::After,
+            );
+        }
+
+        self.mode = Mode::Normal;
+        let buf = self.active_mut();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        for (idx, c) in buf.cursors.cursors_mut().iter_mut().enumerate() {
+            let target_line = first_lines
+                .get(idx)
+                .copied()
+                .or_else(|| first_lines.first().copied())
+                .unwrap_or(0)
+                .min(max_line);
+            let pos = motion::line_first_non_blank(&buf.rope, target_line);
+            c.head = pos;
+            c.anchor = pos;
+            c.sticky_col = None;
         }
     }
 
@@ -6631,6 +6804,26 @@ impl Editor {
 
     fn apply_operator_ranges(&mut self, op: Operator, ranges: Vec<(usize, usize)>, linewise: bool) {
         if ranges.is_empty() {
+            return;
+        }
+        if matches!(op, Operator::Indent | Operator::Outdent) {
+            let rope = &self.active().rope;
+            let len = rope.len_chars();
+            let max_line = motion::effective_line_count(rope).saturating_sub(1);
+            let line_ranges: Vec<(usize, usize)> = ranges
+                .into_iter()
+                .map(|(s, e)| {
+                    let sl = rope.char_to_line(s.min(len)).min(max_line);
+                    let end_pos = if e > s && e <= len && rope.char(e - 1) == '\n' {
+                        e - 1
+                    } else {
+                        e.min(len)
+                    };
+                    let el = rope.char_to_line(end_pos).min(max_line);
+                    (sl, el.max(sl))
+                })
+                .collect();
+            self.apply_indent_line_ranges(op == Operator::Indent, line_ranges, 1);
             return;
         }
         let mut yanked: String = ranges
@@ -6670,6 +6863,7 @@ impl Editor {
                 self.apply_tx(Transaction::from_changes(changes), "change", Assoc::Before);
                 self.mode = Mode::Insert;
             }
+            Operator::Indent | Operator::Outdent => unreachable!(),
         }
     }
 
@@ -16318,5 +16512,83 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         .await;
         assert_eq!(ed.active().rope.to_string(), "foo {\n}\n");
         assert_eq!(ed.active().cursors.primary().head, 5);
+    }
+
+    #[tokio::test]
+    async fn e2e_indent_and_outdent_operators_normal_and_visual() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("indent.rs");
+        std::fs::write(&file, "alpha\n\nbeta\ngamma\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.tab_size = 4;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+
+        let shift_gt = KeyEvent::new(KeyCode::Char('>'), KeyModifiers::SHIFT);
+        let shift_lt = KeyEvent::new(KeyCode::Char('<'), KeyModifiers::SHIFT);
+
+        // 1. `>>` indents current line by 4 spaces and places cursor on first non-blank
+        send_keys(&mut ed, &[shift_gt, shift_gt]).await;
+        assert_eq!(ed.active().rope.to_string(), "    alpha\n\nbeta\ngamma\n");
+        assert_eq!(ed.active().cursors.primary().head, 4);
+
+        // 2. `<<` outdents current line back to col 0
+        send_keys(&mut ed, &[shift_lt, shift_lt]).await;
+        assert_eq!(ed.active().rope.to_string(), "alpha\n\nbeta\ngamma\n");
+        assert_eq!(ed.active().cursors.primary().head, 0);
+
+        // 3. `>G` indents all non-empty lines to EOF, leaving empty line untouched
+        send_keys(&mut ed, &[shift_gt, KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)]).await;
+        assert_eq!(
+            ed.active().rope.to_string(),
+            "    alpha\n\n    beta\n    gamma\n"
+        );
+        assert_eq!(ed.active().cursors.primary().head, 4);
+
+        // 4. `2<<` outdents lines 0 and 1 (line 1 is empty, no-op)
+        send_keys(&mut ed, &[key('2'), shift_lt, shift_lt]).await;
+        assert_eq!(
+            ed.active().rope.to_string(),
+            "alpha\n\n    beta\n    gamma\n"
+        );
+
+        // 5. Visual-line `V j >` indents selected lines and returns to Normal mode;
+        //    then `V j 2<` outdents twice (removing up to 8 spaces)
+        send_keys(&mut ed, &[key('j'), key('j')]).await; // now on `    beta`
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+                key('j'),
+                shift_gt,
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(
+            ed.active().rope.to_string(),
+            "alpha\n\n        beta\n        gamma\n"
+        );
+
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+                key('j'),
+                key('2'),
+                shift_lt,
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().rope.to_string(), "alpha\n\nbeta\ngamma\n");
+
+        // 6. Operator + text object `>ip` indents paragraph (`beta` + `gamma`)
+        send_keys(&mut ed, &[shift_gt, key('i'), key('p')]).await;
+        assert_eq!(
+            ed.active().rope.to_string(),
+            "alpha\n\n    beta\n    gamma\n"
+        );
     }
 }

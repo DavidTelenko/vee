@@ -277,6 +277,8 @@ impl Editor {
                     Operator::Delete => ("d", "Delete"),
                     Operator::Change => ("c", "Change"),
                     Operator::Yank => ("y", "Yank"),
+                    Operator::Indent => (">", "Indent"),
+                    Operator::Outdent => ("<", "Outdent"),
                 };
                 let mut v = vec![
                     item(sym, &format!("{name} line")),
@@ -295,6 +297,7 @@ impl Editor {
                         Operator::Yank => v.push(item("s", "Add surround")),
                         Operator::Delete => v.push(item("s", "Delete surround")),
                         Operator::Change => v.push(item("s", "Change surround")),
+                        Operator::Indent | Operator::Outdent => {}
                     }
                 }
                 (format!(" {sym} · +{name} "), v)
