@@ -4850,7 +4850,25 @@ impl Editor {
                 });
             }
             (_, KeyCode::Enter) => {
-                self.insert_text_at_all_cursors("\n");
+                if self.autopairs_active() && self.config.autopairs.map_cr {
+                    let id = self.active_buffer;
+                    let rope = self.active().rope.clone();
+                    let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
+                    let tab_size = self.config.tab_size;
+                    let check_ts = self.config.autopairs.check_ts;
+                    let plan = crate::autopairs::plan_enter(&rope, &cursors, tab_size, |char_pos| {
+                        if !check_ts {
+                            return None;
+                        }
+                        let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
+                        self.syntax_states
+                            .get(&id)
+                            .and_then(|st| st.enclosing_block_start_row(byte_pos))
+                    });
+                    self.apply_autopair_plan(plan, "autopair enter");
+                } else {
+                    self.insert_text_at_all_cursors("\n");
+                }
             }
             (_, KeyCode::Tab) => {
                 let spaces = " ".repeat(self.config.tab_size);
@@ -4858,32 +4876,49 @@ impl Editor {
             }
             (_, KeyCode::Backspace) => {
                 let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
-                let changes: Vec<Change> = self
-                    .active()
-                    .cursors
-                    .cursors()
-                    .iter()
-                    .filter_map(|c| {
-                        if c.head == 0 {
-                            return None;
-                        }
+                let pair_tx = if self.autopairs_active() && self.config.autopairs.map_bs {
+                    let rope = &self.active().rope;
+                    let cursors = self.active().cursors.cursors();
+                    crate::autopairs::plan_backspace_pair(rope, cursors, |line| {
                         if is_oil {
-                            let rope = &self.active().rope;
-                            let line = rope.char_to_line(c.head.min(rope.len_chars()));
-                            let min_pos =
-                                rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line);
-                            if c.head <= min_pos {
+                            rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line)
+                        } else {
+                            0
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(tx) = pair_tx {
+                    self.apply_tx(tx, "autopair backspace", Assoc::Before);
+                } else {
+                    let changes: Vec<Change> = self
+                        .active()
+                        .cursors
+                        .cursors()
+                        .iter()
+                        .filter_map(|c| {
+                            if c.head == 0 {
                                 return None;
                             }
-                        }
-                        Some(Change::delete(c.head - 1, c.head))
-                    })
-                    .collect();
-                self.apply_tx(
-                    Transaction::from_changes(changes),
-                    "backspace",
-                    Assoc::Before,
-                );
+                            if is_oil {
+                                let rope = &self.active().rope;
+                                let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                                let min_pos =
+                                    rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line);
+                                if c.head <= min_pos {
+                                    return None;
+                                }
+                            }
+                            Some(Change::delete(c.head - 1, c.head))
+                        })
+                        .collect();
+                    self.apply_tx(
+                        Transaction::from_changes(changes),
+                        "backspace",
+                        Assoc::Before,
+                    );
+                }
                 if self.cmp.is_some()
                     && self.config.cmp.enabled
                     && self.config.cmp.auto_trigger
@@ -4892,8 +4927,28 @@ impl Editor {
                 }
             }
             (_, KeyCode::Char(c)) => {
-                let s = c.to_string();
-                self.insert_text_at_all_cursors(&s);
+                if self.autopairs_active() {
+                    let id = self.active_buffer;
+                    let rope = self.active().rope.clone();
+                    let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
+                    let cfg = self.config.autopairs.clone();
+                    let plan = crate::autopairs::plan_char_input(
+                        &rope,
+                        &cursors,
+                        c,
+                        &cfg,
+                        |char_pos| {
+                            let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
+                            self.syntax_states
+                                .get(&id)
+                                .is_some_and(|st| st.is_in_string_or_comment(byte_pos))
+                        },
+                    );
+                    self.apply_autopair_plan(plan, "insert");
+                } else {
+                    let s = c.to_string();
+                    self.insert_text_at_all_cursors(&s);
+                }
                 if self.config.cmp.enabled && self.config.cmp.auto_trigger {
                     if c.is_alphanumeric() || matches!(c, '_' | '/' | '.' | ':' | '-' | '~') {
                         self.trigger_cmp(false).await;
@@ -8761,6 +8816,29 @@ impl Editor {
         }
     }
 
+    fn autopairs_active(&self) -> bool {
+        self.config.autopairs.enabled
+            && !(self.config.autopairs.disable_in_oil
+                && matches!(self.active().kind, BufferKind::Oil(_)))
+    }
+
+    fn apply_autopair_plan(&mut self, plan: crate::autopairs::AutopairEditPlan, label: &str) {
+        let primary_idx = self.active().cursors.primary_index();
+        if !plan.tx.is_empty() {
+            self.apply_tx(plan.tx, label, Assoc::After);
+        }
+        let max_len = self.active().rope.len_chars();
+        let next: Vec<Cursor> = plan
+            .next_cursors
+            .into_iter()
+            .map(|p| Cursor::point(p.min(max_len)))
+            .collect();
+        if !next.is_empty() {
+            self.active_mut().cursors =
+                CursorSet::from_cursors(next, primary_idx.min(self.active().cursors.len().saturating_sub(1)));
+        }
+    }
+
     fn apply_cmp_item(&mut self, item: &crate::cmp::CompletionItem) {
         let replace_len = item.replace_len;
         let changes: Vec<Change> = self
@@ -8778,6 +8856,32 @@ impl Editor {
             "complete",
             Assoc::After,
         );
+        // `nvim-autopairs` cmp integration: append `()` after callable LSP completions
+        let is_callable = item.source == "lsp"
+            && (item.label.ends_with("()")
+                || item.detail.starts_with("fn(")
+                || item.detail.starts_with("func(")
+                || item.detail.starts_with("def ")
+                || item.detail.contains("Function")
+                || item.detail.contains("Method"));
+        if is_callable
+            && self.autopairs_active()
+            && self.config.autopairs.cmp_confirm_parens
+            && !item.insert_text.ends_with(')')
+            && !item.insert_text.ends_with('(')
+        {
+            let rope = self.active().rope.clone();
+            let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
+            let cfg = self.config.autopairs.clone();
+            let next_is_paren = cursors
+                .first()
+                .and_then(|c| (c.head < rope.len_chars()).then(|| rope.char(c.head)))
+                == Some('(');
+            if !next_is_paren {
+                let plan = crate::autopairs::plan_char_input(&rope, &cursors, '(', &cfg, |_| false);
+                self.apply_autopair_plan(plan, "autopair cmp");
+            }
+        }
     }
 
     // ========================================================================
@@ -15963,6 +16067,107 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             word_surface.cell_at(file_screen_x, alpha_line as u16).unwrap().ch,
             f_target.chars().next().unwrap(),
             "hop word label for 'f' must render directly on 'f'"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_autopairs_pairs_backspace_and_smart_enter_in_brackets_and_ts_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Rust file (4-space indentation): auto-pair `{}`, smart `<CR>` inside `{|}`,
+        //    moveright `)`, and `<BS>` deleting empty pair `(|)`.
+        let rs_file = root.join("main.rs");
+        std::fs::write(&rs_file, "fn existing() {\n    let a = 1;\n}\n").unwrap();
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&rs_file).await.unwrap();
+        // Append a new function at the end
+        let end = ed.active().rope.len_chars();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(end));
+        ed.mode = Mode::Insert;
+
+        // Type `fn demo(` -> auto-closes `)` and cursor sits between `(` and `)`
+        send_keys(
+            &mut ed,
+            &[
+                key('f'),
+                key('n'),
+                key(' '),
+                key('d'),
+                key('e'),
+                key('m'),
+                key('o'),
+                key('('),
+            ],
+        )
+        .await;
+        assert!(ed.active().text().ends_with("fn demo()"));
+
+        // Backspace deletes both `(` and `)`
+        ed.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
+            .await;
+        assert!(ed.active().text().ends_with("fn demo"));
+
+        // Type `()` -> moveright skips over `)`, then ` {` -> auto-closes `}`
+        send_keys(&mut ed, &[key('('), key(')'), key(' '), key('{')]).await;
+        assert!(ed.active().text().ends_with("fn demo() {}"));
+
+        // Press `<CR>` inside `{|}` -> expands with 4 spaces (matching file formatting)
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert!(
+            ed.active().text().ends_with("fn demo() {\n    \n}"),
+            "expected 4-space expanded block, got: {:?}",
+            ed.active().text()
+        );
+        // Type `let x = 1;` right where cursor landed (on the indented middle line)
+        send_keys(
+            &mut ed,
+            &[
+                key('l'),
+                key('e'),
+                key('t'),
+                key(' '),
+                key('x'),
+                key(';'),
+            ],
+        )
+        .await;
+        assert!(ed.active().text().ends_with("fn demo() {\n    let x;\n}"));
+
+        // 2. Tab-indented file: smart `<CR>` inside `{|}` inserts `\t`
+        let go_file = root.join("main.go");
+        std::fs::write(&go_file, "func main() {\n\tif true {}\n}\n").unwrap();
+        ed.open_path(&go_file).await.unwrap();
+        let brace_pos = ed.active().text().find("{}").unwrap() + 1;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(brace_pos));
+        ed.mode = Mode::Insert;
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert_eq!(
+            ed.active().text(),
+            "func main() {\n\tif true {\n\t\t\n\t}\n}\n",
+            "expected tab-indented expansion in tab-formatted file"
+        );
+
+        // 3. Python Tree-sitter block context (`def foo():|`) inserts 4-space indent on `<CR>`
+        let py_file = root.join("app.py");
+        std::fs::write(&py_file, "def greet():\n    return 1\n\ndef other():").unwrap();
+        ed.open_path(&py_file).await.unwrap();
+        let py_end = ed.active().rope.len_chars();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(py_end));
+        ed.mode = Mode::Insert;
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert_eq!(
+            ed.active().text(),
+            "def greet():\n    return 1\n\ndef other():\n    ",
+            "expected smart indent after Python def block opener"
         );
     }
 }

@@ -1209,6 +1209,80 @@ impl SyntaxState {
         self.tree = parse_rope(&mut self.parser, rope, self.tree.as_ref());
     }
 
+    /// Returns `true` if `byte_pos` sits inside a Tree-sitter string or comment node.
+    pub fn is_in_string_or_comment(&self, byte_pos: usize) -> bool {
+        let Some(tree) = &self.tree else {
+            return false;
+        };
+        let probe = byte_pos.saturating_sub(1);
+        let Some(mut node) = tree.root_node().descendant_for_byte_range(probe, probe) else {
+            return false;
+        };
+        loop {
+            let k = node.kind();
+            if k.contains("string") || k.contains("comment") || k == "char_literal" {
+                return node.start_byte() < byte_pos && byte_pos <= node.end_byte();
+            }
+            match node.parent() {
+                Some(p) => node = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// If `byte_pos` is inside a Tree-sitter block/container context (and not inside a string
+    /// or comment), returns the 0-based start row of the innermost enclosing block node.
+    pub fn enclosing_block_start_row(&self, byte_pos: usize) -> Option<usize> {
+        let tree = self.tree.as_ref()?;
+        if self.is_in_string_or_comment(byte_pos) {
+            return None;
+        }
+        let probe = byte_pos.saturating_sub(1);
+        let mut node = tree.root_node().descendant_for_byte_range(probe, probe)?;
+        loop {
+            let k = node.kind();
+            let is_block = matches!(
+                k,
+                "block"
+                    | "compound_statement"
+                    | "statement_block"
+                    | "declaration_list"
+                    | "field_declaration_list"
+                    | "enum_variant_list"
+                    | "match_block"
+                    | "suite"
+                    | "table_constructor"
+                    | "object"
+                    | "array"
+                    | "arguments"
+                    | "parameters"
+                    | "formal_parameters"
+                    | "tuple_expression"
+                    | "array_expression"
+                    | "struct_expression"
+                    | "field_initializer_list"
+                    | "function_definition"
+                    | "function_declaration"
+                    | "if_statement"
+                    | "for_statement"
+                    | "while_statement"
+                    | "do_statement"
+                    | "class_definition"
+                    | "with_statement"
+                    | "try_statement"
+                    | "else_clause"
+                    | "elif_clause"
+                    | "except_clause"
+                    | "finally_clause"
+            ) || k.ends_with("_block")
+                || k.ends_with("_body");
+            if is_block {
+                return Some(node.start_position().row);
+            }
+            node = node.parent()?;
+        }
+    }
+
     /// Extracts sorted, zero-alloc `HighlightSpan`s ONLY for `byte_range` (e.g., visible viewport).
     pub fn highlights_in_range(
         &mut self,

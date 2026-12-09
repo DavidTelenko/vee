@@ -941,6 +941,40 @@ pub struct EditorConfig {
     /// `nvim-cmp` inline code completion settings & sources (`[cmp]`).
     #[serde(default)]
     pub cmp: CmpConfig,
+    /// `nvim-autopairs` auto-closing brackets/quotes and smart `<CR>` indentation (`[autopairs]`).
+    #[serde(default)]
+    pub autopairs: AutopairsConfig,
+}
+
+/// Configuration for built-in `nvim-autopairs` (`[autopairs]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutopairsConfig {
+    pub enabled: bool,
+    pub map_cr: bool,
+    pub map_bs: bool,
+    pub enable_moveright: bool,
+    pub enable_check_bracket_line: bool,
+    pub enable_bracket_in_quote: bool,
+    pub check_ts: bool,
+    pub cmp_confirm_parens: bool,
+    pub disable_in_oil: bool,
+}
+
+impl Default for AutopairsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            map_cr: true,
+            map_bs: true,
+            enable_moveright: true,
+            enable_check_bracket_line: true,
+            enable_bracket_in_quote: true,
+            check_ts: true,
+            cmp_confirm_parens: true,
+            disable_in_oil: true,
+        }
+    }
 }
 
 /// Configuration for a single `nvim-cmp` completion source (`[[cmp.sources]]`).
@@ -1061,6 +1095,7 @@ impl Default for EditorConfig {
             which_key: WhichKeyConfig::default(),
             grapple: GrappleConfig::default(),
             cmp: CmpConfig::default(),
+            autopairs: AutopairsConfig::default(),
         }
     }
 }

@@ -1,3 +1,4 @@
+pub mod autopairs;
 pub mod clipboard;
 pub mod cmp;
 pub mod config;

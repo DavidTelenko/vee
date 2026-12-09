@@ -100,3 +100,15 @@ name = "buffer"
 group_index = 2
 priority = 500
 keyword_length = 2
+
+# Built-in `nvim-autopairs` + smart Enter indentation in brackets & Tree-sitter blocks
+[autopairs]
+enabled = true
+map_cr = true
+map_bs = true
+enable_moveright = true
+enable_check_bracket_line = true
+enable_bracket_in_quote = true
+check_ts = true
+cmp_confirm_parens = true
+disable_in_oil = true
