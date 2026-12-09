@@ -281,6 +281,7 @@ pub struct Editor {
     pub registers: RegisterBank,
     pub clipboard: Arc<dyn ClipboardBackend>,
     pub cmd_input: String,
+    last_shell_cmd: Option<String>,
     pub cmd_suggestions: Vec<CmdSuggestion>,
     pub cmd_suggestion_idx: Option<usize>,
     pub(crate) cmd_suggestion_base: String,
@@ -431,6 +432,7 @@ impl Editor {
                 Arc::new(SystemClipboard::detect())
             },
             cmd_input: String::new(),
+            last_shell_cmd: None,
             cmd_suggestions: Vec::new(),
             cmd_suggestion_idx: None,
             cmd_suggestion_base: String::new(),
@@ -7157,10 +7159,115 @@ impl Editor {
         }
     }
 
+    /// Executes a shell command via `:!<command>` (or `:!!` to repeat the previous command).
+    async fn execute_shell_command(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        let cmd_str = if trimmed == "!" {
+            match &self.last_shell_cmd {
+                Some(prev) => prev.clone(),
+                None => {
+                    self.status_message = "E34: No previous command".into();
+                    return;
+                }
+            }
+        } else if trimmed.is_empty() {
+            self.status_message = "Usage: :!<command>".into();
+            return;
+        } else {
+            trimmed.to_string()
+        };
+        self.last_shell_cmd = Some(cmd_str.clone());
+
+        let (cwd, active_oil_dir, active_file_path) = match &self.active().kind {
+            BufferKind::Oil(dir) => (dir.clone(), Some(dir.clone()), Some(dir.clone())),
+            BufferKind::File(path) => (self.workspace_root.clone(), None, Some(path.clone())),
+            _ => (self.workspace_root.clone(), None, None),
+        };
+
+        let expanded = if let Some(ref p) = active_file_path {
+            let quoted = shell_quote_path(p);
+            cmd_str
+                .split_whitespace()
+                .map(|tok| if tok == "%" { quoted.as_str() } else { tok })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            cmd_str.clone()
+        };
+
+        let output = match tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&expanded)
+            .current_dir(&cwd)
+            .output()
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => {
+                self.status_message = format!("!{cmd_str} failed to spawn: {e}");
+                return;
+            }
+        };
+
+        if let Some(oil_dir) = active_oil_dir {
+            let show = self
+                .oil_views
+                .get(&self.active_buffer)
+                .map(|v| v.show_hidden)
+                .unwrap_or(true);
+            let _ = self.open_oil(&oil_dir, show);
+        } else {
+            self.check_external_modifications(true);
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut combined = String::new();
+        combined.push_str(&stdout);
+        if !stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&stderr);
+        }
+
+        let code = output.status.code().unwrap_or(-1);
+        let success = output.status.success();
+        let line_count = combined.lines().count();
+
+        if combined.trim().is_empty() {
+            if success {
+                self.status_message = format!("!{cmd_str} (exit 0)");
+            } else {
+                self.status_message = format!("!{cmd_str} exited with status {code}");
+            }
+        } else if success && line_count <= 2 && combined.trim().len() <= 160 {
+            self.status_message = combined.trim().replace('\n', " | ");
+        } else {
+            let body = if success {
+                combined
+            } else {
+                format!("[exit {code}]\n{combined}")
+            };
+            let scratch_id = self.create_buffer(BufferKind::Scratch(format!("!{cmd_str}")), &body);
+            self.switch_buffer(scratch_id);
+            self.status_message = if success {
+                format!("!{cmd_str} ({line_count} lines)")
+            } else {
+                format!("!{cmd_str} exited with status {code}")
+            };
+        }
+    }
+
     /// Executes Neovim Ex commands (`:w`, `:q`, `:Oil`, `:Undotree`, `:Git`, `:Format`, `:theme`, etc.).
     pub async fn execute_ex_command(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
+            return;
+        }
+        // Handle `:!<command>` shell command execution (and `:!!` to repeat last)
+        if let Some(shell_raw) = trimmed.strip_prefix('!') {
+            self.execute_shell_command(shell_raw).await;
             return;
         }
         // Handle `:%s/pat/rep/g` global substitution (used by `<leader>rr`)
@@ -10252,6 +10359,11 @@ fn find_and_increment_number(
     };
 
     Some((line_start + full_start, line_start + dec_end, formatted))
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -14959,5 +15071,48 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         )
         .await;
         assert_eq!(ed.active().text(), "item 4\nno number\nitem 05\nitem 7\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_ex_bang_runs_shell_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("hello.txt"), "world\n").unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(root.join("hello.txt")).await.unwrap();
+
+        // 1. Single-line output goes to status_message
+        ed.execute_ex_command("!echo hi_vee").await;
+        assert_eq!(ed.status_message, "hi_vee");
+
+        // 2. `%` expands to the current file path
+        ed.execute_ex_command("!cat %").await;
+        assert_eq!(ed.status_message, "world");
+
+        // 3. `:!!` repeats the previous shell command
+        ed.status_message.clear();
+        ed.execute_ex_command("!!").await;
+        assert_eq!(ed.status_message, "world");
+
+        // 4. Multi-line output opens a scratch buffer
+        ed.execute_ex_command("!printf 'one\\ntwo\\nthree\\n'").await;
+        assert!(matches!(ed.active().kind, BufferKind::Scratch(ref s) if s.starts_with('!')));
+        assert_eq!(ed.active().text(), "one\ntwo\nthree\n");
+
+        // 5. Non-zero exit status is reported
+        ed.execute_ex_command("!exit 7").await;
+        assert!(ed.status_message.contains("7"));
+
+        // 6. Running `:!touch` in Oil executes in Oil dir and refreshes Oil buffer
+        ed.open_oil(root, true).unwrap();
+        ed.execute_ex_command("!touch from_bang.txt").await;
+        assert!(root.join("from_bang.txt").is_file());
+        assert!(ed.active().text().contains("from_bang.txt"));
     }
 }
