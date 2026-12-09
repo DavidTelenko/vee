@@ -226,10 +226,19 @@ fn translate_kitty_functional(cp: u32) -> Option<KeyCode> {
     })
 }
 
-/// Parses one complete key event from the front of `buf`, draining the consumed bytes.
-/// Returns `Ok(Some(input))` when a key is parsed, `Ok(None)` when a sequence was consumed
-/// but produced no key (e.g. key release), and `Err(())` when more bytes are needed.
-pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()> {
+/// Decoded terminal input event from raw stdin (Kitty CSI-u / CSI / SS3 / legacy bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalEvent {
+    Key(KeyInput),
+    FocusGained,
+    FocusLost,
+}
+
+/// Parses one complete terminal event (key or focus change) from the front of `buf`,
+/// draining the consumed bytes.
+/// Returns `Ok(Some(event))` when an event is parsed, `Ok(None)` when a sequence was consumed
+/// but produced no event (e.g. key release), and `Err(())` when more bytes are needed.
+pub fn parse_next_terminal_event(buf: &mut Vec<u8>) -> Result<Option<TerminalEvent>, ()> {
     if buf.is_empty() {
         return Err(());
     }
@@ -238,10 +247,10 @@ pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()
         if buf.len() == 1 {
             // Standalone Esc (caller already waited/drained available bytes)
             buf.remove(0);
-            return Ok(Some(KeyInput::from(KeyEvent::new(
+            return Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
                 KeyCode::Esc,
                 KeyModifiers::NONE,
-            ))));
+            )))));
         }
         match buf[1] {
             b'[' => {
@@ -254,11 +263,17 @@ pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()
                     return Err(());
                 }
                 let seq: Vec<u8> = buf.drain(..=idx).collect();
+                if seq == b"\x1b[I" {
+                    return Ok(Some(TerminalEvent::FocusGained));
+                }
+                if seq == b"\x1b[O" {
+                    return Ok(Some(TerminalEvent::FocusLost));
+                }
                 let final_byte = *seq.last().unwrap();
                 if final_byte == b'u' {
-                    return Ok(parse_kitty_csi_u(&seq));
+                    return Ok(parse_kitty_csi_u(&seq).map(TerminalEvent::Key));
                 }
-                return Ok(parse_csi_other(&seq));
+                return Ok(parse_csi_other(&seq).map(TerminalEvent::Key));
             }
             b'O' => {
                 // SS3 sequence: `ESC O <final>`
@@ -279,14 +294,17 @@ pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()
                     b'S' => KeyCode::F(4),
                     _ => return Ok(None),
                 };
-                return Ok(Some(KeyInput::from(KeyEvent::new(code, KeyModifiers::NONE))));
+                return Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
+                    code,
+                    KeyModifiers::NONE,
+                )))));
             }
             0x1b => {
                 buf.remove(0);
-                return Ok(Some(KeyInput::from(KeyEvent::new(
+                return Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
                     KeyCode::Esc,
                     KeyModifiers::NONE,
-                ))));
+                )))));
             }
             _ => {
                 // Alt + char (UTF-8)
@@ -297,7 +315,10 @@ pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()
                     } else {
                         KeyModifiers::ALT
                     };
-                    return Ok(Some(KeyInput::from(KeyEvent::new(KeyCode::Char(ch), mods))));
+                    return Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
+                        KeyCode::Char(ch),
+                        mods,
+                    )))));
                 }
                 return Ok(None);
             }
@@ -308,39 +329,39 @@ pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()
     match b0 {
         b'\r' | b'\n' => {
             buf.remove(0);
-            Ok(Some(KeyInput::from(KeyEvent::new(
+            Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
                 KeyCode::Enter,
                 KeyModifiers::NONE,
-            ))))
+            )))))
         }
         b'\t' => {
             buf.remove(0);
-            Ok(Some(KeyInput::from(KeyEvent::new(
+            Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
                 KeyCode::Tab,
                 KeyModifiers::NONE,
-            ))))
+            )))))
         }
         0x7f | 0x08 => {
             buf.remove(0);
-            Ok(Some(KeyInput::from(KeyEvent::new(
+            Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
                 KeyCode::Backspace,
                 KeyModifiers::NONE,
-            ))))
+            )))))
         }
         0x01..=0x1a => {
             buf.remove(0);
             let ch = (b'a' + (b0 - 1)) as char;
-            Ok(Some(KeyInput::from(KeyEvent::new(
+            Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
                 KeyCode::Char(ch),
                 KeyModifiers::CONTROL,
-            ))))
+            )))))
         }
         0x1e => {
             buf.remove(0);
-            Ok(Some(KeyInput::from(KeyEvent::new(
+            Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
                 KeyCode::Char('^'),
                 KeyModifiers::CONTROL,
-            ))))
+            )))))
         }
         _ => {
             let ch = drain_utf8_char(buf)?.ok_or(())?;
@@ -349,8 +370,20 @@ pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()
             } else {
                 KeyModifiers::NONE
             };
-            Ok(Some(KeyInput::from(KeyEvent::new(KeyCode::Char(ch), mods))))
+            Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
+                KeyCode::Char(ch),
+                mods,
+            )))))
         }
+    }
+}
+
+/// Parses one complete key event from the front of `buf`, draining the consumed bytes.
+/// Non-key events (such as focus gain/loss) are consumed and return `Ok(None)`.
+pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()> {
+    match parse_next_terminal_event(buf)? {
+        Some(TerminalEvent::Key(k)) => Ok(Some(k)),
+        _ => Ok(None),
     }
 }
 
@@ -495,5 +528,22 @@ mod tests {
 
         let ev_colon = KeyEvent::new(KeyCode::Char('Ж'), KeyModifiers::SHIFT);
         assert_eq!(resolve_command_key(KeyInput::from(ev_colon)).code, KeyCode::Char(':'));
+    }
+
+    #[test]
+    fn focus_in_and_focus_out_sequences_parse() {
+        let mut buf = b"\x1b[O\x1b[Ij".to_vec();
+        assert_eq!(
+            parse_next_terminal_event(&mut buf),
+            Ok(Some(TerminalEvent::FocusLost))
+        );
+        assert_eq!(
+            parse_next_terminal_event(&mut buf),
+            Ok(Some(TerminalEvent::FocusGained))
+        );
+        assert!(matches!(
+            parse_next_terminal_event(&mut buf),
+            Ok(Some(TerminalEvent::Key(k))) if k.event.code == KeyCode::Char('j')
+        ));
     }
 }

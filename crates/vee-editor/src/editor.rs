@@ -389,6 +389,9 @@ pub struct Editor {
     format_ready_tx: mpsc::UnboundedSender<FormatReady>,
     format_ready_rx: mpsc::UnboundedReceiver<FormatReady>,
 
+    // Terminal window focus state (tracks DECSET 1004 FocusGained / FocusLost)
+    pub terminal_focused: bool,
+
     // Dot-repeat buffer
     recording_edit: bool,
     current_edit_keys: Vec<KeyEvent>,
@@ -523,6 +526,7 @@ impl Editor {
             format_in_flight: HashMap::new(),
             format_ready_tx,
             format_ready_rx,
+            terminal_focused: true,
             recording_edit: false,
             current_edit_keys: Vec::new(),
             last_edit_keys: Vec::new(),
@@ -10055,8 +10059,18 @@ impl Editor {
         }
     }
 
+    /// Updates whether the host terminal window currently has OS focus.
+    pub fn set_terminal_focused(&mut self, focused: bool) {
+        self.terminal_focused = focused;
+    }
+
     /// Returns the configured terminal cursor shape for the current editor mode.
+    /// When the terminal window is unfocused, returns `CursorShape::Block` (without painting a solid
+    /// cell fill) so the terminal emulator renders its native empty square cursor outline, matching Neovim.
     pub fn desired_cursor_shape(&self) -> CursorShape {
+        if !self.terminal_focused {
+            return CursorShape::Block;
+        }
         if self.finder.is_some() {
             return CursorShape::parse(&self.config.cursor.insert);
         }
@@ -10341,7 +10355,7 @@ impl Editor {
             is_visual_line: self.mode == Mode::VisualLine,
             is_insert: self.mode == Mode::Insert,
             wrap: self.config.wrap,
-            cursor_is_block: self.desired_cursor_shape().is_block(),
+            cursor_is_block: self.terminal_focused && self.desired_cursor_shape().is_block(),
             git_branch: display_git_branch,
             status_message: display_status_message,
             cmdline,
@@ -10429,6 +10443,7 @@ impl Editor {
                     ax,
                     ay,
                     popup.focused,
+                    opts.cursor_is_block,
                     popup.border,
                     &self.theme,
                     bottom_chrome,
@@ -16589,6 +16604,57 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(
             ed.active().rope.to_string(),
             "alpha\n\n    beta\n    gamma\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_unfocused_window_clears_block_fill_for_empty_square_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("focus.rs");
+        std::fs::write(&file, "hello world\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Focused in Normal mode: solid `theme.cursor_primary` block cell + Block hardware cursor
+        let mut surf = vee_ui::Surface::new(40, 10);
+        let pos = ed.render(&mut surf).expect("cursor must be visible");
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
+        assert_eq!(
+            surf.cell_at(pos.0, pos.1).unwrap().style,
+            ed.theme.cursor_primary
+        );
+
+        // Unfocused in Normal mode: no solid block fill (so terminal draws native empty square),
+        // hardware cursor still positioned & Block shape
+        ed.set_terminal_focused(false);
+        let pos_unfocused = ed.render(&mut surf).expect("cursor must remain visible");
+        assert_eq!(pos_unfocused, pos);
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
+        assert_ne!(
+            surf.cell_at(pos.0, pos.1).unwrap().style.bg,
+            ed.theme.cursor_primary.bg,
+            "unfocused window must not paint solid cursor_primary bg over terminal empty square"
+        );
+
+        // Unfocused in Insert mode: still requests Block hardware cursor for empty square
+        send_keys(&mut ed, &[key('i')]).await;
+        assert_eq!(ed.mode, Mode::Insert);
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
+
+        // Regaining focus restores Insert bar cursor and Normal solid block fill
+        ed.set_terminal_focused(true);
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Bar);
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        let pos_refocused = ed.render(&mut surf).expect("cursor must be visible");
+        assert_eq!(
+            surf.cell_at(pos_refocused.0, pos_refocused.1).unwrap().style,
+            ed.theme.cursor_primary
         );
     }
 }

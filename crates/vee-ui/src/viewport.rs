@@ -2397,6 +2397,7 @@ pub fn render_cursor_popup(
     anchor_x: u16,
     anchor_y: u16,
     focused: bool,
+    paint_block_cursor: bool,
     border: BorderStyle,
     theme: &Theme,
     bottom_chrome: u16,
@@ -2514,7 +2515,9 @@ pub fn render_cursor_popup(
                     }
                 }
                 if focused && line_idx == cur_line && col == cur_col {
-                    st = theme.cursor_primary;
+                    if paint_block_cursor {
+                        st = theme.cursor_primary;
+                    }
                     cursor_screen = Some((inner_x + drawn_x as u16, y));
                 }
 
@@ -2531,7 +2534,9 @@ pub fn render_cursor_popup(
         if focused && line_idx == cur_line && cursor_screen.is_none() && cur_col >= scroll_col {
             let rel = (cur_col - scroll_col).min(inner_w.saturating_sub(1));
             let cx = inner_x + rel as u16;
-            surface.set(cx, y, ' ', theme.cursor_primary);
+            if paint_block_cursor {
+                surface.set(cx, y, ' ', theme.cursor_primary);
+            }
             cursor_screen = Some((cx, y));
         }
     }

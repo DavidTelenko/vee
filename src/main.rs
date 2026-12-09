@@ -11,7 +11,7 @@ use crossterm::{
 };
 use vee_editor::config::{EditorConfig, LanguagesConfig, try_load_config};
 use vee_editor::editor::{Editor, resolve_restart_exe};
-use vee_editor::keyboard::{KeyInput, parse_next_terminal_key};
+use vee_editor::keyboard::{KeyInput, TerminalEvent, parse_next_terminal_event};
 use vee_ui::Surface;
 
 struct TerminalGuard {
@@ -22,7 +22,12 @@ impl TerminalGuard {
     fn enter() -> Result<Self> {
         terminal::enable_raw_mode()?;
         let mut out = stdout();
-        execute!(out, EnterAlternateScreen, cursor::Hide)?;
+        execute!(
+            out,
+            EnterAlternateScreen,
+            event::EnableFocusChange,
+            cursor::Hide
+        )?;
         let kitty_keyboard = probe_kitty_keyboard_support(&mut out);
         if kitty_keyboard {
             // Enable Kitty Keyboard Protocol:
@@ -64,6 +69,7 @@ impl Drop for TerminalGuard {
         }
         let _ = execute!(
             out,
+            event::DisableFocusChange,
             cursor::SetCursorStyle::DefaultUserShape,
             cursor::Show,
             LeaveAlternateScreen
@@ -169,12 +175,18 @@ async fn main() -> Result<()> {
                     let _ = poll_stdin_bytes(&mut stdin_buf, poll_ms as i32)?;
                 }
                 while !stdin_buf.is_empty() {
-                    match parse_next_terminal_key(&mut stdin_buf) {
-                        Ok(Some(key_input)) => {
+                    match parse_next_terminal_event(&mut stdin_buf) {
+                        Ok(Some(TerminalEvent::Key(key_input))) => {
                             editor.handle_key_input(key_input).await;
                             if editor.should_quit {
                                 break;
                             }
+                        }
+                        Ok(Some(TerminalEvent::FocusGained)) => {
+                            editor.set_terminal_focused(true);
+                        }
+                        Ok(Some(TerminalEvent::FocusLost)) => {
+                            editor.set_terminal_focused(false);
                         }
                         Ok(None) => {}
                         Err(()) => {
@@ -200,6 +212,12 @@ async fn main() -> Result<()> {
                     }
                     Event::Resize(nw, nh) => {
                         surface.resize(nw, nh);
+                    }
+                    Event::FocusGained => {
+                        editor.set_terminal_focused(true);
+                    }
+                    Event::FocusLost => {
+                        editor.set_terminal_focused(false);
                     }
                     _ => {}
                 }
