@@ -3025,6 +3025,13 @@ impl Editor {
                     KeyCode::Char('d') => self.lsp_goto_definition().await,
                     KeyCode::Char('R') | KeyCode::Char('r') => self.lsp_references().await,
                     KeyCode::Char('f') => self.open_file_under_cursor().await,
+                    // Multicursor / Vim sequential increment/decrement (`g<C-a>` / `g<C-x>`)
+                    KeyCode::Char('a' | 'A') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.increment_numbers(1, true);
+                    }
+                    KeyCode::Char('x' | 'X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.increment_numbers(-1, true);
+                    }
                     // Neovim multicursor `gA` -> match all occurrences of word under cursor
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     // Neovim multicursor `gV` -> restore previously cleared cursors
@@ -3379,6 +3386,8 @@ impl Editor {
                         self.resync_after_undo();
                     }
                 }
+                KeyCode::Char('a') => self.increment_numbers(1, false),
+                KeyCode::Char('x') => self.increment_numbers(-1, false),
                 KeyCode::Char('n') => self.multicursor_add_next_occurrence(),
                 KeyCode::Down => self.multicursor_add_vertical(1),
                 KeyCode::Up => self.multicursor_add_vertical(-1),
@@ -4685,6 +4694,14 @@ impl Editor {
                 match key.code {
                     KeyCode::Char('S') if self.config.surround.enabled => {
                         self.pending = Pending::SurroundVisual { linewise: true };
+                    }
+                    KeyCode::Char('a' | 'A') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.count = Some(count);
+                        self.increment_numbers(1, true);
+                    }
+                    KeyCode::Char('x' | 'X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.count = Some(count);
+                        self.increment_numbers(-1, true);
                     }
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     KeyCode::Char('a') => self.multicursor_add_for_visual_selection(),
@@ -6920,6 +6937,119 @@ impl Editor {
                 "align cursors",
                 Assoc::After,
             );
+        }
+    }
+
+    /// Vim / `multicursor.nvim` number increment/decrement (`<C-a>`, `<C-x>`, `g<C-a>`, `g<C-x>`).
+    /// When `sequential` is true (`g<C-a>` / `g<C-x>`), each matched cursor/line increments by
+    /// `step * 1`, `step * 2`, `step * 3`, ... in document order.
+    fn increment_numbers(&mut self, direction: i128, sequential: bool) {
+        let count = self.take_count() as i128;
+        let step = count * direction;
+        let is_visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
+        let visual_mode = self.mode;
+
+        let mut changes: Vec<Change> = Vec::new();
+        let mut cursor_targets: Vec<(usize, usize)> = Vec::new();
+        let mut last_end: usize = 0;
+        let mut inc = step;
+
+        {
+            let buf = self.active();
+            let rope = &buf.rope;
+            let len = rope.len_chars();
+            let cursors = buf.cursors.cursors();
+
+            if is_visual {
+                for c in cursors {
+                    let (s, e) = c.range();
+                    let s = s.min(len);
+                    let e = e.min(len);
+                    let (sl, sc) = buf.cursor_line_col(s);
+                    let (el, ec) = buf.cursor_line_col(e);
+                    let (min_col, max_col) = (sc.min(ec), sc.max(ec));
+                    for line in sl..=el {
+                        let (start_col, end_col) = match visual_mode {
+                            Mode::VisualLine => (0, None),
+                            Mode::VisualBlock => (min_col, Some(max_col + 1)),
+                            Mode::Visual => {
+                                let st = if line == sl { sc } else { 0 };
+                                let en = if line == el { Some(ec + 1) } else { None };
+                                (st, en)
+                            }
+                            _ => (0, None),
+                        };
+                        let delta = if sequential { inc } else { step };
+                        if let Some((from, to, formatted)) =
+                            find_and_increment_number(rope, line, start_col, end_col, delta)
+                        {
+                            if from >= last_end {
+                                last_end = to;
+                                changes.push(Change::new(from, to, formatted));
+                                inc += step;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (ci, c) in cursors.iter().enumerate() {
+                    let (line, col) = buf.cursor_line_col(c.head);
+                    let delta = if sequential { inc } else { step };
+                    if let Some((from, to, formatted)) =
+                        find_and_increment_number(rope, line, col, None, delta)
+                    {
+                        if from >= last_end {
+                            last_end = to;
+                            let change_idx = changes.len();
+                            changes.push(Change::new(from, to, formatted));
+                            cursor_targets.push((ci, change_idx));
+                            inc += step;
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_visual {
+            self.mode = Mode::Normal;
+            self.active_mut().cursors.collapse_selections();
+        }
+
+        if changes.is_empty() {
+            return;
+        }
+
+        let mut new_end_positions: Vec<usize> = Vec::with_capacity(changes.len());
+        let mut offset_delta: isize = 0;
+        for ch in &changes {
+            let new_start = (ch.from as isize + offset_delta) as usize;
+            let ins_len = ch.insert_char_len();
+            let old_len = ch.to - ch.from;
+            new_end_positions.push(new_start + ins_len.saturating_sub(1));
+            offset_delta += ins_len as isize - old_len as isize;
+        }
+
+        let label = match (direction > 0, sequential) {
+            (true, true) => "sequence increment",
+            (false, true) => "sequence decrement",
+            (true, false) => "increment",
+            (false, false) => "decrement",
+        };
+        self.apply_tx(Transaction::from_changes(changes), label, Assoc::Before);
+
+        if !is_visual {
+            let cursors = self.active_mut().cursors.cursors_mut();
+            for (ci, change_idx) in cursor_targets {
+                if let Some(c) = cursors.get_mut(ci) {
+                    let pos = new_end_positions[change_idx];
+                    c.head = pos;
+                    c.anchor = pos;
+                    c.sticky_col = None;
+                }
+            }
         }
     }
 
@@ -10026,6 +10156,102 @@ pub fn resolve_restart_exe(exe: PathBuf) -> PathBuf {
     } else {
         exe
     }
+}
+
+/// Locates the first signed decimal (or `0x`/`0X` hex) integer at or after `start_col`
+/// (up to optional `end_col`) on `line` and returns `(from_char, to_char, incremented_text)`.
+fn find_and_increment_number(
+    rope: &ropey::Rope,
+    line: usize,
+    start_col: usize,
+    end_col: Option<usize>,
+    delta: i128,
+) -> Option<(usize, usize, String)> {
+    if line >= rope.len_lines() {
+        return None;
+    }
+    let line_start = rope.line_to_char(line);
+    let chars: Vec<char> = rope
+        .line(line)
+        .chars()
+        .take_while(|&c| c != '\n' && c != '\r')
+        .collect();
+    let limit = end_col.unwrap_or(chars.len()).min(chars.len());
+    if start_col >= limit {
+        return None;
+    }
+
+    // Find the first digit at or after `start_col` (within `limit`)
+    let mut digit_pos = start_col;
+    if chars[digit_pos] == '-' && digit_pos + 1 < limit && chars[digit_pos + 1].is_ascii_digit() {
+        digit_pos += 1;
+    } else if !chars[digit_pos].is_ascii_digit() {
+        while digit_pos < limit && !chars[digit_pos].is_ascii_digit() {
+            digit_pos += 1;
+        }
+        if digit_pos >= limit {
+            return None;
+        }
+    }
+
+    // Check for `0x` / `0X` hex literal
+    let mut num_start = digit_pos;
+    if num_start > 0 && chars[num_start - 1].is_ascii_digit() {
+        while num_start > 0 && chars[num_start - 1].is_ascii_digit() {
+            num_start -= 1;
+        }
+    }
+    if num_start + 2 < chars.len()
+        && chars[num_start] == '0'
+        && matches!(chars[num_start + 1], 'x' | 'X')
+        && chars[num_start + 2].is_ascii_hexdigit()
+    {
+        let prefix = chars[num_start + 1];
+        let hex_start = num_start + 2;
+        let mut hex_end = hex_start;
+        while hex_end < chars.len() && chars[hex_end].is_ascii_hexdigit() {
+            hex_end += 1;
+        }
+        let hex_str: String = chars[hex_start..hex_end].iter().collect();
+        if let Ok(val) = i128::from_str_radix(&hex_str, 16) {
+            let new_val = (val + delta).max(0) as u128;
+            let width = hex_end - hex_start;
+            let formatted = if prefix == 'X' {
+                format!("0X{new_val:0width$X}")
+            } else {
+                format!("0x{new_val:0width$x}")
+            };
+            return Some((line_start + num_start, line_start + hex_end, formatted));
+        }
+    }
+
+    // Decimal (possibly signed with leading `-`)
+    let mut dec_end = digit_pos;
+    while dec_end < chars.len() && chars[dec_end].is_ascii_digit() {
+        dec_end += 1;
+    }
+    let has_minus = num_start > 0
+        && chars[num_start - 1] == '-'
+        && (num_start == 1 || !chars[num_start - 2].is_ascii_alphanumeric());
+    let full_start = if has_minus { num_start - 1 } else { num_start };
+    let digits_str: String = chars[num_start..dec_end].iter().collect();
+    let full_str: String = chars[full_start..dec_end].iter().collect();
+    let val: i128 = full_str.parse().ok()?;
+    let new_val = val.saturating_add(delta);
+
+    let zero_pad = digits_str.len() > 1 && digits_str.starts_with('0');
+    let formatted = if zero_pad {
+        let width = digits_str.len();
+        if new_val < 0 {
+            format!("-{:0width$}", new_val.unsigned_abs())
+        } else {
+            format!("{new_val:0width$}")
+        }
+    } else {
+        new_val.to_string()
+    };
+
+    Some((line_start + full_start, line_start + dec_end, formatted))
 }
 
 #[cfg(test)]
@@ -14632,5 +14858,106 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.handle_key(key('l')).await;
         assert_ne!(ed.active_buffer, oil_id);
         assert!(matches!(ed.active().kind, BufferKind::File(_)));
+    }
+
+    #[tokio::test]
+    async fn e2e_multicursor_and_visual_g_ctrl_a_sequence_increment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nums.txt");
+        std::fs::write(&file, "item 1\nno number\nitem 01\nitem 1\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Place 4 cursors at start of each line
+        let c0 = ed.active().rope.line_to_char(0);
+        let c1 = ed.active().rope.line_to_char(1);
+        let c2 = ed.active().rope.line_to_char(2);
+        let c3 = ed.active().rope.line_to_char(3);
+        ed.active_mut().cursors = CursorSet::from_cursors(
+            vec![
+                Cursor::point(c0),
+                Cursor::point(c1),
+                Cursor::point(c2),
+                Cursor::point(c3),
+            ],
+            0,
+        );
+
+        // 1. Multicursor `g<C-a>`: line 0 (+1 -> 2), line 1 (skipped), line 2 (+2 -> 03), line 3 (+3 -> 4)
+        send_keys(
+            &mut ed,
+            &[
+                key('g'),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "item 2\nno number\nitem 03\nitem 4\n");
+
+        // 2. Single undo reverts the entire sequence increment atomically
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "item 1\nno number\nitem 01\nitem 1\n");
+
+        // 3. Counted `2g<C-a>`: +2, (skip), +4, +6
+        ed.active_mut().cursors = CursorSet::from_cursors(
+            vec![
+                Cursor::point(c0),
+                Cursor::point(c1),
+                Cursor::point(c2),
+                Cursor::point(c3),
+            ],
+            0,
+        );
+        send_keys(
+            &mut ed,
+            &[
+                key('2'),
+                key('g'),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "item 3\nno number\nitem 05\nitem 7\n");
+
+        // 4. Multicursor `g<C-x>`: -1, (skip), -2, -3
+        send_keys(
+            &mut ed,
+            &[
+                key('g'),
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "item 2\nno number\nitem 03\nitem 4\n");
+
+        // 5. Visual-line `Vg<C-a>` across all lines
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(0));
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                key('g'),
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "item 3\nno number\nitem 05\nitem 7\n");
+
+        // 6. Plain `<C-a>` on line 0 increments uniformly by 1
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(0));
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "item 4\nno number\nitem 05\nitem 7\n");
     }
 }

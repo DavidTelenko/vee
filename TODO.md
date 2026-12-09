@@ -21,6 +21,6 @@
 - [ ] oil: Add built-in support for archive perusal and actions. We need to be able to open archive to look inside, unpack and archive.
 - [x] fugitive: `X` does not reset commit under cursor in fugitive view.
 - [ ] editor: Last line in file displays ~ even though there's text.
-- [ ] multicursor: Implement multicursor motion - g^A. When on line with number each next line gets incremented by one.
+- [x] multicursor: Implement multicursor motion - g^A. When on line with number each next line gets incremented by one.
 - [ ] Add ability to run terminal commands with `!<command>` command.
 - [ ] Add support for direct keycode inputs instead of char based. The idea is to be able to use editor on any language layout and never have to map keys from one language to antother. For commands just interpret the keycode and use whatever english letter would've been.
