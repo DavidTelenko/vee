@@ -1,9 +1,14 @@
-# Plan: Oil Symlink (`->`) Support
+# Plan: Prevent Duplicate and Existing-Target Creates in Oil
 
-1. Extend `OilEntry` in `crates/vee-oil/src/lib.rs` with `link_target: Option<String>` and `link_is_dir: bool` populated in `OilView::open` via `fs::read_link` and `fs::metadata` (following the link to detect directory targets and orphan links), sorting directory symlinks alongside directories just like `oil.nvim`.
-2. Render symlinks in `OilView::render_buffer_text` using `oil.nvim` format: `/{:03} name -> target` for file/orphan symlinks and `/{:03} name/ -> target/` for directory symlinks.
-3. Update `parse_oil_line`, `OilView::path_at_line`, `OilView::plan_operations`, and `FsOp` (`CreateSymlink { path, target }`) to support:
-   - Navigating `<CR>` on symlinks (opening directory targets in oil and file targets as files).
-   - Creating new symlinks (`name -> target`), renaming symlinks, editing symlink targets (delete + recreate symlink), copying symlinks (preserving symlink rather than copying target), and deleting symlinks (including broken/orphan symlinks and directory symlinks via `unlink`/`remove_file` rather than `remove_dir_all`).
-4. Update `parse_oil_display_line` and Oil rendering in `crates/vee-ui/src/viewport.rs` to parse `name -> target`, resolve devicons from the link target, and style symlink names and `-> target` distinctly.
-5. Add unit tests in `crates/vee-oil/src/lib.rs` and `crates/vee-ui/src/viewport.rs`, run workspace tests + clippy + Helix benchmark, and commit with co-author.
+1. In `crates/vee-oil/src/lib.rs`:
+   - Add `OilView::try_plan_operations(&self, buffer_text: &str) -> Result<Vec<FsOp>>` (with `plan_operations` delegating to it):
+     - Normalize each entry's target path relative to `self.dir` (stripping trailing `/` and leading `./`) and immediately return an error (`oil: duplicate entry '<name>'`) if any two lines in the buffer resolve to the same target path (duplicate new files/dirs/symlinks, duplicate existing+new, duplicate copy/rename destinations).
+     - Track all paths vacated in the same batch (`FsOp::Delete` targets and `Rename` sources).
+     - Before emitting `CreateFile`, `CreateDir`, `CreateSymlink`, `Copy`, or `Rename` to a destination `dst`, check `dst.symlink_metadata().is_ok()` (catches files, directories, hidden entries, and broken symlinks). If `dst` already exists and is not vacated in the same batch, immediately return an error (`oil: '<name>' already exists`).
+   - Harden `execute_operations`:
+     - `CreateFile`: use `OpenOptions::new().write(true).create_new(true)` instead of silently skipping existing files.
+     - `CreateDir` / `CreateSymlink`: bail if `symlink_metadata().is_ok()` so existing paths are never overwritten or silently ignored.
+2. In `crates/vee-editor/src/editor.rs`:
+   - In `save_active_buffer` for `BufferKind::Oil`, call `view.try_plan_operations(&text)`; on `Err(e)`, report the error immediately in `self.status_message` and do not open the confirmation overlay.
+3. Add unit tests in `crates/vee-oil/src/lib.rs` and an E2E test in `crates/vee-editor/src/editor.rs` pinning duplicate detection, existing file/dir/symlink/hidden-file rejection, and valid rename-cycle / delete+recreate allowance.
+4. Run workspace tests and Helix benchmark, mark item done in `TODO.md`, and commit with co-author.

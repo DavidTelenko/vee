@@ -182,10 +182,13 @@ impl OilView {
         Some((path, kind))
     }
 
-    /// Diffs the edited buffer text against the original snapshot and plans atomic `FsOp`s.
-    pub fn plan_operations(&self, buffer_text: &str) -> Vec<FsOp> {
+    /// Diffs the edited buffer text against the original snapshot and plans atomic `FsOp`s,
+    /// returning an error immediately if the buffer contains duplicate target paths or tries
+    /// to create/overwrite a file, directory, or symlink that already exists on disk.
+    pub fn try_plan_operations(&self, buffer_text: &str) -> Result<Vec<FsOp>> {
         let mut seen_ids: HashMap<u32, Vec<(String, bool, Option<String>)>> = HashMap::new();
         let mut new_entries: Vec<(String, bool, Option<String>)> = Vec::new();
+        let mut target_paths: HashSet<PathBuf> = HashSet::new();
 
         for raw_line in buffer_text.lines() {
             let line = raw_line.trim();
@@ -193,9 +196,13 @@ impl OilView {
                 continue;
             }
             let (maybe_id, name, is_dir, link_target) = parse_oil_line(line);
-            let clean = name.trim_end_matches('/').to_string();
+            let clean = normalize_entry_name(name);
             if clean.is_empty() || clean == ".." || clean == "." {
                 continue;
+            }
+            let dest_path = self.dir.join(&clean);
+            if !target_paths.insert(dest_path) {
+                anyhow::bail!("oil: duplicate entry '{clean}'");
             }
             let link_target = link_target.map(str::to_string);
             if let Some(id) = maybe_id
@@ -211,12 +218,15 @@ impl OilView {
         }
 
         let mut ops = Vec::new();
+        let mut vacated_paths: HashSet<PathBuf> = HashSet::new();
 
         // 1. Deletes: any original ID no longer present in the buffer
         for entry in &self.entries {
             if !seen_ids.contains_key(&entry.id) {
+                let path = self.dir.join(&entry.name);
+                vacated_paths.insert(path.clone());
                 ops.push(FsOp::Delete {
-                    path: self.dir.join(&entry.name),
+                    path,
                     is_dir: entry.kind == EntryKind::Dir,
                 });
             }
@@ -268,6 +278,7 @@ impl OilView {
                         }
                     } else {
                         // Symlink target changed (and possibly renamed as well): delete original and recreate.
+                        vacated_paths.insert(orig_path.clone());
                         ops.push(FsOp::Delete {
                             path: orig_path.clone(),
                             is_dir: false,
@@ -302,6 +313,33 @@ impl OilView {
                     copies.push((first_dst.clone(), self.dir.join(extra_name)));
                 }
             }
+        }
+
+        // All rename sources are vacated as part of this batch (allowing cycles like a <-> b).
+        for (from, _) in &renames {
+            vacated_paths.insert(from.clone());
+        }
+
+        // Reject any destination that already exists on disk unless vacated in this batch.
+        let check_not_exists = |dst: &Path| -> Result<()> {
+            if !vacated_paths.contains(dst) && dst.symlink_metadata().is_ok() {
+                let rel = dst.strip_prefix(&self.dir).unwrap_or(dst);
+                anyhow::bail!("oil: '{}' already exists", rel.display());
+            }
+            Ok(())
+        };
+
+        for (_, to) in &renames {
+            check_not_exists(to)?;
+        }
+        for (_, to) in &copies {
+            check_not_exists(to)?;
+        }
+        for (path, _) in &recreate_links {
+            check_not_exists(path)?;
+        }
+        for (name, _, _) in &new_entries {
+            check_not_exists(&self.dir.join(name))?;
         }
 
         // Handle rename cycles (e.g. a -> b and b -> a) safely via temporary paths
@@ -346,8 +384,25 @@ impl OilView {
             }
         }
 
-        ops
+        Ok(ops)
     }
+
+    /// Convenience wrapper around `try_plan_operations` for callers that ignore validation errors.
+    pub fn plan_operations(&self, buffer_text: &str) -> Vec<FsOp> {
+        self.try_plan_operations(buffer_text).unwrap_or_default()
+    }
+}
+
+fn normalize_entry_name(name: &str) -> String {
+    let trimmed = name.trim().trim_end_matches('/');
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        parts.push(part);
+    }
+    parts.join("/")
 }
 
 fn normalize_link_target(target: &str) -> &str {
@@ -395,6 +450,9 @@ pub fn execute_operations(ops: &[FsOp]) -> Result<()> {
     for op in ops {
         match op {
             FsOp::CreateDir(p) => {
+                if p.symlink_metadata().is_ok() {
+                    anyhow::bail!("directory {} already exists", p.display());
+                }
                 fs::create_dir_all(p)
                     .with_context(|| format!("creating directory {}", p.display()))?;
             }
@@ -402,14 +460,21 @@ pub fn execute_operations(ops: &[FsOp]) -> Result<()> {
                 if let Some(parent) = p.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                if !p.exists() {
-                    fs::File::create(p)
-                        .with_context(|| format!("creating file {}", p.display()))?;
+                if p.symlink_metadata().is_ok() {
+                    anyhow::bail!("file {} already exists", p.display());
                 }
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(p)
+                    .with_context(|| format!("creating file {}", p.display()))?;
             }
             FsOp::CreateSymlink { path, target } => {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
+                }
+                if path.symlink_metadata().is_ok() {
+                    anyhow::bail!("symlink {} already exists", path.display());
                 }
                 create_symlink(target, path).with_context(|| {
                     format!(
@@ -667,5 +732,73 @@ brand_new_link -> target.rs
             fs::read_link(root.join("brand_new_link")).unwrap(),
             PathBuf::from("real_dir/inside.txt")
         );
+    }
+
+    #[test]
+    fn oil_rejects_duplicate_and_existing_files_dirs_and_symlinks() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        fs::write(root.join("b.txt"), "b").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join(".hidden"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", root.join(".hidden_link")).unwrap();
+
+        let view = OilView::open(root, false).unwrap();
+        let base = view.render_buffer_text();
+
+        // 1. Duplicate new file lines
+        let dup_new = format!("{base}\nnew.txt\nnew.txt\n");
+        let err = view.try_plan_operations(&dup_new).unwrap_err().to_string();
+        assert!(err.contains("duplicate"), "expected duplicate error, got: {err}");
+
+        // 2. New file with same name as existing file in buffer
+        let dup_existing = format!("{base}\na.txt\n");
+        let err = view.try_plan_operations(&dup_existing).unwrap_err().to_string();
+        assert!(err.contains("duplicate"), "expected duplicate error, got: {err}");
+
+        // 3. New dir with same name as existing dir in buffer
+        let dup_dir = format!("{base}\nsub/\n");
+        let err = view.try_plan_operations(&dup_dir).unwrap_err().to_string();
+        assert!(err.contains("duplicate"), "expected duplicate error, got: {err}");
+
+        // 4. Creating a hidden file that already exists on disk (not shown in buffer)
+        let hidden_file = format!("{base}\n.hidden\n");
+        let err = view.try_plan_operations(&hidden_file).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "expected already exists error, got: {err}");
+
+        // 5. Creating a hidden dir that collides with existing hidden file
+        let hidden_dir = format!("{base}\n.hidden/\n");
+        let err = view.try_plan_operations(&hidden_dir).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "expected already exists error, got: {err}");
+
+        // 6. Creating a symlink that already exists on disk
+        #[cfg(unix)]
+        {
+            let hidden_link = format!("{base}\n.hidden_link -> b.txt\n");
+            let err = view.try_plan_operations(&hidden_link).unwrap_err().to_string();
+            assert!(err.contains("already exists"), "expected already exists error, got: {err}");
+        }
+
+        // 7. Rename onto an existing file that was NOT removed
+        let rename_collision = base.replace("a.txt", "b.txt");
+        let err = view
+            .try_plan_operations(&rename_collision)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate"), "expected duplicate error, got: {err}");
+
+        // 8. Swap cycle a.txt <-> b.txt IS allowed because both sources are vacated
+        let swap = base
+            .replace("a.txt", "__TMP__")
+            .replace("b.txt", "a.txt")
+            .replace("__TMP__", "b.txt");
+        let ops = view.try_plan_operations(&swap).unwrap();
+        assert!(!ops.is_empty());
+
+        // 9. execute_operations itself also refuses to overwrite an existing file or dir
+        assert!(execute_operations(&[FsOp::CreateFile(root.join("a.txt"))]).is_err());
+        assert!(execute_operations(&[FsOp::CreateDir(root.join("sub"))]).is_err());
     }
 }

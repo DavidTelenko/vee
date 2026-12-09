@@ -7467,7 +7467,13 @@ impl Editor {
             BufferKind::Oil(_) => {
                 let text = self.active().text();
                 if let Some(view) = self.oil_views.get(&id) {
-                    let ops = view.plan_operations(&text);
+                    let ops = match view.try_plan_operations(&text) {
+                        Ok(ops) => ops,
+                        Err(err) => {
+                            self.status_message = err.to_string();
+                            return;
+                        }
+                    };
                     if ops.is_empty() {
                         self.status_message = "oil: no filesystem changes".into();
                         return;
@@ -14478,6 +14484,52 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.cmd_input.starts_with("Git reset ") && ed.cmd_input.ends_with('^'),
             "expected Git reset <hash>^, got {:?}",
             ed.cmd_input
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_reports_duplicate_and_existing_entries_immediately_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("exists.txt"), "hello").unwrap();
+        std::fs::write(root.join(".secret"), "shh").unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_oil(root, true).unwrap();
+        // Create a file externally after Oil opened so it isn't in the buffer
+        std::fs::write(root.join("external.txt"), "shh").unwrap();
+
+        // Append duplicate new file `dup.txt` twice
+        let base_text = ed.active().text();
+        ed.active_mut().rope = ropey::Rope::from_str(&format!("{base_text}\ndup.txt\ndup.txt"));
+        ed.execute_ex_command("w").await;
+        assert!(
+            ed.overlay.is_none(),
+            "duplicate entries must not open confirm dialog"
+        );
+        assert!(
+            ed.status_message.contains("duplicate"),
+            "expected immediate duplicate status error, got: {}",
+            ed.status_message
+        );
+        assert!(!root.join("dup.txt").exists());
+
+        // Try creating `external.txt` which already exists on disk
+        ed.active_mut().rope = ropey::Rope::from_str(&format!("{base_text}\nexternal.txt"));
+        ed.execute_ex_command("w").await;
+        assert!(
+            ed.overlay.is_none(),
+            "existing file must not open confirm dialog"
+        );
+        assert!(
+            ed.status_message.contains("already exists"),
+            "expected immediate already exists error, got: {}",
+            ed.status_message
         );
     }
 }
