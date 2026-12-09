@@ -9386,6 +9386,7 @@ impl Editor {
 
     fn delete_word_backward_insert(&mut self) {
         let buf = self.active();
+        let is_oil = matches!(buf.kind, BufferKind::Oil(_));
         let changes: Vec<Change> = buf
             .cursors
             .cursors()
@@ -9394,11 +9395,20 @@ impl Editor {
                 if c.head == 0 {
                     return None;
                 }
-                let prev = motion::move_word_backward(&buf.rope, c.head, 1, false);
+                let mut prev = motion::word_backward_in_line(&buf.rope, c.head);
+                if is_oil {
+                    let line = buf.rope.char_to_line(c.head.min(buf.rope.len_chars()));
+                    let min_pos =
+                        buf.rope.line_to_char(line) + Self::oil_line_prefix_len(&buf.rope, line);
+                    if c.head <= min_pos {
+                        return None;
+                    }
+                    prev = prev.max(min_pos);
+                }
                 if prev < c.head {
                     Some(Change::delete(prev, c.head))
                 } else {
-                    Some(Change::delete(c.head - 1, c.head))
+                    None
                 }
             })
             .collect();
@@ -16271,5 +16281,42 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             target_label.chars().next().unwrap(),
             "hop label for 'TARGET_WORD' below wrapped line must render at exact shifted y"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_ctrl_backspace_stays_on_current_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("block.rs");
+        std::fs::write(&file, "foo {\n    \n}\n").unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Move to line 1, append at end of 4-space indentation: `foo {\n    |\n}\n`
+        send_keys(&mut ed, &[key('j'), key('A')]).await;
+        assert_eq!(ed.mode, Mode::Insert);
+
+        // First Ctrl+Backspace removes only the 4 spaces on line 1, leaving `foo {\n|\n}\n`
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)],
+        )
+        .await;
+        assert_eq!(ed.active().rope.to_string(), "foo {\n\n}\n");
+        assert_eq!(ed.active().cursors.primary().head, 6);
+
+        // Second Ctrl+Backspace at column 0 deletes only the newline, joining with `foo {`
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)],
+        )
+        .await;
+        assert_eq!(ed.active().rope.to_string(), "foo {\n}\n");
+        assert_eq!(ed.active().cursors.primary().head, 5);
     }
 }

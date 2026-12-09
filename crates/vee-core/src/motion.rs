@@ -525,6 +525,34 @@ pub fn move_word_backward(rope: &Rope, mut pos: usize, count: usize, big_word: b
     pos
 }
 
+/// Insert-mode delete-word-backward target position (Neovim `i_CTRL-W` / `<C-BS>`):
+/// - If `pos` is on a line past column 0, deletes backward within the current line only
+///   (skipping horizontal whitespace, then a contiguous word or punctuation run) without
+///   crossing the preceding newline.
+/// - If `pos` is at column 0 of a line (`pos > 0`), deletes only the preceding newline.
+pub fn word_backward_in_line(rope: &Rope, pos: usize) -> usize {
+    let pos = pos.min(rope.len_chars());
+    if pos == 0 {
+        return 0;
+    }
+    let line = rope.char_to_line(pos);
+    let line_start = rope.line_to_char(line);
+    if pos == line_start {
+        return pos - 1;
+    }
+    let mut cur = pos;
+    while cur > line_start && classify(rope.char(cur - 1), false) == CharClass::Whitespace {
+        cur -= 1;
+    }
+    if cur > line_start {
+        let target_class = classify(rope.char(cur - 1), false);
+        while cur > line_start && classify(rope.char(cur - 1), false) == target_class {
+            cur -= 1;
+        }
+    }
+    cur
+}
+
 /// Neovim `e` / `E` motion: end of current/next word.
 pub fn move_word_end(rope: &Rope, mut pos: usize, count: usize, big_word: bool) -> usize {
     let len = rope.len_chars();
@@ -1055,7 +1083,20 @@ fn is_plain_literal(pattern: &str) -> bool {
     !pattern.bytes().any(|b| {
         matches!(
             b,
-            b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}' | b'^' | b'$'
+            b'\\'
+                | b'.'
+                | b'+'
+                | b'*'
+                | b'?'
+                | b'('
+                | b')'
+                | b'|'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'^'
+                | b'$'
         )
     })
 }
@@ -1674,5 +1715,34 @@ mod tests {
         };
         let m = search_rope(&rope, "()", lit_opts).unwrap();
         assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn word_backward_in_line_respects_line_boundary() {
+        // Indented empty line inside braces: removes only the spaces on that line
+        let rope = Rope::from_str("foo {\n    \n}\n");
+        let line1_end = rope.line_to_char(1) + 4; // after 4 spaces
+        let line1_start = rope.line_to_char(1);
+        assert_eq!(word_backward_in_line(&rope, line1_end), line1_start);
+        // At column 0 of line 1: removes only the preceding newline
+        assert_eq!(word_backward_in_line(&rope, line1_start), line1_start - 1);
+
+        // Word and trailing spaces on same line stop before leading indentation
+        let rope2 = Rope::from_str("foo {\n    bar   \n}\n");
+        let pos_after_spaces = rope2.line_to_char(1) + 10;
+        assert_eq!(
+            word_backward_in_line(&rope2, pos_after_spaces),
+            rope2.line_to_char(1) + 4
+        );
+
+        // Single-char word at EOF without trailing newline
+        let rope3 = Rope::from_str("foo a");
+        assert_eq!(word_backward_in_line(&rope3, 5), 4);
+
+        // Punctuation vs word boundary
+        let rope4 = Rope::from_str("foo.bar");
+        assert_eq!(word_backward_in_line(&rope4, 7), 4);
+        assert_eq!(word_backward_in_line(&rope4, 4), 3);
+        assert_eq!(word_backward_in_line(&rope4, 3), 0);
     }
 }
