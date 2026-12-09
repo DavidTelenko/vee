@@ -14,7 +14,7 @@ imports = [
 ]
 
 [editor]
-show_line_numbers = false       # inferred from ~/.configs/configs/nvim/lua/configs/options.lua
+show_line_numbers = true        # inferred from ~/.configs/configs/nvim/lua/configs/options.lua
 relative_line_numbers = false
 show_signcolumn = true
 nerd_font = true

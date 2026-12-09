@@ -24,7 +24,6 @@ Populate this plan as you go. Read only head and tail.
 
 - Terminal emulator
 - Multiplexing
-- Splits
 - Tabs
 
 ## Implementation roadmap

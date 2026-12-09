@@ -60,3 +60,26 @@
 - [x] Add restart command.
 - [x] Add command autocompletion.
 - [x] Sometimes text from buffers lingers (one semicolor). It's rare.
+- [x] Implement oil support for symlinks `->` see reference implementation.
+- [x] Add delay for : command completions.
+- [x] Live config reload does not seem to properly reinitialize editor. Same can be said about :restart.
+- [x] Remove `G<commands>` commands, use only `Git <command>` commands.
+- [x] cmp: Implement support for inline code completions replicate https://github.com/hrsh7th/nvim-cmp plugin. Implement similar completion source based config. There should be built-in sources - lsp, paths (real path completions), local buffer words. Sources should be ranked based on buffer the completion is currently showed in and where it is relevant.
+- [x] oil: Ensure that oil does not create any files, directories and symlinks that already exist and not tries to create duplicate files and reports it right away.
+- [x] oil: Ensure that you cannot enter buffer of a file which is not yet created.
+- [x] oil: When in multicursor or visual mode disable h and l as open close and fallback to default motions.
+- [x] oil: Add built-in support for archive perusal and actions. We need to be able to open archive to look inside, unpack and archive.
+- [x] fugitive: `X` does not reset commit under cursor in fugitive view.
+- [x] editor: Last line in file displays ~ even though there's text.
+- [x] multicursor: Implement multicursor motion - g^A. When on line with number each next line gets incremented by one.
+- [x] Add ability to run terminal commands with `!<command>` command.
+- [x] Add support for direct keycode inputs instead of char based. The idea is to be able to use editor on any language layout and never have to map keys from one language to antother. For commands just interpret the keycode and use whatever english letter would've been.
+- [x] oil: ensure that if the file that is being created has the same name you report the error on `:w` in the same window where file opartions are displayed and abort the whole operation until the issue is resolved.
+- [x] fugitive: discard file on `X` does not work. I think it collides with reset mapping in config.toml.
+- [x] hop: it offsets all symbols in the browser.
+- [x] implement autopairs plugin like in neovim, add additional feature, when you press enter in brackets or in treesitter block context automatically insert relevant spacer (spaces or tabs depending on the current file formatting)
+- [x] when in non-english keyboard layout, echo english keys by keycode in the command line
+- [x] ctrl + backspace should remove only characters on one line
+- [x] Add > and < motions.
+- [x] When window is not focused show cursor as empty square, same as nvim.
+- [x] Make `o` motion adhere to same rules as enter in insert mode (insert same "tab" space heuristically)
