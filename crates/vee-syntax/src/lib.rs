@@ -1277,7 +1277,14 @@ impl SyntaxState {
             ) || k.ends_with("_block")
                 || k.ends_with("_body");
             if is_block {
-                return Some(node.start_position().row);
+                let closed_at_end = node.child_count() > 0
+                    && matches!(
+                        node.child(node.child_count() - 1).map(|c| c.kind()),
+                        Some("}" | ")" | "]" | "end")
+                    );
+                if byte_pos < node.end_byte() || (node.has_error() && !closed_at_end) {
+                    return Some(node.start_position().row);
+                }
             }
             node = node.parent()?;
         }

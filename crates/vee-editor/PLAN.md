@@ -1,9 +1,12 @@
-# Plan: Echo English Keys by Keycode in Ex Command Line
+# Plan: Smart Indentation for `o` Motion
 
-1. In `crates/vee-editor/src/editor.rs` (`Editor::handle_key_input`):
-   - Exclude `Mode::Command(CmdKind::Ex)` from `expects_literal_char` (keeping `CmdKind::SearchForward`, `CmdKind::SearchBackward`, and `CmdKind::HopPattern` literal so non-English text search still works).
-   - Now any non-English key pressed in the `:` Ex command line is resolved through `keyboard::resolve_command_key` (Kitty `base_layout_key` for any layout + Cyrillic fallback), echoing English characters in `cmd_input` and executing Ex commands seamlessly.
-2. Extend `e2e_layout_independent_keycode_commands_and_insert` in `crates/vee-editor/src/editor.rs` to verify:
-   - Kitty CSI-u non-English keys and fallback Cyrillic keys echo English characters in `Mode::Command(CmdKind::Ex)` (e.g. `ц` -> `w`, `й` -> `q`, shifted keys like `!`) and execute `:w`.
-   - Search mode (`/`) still preserves literal non-English characters.
-3. Run `cargo test --workspace`, build release binary and run `./scripts/bench-vs-helix.sh`, mark task done in `TODO.md`, and commit with co-author.
+1. Fix `SyntaxState::enclosing_block_start_row` in `crates/vee-syntax/src/lib.rs` so a cursor sitting at or after a complete closing delimiter (`byte_pos >= node.end_byte() && !node.has_error()`) is not treated as still inside that closed block (e.g. pressing `o` or `<CR>` after `}` or `fn main() {}`).
+2. Extract a shared `Editor::insert_newline_at_cursors(&mut self, label: &str)` helper in `crates/vee-editor/src/editor.rs` encapsulating the `autopairs::plan_enter` smart-indent / block-opener / Tree-sitter / file-formatting (tabs vs spaces) logic with plain `"\n"` fallback (preserving Oil behavior when `autopairs_active()` is false).
+3. Call `insert_newline_at_cursors` from both Insert-mode `KeyCode::Enter` and Normal-mode `KeyCode::Char('o')` (after moving cursors to EOL).
+4. Add unit/E2E tests covering `o` on:
+   - block-opener lines (`fn main() {`, `if true {`, `def other():`) in 4-space, 2-space, and tab-indented files,
+   - indented body lines (preserving current indent),
+   - closed-block lines (`}`, `fn main() {}`) without over-indenting,
+   - multi-cursor `o` across different indentation contexts,
+   - Oil buffer (no unwanted indentation).
+5. Run `cargo test --workspace`, build release binary, benchmark against Helix (`./scripts/bench-vs-helix.sh`), mark task done in `TODO.md`, and commit with co-author.

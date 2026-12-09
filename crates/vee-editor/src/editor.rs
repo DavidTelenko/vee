@@ -3973,30 +3973,12 @@ impl Editor {
             }
             KeyCode::Char('o') => {
                 self.start_edit_recording(key);
-                let changes: Vec<Change> = self
-                    .active()
-                    .cursors
-                    .cursors()
-                    .iter()
-                    .map(|c| {
-                        let l = self
-                            .active()
-                            .rope
-                            .char_to_line(c.head.min(self.active().rope.len_chars()));
-                        let eol = motion::line_last_char(&self.active().rope, l, true);
-                        Change::insert(eol, "\n")
-                    })
-                    .collect();
-                // Move cursors to end of line first so Assoc::After lands on the new line
+                // Move cursors to end of line first, then reuse Insert-mode smart `<CR>` rules
                 self.move_all_cursors(|rope, c| {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_last_char(rope, l, true)
                 });
-                self.apply_tx(
-                    Transaction::from_changes(changes),
-                    "open line below",
-                    Assoc::After,
-                );
+                self.insert_newline_at_cursors("open line below");
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('O') => {
@@ -4886,25 +4868,7 @@ impl Editor {
                 });
             }
             (_, KeyCode::Enter) => {
-                if self.autopairs_active() && self.config.autopairs.map_cr {
-                    let id = self.active_buffer;
-                    let rope = self.active().rope.clone();
-                    let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
-                    let tab_size = self.config.tab_size;
-                    let check_ts = self.config.autopairs.check_ts;
-                    let plan = crate::autopairs::plan_enter(&rope, &cursors, tab_size, |char_pos| {
-                        if !check_ts {
-                            return None;
-                        }
-                        let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
-                        self.syntax_states
-                            .get(&id)
-                            .and_then(|st| st.enclosing_block_start_row(byte_pos))
-                    });
-                    self.apply_autopair_plan(plan, "autopair enter");
-                } else {
-                    self.insert_text_at_all_cursors("\n");
-                }
+                self.insert_newline_at_cursors("autopair enter");
             }
             (_, KeyCode::Tab) => {
                 let spaces = " ".repeat(self.config.tab_size);
@@ -9027,6 +8991,28 @@ impl Editor {
         self.config.autopairs.enabled
             && !(self.config.autopairs.disable_in_oil
                 && matches!(self.active().kind, BufferKind::Oil(_)))
+    }
+
+    fn insert_newline_at_cursors(&mut self, label: &str) {
+        if self.autopairs_active() && self.config.autopairs.map_cr {
+            let id = self.active_buffer;
+            let rope = self.active().rope.clone();
+            let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
+            let tab_size = self.config.tab_size;
+            let check_ts = self.config.autopairs.check_ts;
+            let plan = crate::autopairs::plan_enter(&rope, &cursors, tab_size, |char_pos| {
+                if !check_ts {
+                    return None;
+                }
+                let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
+                self.syntax_states
+                    .get(&id)
+                    .and_then(|st| st.enclosing_block_start_row(byte_pos))
+            });
+            self.apply_autopair_plan(plan, label);
+        } else {
+            self.insert_text_at_all_cursors("\n");
+        }
     }
 
     fn apply_autopair_plan(&mut self, plan: crate::autopairs::AutopairEditPlan, label: &str) {
@@ -16655,6 +16641,97 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(
             surf.cell_at(pos_refocused.0, pos_refocused.1).unwrap().style,
             ed.theme.cursor_primary
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_open_below_o_matches_insert_smart_enter_indentation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // 1. Rust 4-space file: block opener, indented body line, closing brace, single-line `{}`
+        let rs_file = root.join("main.rs");
+        std::fs::write(&rs_file, "fn main() {\n    let a = 1;\n}\nfn empty() {}\n").unwrap();
+        ed.open_path(&rs_file).await.unwrap();
+
+        // `o` on `fn main() {` (cursor at col 0) -> inserts 4 spaces
+        send_keys(&mut ed, &[key('o'), key('x'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "fn main() {\n    x\n    let a = 1;\n}\nfn empty() {}\n"
+        );
+
+        // `o` on `    let a = 1;` -> preserves 4 spaces
+        send_keys(&mut ed, &[key('j'), key('o'), key('y'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "fn main() {\n    x\n    let a = 1;\n    y\n}\nfn empty() {}\n"
+        );
+
+        // `o` on closing `}` -> 0 spaces (must not over-indent after closed block)
+        send_keys(&mut ed, &[key('j'), key('o'), key('z'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "fn main() {\n    x\n    let a = 1;\n    y\n}\nz\nfn empty() {}\n"
+        );
+
+        // `o` on `fn empty() {}` -> 0 spaces
+        send_keys(&mut ed, &[key('j'), key('o'), key('w'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "fn main() {\n    x\n    let a = 1;\n    y\n}\nz\nfn empty() {}\nw\n"
+        );
+
+        // 2. Tab-indented Go file: `o` on `\tif true {` -> inserts `\t\t`
+        let go_file = root.join("main.go");
+        std::fs::write(&go_file, "func main() {\n\tif true {\n\t\treturn\n\t}\n}\n").unwrap();
+        ed.open_path(&go_file).await.unwrap();
+        send_keys(&mut ed, &[key('j'), key('o'), key('a'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "func main() {\n\tif true {\n\t\ta\n\t\treturn\n\t}\n}\n"
+        );
+
+        // 3. 2-space JS file: `o` on `  if (ok) {` -> inserts 4 spaces
+        let js_file = root.join("app.js");
+        std::fs::write(&js_file, "function f() {\n  if (ok) {\n    return 1;\n  }\n}\n").unwrap();
+        ed.open_path(&js_file).await.unwrap();
+        send_keys(&mut ed, &[key('j'), key('o'), key('b'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "function f() {\n  if (ok) {\n    b\n    return 1;\n  }\n}\n"
+        );
+
+        // 4. Python file: `o` on `def other():` -> inserts 4 spaces
+        let py_file = root.join("app.py");
+        std::fs::write(&py_file, "def greet():\n    return 1\n\ndef other():\n").unwrap();
+        ed.open_path(&py_file).await.unwrap();
+        let line3_start = ed.active().rope.line_to_char(3);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(line3_start));
+        send_keys(&mut ed, &[key('o'), key('p'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "def greet():\n    return 1\n\ndef other():\n    p\n"
+        );
+
+        // 5. Multi-cursor `o` across two different lines
+        let mc_file = root.join("multi.rs");
+        std::fs::write(&mc_file, "fn a() {\n    let x = 1;\n}\n").unwrap();
+        ed.open_path(&mc_file).await.unwrap();
+        let l0 = ed.active().rope.line_to_char(0);
+        let l1 = ed.active().rope.line_to_char(1);
+        ed.active_mut().cursors = CursorSet::from_cursors(vec![Cursor::point(l0), Cursor::point(l1)], 0);
+        send_keys(&mut ed, &[key('o'), key('m'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "fn a() {\n    m\n    let x = 1;\n    m\n}\n"
         );
     }
 }
