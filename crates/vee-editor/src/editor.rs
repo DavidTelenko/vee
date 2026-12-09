@@ -2029,7 +2029,19 @@ impl Editor {
                                 }
                             }
                         }
-                        Err(e) => self.status_message = format!("oil error: {e}"),
+                        Err(e) => {
+                            let msg = format!("oil error: {e}");
+                            self.status_message = msg.clone();
+                            self.overlay = Some(Overlay::Confirm {
+                                title: "Confirm oil.nvim changes (aborted)".into(),
+                                lines: vec![
+                                    format!("Error: {msg}"),
+                                    String::new(),
+                                    "Operation aborted. Resolve the issue in the buffer and run :w again.".into(),
+                                    "Press any key to dismiss.".into(),
+                                ],
+                            });
+                        }
                     }
                 }
                 _ => {
@@ -2037,6 +2049,12 @@ impl Editor {
                     self.status_message = "oil: cancelled".to_string();
                 }
             }
+            return;
+        }
+
+        // 1b. Oil error modal (no pending_oil_ops): dismiss on any key without executing anything
+        if matches!(self.overlay, Some(Overlay::Confirm { .. })) {
+            self.overlay = None;
             return;
         }
 
@@ -8018,7 +8036,18 @@ impl Editor {
                     let ops = match view.try_plan_operations(&text) {
                         Ok(ops) => ops,
                         Err(err) => {
-                            self.status_message = err.to_string();
+                            let msg = err.to_string();
+                            self.pending_oil_ops = None;
+                            self.status_message = msg.clone();
+                            self.overlay = Some(Overlay::Confirm {
+                                title: "Confirm oil.nvim changes (aborted)".into(),
+                                lines: vec![
+                                    format!("Error: {msg}"),
+                                    String::new(),
+                                    "Operation aborted. Resolve the issue in the buffer and run :w again.".into(),
+                                    "Press any key to dismiss.".into(),
+                                ],
+                            });
                             return;
                         }
                     };
@@ -15239,33 +15268,78 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         // Create a file externally after Oil opened so it isn't in the buffer
         std::fs::write(root.join("external.txt"), "shh").unwrap();
 
-        // Append duplicate new file `dup.txt` twice
+        // Append a valid new file plus duplicate `dup.txt` twice
         let base_text = ed.active().text();
-        ed.active_mut().rope = ropey::Rope::from_str(&format!("{base_text}\ndup.txt\ndup.txt"));
+        ed.active_mut().rope =
+            ropey::Rope::from_str(&format!("{base_text}\nvalid_new.txt\ndup.txt\ndup.txt"));
         ed.execute_ex_command("w").await;
         assert!(
-            ed.overlay.is_none(),
-            "duplicate entries must not open confirm dialog"
+            ed.pending_oil_ops.is_none(),
+            "duplicate entries must abort and not queue pending_oil_ops"
         );
+        match &ed.overlay {
+            Some(Overlay::Confirm { title, lines }) => {
+                assert!(
+                    title.contains("aborted"),
+                    "expected aborted oil confirm title, got: {title}"
+                );
+                let joined = lines.join("\n");
+                assert!(
+                    joined.contains("duplicate"),
+                    "expected duplicate error inside oil operations window, got: {joined}"
+                );
+            }
+            other => panic!("expected Overlay::Confirm error window, got: {other:?}"),
+        }
         assert!(
             ed.status_message.contains("duplicate"),
             "expected immediate duplicate status error, got: {}",
             ed.status_message
         );
+        // Pressing 'y' on the aborted error window must dismiss it and execute NOTHING
+        ed.handle_key(key('y')).await;
+        assert!(ed.overlay.is_none());
         assert!(!root.join("dup.txt").exists());
+        assert!(
+            !root.join("valid_new.txt").exists(),
+            "entire batch must be aborted until duplicate is resolved"
+        );
 
-        // Try creating `external.txt` which already exists on disk
-        ed.active_mut().rope = ropey::Rope::from_str(&format!("{base_text}\nexternal.txt"));
+        // Try creating `external.txt` which already exists on disk alongside `valid_new.txt`
+        ed.active_mut().rope =
+            ropey::Rope::from_str(&format!("{base_text}\nvalid_new.txt\nexternal.txt"));
         ed.execute_ex_command("w").await;
         assert!(
-            ed.overlay.is_none(),
-            "existing file must not open confirm dialog"
+            ed.pending_oil_ops.is_none(),
+            "existing file must abort and not queue pending_oil_ops"
         );
+        match &ed.overlay {
+            Some(Overlay::Confirm { lines, .. }) => {
+                let joined = lines.join("\n");
+                assert!(
+                    joined.contains("already exists"),
+                    "expected already exists error inside oil operations window, got: {joined}"
+                );
+            }
+            other => panic!("expected Overlay::Confirm error window, got: {other:?}"),
+        }
         assert!(
             ed.status_message.contains("already exists"),
             "expected immediate already exists error, got: {}",
             ed.status_message
         );
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert!(ed.overlay.is_none());
+        assert!(!root.join("valid_new.txt").exists());
+
+        // Once the conflict is resolved, :w queues operations and 'y' applies them
+        ed.active_mut().rope = ropey::Rope::from_str(&format!("{base_text}\nvalid_new.txt"));
+        ed.execute_ex_command("w").await;
+        assert!(ed.pending_oil_ops.is_some());
+        assert!(matches!(ed.overlay, Some(Overlay::Confirm { .. })));
+        ed.handle_key(key('y')).await;
+        assert!(root.join("valid_new.txt").exists());
     }
 
     #[tokio::test]
