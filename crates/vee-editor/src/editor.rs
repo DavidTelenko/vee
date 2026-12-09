@@ -2246,6 +2246,14 @@ impl Editor {
                 }
                 if self.is_fugitive_buffer() && !self.keymaps.fugitive.is_empty() {
                     let res = self.keymaps.fugitive.lookup(seq);
+                    if let LookupResult::Matched(
+                        KeyAction::CmdlinePrefill(ref tpl) | KeyAction::ExCommand(ref tpl),
+                    ) = res
+                        && (tpl.contains('<') || tpl.contains('{'))
+                        && self.expand_fugitive_template(tpl).is_err()
+                    {
+                        return LookupResult::NoMatch;
+                    }
                     if res != LookupResult::NoMatch {
                         return res;
                     }
@@ -15248,6 +15256,37 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.cmd_input.starts_with("Git reset ") && ed.cmd_input.ends_with('^'),
             "expected Git reset <hash>^, got {:?}",
             ed.cmd_input
+        );
+
+        // 5. Even when [keys.fugitive] maps `X = "prompt:Git reset <commit>^"`,
+        // pressing `X` on a modified file in `:Git` falls back to discarding the file.
+        std::fs::write(root.join("a.txt"), "dirty again\n").unwrap();
+        let cfg: EditorConfig = toml::from_str(
+            r#"
+            [keys.fugitive]
+            X = "prompt:Git reset <commit>^"
+            "#,
+        )
+        .unwrap();
+        let mut ed2 = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed2.execute_ex_command("Git").await;
+        let file_line2 = ed2
+            .git_status_views
+            .get(&ed2.active_buffer)
+            .unwrap()
+            .1
+            .iter()
+            .position(|li| li.file_entry().is_some_and(|e| e.path == "a.txt"))
+            .expect("expected unstaged a.txt");
+        let fch2 = ed2.active().rope.line_to_char(file_line2);
+        ed2.active_mut().cursors = CursorSet::single(Cursor::point(fch2));
+        ed2.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
+            .await;
+        assert_eq!(ed2.mode, Mode::Normal);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "first\n",
+            "X on a file line must discard file even when [keys.fugitive] binds X to commit reset"
         );
     }
 

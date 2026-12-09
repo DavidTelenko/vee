@@ -474,7 +474,7 @@ impl Editor {
 
     /// Expands Fugitive template placeholders (`<commit>`, `<file>`, `<branch>`, `<head>`,
     /// `<upstream>`, `<stash>`, `<section>`, `<cword>`, `<root>`, `<line>`, and `{var}` forms).
-    pub(crate) fn expand_fugitive_template(&mut self, template: &str) -> Result<String, String> {
+    pub(crate) fn expand_fugitive_template(&self, template: &str) -> Result<String, String> {
         if !template.contains('<') && !template.contains('{') {
             return Ok(template.to_string());
         }
@@ -501,7 +501,13 @@ impl Editor {
             | BufferKind::GitDiff { repo_root, .. }
             | BufferKind::GitObject { repo_root, .. }
             | BufferKind::GitGrep { repo_root, .. } => Some(repo_root.clone()),
-            _ => self.resolve_git_root().ok(),
+            _ => self
+                .active()
+                .kind
+                .file_path()
+                .and_then(vee_git::find_repo_root)
+                .or_else(|| self.git_root.clone())
+                .or_else(|| vee_git::find_repo_root(&self.workspace_root)),
         };
 
         let commit = match &kind {

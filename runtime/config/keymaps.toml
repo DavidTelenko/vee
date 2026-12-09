@@ -131,5 +131,5 @@ C-c = "oil_close"
 gd = ":Git show <cword>"
 gD = ":Git show --name-only <cword>"
 rI = ":Git restack"
-# Example: press `X` on a commit to prefill `:Git reset <commit>^` in the command line:
+# Built-in `X` already discards files/hunks and prefills `:Git reset <commit>^` on commits.
 # X = "prompt:Git reset <commit>^"
