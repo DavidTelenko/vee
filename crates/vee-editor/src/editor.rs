@@ -2432,44 +2432,13 @@ impl Editor {
                 KeyAction::VisualPasteNoYank => self.visual_paste_no_yank(),
                 KeyAction::OpenOil => self.open_oil_parent_of_active(),
                 KeyAction::OilSelect => {
-                    let id = self.active_buffer;
-                    let line = self
-                        .active()
-                        .cursor_line_col(self.active().cursors.primary().head)
-                        .0;
-                    let text = self.active().text();
-                    if let Some((path, kind)) = self
-                        .oil_views
-                        .get(&id)
-                        .and_then(|v| v.path_at_line(&text, line))
-                    {
-                        if kind == EntryKind::Dir {
-                            let show = self
-                                .oil_views
-                                .get(&id)
-                                .map(|v| v.show_hidden)
-                                .unwrap_or(true);
-                            let select_entry = match &self.active().kind {
-                                BufferKind::Oil(cur_dir)
-                                    if cur_dir.parent().is_some_and(|p| p == path) =>
-                                {
-                                    cur_dir
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                }
-                                _ => None,
-                            };
-                            let _ = self.open_oil_selecting(&path, show, select_entry.as_deref());
-                        } else {
-                            let _ = self.open_path(&path).await;
-                        }
-                    }
+                    self.oil_select_at_cursor(None).await;
                 }
                 KeyAction::OilSelectVsplit => {
-                    self.oil_select_in_split(SplitDirection::Vertical).await;
+                    self.oil_select_at_cursor(Some(SplitDirection::Vertical)).await;
                 }
                 KeyAction::OilSelectSplit => {
-                    self.oil_select_in_split(SplitDirection::Horizontal).await;
+                    self.oil_select_at_cursor(Some(SplitDirection::Horizontal)).await;
                 }
                 KeyAction::OilParent => self.open_oil_parent_of_active(),
                 KeyAction::OilOpenCwd => {
@@ -4153,12 +4122,12 @@ impl Editor {
                 }
                 // `<C-s>` opens entry in vertical split (oil.lua)
                 KeyCode::Char('s') => {
-                    self.oil_select_in_split(SplitDirection::Vertical).await;
+                    self.oil_select_at_cursor(Some(SplitDirection::Vertical)).await;
                     return true;
                 }
                 // `<C-h>` opens entry in horizontal split (oil.lua)
                 KeyCode::Char('h') => {
-                    self.oil_select_in_split(SplitDirection::Horizontal).await;
+                    self.oil_select_at_cursor(Some(SplitDirection::Horizontal)).await;
                     return true;
                 }
                 _ => return false,
@@ -4173,37 +4142,7 @@ impl Editor {
         match key.code {
             // `<CR>` and `l` open entry (oil.lua)
             KeyCode::Enter | KeyCode::Char('l') => {
-                let line = self
-                    .active()
-                    .cursor_line_col(self.active().cursors.primary().head)
-                    .0;
-                let text = self.active().text();
-                let target = self
-                    .oil_views
-                    .get(&id)
-                    .and_then(|v| v.path_at_line(&text, line));
-                if let Some((path, kind)) = target {
-                    if kind == EntryKind::Dir {
-                        let show = self
-                            .oil_views
-                            .get(&id)
-                            .map(|v| v.show_hidden)
-                            .unwrap_or(true);
-                        let select_entry = match &self.active().kind {
-                            BufferKind::Oil(cur_dir)
-                                if cur_dir.parent().is_some_and(|p| p == path) =>
-                            {
-                                cur_dir
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                            }
-                            _ => None,
-                        };
-                        let _ = self.open_oil_selecting(&path, show, select_entry.as_deref());
-                    } else {
-                        let _ = self.open_path(&path).await;
-                    }
-                }
+                self.oil_select_at_cursor(None).await;
                 true
             }
             // `h` and `-` open parent directory (oil.lua)
@@ -4306,30 +4245,51 @@ impl Editor {
         }
     }
 
-    async fn oil_select_in_split(&mut self, dir: SplitDirection) {
+    async fn oil_select_at_cursor(&mut self, split: Option<SplitDirection>) {
         let id = self.active_buffer;
         let line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
             .0;
         let text = self.active().text();
-        let target = self
+        let Some((path, kind)) = self
             .oil_views
             .get(&id)
-            .and_then(|v| v.path_at_line(&text, line));
-        if let Some((path, kind)) = target {
-            if kind == EntryKind::Dir {
-                self.window_split(dir, SplitPlacement::After, None);
-                let show = self
-                    .oil_views
-                    .get(&id)
-                    .map(|v| v.show_hidden)
-                    .unwrap_or(true);
-                let _ = self.open_oil(&path, show);
-            } else {
-                self.window_split(dir, SplitPlacement::After, None);
-                let _ = self.open_path(&path).await;
+            .and_then(|v| v.path_at_line(&text, line))
+        else {
+            return;
+        };
+        if !path.exists() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            self.status_message =
+                format!("oil: '{name}' does not exist yet (save with :w first)");
+            return;
+        }
+        let show = self
+            .oil_views
+            .get(&id)
+            .map(|v| v.show_hidden)
+            .unwrap_or(true);
+        let select_entry = if split.is_none() {
+            match &self.active().kind {
+                BufferKind::Oil(cur_dir) if cur_dir.parent().is_some_and(|p| p == path) => {
+                    cur_dir.file_name().map(|n| n.to_string_lossy().into_owned())
+                }
+                _ => None,
             }
+        } else {
+            None
+        };
+        if let Some(dir) = split {
+            self.window_split(dir, SplitPlacement::After, None);
+        }
+        if kind == EntryKind::Dir {
+            let _ = self.open_oil_selecting(&path, show, select_entry.as_deref());
+        } else {
+            let _ = self.open_path(&path).await;
         }
     }
 
@@ -14531,5 +14491,70 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             "expected immediate already exists error, got: {}",
             ed.status_message
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_blocks_entering_uncreated_file_or_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("real.txt"), "hello").unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        let oil_id = ed.open_oil(root, true).unwrap();
+
+        // Add an uncreated file and an uncreated directory to the Oil buffer (without :w)
+        let base_text = ed.active().text();
+        let edited = format!("{base_text}\nnot_created.rs\nnew_dir/");
+        ed.active_mut().rope = ropey::Rope::from_str(&edited);
+
+        // Move cursor to `not_created.rs`
+        let uncreated_line = edited
+            .lines()
+            .position(|l| l == "not_created.rs")
+            .unwrap();
+        let ch = ed.active().rope.line_to_char(uncreated_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(ch));
+
+        // Pressing <CR>, `l`, and <C-s> must stay in Oil and report an error
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.active_buffer, oil_id);
+        assert!(ed.status_message.contains("does not exist"));
+
+        ed.handle_key(key('l')).await;
+        assert_eq!(ed.active_buffer, oil_id);
+        assert!(ed.status_message.contains("does not exist"));
+
+        let win_count_before = ed.windows.window_count();
+        ed.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(ed.active_buffer, oil_id);
+        assert_eq!(ed.windows.window_count(), win_count_before);
+
+        // Move cursor to `new_dir/` -> also blocked
+        let new_dir_line = edited.lines().position(|l| l == "new_dir/").unwrap();
+        let dch = ed.active().rope.line_to_char(new_dir_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(dch));
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert_eq!(ed.active_buffer, oil_id);
+        assert!(ed.status_message.contains("does not exist"));
+
+        // Move cursor to `real.txt` -> opens normally
+        let real_line = edited
+            .lines()
+            .position(|l| l.ends_with("real.txt"))
+            .unwrap();
+        let rch = ed.active().rope.line_to_char(real_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(rch));
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert_ne!(ed.active_buffer, oil_id);
+        assert!(matches!(ed.active().kind, BufferKind::File(_)));
     }
 }
