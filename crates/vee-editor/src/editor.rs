@@ -8913,12 +8913,20 @@ impl Editor {
     pub fn start_hop_word(&mut self, for_visual: bool) {
         let (start_line, end_line) = self.hop_visible_line_range();
         let buf = self.active();
+        let is_oil = matches!(buf.kind, BufferKind::Oil(_));
         let mut raw = Vec::new();
         for line_idx in start_line..end_line {
             let line_start = buf.rope.line_to_char(line_idx);
+            let prefix = if is_oil {
+                Self::oil_line_prefix_len(&buf.rope, line_idx)
+            } else {
+                0
+            };
             let s = buf.rope.line(line_idx).to_string();
             let trimmed = s.trim_end_matches(['\n', '\r']);
-            for col in motion::camel_case_positions(trimmed) {
+            let visible = trimmed.get(prefix..).unwrap_or("");
+            for rel_col in motion::camel_case_positions(visible) {
+                let col = prefix + rel_col;
                 raw.push((line_start + col, line_idx, col));
             }
         }
@@ -8929,6 +8937,7 @@ impl Editor {
     pub fn start_hop_char1(&mut self, target: char, for_visual: bool) {
         let (start_line, end_line) = self.hop_visible_line_range();
         let buf = self.active();
+        let is_oil = matches!(buf.kind, BufferKind::Oil(_));
         let ci = self.config.hop.case_insensitive;
         let target_cmp = if ci {
             target.to_lowercase().next().unwrap_or(target)
@@ -8938,9 +8947,17 @@ impl Editor {
         let mut raw = Vec::new();
         for line_idx in start_line..end_line {
             let line_start = buf.rope.line_to_char(line_idx);
+            let prefix = if is_oil {
+                Self::oil_line_prefix_len(&buf.rope, line_idx)
+            } else {
+                0
+            };
             for (col, ch) in buf.rope.line(line_idx).chars().enumerate() {
                 if ch == '\n' || ch == '\r' {
                     break;
+                }
+                if col < prefix {
+                    continue;
                 }
                 let cmp = if ci {
                     ch.to_lowercase().next().unwrap_or(ch)
@@ -8959,11 +8976,17 @@ impl Editor {
     pub fn start_hop_lines(&mut self, for_visual: bool) {
         let (start_line, end_line) = self.hop_visible_line_range();
         let buf = self.active();
+        let is_oil = matches!(buf.kind, BufferKind::Oil(_));
         let mut raw = Vec::new();
         for line_idx in start_line..end_line {
             let line_start = buf.rope.line_to_char(line_idx);
-            let pos = motion::line_first_non_blank(&buf.rope, line_idx);
-            let col = pos.saturating_sub(line_start);
+            let (pos, col) = if is_oil {
+                let prefix = Self::oil_line_prefix_len(&buf.rope, line_idx);
+                (line_start + prefix, prefix)
+            } else {
+                let p = motion::line_first_non_blank(&buf.rope, line_idx);
+                (p, p.saturating_sub(line_start))
+            };
             raw.push((pos, line_idx, col));
         }
         self.activate_hop_targets(raw, for_visual);
@@ -8976,6 +8999,7 @@ impl Editor {
         }
         let (start_line, end_line) = self.hop_visible_line_range();
         let buf = self.active();
+        let is_oil = matches!(buf.kind, BufferKind::Oil(_));
         let ci = self.config.hop.case_insensitive;
         let needle = if ci {
             pattern.to_lowercase()
@@ -8985,17 +9009,23 @@ impl Editor {
         let mut raw = Vec::new();
         for line_idx in start_line..end_line {
             let line_start = buf.rope.line_to_char(line_idx);
+            let prefix = if is_oil {
+                Self::oil_line_prefix_len(&buf.rope, line_idx)
+            } else {
+                0
+            };
             let raw_line = buf.rope.line(line_idx).to_string();
             let trimmed = raw_line.trim_end_matches(['\n', '\r']);
+            let visible = trimmed.get(prefix..).unwrap_or("");
             let hay = if ci {
-                trimmed.to_lowercase()
+                visible.to_lowercase()
             } else {
-                trimmed.to_string()
+                visible.to_string()
             };
             let mut byte_off = 0;
             while let Some(rel) = hay[byte_off..].find(&needle) {
                 let abs_byte = byte_off + rel;
-                let col = hay[..abs_byte].chars().count();
+                let col = prefix + hay[..abs_byte].chars().count();
                 raw.push((line_start + col, line_idx, col));
                 byte_off = abs_byte + needle.len().max(1);
             }
@@ -15852,6 +15882,87 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.active()
                 .text()
                 .contains("super_variable_name ./assets/logo.svg")
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_hop_in_oil_aligns_labels_with_visible_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("alpha_file.rs"), "").unwrap();
+        std::fs::write(root.join("beta_file.rs"), "").unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_oil(root, true).unwrap();
+
+        // Render once without hop to locate exact screen column of 'a' in `alpha_file.rs`
+        let mut base_surface = vee_ui::Surface::new(80, 20);
+        ed.render(&mut base_surface);
+        let alpha_line = ed
+            .active()
+            .text()
+            .lines()
+            .position(|l| l.ends_with("alpha_file.rs"))
+            .expect("expected alpha_file.rs line in oil buffer");
+        let base_row: String = (0..80)
+            .map(|x| base_surface.cell_at(x, alpha_line as u16).unwrap().ch)
+            .collect();
+        let alpha_byte_idx = base_row
+            .find("alpha_file.rs")
+            .expect("expected alpha_file.rs rendered in oil surface");
+        let alpha_screen_x = base_row[..alpha_byte_idx].chars().count() as u16;
+        let file_screen_x = alpha_screen_x + 6; // 'f' in `alpha_file.rs`
+
+        // 1. Trigger `sl` (hop lines) -> label must render directly on 'a' (not shifted +5 right)
+        send_keys(&mut ed, &[key('s'), key('l')]).await;
+        let sl_label = ed
+            .hop
+            .as_ref()
+            .expect("expected active hop session")
+            .targets
+            .iter()
+            .find(|t| t.line == alpha_line)
+            .expect("expected hop target on alpha_file.rs line")
+            .label
+            .clone();
+        let mut hop_surface = vee_ui::Surface::new(80, 20);
+        ed.render(&mut hop_surface);
+        assert_eq!(
+            hop_surface.cell_at(alpha_screen_x, alpha_line as u16).unwrap().ch,
+            sl_label.chars().next().unwrap(),
+            "hop line label in oil must align with first visible char of filename, not offset by concealed /001 prefix"
+        );
+        ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+
+        // 2. Trigger `sd` (hop word) -> must NOT target concealed `/001 ` prefix, and 'f' label must sit on 'f'
+        send_keys(&mut ed, &[key('s'), key('d')]).await;
+        let hop = ed.hop.as_ref().expect("expected active hop word session");
+        assert!(
+            hop.targets
+                .iter()
+                .filter(|t| t.line == alpha_line)
+                .all(|t| t.col >= 5),
+            "hop word must not generate targets inside concealed /001 prefix"
+        );
+        let f_target = hop
+            .targets
+            .iter()
+            .find(|t| t.line == alpha_line && t.col == 5 + 6)
+            .expect("expected hop word target on 'f' of alpha_file.rs")
+            .label
+            .clone();
+        let mut word_surface = vee_ui::Surface::new(80, 20);
+        ed.render(&mut word_surface);
+        assert_eq!(
+            word_surface.cell_at(file_screen_x, alpha_line as u16).unwrap().ch,
+            f_target.chars().next().unwrap(),
+            "hop word label for 'f' must render directly on 'f'"
         );
     }
 }

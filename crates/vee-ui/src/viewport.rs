@@ -872,11 +872,22 @@ pub fn render_buffer_in_rect(
             if hint.line < buf.scroll_line || hint.line >= buf.scroll_line + text_height {
                 continue;
             }
-            if hint.col < buf.scroll_col {
+            let conceal = if is_oil && hint.line < buf.rope.len_lines() {
+                let slice = buf.rope.line(hint.line);
+                let cow: Cow<'_, str> = match slice.as_str() {
+                    Some(s) => Cow::Borrowed(s),
+                    None => Cow::Owned(slice.to_string()),
+                };
+                parse_oil_display_line(cow.trim_end_matches(['\n', '\r'])).id_prefix_bytes
+            } else {
+                0
+            };
+            let vis_col = hint.col.saturating_sub(conceal);
+            if vis_col < buf.scroll_col {
                 continue;
             }
             let y = oy + (hint.line - buf.scroll_line) as u16;
-            let x0 = gutter_w + (hint.col - buf.scroll_col) as u16;
+            let x0 = gutter_w + (vis_col - buf.scroll_col) as u16;
             let chars: Vec<char> = hint.label.chars().collect();
             if chars.len() == 1 {
                 if x0 < w {
