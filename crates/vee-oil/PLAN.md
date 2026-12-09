@@ -1,14 +1,15 @@
-# Plan: Prevent Duplicate and Existing-Target Creates in Oil
+# Plan: Built-in Oil Archive Perusal, Unpack, and Archive Actions
 
-1. In `crates/vee-oil/src/lib.rs`:
-   - Add `OilView::try_plan_operations(&self, buffer_text: &str) -> Result<Vec<FsOp>>` (with `plan_operations` delegating to it):
-     - Normalize each entry's target path relative to `self.dir` (stripping trailing `/` and leading `./`) and immediately return an error (`oil: duplicate entry '<name>'`) if any two lines in the buffer resolve to the same target path (duplicate new files/dirs/symlinks, duplicate existing+new, duplicate copy/rename destinations).
-     - Track all paths vacated in the same batch (`FsOp::Delete` targets and `Rename` sources).
-     - Before emitting `CreateFile`, `CreateDir`, `CreateSymlink`, `Copy`, or `Rename` to a destination `dst`, check `dst.symlink_metadata().is_ok()` (catches files, directories, hidden entries, and broken symlinks). If `dst` already exists and is not vacated in the same batch, immediately return an error (`oil: '<name>' already exists`).
-   - Harden `execute_operations`:
-     - `CreateFile`: use `OpenOptions::new().write(true).create_new(true)` instead of silently skipping existing files.
-     - `CreateDir` / `CreateSymlink`: bail if `symlink_metadata().is_ok()` so existing paths are never overwritten or silently ignored.
-2. In `crates/vee-editor/src/editor.rs`:
-   - In `save_active_buffer` for `BufferKind::Oil`, call `view.try_plan_operations(&text)`; on `Err(e)`, report the error immediately in `self.status_message` and do not open the confirmation overlay.
-3. Add unit tests in `crates/vee-oil/src/lib.rs` and an E2E test in `crates/vee-editor/src/editor.rs` pinning duplicate detection, existing file/dir/symlink/hidden-file rejection, and valid rename-cycle / delete+recreate allowance.
+1. Add `crates/vee-oil/src/archive.rs` (exported from `crates/vee-oil/src/lib.rs`):
+   - `ArchiveKind` (`Zip`, `Tar`, `TarGz`, `TarBz2`, `TarXz`, `TarZst`, `SevenZ`) with `detect_archive` / `is_archive` / `parse_format`.
+   - `list_archive_entries(archive_path)` using `tar -tf`, `unzip -Z1`, or `7z l -ba -slt`.
+   - `ArchiveView`: virtual directory view over an archive's entries at `inner_dir`, rendering Oil-format lines (`../`, `/001 dir/`, `/002 file`) so `vee-ui` Oil rendering and Nerd Font icons work out of the box.
+   - `read_archive_file(archive_path, inner_path)` to inspect any file inside an archive (`tar -xOf`, `unzip -p`, `7z x -so`).
+   - `unpack_archive(archive_path, dest_dir)` to extract an archive into `<dest_dir>/<stem>/`.
+   - `create_archive(source_path, format)` to pack a file or directory into `.7z`, `.zip`, or `.tar.gz` (refusing to overwrite an existing archive).
+2. Wire into `crates/vee-editor`:
+   - Track `archive_views: HashMap<BufferId, vee_oil::ArchiveView>` on `Editor`.
+   - In `oil_select_at_cursor` (`<CR>`/`l`): entering an archive opens `ArchiveView`; inside an archive view, `<CR>`/`l` descends into nested archive folders or opens a file inside the archive in a syntax-highlighted scratch buffer; `h`/`-` navigates up inside the archive and back out to the parent Oil directory.
+   - Add `KeyAction::OilUnpack` (`oil_unpack`) and `KeyAction::OilArchive` (`oil_archive`), built-in `<leader>7u` / `<leader>7a` in Oil (matching user's `oil.lua`), and Ex commands `:OilUnpack` / `:OilArchive [7z|zip|tar.gz]`.
+3. Add unit tests in `crates/vee-oil/src/archive.rs` and E2E test `e2e_oil_archive_browse_unpack_and_pack` in `crates/vee-editor/src/editor.rs`.
 4. Run workspace tests and Helix benchmark, mark item done in `TODO.md`, and commit with co-author.

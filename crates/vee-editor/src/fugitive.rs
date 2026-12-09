@@ -3479,6 +3479,8 @@ const EX_COMMANDS: &[(&str, &str)] = &[
     ("reload", "Reload config.toml and keymaps"),
     ("config-reload", "Reload config.toml and keymaps"),
     ("Oil", "Open oil.nvim directory buffer"),
+    ("OilUnpack", "Unpack archive under cursor in Oil"),
+    ("OilArchive", "Archive entry under cursor in Oil [7z|zip|tar.gz]"),
     ("oil", "Open oil.nvim directory buffer"),
     ("Undotree", "Open interactive non-linear undotree"),
     ("undotree", "Open interactive non-linear undotree"),

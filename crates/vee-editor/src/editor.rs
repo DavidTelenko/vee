@@ -122,6 +122,7 @@ pub enum Pending {
     LeaderRefactor,
     LeaderFile,
     LeaderGrapple,
+    LeaderArchive,
     BracketNext,
     BracketPrev,
     FugitivePrefix(FugitivePrefix),
@@ -326,6 +327,7 @@ pub struct Editor {
 
     // Subsystem state
     pub oil_views: HashMap<BufferId, OilView>,
+    pub archive_views: HashMap<BufferId, vee_oil::ArchiveView>,
     pub pending_oil_ops: Option<(BufferId, Vec<FsOp>)>,
 
     pub git_root: Option<PathBuf>,
@@ -468,6 +470,7 @@ impl Editor {
             search_origin: None,
             incsearch_matches: Vec::new(),
             oil_views: HashMap::new(),
+            archive_views: HashMap::new(),
             pending_oil_ops: None,
             git_root,
             git_branch,
@@ -2492,6 +2495,8 @@ impl Editor {
                         self.set_workspace_root(dir);
                     }
                 }
+                KeyAction::OilUnpack => self.oil_unpack_at_cursor(),
+                KeyAction::OilArchive => self.oil_archive_at_cursor(None),
                 KeyAction::OilRefresh => {
                     if let BufferKind::Oil(dir) = self.active().kind.clone() {
                         let show = self
@@ -3225,6 +3230,10 @@ impl Editor {
                     KeyCode::Char('f') => self.pending = Pending::LeaderFile,
                     // Grapple prefix: `<leader>h...` (`<leader>ha` toggle tag)
                     KeyCode::Char('h') => self.pending = Pending::LeaderGrapple,
+                    // Oil archive prefix: `<leader>7u` unpack, `<leader>7a` archive (oil.lua)
+                    KeyCode::Char('7') if matches!(self.active().kind, BufferKind::Oil(_)) => {
+                        self.pending = Pending::LeaderArchive;
+                    }
                     // Grapple tags menu: `<leader><leader>`
                     KeyCode::Char(c) if c == self.config.leader => self.grapple_toggle_menu(),
                     // Multicursor delete primary cursor: `<leader>x`
@@ -3312,6 +3321,15 @@ impl Editor {
                 match key.code {
                     KeyCode::Char('x') => self.close_all_buffers(),
                     KeyCode::Char('y') => self.yank_relative_path(),
+                    _ => {}
+                }
+                return;
+            }
+            Pending::LeaderArchive => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('u') => self.oil_unpack_at_cursor(),
+                    KeyCode::Char('a') => self.oil_archive_at_cursor(None),
                     _ => {}
                 }
                 return;
@@ -4247,6 +4265,8 @@ impl Editor {
                 "g.        Toggle hidden files".into(),
                 "<C-l>     Refresh directory".into(),
                 "<C-c>     Close oil".into(),
+                "<leader>7u Unpack archive under cursor (:OilUnpack)".into(),
+                "<leader>7a Archive file/dir under cursor (:OilArchive [7z|zip|tar.gz])".into(),
                 ":w        Preview & apply FS changes (create/rename/copy/move/delete)".into(),
             ],
         });
@@ -4301,6 +4321,56 @@ impl Editor {
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
             .0;
+
+        // If currently browsing inside an archive view, navigate within or open a member file.
+        if let Some(aview) = self.archive_views.get(&id).cloned() {
+            let Some(target) = aview.entry_at_line(line) else {
+                return;
+            };
+            match target {
+                vee_oil::ArchiveLineTarget::Parent => {
+                    self.open_oil_parent_of_active();
+                }
+                vee_oil::ArchiveLineTarget::Dir(sub_dir) => {
+                    if let Some(dir) = split {
+                        self.window_split(dir, SplitPlacement::After, None);
+                    }
+                    let next = aview.navigate(&sub_dir);
+                    self.open_archive_view(next);
+                }
+                vee_oil::ArchiveLineTarget::File(inner_path) => {
+                    match vee_oil::read_archive_file(&aview.archive_path, &inner_path) {
+                        Ok(content) => {
+                            if let Some(dir) = split {
+                                self.window_split(dir, SplitPlacement::After, None);
+                            }
+                            let archive_name = aview
+                                .archive_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "archive".into());
+                            let title = format!("{archive_name}::{inner_path}");
+                            let bid = self.create_buffer(BufferKind::Scratch(title), &content);
+                            if let Some(lang) =
+                                vee_core::detect_language_from_path(Path::new(&inner_path))
+                            {
+                                if let Some(buf) = self.buffers.get_mut(&bid) {
+                                    buf.language = Some(lang.to_string());
+                                }
+                                self.init_syntax_for_buffer(bid);
+                            }
+                            self.switch_buffer(bid);
+                            self.status_message = format!("archive: {inner_path}");
+                        }
+                        Err(e) => {
+                            self.status_message = format!("archive read failed: {e}");
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         let text = self.active().text();
         let Some((path, kind)) = self
             .oil_views
@@ -4316,6 +4386,21 @@ impl Editor {
                 .unwrap_or_else(|| path.display().to_string());
             self.status_message =
                 format!("oil: '{name}' does not exist yet (save with :w first)");
+            return;
+        }
+        // Opening an archive file in Oil enters virtual archive perusal mode.
+        if kind != EntryKind::Dir && vee_oil::is_archive(&path) {
+            match vee_oil::ArchiveView::open(&path, "") {
+                Ok(aview) => {
+                    if let Some(dir) = split {
+                        self.window_split(dir, SplitPlacement::After, None);
+                    }
+                    self.open_archive_view(aview);
+                }
+                Err(e) => {
+                    self.status_message = format!("oil: failed to open archive: {e}");
+                }
+            }
             return;
         }
         let show = self
@@ -4340,6 +4425,144 @@ impl Editor {
             let _ = self.open_oil_selecting(&path, show, select_entry.as_deref());
         } else {
             let _ = self.open_path(&path).await;
+        }
+    }
+
+    fn open_archive_view(&mut self, view: vee_oil::ArchiveView) {
+        let text = view.render_buffer_text();
+        let virtual_path = if view.inner_dir.is_empty() {
+            view.archive_path.clone()
+        } else {
+            view.archive_path.join(&view.inner_dir)
+        };
+        let label = virtual_path.display().to_string();
+        let id = self.create_buffer(BufferKind::Oil(virtual_path), &text);
+        self.archive_views.insert(id, view);
+        self.switch_buffer(id);
+        self.clamp_oil_cursors();
+        self.status_message = format!("archive: {label} (l/<CR>=open, h/-=up)");
+    }
+
+    fn oil_unpack_at_cursor(&mut self) {
+        let id = self.active_buffer;
+        if self.archive_views.contains_key(&id) {
+            let Some(aview) = self.archive_views.get(&id).cloned() else {
+                return;
+            };
+            let dest_dir = aview
+                .archive_path
+                .parent()
+                .unwrap_or(&self.workspace_root)
+                .to_path_buf();
+            match vee_oil::unpack_archive(&aview.archive_path, &dest_dir) {
+                Ok(out_dir) => {
+                    let name = out_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let _ = self.open_oil_selecting(&dest_dir, true, Some(&name));
+                    self.status_message = format!("oil: unpacked to {}", out_dir.display());
+                }
+                Err(e) => self.status_message = format!("oil: unpack failed: {e}"),
+            }
+            return;
+        }
+        let line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+        let text = self.active().text();
+        let Some((path, kind)) = self
+            .oil_views
+            .get(&id)
+            .and_then(|v| v.path_at_line(&text, line))
+        else {
+            self.status_message = "oil: no entry under cursor".into();
+            return;
+        };
+        if kind == EntryKind::Dir || !vee_oil::is_archive(&path) {
+            self.status_message = "oil: entry under cursor is not a supported archive".into();
+            return;
+        }
+        let Some(cur_dir) = self.oil_views.get(&id).map(|v| v.dir.clone()) else {
+            return;
+        };
+        let show = self
+            .oil_views
+            .get(&id)
+            .map(|v| v.show_hidden)
+            .unwrap_or(true);
+        match vee_oil::unpack_archive(&path, &cur_dir) {
+            Ok(out_dir) => {
+                let name = out_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let _ = self.open_oil_selecting(&cur_dir, show, Some(&name));
+                self.status_message = format!("oil: unpacked to {}", out_dir.display());
+            }
+            Err(e) => self.status_message = format!("oil: unpack failed: {e}"),
+        }
+    }
+
+    fn oil_archive_at_cursor(&mut self, format_arg: Option<&str>) {
+        let id = self.active_buffer;
+        if self.archive_views.contains_key(&id) {
+            self.status_message = "oil: already inside an archive".into();
+            return;
+        }
+        let line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+        let text = self.active().text();
+        let Some((path, _)) = self
+            .oil_views
+            .get(&id)
+            .and_then(|v| v.path_at_line(&text, line))
+        else {
+            self.status_message = "oil: no entry under cursor".into();
+            return;
+        };
+        if !path.exists() {
+            self.status_message = "oil: entry does not exist on disk yet".into();
+            return;
+        }
+        let Some(cur_dir) = self.oil_views.get(&id).map(|v| v.dir.clone()) else {
+            return;
+        };
+        if path == cur_dir || cur_dir.parent().is_some_and(|p| p == path) {
+            self.status_message = "oil: cannot archive parent directory entry '..'".into();
+            return;
+        }
+        let format = if let Some(fmt_str) = format_arg.filter(|s| !s.trim().is_empty()) {
+            match vee_oil::ArchiveKind::parse_format(fmt_str) {
+                Some(k) => k,
+                None => {
+                    self.status_message = format!(
+                        "oil: unsupported archive format '{fmt_str}' (use 7z, zip, tar.gz, tar.xz, tar)"
+                    );
+                    return;
+                }
+            }
+        } else {
+            vee_oil::ArchiveKind::SevenZ
+        };
+        let show = self
+            .oil_views
+            .get(&id)
+            .map(|v| v.show_hidden)
+            .unwrap_or(true);
+        match vee_oil::create_archive(&path, format) {
+            Ok(out_archive) => {
+                let name = out_archive
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let _ = self.open_oil_selecting(&cur_dir, show, Some(&name));
+                self.status_message = format!("oil: archived to {name}");
+            }
+            Err(e) => self.status_message = format!("oil: archive failed: {e}"),
         }
     }
 
@@ -7443,6 +7666,10 @@ impl Editor {
                     self.status_message = format!("oil error: {e}");
                 }
             }
+            "OilUnpack" | "oilunpack" => self.oil_unpack_at_cursor(),
+            "OilArchive" | "oilarchive" => {
+                self.oil_archive_at_cursor(if arg.is_empty() { None } else { Some(arg) });
+            }
             "Format" | "format" => {
                 self.format_active_buffer(false).await;
             }
@@ -7701,6 +7928,12 @@ impl Editor {
 
         match kind {
             BufferKind::Oil(_) => {
+                if self.archive_views.contains_key(&id) {
+                    self.status_message =
+                        "oil: archive view is read-only (use <leader>7u or :OilUnpack to extract)"
+                            .into();
+                    return;
+                }
                 let text = self.active().text();
                 if let Some(view) = self.oil_views.get(&id) {
                     let ops = match view.try_plan_operations(&text) {
@@ -8382,6 +8615,24 @@ impl Editor {
     // ========================================================================
 
     fn open_oil_parent_of_active(&mut self) {
+        if let Some(aview) = self.archive_views.get(&self.active_buffer).cloned() {
+            if let Some(parent_inner) = aview.parent_inner_dir() {
+                let next = aview.navigate(&parent_inner);
+                self.open_archive_view(next);
+            } else {
+                let parent_dir = aview
+                    .archive_path
+                    .parent()
+                    .unwrap_or(&self.workspace_root)
+                    .to_path_buf();
+                let archive_name = aview
+                    .archive_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+                let _ = self.open_oil_selecting(&parent_dir, true, archive_name.as_deref());
+            }
+            return;
+        }
         let (target_dir, select_entry) = match &self.active().kind {
             BufferKind::File(p) => (
                 p.parent().map(PathBuf::from),
@@ -15204,5 +15455,86 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         let colon_ua = parse_kitty_csi_u(b"\x1b[1078:1046:59;2u").unwrap();
         ed.handle_key_input(colon_ua).await;
         assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_archive_browse_unpack_and_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(pkg.join("sub")).unwrap();
+        std::fs::write(pkg.join("readme.md"), "# Hello\n").unwrap();
+        std::fs::write(pkg.join("sub/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let mut ed = Editor::new(
+            root.to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_oil(root, true).unwrap();
+
+        // 1. Move cursor onto `pkg/` and archive it as `.tar.gz` via `:OilArchive tar.gz`
+        let text = ed.active().text();
+        let pkg_line = text.lines().position(|l| l.ends_with("pkg/")).unwrap();
+        let pch = ed.active().rope.line_to_char(pkg_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(pch));
+        ed.execute_ex_command("OilArchive tar.gz").await;
+        assert!(root.join("pkg.tar.gz").is_file());
+        assert!(ed.active().text().contains("pkg.tar.gz"));
+
+        // 2. Press `<CR>` on `pkg.tar.gz` -> opens virtual ArchiveView!
+        let text2 = ed.active().text();
+        let arc_line = text2
+            .lines()
+            .position(|l| l.ends_with("pkg.tar.gz"))
+            .unwrap();
+        let ach = ed.active().rope.line_to_char(arc_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(ach));
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert!(ed.archive_views.contains_key(&ed.active_buffer));
+        assert!(ed.active().text().contains("pkg/"));
+
+        // 3. Descend into `pkg/` -> `sub/` -> open `lib.rs` inside the archive
+        ed.handle_key(key('j')).await; // on `/001 pkg/`
+        ed.handle_key(key('l')).await; // enter `pkg/`
+        assert!(ed.active().text().contains("sub/"));
+        assert!(ed.active().text().contains("readme.md"));
+
+        let sub_line = ed
+            .active()
+            .text()
+            .lines()
+            .position(|l| l.ends_with("sub/"))
+            .unwrap();
+        let sch = ed.active().rope.line_to_char(sub_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(sch));
+        ed.handle_key(key('l')).await; // enter `pkg/sub/`
+        assert!(ed.active().text().contains("lib.rs"));
+
+        let rs_line = ed
+            .active()
+            .text()
+            .lines()
+            .position(|l| l.ends_with("lib.rs"))
+            .unwrap();
+        let rch = ed.active().rope.line_to_char(rs_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(rch));
+        ed.handle_key(key('l')).await; // open `lib.rs` from archive
+        assert_eq!(ed.active().text(), "pub fn ok() {}\n");
+
+        // 4. Return to Oil root, remove `pkg/`, and unpack `pkg.tar.gz` via `<leader>7u`
+        std::fs::remove_dir_all(&pkg).unwrap();
+        ed.open_oil(root, true).unwrap();
+        let text3 = ed.active().text();
+        let arc_line3 = text3
+            .lines()
+            .position(|l| l.ends_with("pkg.tar.gz"))
+            .unwrap();
+        let ach3 = ed.active().rope.line_to_char(arc_line3);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(ach3));
+        send_keys(&mut ed, &[key(' '), key('7'), key('u')]).await;
+        assert!(root.join("pkg/pkg/sub/lib.rs").is_file());
     }
 }

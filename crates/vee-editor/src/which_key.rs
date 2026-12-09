@@ -228,6 +228,13 @@ impl Editor {
                     item("x", "Swap windows"),
                 ],
             ),
+            Pending::LeaderArchive => (
+                " <leader>7 · +Archive ".into(),
+                vec![
+                    item("u", "Unpack archive"),
+                    item("a", "Archive entry (7z)"),
+                ],
+            ),
             Pending::BracketNext => (
                 " ] · +Next ".into(),
                 vec![

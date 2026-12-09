@@ -1,8 +1,15 @@
+pub mod archive;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+
+pub use archive::{
+    ArchiveEntry, ArchiveKind, ArchiveLineTarget, ArchiveView, archive_stem, create_archive,
+    detect_archive, is_archive, list_archive_entries, read_archive_file, unpack_archive,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {

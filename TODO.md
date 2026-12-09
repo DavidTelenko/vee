@@ -18,7 +18,7 @@
 - [x] oil: Ensure that oil does not create any files, directories and symlinks that already exist and not tries to create duplicate files and reports it right away.
 - [x] oil: Ensure that you cannot enter buffer of a file which is not yet created.
 - [x] oil: When in multicursor or visual mode disable h and l as open close and fallback to default motions.
-- [ ] oil: Add built-in support for archive perusal and actions. We need to be able to open archive to look inside, unpack and archive.
+- [x] oil: Add built-in support for archive perusal and actions. We need to be able to open archive to look inside, unpack and archive.
 - [x] fugitive: `X` does not reset commit under cursor in fugitive view.
 - [ ] editor: Last line in file displays ~ even though there's text.
 - [x] multicursor: Implement multicursor motion - g^A. When on line with number each next line gets incremented by one.
