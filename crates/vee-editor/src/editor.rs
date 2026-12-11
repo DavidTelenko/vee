@@ -32,6 +32,9 @@ use crate::grapple::{GrappleStore, GrappleTag, resolve_scope};
 use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
 use crate::window::{FocusDir, SplitDirection, SplitPlacement, WindowTree};
 
+mod prompt;
+pub use prompt::PromptKind;
+
 /// Kind of floating "on cursor" buffer-backed popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorPopupKind {
@@ -334,6 +337,8 @@ pub struct Editor {
     pub oil_views: HashMap<BufferId, OilView>,
     pub archive_views: HashMap<BufferId, vee_oil::ArchiveView>,
     pub pending_oil_ops: Option<(BufferId, Vec<FsOp>)>,
+    /// Blocking Vim-style choice prompt (`W12`, write conflict, ...).
+    pub pending_prompt: Option<PromptKind>,
 
     pub git_root: Option<PathBuf>,
     pub git_branch: Option<String>,
@@ -491,6 +496,7 @@ impl Editor {
             oil_views: HashMap::new(),
             archive_views: HashMap::new(),
             pending_oil_ops: None,
+            pending_prompt: None,
             git_root,
             git_branch,
             git_status_views: HashMap::new(),
@@ -916,13 +922,23 @@ impl Editor {
                             .unwrap_or_else(|| path.display().to_string())
                     );
                 }
-            } else {
+            } else if self.can_open_prompt() {
+                // `W12`: postpone until no other modal is open (mtime is only acknowledged here).
                 self.buffer_mtimes.insert(id, disk_mtime);
-                self.status_message = "Warning: file changed on disk (use :e! to reload)".into();
+                self.open_prompt(PromptKind::FileChanged { buffer: id });
             }
         } else if prev_mtime.is_none() {
             self.buffer_mtimes.insert(id, disk_mtime);
         }
+    }
+
+    /// Whether a file buffer's file has a different mtime on disk than when it was last read/written.
+    fn changed_on_disk_since_read(&self, id: BufferId) -> bool {
+        let Some(path) = self.buffers.get(&id).and_then(|b| b.kind.file_path()) else {
+            return false;
+        };
+        let disk = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        matches!((self.buffer_mtimes.get(&id), disk), (Some(seen), Some(disk)) if *seen != disk)
     }
 
     /// Re-reads git index bases (and signs) of every open file buffer when the git index file
@@ -2010,7 +2026,8 @@ impl Editor {
 
     /// Layout-independent key event entry point (supports Kitty `base_layout_key` + fallback).
     pub async fn handle_key_input(&mut self, input: crate::keyboard::KeyInput) {
-        let expects_literal_char = self.finder.is_some()
+        let expects_literal_char = self.pending_prompt.is_none()
+            && (self.finder.is_some()
             || matches!(
                 self.mode,
                 Mode::Insert
@@ -2024,7 +2041,7 @@ impl Editor {
             || matches!(
                 self.pending,
                 Pending::FindChar { .. } | Pending::ReplaceChar | Pending::HopChar1 { .. }
-            );
+            ));
         let has_cmd_modifier = input
             .event
             .modifiers
@@ -2044,6 +2061,11 @@ impl Editor {
     }
 
     async fn handle_key_resolved(&mut self, key: KeyEvent) {
+        // 0. Blocking choice prompt (`W12`, write conflict) swallows every key
+        if self.handle_prompt_key(key).await {
+            return;
+        }
+
         // 0. Active `hop.nvim` jump session intercepts keys first
         if self.hop.is_some() {
             self.handle_hop_key(key);
@@ -7888,8 +7910,9 @@ impl Editor {
         let arg = parts.next().unwrap_or("").trim();
 
         match cmd {
-            "w" | "write" => {
-                self.save_active_buffer(if arg.is_empty() { None } else { Some(arg) })
+            "w" | "write" | "w!" | "write!" => {
+                let force = cmd.ends_with('!');
+                self.save_active_buffer_with((!arg.is_empty()).then_some(arg), force)
                     .await
             }
             "update" => {
@@ -8282,6 +8305,12 @@ impl Editor {
     }
 
     pub(crate) async fn save_active_buffer(&mut self, path_override: Option<&str>) {
+        self.save_active_buffer_with(path_override, false).await;
+    }
+
+    /// `:w` / `:w!`: without `force`, refuses (with a `(y/n)` prompt) to clobber a file that
+    /// changed on disk since it was read.
+    pub(crate) async fn save_active_buffer_with(&mut self, path_override: Option<&str>, force: bool) {
         let id = self.active_buffer;
         let kind = self.active().kind.clone();
 
@@ -8347,7 +8376,16 @@ impl Editor {
                 if self.config.trim_trailing_whitespace {
                     self.trim_trailing_whitespace_in_active_buffer();
                 }
-                let target = path_override.map(PathBuf::from).unwrap_or(existing_path);
+                let target = path_override
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| existing_path.clone());
+                if !force && target == existing_path && self.changed_on_disk_since_read(id) {
+                    self.open_prompt(PromptKind::WriteConflict {
+                        buffer: id,
+                        path_override: path_override.map(str::to_string),
+                    });
+                    return;
+                }
                 let text = self.active().text();
                 match std::fs::write(&target, &text) {
                     Ok(()) => {
@@ -12404,6 +12442,82 @@ mod tests {
         );
     }
 
+    /// Rewrites `path` with `text` and bumps its mtime so external-change detection is deterministic.
+    fn write_externally(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+    }
+
+    async fn dirty_file_editor(text: &str) -> (tempfile::TempDir, PathBuf, Editor) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, text).unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&file).await.unwrap();
+        send_keys(&mut ed, &[key('A'), key('!'), KeyEvent::from(KeyCode::Esc)]).await;
+        assert!(ed.active().dirty);
+        (dir, file, ed)
+    }
+
+    #[tokio::test]
+    async fn e2e_w12_prompt_keep_or_load_when_dirty_buffer_changes_on_disk() {
+        // [O]K keeps buffer edits and acknowledges the new mtime (no re-prompt)
+        let (_d, file, mut ed) = dirty_file_editor("one\n").await;
+        write_externally(&file, "disk\n");
+        ed.check_external_modifications(true);
+        assert!(matches!(ed.pending_prompt, Some(PromptKind::FileChanged { .. })));
+        match &ed.overlay {
+            Some(Overlay::Confirm { lines, .. }) => {
+                assert!(lines[0].starts_with("W12: Warning: File \"a.txt\" has changed"));
+            }
+            other => panic!("expected W12 window, got {other:?}"),
+        }
+        send_keys(&mut ed, &[key('o')]).await;
+        assert!(ed.pending_prompt.is_none() && ed.overlay.is_none());
+        assert_eq!(ed.active().text(), "one!\n");
+        ed.check_external_modifications(true);
+        assert!(ed.pending_prompt.is_none());
+        // Keys after the prompt behave normally again
+        send_keys(&mut ed, &[key('x')]).await;
+        assert_eq!(ed.active().text(), "one\n");
+
+        // (L)oad File reloads from disk
+        let (_d, file, mut ed) = dirty_file_editor("one\n").await;
+        write_externally(&file, "disk\n");
+        ed.check_external_modifications(true);
+        send_keys(&mut ed, &[key('L')]).await;
+        assert!(ed.pending_prompt.is_none());
+        assert_eq!(ed.active().text(), "disk\n");
+        assert!(!ed.active().dirty);
+    }
+
+    #[tokio::test]
+    async fn e2e_write_conflict_prompt_and_force_write() {
+        let (_d, file, mut ed) = dirty_file_editor("one\n").await;
+        write_externally(&file, "disk\n");
+        // `:w` before the periodic check noticed the change -> (y/n) prompt, `n` aborts
+        ed.execute_ex_command("w").await;
+        assert!(matches!(ed.pending_prompt, Some(PromptKind::WriteConflict { .. })));
+        send_keys(&mut ed, &[key('n')]).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "disk\n");
+        assert!(ed.active().dirty);
+        // `y` overwrites
+        ed.execute_ex_command("w").await;
+        send_keys(&mut ed, &[key('y')]).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one!\n");
+        assert!(!ed.active().dirty);
+        // `:w!` overwrites without asking
+        send_keys(&mut ed, &[key('x')]).await;
+        write_externally(&file, "disk2\n");
+        ed.execute_ex_command("w!").await;
+        assert!(ed.pending_prompt.is_none());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+    }
+
     #[tokio::test]
     async fn e2e_fugitive_cc_requires_staged_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -14980,7 +15094,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
 
         // 2. `o` on last line without trailing newline + Esc
         std::fs::write(&file, "alpha").unwrap();
-        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("e!").await; // reload external rewrite (buffer may be dirty)
         press_and_assert_cursor(
             &mut ed,
             &mut surface,
@@ -14994,7 +15108,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
 
         // 3. `cc`, `S`, `cap`, undo, redo on last line
         std::fs::write(&file, "first\n\nlast line").unwrap();
-        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("e!").await;
         press_and_assert_cursor(
             &mut ed,
             &mut surface,
@@ -15017,7 +15131,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
 
         // 4. Replace mode to EOL + Esc
         std::fs::write(&file, "ab\n").unwrap();
-        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("e!").await;
         press_and_assert_cursor(
             &mut ed,
             &mut surface,
@@ -15033,7 +15147,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
 
         // 5. Substitute removing last line content
         std::fs::write(&file, "keep\ndrop\n").unwrap();
-        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("e!").await;
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)]).await;
         ed.execute_ex_command("%s/drop//g").await;
         assert!(
@@ -15043,7 +15157,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
 
         // 6. CRLF file editing
         std::fs::write(&file, "one\r\ntwo\r\n").unwrap();
-        ed.open_path(&file).await.unwrap();
+        ed.execute_ex_command("e!").await;
         press_and_assert_cursor(
             &mut ed,
             &mut surface,
