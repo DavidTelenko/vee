@@ -78,6 +78,21 @@ pub fn find_repo_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Resolves the path of the git index file (`.git/index`) without spawning a subprocess.
+/// Supports worktrees/submodules where `.git` is a `gitdir: <path>` file.
+pub fn index_path(repo_root: &Path) -> PathBuf {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_file()
+        && let Ok(s) = std::fs::read_to_string(&dot_git)
+        && let Some(dir) = s.trim().strip_prefix("gitdir:")
+    {
+        let dir = PathBuf::from(dir.trim());
+        let dir = if dir.is_absolute() { dir } else { repo_root.join(dir) };
+        return dir.join("index");
+    }
+    dot_git.join("index")
+}
+
 pub fn current_branch(repo_root: &Path) -> Option<String> {
     let out = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
     let b = out.trim().to_string();

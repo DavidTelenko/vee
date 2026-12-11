@@ -1,6 +1,6 @@
 # TODO
 
-- [ ] fix: If the buffer was closed, then git push of the file opened in buffer, git sign still lingers until I manually reload the buffer with `:w` or `:e`.
+- [x] fix: If the buffer was closed, then git push of the file opened in buffer, git sign still lingers until I manually reload the buffer with `:w` or `:e`.
 - [ ] fix: Implement W12: Warning: File "<file>" has changed and the buffer was changed in Vim as well
       See ":help W12" for more info.
 - [ ] fix: When git status is "changed" on the last line of the file it shows `~` instead of git sign.
@@ -15,3 +15,5 @@
 - [ ] feat: Add simple navigation in regular command buffer similar to insert mode navigation.
 - [ ] feat: Add auto-save option, add configuration for it.
 - [ ] feat: undo is really cumbersome, every time I enter one letter it is a single operation, so to undo an insert operation I need to hold undo keybind for every letter entered. I think better approach would be to follow neovim's example and record each insert operation as single "get-in" "get-out" cycle, please review nvim's `:help` to get more info about it.
+- [ ] feat: add `zz` motion and add option to center when scrolling with `half_page_up` / `half_page_down`
+- [ ] feat: add `gcc` motion to comment current line

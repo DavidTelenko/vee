@@ -127,6 +127,7 @@ impl Editor {
 
     pub(crate) fn refresh_fugitive_status_buffer(&mut self, id: BufferId) {
         let _ = self.try_refresh_fugitive_status_buffer(id);
+        self.check_git_index_changed();
     }
 
     fn try_refresh_fugitive_status_buffer(&mut self, id: BufferId) -> Result<()> {

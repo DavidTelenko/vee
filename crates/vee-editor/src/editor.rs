@@ -313,6 +313,9 @@ pub struct Editor {
     pub buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>,
     pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
     last_mtime_check: std::time::Instant,
+    /// Last observed mtime of the git index; a change (stage/commit/checkout/pull, inside or
+    /// outside the editor) re-reads cached index bases so stale gitsigns never linger.
+    git_index_mtime: Option<Option<std::time::SystemTime>>,
     pub saved_multicursors: Option<(BufferId, CursorSet)>,
     pub zen_mode: bool,
     saved_line_numbers: bool,
@@ -474,6 +477,7 @@ impl Editor {
             buffer_jumplists: HashMap::new(),
             buffer_mtimes: HashMap::new(),
             last_mtime_check: std::time::Instant::now(),
+            git_index_mtime: None,
             saved_multicursors: None,
             zen_mode: false,
             saved_line_numbers,
@@ -887,6 +891,7 @@ impl Editor {
             return;
         }
         self.last_mtime_check = std::time::Instant::now();
+        self.check_git_index_changed();
         let id = self.active_buffer;
         let Some(buf) = self.buffers.get(&id) else {
             return;
@@ -917,6 +922,29 @@ impl Editor {
             }
         } else if prev_mtime.is_none() {
             self.buffer_mtimes.insert(id, disk_mtime);
+        }
+    }
+
+    /// Re-reads git index bases (and signs) of every open file buffer when the git index file
+    /// changed on disk since the last check. One `stat` per call; no subprocess unless changed.
+    pub(crate) fn check_git_index_changed(&mut self) {
+        let Some(root) = self.git_root.clone() else {
+            return;
+        };
+        let mtime = std::fs::metadata(vee_git::index_path(&root))
+            .and_then(|m| m.modified())
+            .ok();
+        let prev = self.git_index_mtime.replace(mtime);
+        if prev.is_none_or(|p| p == mtime) {
+            return;
+        }
+        let ids: Vec<BufferId> = self.git_base_cache.keys().copied().collect();
+        for id in ids {
+            if self.buffers.contains_key(&id) {
+                self.reload_git_base_and_signs(id);
+            } else {
+                self.git_base_cache.remove(&id);
+            }
         }
     }
 
@@ -9499,6 +9527,8 @@ impl Editor {
         self.undotree_maps.clear();
         self.syntax_states.clear();
         self.highlight_cache.clear();
+        self.git_base_cache.clear();
+        self.git_hunks.clear();
         let scratch = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
         self.active_buffer = scratch;
         self.buffer_history = vec![scratch];
@@ -12341,6 +12371,37 @@ mod tests {
         assert!(!ed.zen_mode);
         ed.toggle_zen_mode();
         assert!(ed.zen_mode);
+    }
+
+    #[tokio::test]
+    async fn e2e_gitsigns_refresh_when_index_changes_while_buffer_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vee_git::run_git(root, &["init"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        vee_git::run_git(root, &["add", "."]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "init"]).unwrap();
+        std::fs::write(&file, "fn main() {}\nfn extra() {}\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let id = ed.open_path(&file).await.unwrap();
+        ed.check_external_modifications(true);
+        assert!(!ed.buffers[&id].git_signs.is_empty());
+
+        // Hide the buffer, commit the change outside of it, then come back.
+        ed.execute_ex_command("Git").await;
+        vee_git::run_git(root, &["commit", "-am", "extra"]).unwrap();
+        ed.open_path(&file).await.unwrap();
+        assert!(
+            ed.buffers[&id].git_signs.is_empty(),
+            "stale gitsigns linger after commit: {:?}",
+            ed.buffers[&id].git_signs
+        );
     }
 
     #[tokio::test]
