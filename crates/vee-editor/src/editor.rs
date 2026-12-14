@@ -117,6 +117,7 @@ pub enum Pending {
     VisualTextObj(bool), // inner = true
     G,
     Z,
+    Q,
     FindChar {
         forward: bool,
         till: bool,
@@ -313,6 +314,7 @@ pub struct Editor {
     pub cmd_history: Vec<String>,
     cmd_history_idx: Option<usize>,
     cmd_history_draft: String,
+    cmdwin_origin: Option<(crate::window::WindowId, BufferId)>,
     last_shell_cmd: Option<String>,
     pub cmd_suggestions: Vec<CmdSuggestion>,
     pub cmd_suggestion_idx: Option<usize>,
@@ -490,6 +492,7 @@ impl Editor {
             cmd_history: Vec::new(),
             cmd_history_idx: None,
             cmd_history_draft: String::new(),
+            cmdwin_origin: None,
             last_shell_cmd: None,
             cmd_suggestions: Vec::new(),
             cmd_suggestion_idx: None,
@@ -3089,6 +3092,13 @@ impl Editor {
                 }
                 return;
             }
+            Pending::Q => {
+                self.pending = Pending::None;
+                if key.code == KeyCode::Char(':') {
+                    self.open_command_window(None);
+                }
+                return;
+            }
             Pending::FindChar { forward, till } => {
                 self.pending = Pending::None;
                 if let KeyCode::Char(ch) = key.code {
@@ -3845,6 +3855,10 @@ impl Editor {
                 }
                 KeyCode::Char('z') => {
                     self.pending = Pending::Z;
+                    return;
+                }
+                KeyCode::Char('q') => {
+                    self.pending = Pending::Q;
                     return;
                 }
                 _ => {}
@@ -5294,6 +5308,13 @@ impl Editor {
                     KeyCode::Char('t') => self.scroll_cursor_viewport(-1),
                     KeyCode::Char('b') => self.scroll_cursor_viewport(1),
                     _ => {}
+                }
+                return;
+            }
+            Pending::Q => {
+                self.pending = Pending::None;
+                if key.code == KeyCode::Char(':') {
+                    self.open_command_window(None);
                 }
                 return;
             }
@@ -8305,6 +8326,16 @@ impl Editor {
                     }
                     return;
                 }
+                // `<C-f>` in Ex command mode opens extended command window with current input
+                KeyCode::Char('f') | KeyCode::Char('F') if kind == CmdKind::Ex => {
+                    let text = std::mem::take(&mut self.cmd_input);
+                    self.cmd_cursor = 0;
+                    self.cmd_history_idx = None;
+                    self.clear_cmdline_suggestions();
+                    self.mode = Mode::Normal;
+                    self.open_command_window(Some(&text));
+                    return;
+                }
                 KeyCode::Left => {
                     self.cmd_move_word_back();
                     return;
@@ -8562,6 +8593,8 @@ impl Editor {
             "q" | "quit" => {
                 if self.cursor_popup.as_ref().is_some_and(|p| p.focused) {
                     self.dismiss_cursor_popup();
+                } else if matches!(self.active().kind, BufferKind::CommandWindow) {
+                    self.close_command_window();
                 } else if self.windows.window_count() > 1 {
                     self.window_close();
                 } else if let Some(dirty_id) = self.first_dirty_buffer() {
@@ -8573,6 +8606,8 @@ impl Editor {
             "q!" | "quit!" => {
                 if self.cursor_popup.as_ref().is_some_and(|p| p.focused) {
                     self.dismiss_cursor_popup();
+                } else if matches!(self.active().kind, BufferKind::CommandWindow) {
+                    self.close_command_window();
                 } else if self.windows.window_count() > 1 {
                     self.window_close();
                 } else if let Some(dirty_id) = self.first_other_dirty_buffer() {
@@ -8593,7 +8628,11 @@ impl Editor {
             "restart!" => self.request_restart(true, arg),
             "wq" | "x" => {
                 let id = self.active_buffer;
+                let was_cmdwin = matches!(self.active().kind, BufferKind::CommandWindow);
                 self.save_active_buffer(None).await;
+                if was_cmdwin {
+                    return;
+                }
                 self.flush_pending_format(id).await;
                 if !self.active().dirty {
                     if self.windows.window_count() > 1 {
@@ -8994,11 +9033,92 @@ impl Editor {
 
     /// `:w` / `:w!`: without `force`, refuses (with a `(y/n)` prompt) to clobber a file that
     /// changed on disk since it was read.
+    /// Opens the extended command-line split buffer (`q:` or `<C-f>` in Ex mode).
+    fn open_command_window(&mut self, initial: Option<&str>) {
+        if matches!(self.active().kind, BufferKind::CommandWindow) {
+            self.status_message = "Already in command-line window".into();
+            return;
+        }
+        let origin_win = self.windows.active;
+        let origin_buf = self.active_buffer;
+        self.cmdwin_origin = Some((origin_win, origin_buf));
+
+        let mut lines = self.cmd_history.clone();
+        lines.push(initial.unwrap_or("").to_string());
+        let text = lines.join("\n");
+        let last_line_idx = lines.len().saturating_sub(1);
+
+        let buf_id = self.create_buffer(BufferKind::CommandWindow, &text);
+        if let Some(buf) = self.buffers.get_mut(&buf_id) {
+            let line_start = buf.rope.line_to_char(last_line_idx);
+            let line_end = motion::line_last_char(&buf.rope, last_line_idx, true);
+            let pos = if initial.is_some_and(|s| !s.is_empty()) {
+                line_end
+            } else {
+                line_start
+            };
+            buf.cursors = CursorSet::single(Cursor::point(pos));
+        }
+
+        self.windows.split_root(
+            SplitDirection::Horizontal,
+            SplitPlacement::After,
+            buf_id,
+            0.25,
+        );
+        self.sync_active_buffer_from_window();
+        self.mode = Mode::Normal;
+        self.status_message = "Extended command mode (:w to run current line, :q to close)".into();
+    }
+
+    /// Closes the extended command-line split buffer, restores the originating window/buffer,
+    /// and returns the trimmed command text from the cursor's line.
+    fn close_command_window(&mut self) -> Option<String> {
+        if !matches!(self.active().kind, BufferKind::CommandWindow) {
+            return None;
+        }
+        let cmdwin_id = self.active_buffer;
+        let cmd_text = {
+            let buf = self.active();
+            let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
+            buf.rope.line(line).to_string().trim().to_string()
+        };
+
+        self.windows.close_active();
+        self.buffers.remove(&cmdwin_id);
+        self.buffer_order.retain(|&id| id != cmdwin_id);
+        self.buffer_history.retain(|&id| id != cmdwin_id);
+        if self.previous_buffer == Some(cmdwin_id) {
+            self.previous_buffer = None;
+        }
+
+        if let Some((origin_win, origin_buf)) = self.cmdwin_origin.take() {
+            if self.windows.windows.contains_key(&origin_win) {
+                self.windows.active = origin_win;
+            }
+            if self.buffers.contains_key(&origin_buf) {
+                self.active_buffer = origin_buf;
+                if let Some(w) = self.windows.windows.get_mut(&self.windows.active) {
+                    w.buffer = origin_buf;
+                }
+            }
+        }
+        self.sync_active_buffer_from_window();
+        Some(cmd_text)
+    }
+
     pub(crate) async fn save_active_buffer_with(&mut self, path_override: Option<&str>, force: bool) {
         let id = self.active_buffer;
         let kind = self.active().kind.clone();
 
         match kind {
+            BufferKind::CommandWindow => {
+                if let Some(cmd) = self.close_command_window()
+                    && !cmd.is_empty()
+                {
+                    Box::pin(self.execute_ex_command(&cmd)).await;
+                }
+            }
             BufferKind::Oil(_) => {
                 if self.archive_views.contains_key(&id) {
                     self.status_message =
@@ -18224,5 +18344,55 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(ed.cmd_input, "set nowrap");
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)]).await;
         assert_eq!(ed.cmd_input, "");
+    }
+
+    #[tokio::test]
+    async fn e2e_extended_command_mode_q_colon() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("extcmd.txt");
+        std::fs::write(&file, "foo bar foo\n").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        let orig_buf = ed.active_buffer;
+
+        // Seed history with one command
+        ed.execute_ex_command("set wrap").await;
+        assert_eq!(ed.windows.window_count(), 1);
+
+        // Press `q:` -> opens split below with BufferKind::CommandWindow and history
+        send_keys(&mut ed, &[key('q'), key(':')]).await;
+        assert_eq!(ed.windows.window_count(), 2);
+        assert!(matches!(ed.active().kind, BufferKind::CommandWindow));
+        assert!(ed.active().text().contains("set wrap"));
+
+        // Enter Insert mode, type a substitution command, press <Esc> -> stays in CommandWindow in Normal mode!
+        send_keys(&mut ed, &[key('i')]).await;
+        for ch in "%s/foo/baz/g".chars() {
+            ed.handle_key(key(ch)).await;
+        }
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert!(matches!(ed.active().kind, BufferKind::CommandWindow));
+        assert_eq!(ed.windows.window_count(), 2);
+
+        // Save buffer (`:w`) -> executes `%s/foo/baz/g` on original buffer and closes split
+        ed.execute_ex_command("w").await;
+        assert_eq!(ed.windows.window_count(), 1);
+        assert_eq!(ed.active_buffer, orig_buf);
+        assert_eq!(ed.active().text(), "baz bar baz\n");
+
+        // Open `q:` again and close with `:q` without executing
+        send_keys(&mut ed, &[key('q'), key(':')]).await;
+        assert_eq!(ed.windows.window_count(), 2);
+        ed.execute_ex_command("q").await;
+        assert_eq!(ed.windows.window_count(), 1);
+        assert_eq!(ed.active_buffer, orig_buf);
     }
 }

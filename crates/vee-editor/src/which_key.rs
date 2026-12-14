@@ -207,6 +207,10 @@ impl Editor {
                     item("V", "Restore multicursors"),
                 ],
             ),
+            Pending::Q => (
+                " q · +Command Window ".into(),
+                vec![item(":", "Open extended command buffer")],
+            ),
             Pending::Z => (
                 " z · +Viewport ".into(),
                 vec![

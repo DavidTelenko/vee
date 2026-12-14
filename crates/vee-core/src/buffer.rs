@@ -28,6 +28,7 @@ pub enum BufferKind {
     FinderPrompt,
     FinderResults,
     FinderPreview,
+    CommandWindow,
     Scratch(String),
 }
 
@@ -59,6 +60,7 @@ impl BufferKind {
             BufferKind::FinderPrompt => "finder://prompt".to_string(),
             BufferKind::FinderResults => "finder://results".to_string(),
             BufferKind::FinderPreview => "finder://preview".to_string(),
+            BufferKind::CommandWindow => "[Command Line]".to_string(),
             BufferKind::Scratch(name) => name.clone(),
         }
     }
