@@ -470,6 +470,7 @@ struct OilLineInfo<'a> {
     is_dir: bool,
     is_hidden: bool,
     is_symlink: bool,
+    is_new: bool,
     link_arrow_byte: Option<usize>,
     is_empty: bool,
 }
@@ -483,6 +484,7 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
             is_dir: false,
             is_hidden: false,
             is_symlink: false,
+            is_new: false,
             link_arrow_byte: None,
             is_empty: true,
         };
@@ -505,10 +507,13 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
             is_dir: false,
             is_hidden: false,
             is_symlink: false,
+            is_new: false,
             link_arrow_byte: None,
             is_empty: true,
         };
     }
+
+    let is_special = matches!(body_trimmed, ".." | "../" | "." | "./" | "/");
 
     if let Some(rel_arrow) = body.find(" -> ") {
         let lhs = body[..rel_arrow].trim();
@@ -527,6 +532,7 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
             is_dir,
             is_hidden,
             is_symlink: true,
+            is_new: id_prefix_bytes == 0 && !lhs.is_empty(),
             link_arrow_byte: Some(id_prefix_bytes + rel_arrow),
             is_empty: lhs.is_empty(),
         };
@@ -540,6 +546,7 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
         is_dir,
         is_hidden,
         is_symlink: false,
+        is_new: id_prefix_bytes == 0 && !is_special,
         link_arrow_byte: None,
         is_empty: false,
     }
@@ -706,7 +713,23 @@ pub fn render_buffer_in_rect(
             continue;
         }
 
-        // 1. Signcolumn: col 0 = diagnostic (priority) or git sign; col 1 = empty padding column
+        let line_start_char = buf.rope.line_to_char(line_idx);
+        let line_start_byte = buf.rope.line_to_byte(line_idx);
+        let line_slice = buf.rope.line(line_idx);
+
+        let oil_line_cow: Option<Cow<'_, str>> = if is_oil {
+            Some(match line_slice.as_str() {
+                Some(s) => Cow::Borrowed(s),
+                None => Cow::Owned(line_slice.to_string()),
+            })
+        } else {
+            None
+        };
+        let oil_info = oil_line_cow
+            .as_deref()
+            .map(|s| parse_oil_display_line(s.trim_end_matches(['\n', '\r'])));
+
+        // 1. Signcolumn: col 0 = diagnostic (priority), oil unsaved-entry state, or git sign; col 1 = padding
         if opts.show_signcolumn && w >= 2 {
             let diag = if !buf.diagnostics.is_empty() {
                 buf.diagnostics
@@ -724,6 +747,10 @@ pub fn render_buffer_in_rect(
                     DiagnosticSeverity::Hint => ('H', theme.diag_hint),
                 };
                 surface.set(ox, y, ch, st);
+            } else if let Some(info) = &oil_info
+                && info.is_new
+            {
+                surface.set(ox, y, '+', theme.git_add.bold());
             } else if let Some(sign) = buf.git_signs.get(&line_idx) {
                 let (ch, st) = match sign {
                     GitSignKind::Added => ('+', theme.git_add),
@@ -752,23 +779,7 @@ pub fn render_buffer_in_rect(
             surface.put_str(ox + sign_w, y, &label, style, (ox + linenr_end).min(max_x));
         }
 
-        // 3. Buffer text + O(1) amortized syntax highlights + O(1) amortized multi-cursors (zero String alloc!)
-        let line_start_char = buf.rope.line_to_char(line_idx);
-        let line_start_byte = buf.rope.line_to_byte(line_idx);
-        let line_slice = buf.rope.line(line_idx);
-
         // 2b. Oil mode Nerd Font devicon column (mirrors oil.nvim + nvim-web-devicons)
-        let oil_line_cow: Option<Cow<'_, str>> = if is_oil {
-            Some(match line_slice.as_str() {
-                Some(s) => Cow::Borrowed(s),
-                None => Cow::Owned(line_slice.to_string()),
-            })
-        } else {
-            None
-        };
-        let oil_info = oil_line_cow
-            .as_deref()
-            .map(|s| parse_oil_display_line(s.trim_end_matches(['\n', '\r'])));
         if let Some(info) = &oil_info
             && opts.nerd_font
             && !info.is_empty
@@ -776,7 +787,9 @@ pub fn render_buffer_in_rect(
         {
             let dev_icon = icons::icon_for_entry(info.icon_name, info.is_dir);
             let icon_style = Style {
-                fg: if info.is_dir {
+                fg: if info.is_new {
+                    theme.git_add.fg
+                } else if info.is_dir {
                     theme.directory.fg
                 } else {
                     dev_icon.color
@@ -944,6 +957,12 @@ pub fn render_buffer_in_rect(
                         && byte_offset >= line_start_byte + arrow_byte
                     {
                         theme.hidden
+                    } else if info.is_new {
+                        if info.is_dir {
+                            theme.git_add.bold().italic()
+                        } else {
+                            theme.git_add.italic()
+                        }
                     } else if info.is_hidden {
                         theme.hidden
                     } else if info.is_dir {
@@ -3609,6 +3628,59 @@ mod tests {
         let file_arrow = surface.cell_at(17, 2).unwrap();
         assert_eq!(file_arrow.ch, '-');
         assert_eq!(file_arrow.style.fg, theme.hidden.fg);
+    }
+
+    #[test]
+    fn oil_buffer_highlights_unsaved_new_entries_with_signcolumn_icon() {
+        use std::path::PathBuf;
+        use vee_core::BufferId;
+
+        let mut surface = Surface::new(80, 12);
+        let theme = Theme::gruvbox();
+        let text = "../\n/001 existing.rs\nfresh.rs\nnewdir/\nnewlink -> existing.rs";
+        let mut buf = Buffer::new(BufferId(1), BufferKind::Oil(PathBuf::from("/tmp")), text);
+        buf.cursors.primary_mut().head = 0;
+
+        let opts = ViewportOptions::default();
+        render_buffer(&mut surface, &buf, &theme, &opts);
+
+        // Row 0 (`../`) and Row 1 (`/001 existing.rs`): NO `+` signcolumn icon
+        assert_ne!(surface.cell_at(0, 0).unwrap().ch, '+');
+        assert_ne!(surface.cell_at(0, 1).unwrap().ch, '+');
+        let existing_cell = surface.cell_at(9, 1).unwrap();
+        assert_eq!(existing_cell.ch, 'e');
+        assert_eq!(existing_cell.style.fg, theme.normal.fg);
+        assert!(!existing_cell.style.italic);
+
+        // Row 2 (`fresh.rs`): signcolumn `+` in git_add, icon tinted git_add, text italic git_add
+        let sign_file = surface.cell_at(0, 2).unwrap();
+        assert_eq!(sign_file.ch, '+');
+        assert_eq!(sign_file.style.fg, theme.git_add.fg);
+        assert!(sign_file.style.bold);
+        assert_eq!(surface.cell_at(6, 2).unwrap().style.fg, theme.git_add.fg);
+        let fresh_cell = surface.cell_at(9, 2).unwrap();
+        assert_eq!(fresh_cell.ch, 'f');
+        assert_eq!(fresh_cell.style.fg, theme.git_add.fg);
+        assert!(fresh_cell.style.italic);
+
+        // Row 3 (`newdir/`): signcolumn `+` in git_add, text bold + italic git_add
+        let sign_dir = surface.cell_at(0, 3).unwrap();
+        assert_eq!(sign_dir.ch, '+');
+        assert_eq!(sign_dir.style.fg, theme.git_add.fg);
+        let dir_cell = surface.cell_at(9, 3).unwrap();
+        assert_eq!(dir_cell.ch, 'n');
+        assert_eq!(dir_cell.style.fg, theme.git_add.fg);
+        assert!(dir_cell.style.bold);
+        assert!(dir_cell.style.italic);
+
+        // Row 4 (`newlink -> existing.rs`): signcolumn `+`, name in italic git_add, arrow in hidden
+        let sign_link = surface.cell_at(0, 4).unwrap();
+        assert_eq!(sign_link.ch, '+');
+        assert_eq!(sign_link.style.fg, theme.git_add.fg);
+        let link_cell = surface.cell_at(9, 4).unwrap();
+        assert_eq!(link_cell.ch, 'n');
+        assert_eq!(link_cell.style.fg, theme.git_add.fg);
+        assert!(link_cell.style.italic);
     }
 
     #[test]

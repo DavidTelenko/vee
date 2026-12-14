@@ -13353,6 +13353,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e2e_oil_unsaved_new_entry_shows_signcolumn_icon_and_clears_after_save() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("existing.rs"), "").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.show_signcolumn = true;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_oil(dir.path(), true).unwrap();
+
+        // Add a new unsaved entry `pending.rs` on line 2 via `j`, `o`, typing, `<Esc>`
+        send_keys(
+            &mut ed,
+            &[
+                key('j'),
+                key('o'),
+                key('p'),
+                key('e'),
+                key('n'),
+                key('d'),
+                key('i'),
+                key('n'),
+                key('g'),
+                key('.'),
+                key('r'),
+                key('s'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                key('k'), // move cursor off line 2 so block cursor doesn't mask style
+            ],
+        )
+        .await;
+
+        let mut surface = Surface::new(60, 10);
+        ed.render(&mut surface);
+        let sign_before = surface.cell_at(0, 2).unwrap();
+        assert_eq!(
+            sign_before.ch, '+',
+            "unsaved new entry must show '+' signcolumn icon"
+        );
+        assert_eq!(sign_before.style.fg, ed.theme.git_add.fg);
+        let p_x = (1..20)
+            .find(|&x| surface.cell_at(x, 2).is_some_and(|c| c.ch == 'p'))
+            .expect("expected 'p' of pending.rs rendered on row 2");
+        let text_before = surface.cell_at(p_x, 2).unwrap();
+        assert_eq!(text_before.style.fg, ed.theme.git_add.fg);
+        assert!(text_before.style.italic);
+
+        // Save with `:w` and confirm with `y`
+        ed.execute_ex_command("w").await;
+        ed.handle_key(key('y')).await;
+        assert!(dir.path().join("pending.rs").is_file());
+
+        // After save, `pending.rs` gets an ID and clears the unsaved signcolumn icon & italic highlight
+        let mut surface_after = Surface::new(60, 10);
+        ed.render(&mut surface_after);
+        for row in 0..4 {
+            assert_ne!(
+                surface_after.cell_at(0, row).unwrap().ch,
+                '+',
+                "row {row} must not show '+' after save"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn e2e_oil_concealed_id_clamps_cursor_and_protects_prefix() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("alpha.rs"), "fn main() {}").unwrap();
