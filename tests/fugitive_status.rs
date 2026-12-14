@@ -114,3 +114,66 @@ async fn user_fugitive_keymaps_override_special_buffer_defaults() {
     assert!(ed.active().text().contains("Untracked (1)"));
     assert!(!ed.active().text().contains("Staged ("));
 }
+
+#[tokio::test]
+async fn non_modifiable_fugitive_and_undotree_buffers_block_paste_and_edits() {
+    let dir = init_repo();
+    let root = dir.path();
+    let f = root.join("file.txt");
+    std::fs::write(&f, "hello world\n").unwrap();
+    vee_git::run_git(root, &["add", "file.txt"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "init"]).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(PathBuf::from(root), cfg, LanguagesConfig::default(), false);
+    ed.open_path(&f).await.unwrap();
+
+    // Yank a line into the unnamed register so `p` would paste if allowed
+    send_keys(&mut ed, &[key('y'), key('y')]).await;
+
+    // 1. GitStatus buffer must reject paste (`p<Esc>`, `p` + unbound), `x`, `dd`, `i`, `a`, `R`
+    ed.execute_ex_command("Git").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+    assert!(!ed.active().is_modifiable());
+    let before_git = ed.active().text();
+
+    send_keys(
+        &mut ed,
+        &[
+            key('p'),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            key('p'),
+            key('z'),
+            key('x'),
+            key('a'),
+        ],
+    )
+    .await;
+    assert_eq!(ed.active().text(), before_git);
+    assert_eq!(ed.mode, vee_editor::editor::Mode::Normal);
+
+    // 2. UndoTree buffer must also reject paste (`p`, `P`), `x`, `dd`, `i`, `o`, `R`
+    send_keys(&mut ed, &[key('q')]).await;
+    ed.open_undotree();
+    assert!(matches!(ed.active().kind, BufferKind::UndoTree { .. }));
+    assert!(!ed.active().is_modifiable());
+    let before_ut = ed.active().text();
+
+    send_keys(
+        &mut ed,
+        &[
+            key('p'),
+            key('P'),
+            key('x'),
+            key('d'),
+            key('d'),
+            key('i'),
+            key('o'),
+            key('R'),
+        ],
+    )
+    .await;
+    assert_eq!(ed.active().text(), before_ut);
+    assert_eq!(ed.mode, vee_editor::editor::Mode::Normal);
+}

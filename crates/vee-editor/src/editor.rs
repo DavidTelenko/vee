@@ -2474,6 +2474,14 @@ impl Editor {
         self.apply_tx_to_buffer(self.active_buffer, tx, label, assoc);
     }
 
+    fn guard_modifiable(&mut self) -> bool {
+        if !self.active().is_modifiable() {
+            self.status_message = "Cannot make changes, buffer is not modifiable".into();
+            return false;
+        }
+        true
+    }
+
     /// Applies a `Transaction` to a specific buffer `id` and syncs Tree-sitter, Git signs, and LSP.
     pub(crate) fn apply_tx_to_buffer(
         &mut self,
@@ -2485,6 +2493,10 @@ impl Editor {
         let Some(buf) = self.buffers.get_mut(&id) else {
             return;
         };
+        if !buf.is_modifiable() {
+            self.status_message = "Cannot make changes, buffer is not modifiable".into();
+            return;
+        }
         let edits = buf.apply_transaction(tx, label, assoc);
         if edits.is_empty() {
             return;
@@ -2747,6 +2759,14 @@ impl Editor {
             && self.active_register.is_none()
             && self.has_custom_keymaps_for_current_mode()
         {
+            if !self.pending_custom_keys.is_empty()
+                && key.code == KeyCode::Esc
+                && key.modifiers.is_empty()
+            {
+                self.pending_custom_keys.clear();
+                self.update_pending_timestamp();
+                return;
+            }
             let combo = KeyCombo::from_event(key);
             self.pending_custom_keys.push((combo, key));
             let combos: Vec<KeyCombo> = self.pending_custom_keys.iter().map(|(c, _)| *c).collect();
@@ -2792,6 +2812,10 @@ impl Editor {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.handle_visual_key(key),
             Mode::Replace => self.handle_replace_key(key),
             Mode::Command(kind) => self.handle_command_key(key, kind).await,
+        }
+        if matches!(self.mode, Mode::Insert | Mode::Replace) && !self.active().is_modifiable() {
+            self.mode = Mode::Normal;
+            self.status_message = "Cannot make changes, buffer is not modifiable".into();
         }
         if self.mode != prev_mode {
             self.on_mode_changed(prev_mode, self.mode);
@@ -4738,17 +4762,26 @@ impl Editor {
 
             // Insert mode entry (works simultaneously for all cursors!)
             KeyCode::Char('i') => {
+                if !self.guard_modifiable() {
+                    return;
+                }
                 self.start_edit_recording(key);
                 self.active_mut().begin_undo_group();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('a') => {
+                if !self.guard_modifiable() {
+                    return;
+                }
                 self.start_edit_recording(key);
                 self.move_all_cursors(|rope, c| motion::move_right(rope, c.head, 1, true));
                 self.active_mut().begin_undo_group();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('I') => {
+                if !self.guard_modifiable() {
+                    return;
+                }
                 self.start_edit_recording(key);
                 self.move_all_cursors(|rope, c| {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
@@ -4758,6 +4791,9 @@ impl Editor {
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('A') => {
+                if !self.guard_modifiable() {
+                    return;
+                }
                 self.start_edit_recording(key);
                 self.move_all_cursors(|rope, c| {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
@@ -4767,6 +4803,9 @@ impl Editor {
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('o') => {
+                if !self.guard_modifiable() {
+                    return;
+                }
                 self.start_edit_recording(key);
                 let orig_cursors = self.active().cursors.clone();
                 self.active_mut().begin_undo_group();
@@ -4780,6 +4819,9 @@ impl Editor {
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('O') => {
+                if !self.guard_modifiable() {
+                    return;
+                }
                 self.start_edit_recording(key);
                 self.active_mut().begin_undo_group();
                 let changes: Vec<Change> = self
@@ -4939,7 +4981,11 @@ impl Editor {
                 self.clamp_normal_cursors();
             }
             KeyCode::Char('r') => self.pending = Pending::ReplaceChar,
-            KeyCode::Char('R') => self.mode = Mode::Replace,
+            KeyCode::Char('R') => {
+                if self.guard_modifiable() {
+                    self.mode = Mode::Replace;
+                }
+            }
             KeyCode::Char('d') => {
                 self.pending = Pending::Operator {
                     op: Operator::Delete,
@@ -7952,6 +7998,9 @@ impl Editor {
     }
 
     fn paste(&mut self, after: bool, count: usize) {
+        if !self.guard_modifiable() {
+            return;
+        }
         let count = count.max(1);
         let reg = self.active_register.take();
         let Some(content) = self.register_read(reg) else {

@@ -242,6 +242,7 @@ impl Buffer {
             .file_path()
             .and_then(|p| detect_language_from_path(p))
             .map(String::from);
+        let readonly = !kind.traits().modifiable;
         Self {
             id,
             kind,
@@ -249,7 +250,7 @@ impl Buffer {
             cursors: CursorSet::single(Cursor::point(0)),
             undo_tree: UndoTree::new(),
             dirty: false,
-            readonly: false,
+            readonly,
             version: 0,
             language,
             diagnostics: Vec::new(),
@@ -258,6 +259,12 @@ impl Buffer {
             scroll_line: 0,
             scroll_col: 0,
         }
+    }
+
+    /// Returns `true` if user edits are allowed in this buffer (`!readonly` and
+    /// `kind.traits().modifiable`).
+    pub fn is_modifiable(&self) -> bool {
+        !self.readonly && self.kind.traits().modifiable
     }
 
     /// Applies a `Transaction` atomically, synchronously updates all cursors,
