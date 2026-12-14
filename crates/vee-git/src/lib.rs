@@ -247,9 +247,23 @@ fn strip_prefix_windows(file_path: &Path, repo_root: &Path) -> Option<PathBuf> {
     Some(file_comps.as_path().to_path_buf())
 }
 
+/// Resolves `path` to its canonical target if `path` itself is a symlink; otherwise returns
+/// `path` unchanged. Used by gitsigns / hunk staging / line blame so opening a symlinked file
+/// (e.g. `CLAUDE.md -> AGENTS.md`) diffs and acts against the target file rather than the
+/// symlink blob in the git index.
+pub fn resolve_symlink_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(canon) = std::fs::canonicalize(path)
+    {
+        return std::borrow::Cow::Owned(canon);
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// Loads the git index (`:0:<rel_path>`) text once for caching in memory.
 pub fn load_git_index_base(repo_root: &Path, file_path: &Path) -> Option<String> {
-    let rel = repo_rel_path(repo_root, file_path)?;
+    let resolved = resolve_symlink_path(file_path);
+    let rel = repo_rel_path(repo_root, &resolved)?;
     let spec = format!(":0:{rel}");
     run_git(repo_root, &["show", &spec]).ok()
 }
@@ -260,7 +274,11 @@ pub fn compute_git_signs(
     file_path: &Path,
     current_text: &str,
 ) -> (HashMap<usize, GitSignKind>, Vec<GitHunk>) {
-    match load_git_index_base(repo_root, file_path) {
+    let resolved = resolve_symlink_path(file_path);
+    if repo_rel_path(repo_root, &resolved).is_none() {
+        return (HashMap::new(), Vec::new());
+    }
+    match load_git_index_base(repo_root, &resolved) {
         Some(base_text) => compute_diff_signs(&base_text, current_text),
         None => {
             // Untracked file: mark all lines as Added
@@ -384,7 +402,8 @@ pub fn prev_hunk_line(hunks: &[GitHunk], cur_line: usize) -> Option<usize> {
 }
 
 pub fn stage_hunk(repo_root: &Path, file_path: &Path, hunk: &GitHunk) -> Result<()> {
-    let rel = repo_rel_path(repo_root, file_path)
+    let resolved = resolve_symlink_path(file_path);
+    let rel = repo_rel_path(repo_root, &resolved)
         .ok_or_else(|| anyhow!("path is outside git repository: {}", file_path.display()))?;
     let patch = hunk.to_patch(&rel);
     let mut child = Command::new("git")
@@ -407,7 +426,8 @@ pub fn stage_hunk(repo_root: &Path, file_path: &Path, hunk: &GitHunk) -> Result<
 }
 
 pub fn blame_line(repo_root: &Path, file_path: &Path, line_1based: usize) -> Result<String> {
-    let rel = repo_rel_path(repo_root, file_path)
+    let resolved = resolve_symlink_path(file_path);
+    let rel = repo_rel_path(repo_root, &resolved)
         .ok_or_else(|| anyhow!("path is outside git repository: {}", file_path.display()))?;
     let range = format!("{line_1based},{line_1based}");
     run_git(repo_root, &["blame", "-L", &range, "--porcelain", &rel])
@@ -612,5 +632,72 @@ mod tests {
             repo_rel_path(root, Path::new(r"C:\Users\other\file.rs")),
             None
         );
+    }
+
+    #[test]
+    fn gitsigns_symlink_matches_target_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+        run_git(root, &["config", "core.symlinks", "true"]).unwrap();
+
+        let target = root.join("AGENTS.md");
+        let link = root.join("CLAUDE.md");
+        let initial = "# Requirements\n- rule 1\n- rule 2\n";
+        std::fs::write(&target, initial).unwrap();
+
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink("AGENTS.md", &link);
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file("AGENTS.md", &link);
+        if let Err(e) = symlink_res {
+            // Unprivileged Windows environments without Developer Mode cannot create symlinks.
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("failed to create symlink: {e}");
+        }
+
+        let discovered_root = find_repo_root(&target).unwrap();
+        run_git(&discovered_root, &["add", "AGENTS.md", "CLAUDE.md"]).unwrap();
+        git_commit(&discovered_root, "add target and symlink", false).unwrap();
+
+        // Clean symlinked file must match target (no signs, not '~' on every line)
+        let (target_signs, _) = compute_git_signs(&discovered_root, &target, initial);
+        let (link_signs, _) = compute_git_signs(&discovered_root, &link, initial);
+        assert!(target_signs.is_empty());
+        assert_eq!(link_signs, target_signs);
+
+        // Edited target produces identical signs and hunks through the symlink
+        let edited = "# Requirements\n- rule 1 edited\n- rule 2\n- rule 3\n";
+        std::fs::write(&target, edited).unwrap();
+        let (target_signs, target_hunks) = compute_git_signs(&discovered_root, &target, edited);
+        let (link_signs, link_hunks) = compute_git_signs(&discovered_root, &link, edited);
+        assert_eq!(link_signs, target_signs);
+        assert_eq!(link_hunks, target_hunks);
+        assert_eq!(link_signs.get(&1), Some(&GitSignKind::Modified));
+        assert_eq!(link_signs.get(&3), Some(&GitSignKind::Added));
+
+        // Staging a hunk via the symlink stages it against AGENTS.md
+        stage_hunk(&discovered_root, &link, &link_hunks[0]).unwrap();
+        let (after_signs, _) = compute_git_signs(&discovered_root, &link, edited);
+        assert_eq!(after_signs.get(&1), None);
+        assert_eq!(after_signs.get(&3), Some(&GitSignKind::Added));
+
+        // Symlink pointing outside the repo produces empty signs (not all '+')
+        let outside_dir = tempdir().unwrap();
+        let outside_file = outside_dir.path().join("external.txt");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+        let outside_link = root.join("EXT.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_file, &outside_link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside_file, &outside_link).unwrap();
+        let (ext_signs, ext_hunks) = compute_git_signs(&discovered_root, &outside_link, "outside\n");
+        assert!(ext_signs.is_empty());
+        assert!(ext_hunks.is_empty());
     }
 }

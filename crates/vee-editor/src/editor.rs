@@ -1782,7 +1782,16 @@ impl Editor {
         else {
             return;
         };
-        let base = vee_git::load_git_index_base(&root, &path);
+        let resolved = vee_git::resolve_symlink_path(&path);
+        if vee_git::repo_rel_path(&root, &resolved).is_none() {
+            self.git_base_cache.remove(&id);
+            self.git_hunks.remove(&id);
+            if let Some(buf) = self.buffers.get_mut(&id) {
+                buf.git_signs.clear();
+            }
+            return;
+        }
+        let base = vee_git::load_git_index_base(&root, &resolved);
         self.git_base_cache.insert(id, base);
         self.refresh_git_signs(id);
     }
