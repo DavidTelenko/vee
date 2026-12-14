@@ -2272,19 +2272,16 @@ impl Editor {
                         return None;
                     }
                     let next_idx = if is_next {
-                        match cmp.selected {
-                            None => 0,
-                            Some(i) => (i + 1) % len,
-                        }
+                        (cmp.selected + 1) % len
+                    } else if cmp.selected == 0 {
+                        len - 1
                     } else {
-                        match cmp.selected {
-                            None | Some(0) => len - 1,
-                            Some(i) => i - 1,
-                        }
+                        cmp.selected - 1
                     };
                     let replace_len = cmp.active_len;
                     let insert_text = cmp.items[next_idx].insert_text.clone();
-                    cmp.selected = Some(next_idx);
+                    cmp.selected = next_idx;
+                    cmp.inserted = true;
                     cmp.active_len = insert_text.chars().count();
                     Some((replace_len, insert_text))
                 });
@@ -2294,34 +2291,32 @@ impl Editor {
                 return;
             }
             if is_tab_confirm {
-                if let Some(cmp) = self.cmp.take() {
-                    let already_inserted = cmp.selected.is_some();
-                    let idx = cmp.selected.unwrap_or(0);
-                    if let Some(item) = cmp.items.get(idx) {
-                        if !already_inserted {
-                            self.replace_cmp_text(cmp.active_len, &item.insert_text);
-                        }
-                        self.finish_cmp_confirm(item).await;
+                if let Some(cmp) = self.cmp.take()
+                    && let Some(item) = cmp.items.get(cmp.selected)
+                {
+                    if !cmp.inserted {
+                        self.replace_cmp_text(cmp.active_len, &item.insert_text);
                     }
+                    self.finish_cmp_confirm(item).await;
                 }
                 return;
             }
             if is_enter {
-                let selected_idx = self.cmp.as_ref().and_then(|c| c.selected);
-                if let Some(idx) = selected_idx {
+                let was_inserted = self.cmp.as_ref().is_some_and(|c| c.inserted);
+                if was_inserted {
                     if let Some(cmp) = self.cmp.take()
-                        && let Some(item) = cmp.items.get(idx)
+                        && let Some(item) = cmp.items.get(cmp.selected)
                     {
                         self.finish_cmp_confirm(item).await;
                     }
                     return;
                 }
-                // Nothing selected (`noinsert`): dismiss popup and insert newline normally
+                // Preselected but not yet inserted (`noinsert`): dismiss popup and insert newline normally
                 self.cmp = None;
             }
             if is_abort {
                 if let Some(cmp) = self.cmp.take()
-                    && cmp.selected.is_some()
+                    && cmp.inserted
                 {
                     self.replace_cmp_text(cmp.active_len, &cmp.prefix);
                 }
@@ -19676,11 +19671,12 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         );
         ed.open_path(&file).await.unwrap();
 
-        // Open line at end and type `alp` -> popup opens with `selected == None` (noinsert)
+        // Open line at end and type `alp` -> popup opens with first item preselected (`selected == 0`, not yet inserted)
         send_keys(&mut ed, &[key('G'), key('o'), key('a'), key('l'), key('p')]).await;
         assert_eq!(ed.mode, Mode::Insert);
         let cmp = ed.cmp.as_ref().expect("cmp popup should be visible");
-        assert_eq!(cmp.selected, None);
+        assert_eq!(cmp.selected, 0);
+        assert!(!cmp.inserted);
         assert!(cmp.items.len() >= 2);
         let first = cmp.items[0].label.clone();
         let second = cmp.items[1].label.clone();
@@ -19688,27 +19684,19 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(second, "alpha_two");
         assert!(ed.active().text().ends_with("\nalp\n") || ed.active().text().ends_with("\nalp"));
 
-        // Press `<Down>` #1: lands on item 0 and inserts `alpha_one` right away
+        // Press `<Down>` #1: moves from preselected item 0 to item 1 and inserts `alpha_two` right away
         ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
-        assert_eq!(ed.cmp.as_ref().and_then(|c| c.selected), Some(0));
-        assert!(
-            ed.active().text().contains(&format!("\n{first}")),
-            "first <Down> must immediately insert item 0, got: {:?}",
-            ed.active().text()
-        );
-
-        // Press `<Down>` #2: lands on item 1 and replaces `alpha_one` with `alpha_two` right away
-        ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
-        assert_eq!(ed.cmp.as_ref().and_then(|c| c.selected), Some(1));
+        assert_eq!(ed.cmp.as_ref().map(|c| c.selected), Some(1));
+        assert!(ed.cmp.as_ref().unwrap().inserted);
         assert!(
             ed.active().text().contains(&format!("\n{second}")),
-            "second <Down> must immediately replace with item 1, got: {:?}",
+            "first <Down> from preselected 0 must immediately insert item 1, got: {:?}",
             ed.active().text()
         );
 
-        // Press `<Up>`: lands back on item 0 and replaces `alpha_two` with `alpha_one`
+        // Press `<Up>`: moves back to item 0 and replaces `alpha_two` with `alpha_one` right away
         ed.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)).await;
-        assert_eq!(ed.cmp.as_ref().and_then(|c| c.selected), Some(0));
+        assert_eq!(ed.cmp.as_ref().map(|c| c.selected), Some(0));
         assert!(ed.active().text().contains(&format!("\n{first}")));
 
         // Press `<C-e>`: aborts and restores original `alp`
@@ -19720,9 +19708,10 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.active().text()
         );
 
-        // Re-trigger and press `<Tab>` with nothing selected -> inserts FIRST completion and closes popup
+        // Re-trigger and press `<Tab>` with item 0 preselected -> inserts FIRST completion and closes popup
         ed.trigger_cmp(true).await;
-        assert_eq!(ed.cmp.as_ref().and_then(|c| c.selected), None);
+        assert_eq!(ed.cmp.as_ref().map(|c| c.selected), Some(0));
+        assert!(!ed.cmp.as_ref().unwrap().inserted);
         ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).await;
         assert!(ed.cmp.is_none());
         assert!(
@@ -19731,9 +19720,8 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.active().text()
         );
 
-        // Type ` alp`, press `<Down>` twice (inserts `alpha_two`), then `<Tab>` -> confirms without duplicating
+        // Type ` alp`, press `<Down>` once (moves 0 -> 1 and inserts `alpha_two`), then `<Tab>` -> confirms without duplicating
         send_keys(&mut ed, &[key(' '), key('a'), key('l'), key('p')]).await;
-        ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
         ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
         ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).await;
         assert!(ed.cmp.is_none());

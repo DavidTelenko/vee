@@ -62,8 +62,10 @@ pub struct CompletionItem {
 #[derive(Debug, Clone)]
 pub struct CmpState {
     pub items: Vec<CompletionItem>,
-    /// Currently selected item index (`None` on initial open, matching `completeopt = noinsert`).
-    pub selected: Option<usize>,
+    /// Currently selected/preselected item index (starts at `0` so the first item is preselected).
+    pub selected: usize,
+    /// Whether `<Down>`/`<Up>` has already inserted the currently selected item into the buffer.
+    pub inserted: bool,
     /// Original typed prefix before any `<Down>`/`<Up>` inline insertion (for match highlight & `<C-e>` abort).
     pub prefix: String,
     /// Number of characters currently before the cursor belonging to the active completion slot.
@@ -78,7 +80,8 @@ impl CmpState {
             .unwrap_or_else(|| prefix.chars().count());
         Self {
             items,
-            selected: None,
+            selected: 0,
+            inserted: false,
             prefix,
             active_len,
         }

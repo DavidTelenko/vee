@@ -1559,7 +1559,7 @@ pub enum Overlay {
     /// Completion menu anchored near cursor (`<icon> <type> <suggestion> [detail]`).
     Completion {
         items: Vec<CompletionOverlayItem>,
-        selected: Option<usize>,
+        selected: usize,
         prefix: String,
         anchor_x: u16,
         anchor_y: u16,
@@ -2335,9 +2335,10 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             }
             let box_h = (items.len() as u16 + 2).min(12).min(h.saturating_sub(3));
             let vis = (box_h.saturating_sub(2)) as usize;
-            let scroll = match *selected {
-                Some(sel) if sel >= vis && vis > 0 => sel - vis + 1,
-                _ => 0,
+            let scroll = if *selected >= vis && vis > 0 {
+                *selected - vis + 1
+            } else {
+                0
             };
 
             let visible_items = &items[scroll..(scroll + vis).min(items.len())];
@@ -2386,7 +2387,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
 
             for (i, item) in visible_items.iter().enumerate() {
                 let row_y = y0 + 1 + i as u16;
-                let is_sel = *selected == Some(scroll + i);
+                let is_sel = scroll + i == *selected;
                 let row_bg = if is_sel {
                     theme.float_selected.bg
                 } else {
@@ -3943,7 +3944,7 @@ mod tests {
                     kind: CompletionKind::PathFile,
                 },
             ],
-            selected: Some(1),
+            selected: 1,
             prefix: "my".into(),
             anchor_x: 2,
             anchor_y: 1,
