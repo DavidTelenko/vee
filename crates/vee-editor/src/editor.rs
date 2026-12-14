@@ -12113,6 +12113,7 @@ impl Editor {
                     bottom_chrome,
                     pbuf,
                     &popup.title,
+                    popup.focused,
                     ax,
                     ay,
                 );
@@ -19453,6 +19454,20 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             false,
         );
         let orig_buf = ed.open_path(&file).await.unwrap();
+
+        // Open rename buffer popup pre-filled with a short symbol "x":
+        // top border must fit the full `Rename [focused]` title without truncating `focused`.
+        ed.open_lsp_rename_popup("x".into());
+        let mut surf = Surface::new(60, 14);
+        ed.render(&mut surf);
+        let rendered_rows: Vec<String> = (0..14)
+            .map(|y| (0..60).map(|x| surf.cell_at(x, y).unwrap().ch).collect())
+            .collect();
+        assert!(
+            rendered_rows.iter().any(|r| r.contains("Rename [focused]")),
+            "focused rename popup must display full `Rename [focused]` title, got:\n{}",
+            rendered_rows.join("\n")
+        );
 
         // Open rename buffer popup pre-filled with "old_name"
         ed.open_lsp_rename_popup("old_name".into());

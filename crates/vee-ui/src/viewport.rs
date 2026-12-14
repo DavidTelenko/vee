@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind, HighlightSpan};
 
 use crate::icons;
@@ -2666,13 +2666,24 @@ pub fn render_cmdline_suggestions(
     }
 }
 
+/// Formats the top-border title for a floating cursor popup.
+fn cursor_popup_title(title: &str, focused: bool) -> String {
+    if focused {
+        format!("{title} [focused]")
+    } else {
+        title.to_string()
+    }
+}
+
 /// Computes the screen rectangle for a floating "on cursor" popup anchored at `(anchor_x, anchor_y)`.
+#[allow(clippy::too_many_arguments)]
 pub fn cursor_popup_rect(
     surface_w: u16,
     surface_h: u16,
     bottom_chrome: u16,
     buf: &Buffer,
     title: &str,
+    focused: bool,
     anchor_x: u16,
     anchor_y: u16,
 ) -> Rect {
@@ -2680,6 +2691,15 @@ pub fn cursor_popup_rect(
     if surface_w < 10 || avail_h < 3 {
         return Rect::new(0, 0, 0, 0);
     }
+
+    let display_title = cursor_popup_title(title, focused);
+    // `draw_box_styled` renders `╭─ <title> ─╮` (title_str starts at x+2, ends at x+w-2,
+    // with 1 leading + 1 trailing space around `display_title`), requiring `width + 6` cols.
+    let title_box_w = if display_title.is_empty() {
+        0
+    } else {
+        (display_title.width() + 6) as u16
+    };
 
     let line_count = buf.line_count().max(1);
     let max_line_w = (0..line_count.min(200))
@@ -2692,11 +2712,12 @@ pub fn cursor_popup_rect(
             len
         })
         .max()
-        .unwrap_or(20)
-        .max(title.chars().count() + 4);
+        .unwrap_or(20);
 
-    let max_box_w = surface_w.saturating_sub(2).min(88).max(16);
-    let box_w = ((max_line_w + 4) as u16).clamp(16, max_box_w);
+    let preferred_max = surface_w.saturating_sub(2).min(88);
+    let max_box_w = preferred_max.max(title_box_w).min(surface_w);
+    let min_box_w = 16u16.max(title_box_w).min(max_box_w);
+    let box_w = ((max_line_w + 4) as u16).clamp(min_box_w, max_box_w);
 
     let max_box_h = avail_h.saturating_sub(1).min(20).max(3);
     let mut box_h = ((line_count + 2) as u16).clamp(3, max_box_h);
@@ -2740,6 +2761,7 @@ pub fn render_cursor_popup(
         bottom_chrome,
         buf,
         title,
+        focused,
         anchor_x,
         anchor_y,
     );
@@ -2760,11 +2782,7 @@ pub fn render_cursor_popup(
     } else {
         theme.float_border
     };
-    let display_title = if focused {
-        format!(" {title} [focused] ")
-    } else {
-        format!(" {title} ")
-    };
+    let display_title = cursor_popup_title(title, focused);
 
     surface.draw_box_styled(
         rect.x,
@@ -3609,5 +3627,40 @@ mod tests {
         surface.clear(theme.normal);
         render_buffer(&mut surface, &oil_buf, &theme, &opts);
         assert_ne!(surface.cell_at(0, 0).unwrap().ch, '│');
+    }
+
+    #[test]
+    fn focused_rename_popup_fits_full_title_without_truncation() {
+        let theme = Theme::gruvbox();
+        for initial in ["", "x", "foo", "very_long_symbol_name_for_rename"] {
+            let buf = Buffer::new(
+                vee_core::BufferId(1),
+                BufferKind::Scratch("Rename".into()),
+                initial,
+            );
+            for surface_w in [22u16, 40, 80] {
+                let mut surface = Surface::new(surface_w, 12);
+                surface.clear(theme.normal);
+                render_cursor_popup(
+                    &mut surface,
+                    &buf,
+                    "Rename",
+                    4,
+                    2,
+                    true,
+                    true,
+                    BorderStyle::Rounded,
+                    &theme,
+                    2,
+                );
+                let top_row: String = (0..surface_w)
+                    .map(|x| surface.cell_at(x, 3).unwrap().ch)
+                    .collect();
+                assert!(
+                    top_row.contains(" Rename [focused] "),
+                    "surface_w={surface_w} initial={initial:?}: top_row={top_row:?} truncated [focused]"
+                );
+            }
+        }
     }
 }
