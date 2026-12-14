@@ -1947,7 +1947,14 @@ impl Editor {
                         if !items.is_empty() {
                             let prefix =
                                 crate::cmp::active_completion_prefix(&buf.rope, line, col);
-                            self.cmp = Some(crate::cmp::CmpState::new(items, prefix));
+                            let mut next = crate::cmp::CmpState::new(items, prefix, line, col);
+                            if let Some(prev) = &self.cmp
+                                && prev.anchor_line == line
+                                && prev.anchor_col <= col
+                            {
+                                next.anchor_col = prev.anchor_col;
+                            }
+                            self.cmp = Some(next);
                         }
                     }
                 }
@@ -10629,7 +10636,14 @@ impl Editor {
         if items.is_empty() {
             self.cmp = None;
         } else {
-            self.cmp = Some(crate::cmp::CmpState::new(items, prefix));
+            let mut next = crate::cmp::CmpState::new(items, prefix, line, col);
+            if let Some(prev) = &self.cmp
+                && prev.anchor_line == line
+                && prev.anchor_col <= col
+            {
+                next.anchor_col = prev.anchor_col;
+            }
+            self.cmp = Some(next);
         }
 
         // Dispatch non-blocking LSP completion request if an LSP client is attached
@@ -12137,11 +12151,19 @@ impl Editor {
             && !cmp.items.is_empty()
         {
             let (ax, ay) = cursor_pos.unwrap_or((0, 0));
+            let (cur_line, cur_col) = self
+                .active()
+                .cursor_line_col(self.active().cursors.primary().head);
+            let pinned_x = if cur_line == cmp.anchor_line {
+                ax.saturating_sub(cur_col.saturating_sub(cmp.anchor_col) as u16)
+            } else {
+                ax
+            };
             let cmp_overlay = Overlay::Completion {
                 items: cmp.to_overlay_items(),
                 selected: cmp.selected,
                 prefix: cmp.prefix.clone(),
-                anchor_x: ax,
+                anchor_x: pinned_x,
                 anchor_y: ay,
             };
             render_overlay(surface, &cmp_overlay, &self.theme);
@@ -19671,9 +19693,30 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         );
         ed.open_path(&file).await.unwrap();
 
-        // Open line at end and type `alp` -> popup opens with first item preselected (`selected == 0`, not yet inserted)
-        send_keys(&mut ed, &[key('G'), key('o'), key('a'), key('l'), key('p')]).await;
+        let find_cmp_corner = |ed: &mut Editor| -> (u16, u16, u16) {
+            let mut surf = Surface::new(80, 20);
+            let (_, cy) = ed.render(&mut surf).expect("cursor should be visible");
+            for y in 0..20u16 {
+                for x in 0..80u16 {
+                    if surf.cell_at(x, y).unwrap().ch == '╭' {
+                        return (x, y, cy);
+                    }
+                }
+            }
+            panic!("cmp rounded border top-left corner not found");
+        };
+
+        // Open line at end and type `al` -> popup opens below cursor with first item preselected
+        send_keys(&mut ed, &[key('G'), key('o'), key('a'), key('l')]).await;
         assert_eq!(ed.mode, Mode::Insert);
+        let (x_al, y_al, cy_al) = find_cmp_corner(&mut ed);
+        assert_eq!(y_al, cy_al + 1, "cmp must open below cursor");
+
+        // Type `p` -> `alp`: popup left anchor & row MUST NOT move as query grows
+        send_keys(&mut ed, &[key('p')]).await;
+        let (x_alp, y_alp, _) = find_cmp_corner(&mut ed);
+        assert_eq!((x_alp, y_alp), (x_al, y_al), "cmp left edge must stick where opened");
+
         let cmp = ed.cmp.as_ref().expect("cmp popup should be visible");
         assert_eq!(cmp.selected, 0);
         assert!(!cmp.inserted);
@@ -19684,8 +19727,11 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(second, "alpha_two");
         assert!(ed.active().text().ends_with("\nalp\n") || ed.active().text().ends_with("\nalp"));
 
-        // Press `<Down>` #1: moves from preselected item 0 to item 1 and inserts `alpha_two` right away
+        // Press `<Down>` #1: moves from preselected item 0 to item 1 and inserts `alpha_two` right away,
+        // while popup left anchor STILL sticks to the opening column
         ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
+        let (x_down, y_down, _) = find_cmp_corner(&mut ed);
+        assert_eq!((x_down, y_down), (x_al, y_al), "cmp left edge must not move on <Down>");
         assert_eq!(ed.cmp.as_ref().map(|c| c.selected), Some(1));
         assert!(ed.cmp.as_ref().unwrap().inserted);
         assert!(

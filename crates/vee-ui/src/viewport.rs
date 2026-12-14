@@ -2333,7 +2333,19 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             if items.is_empty() || w < 10 || h < 4 {
                 return;
             }
-            let box_h = (items.len() as u16 + 2).min(12).min(h.saturating_sub(3));
+            let avail_h = h.saturating_sub(1);
+            let desired_h = (items.len() as u16 + 2).min(12).min(avail_h.max(3));
+            let avail_below = avail_h.saturating_sub(anchor_y + 1);
+            let (y0, box_h) = if avail_below >= desired_h {
+                (anchor_y + 1, desired_h)
+            } else if avail_below >= 4 && avail_below >= *anchor_y {
+                (anchor_y + 1, avail_below)
+            } else if *anchor_y >= 3 {
+                let bh = desired_h.min(*anchor_y);
+                (anchor_y.saturating_sub(bh), bh)
+            } else {
+                (anchor_y + 1, avail_below.max(3).min(desired_h))
+            };
             let vis = (box_h.saturating_sub(2)) as usize;
             let scroll = if *selected >= vis && vis > 0 {
                 *selected - vis + 1
@@ -2363,11 +2375,6 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             let max_allowed_w = w.saturating_sub(2).min(68).max(20);
             let box_w = ((max_content_w + 2) as u16).clamp(24.min(max_allowed_w), max_allowed_w);
             let x0 = (*anchor_x).min(w.saturating_sub(box_w));
-            let y0 = if anchor_y + 1 + box_h < h {
-                anchor_y + 1
-            } else {
-                anchor_y.saturating_sub(box_h)
-            };
 
             surface.draw_box_styled(
                 x0,

@@ -70,20 +70,32 @@ pub struct CmpState {
     pub prefix: String,
     /// Number of characters currently before the cursor belonging to the active completion slot.
     pub active_len: usize,
+    /// Buffer line where this completion popup was anchored.
+    pub anchor_line: usize,
+    /// Buffer character column where the popup's left edge is pinned (start of the token when opened).
+    pub anchor_col: usize,
 }
 
 impl CmpState {
-    pub fn new(items: Vec<CompletionItem>, prefix: String) -> Self {
+    pub fn new(
+        items: Vec<CompletionItem>,
+        prefix: String,
+        cursor_line: usize,
+        cursor_col: usize,
+    ) -> Self {
         let active_len = items
             .first()
             .map(|it| it.replace_len)
             .unwrap_or_else(|| prefix.chars().count());
+        let anchor_col = cursor_col.saturating_sub(active_len);
         Self {
             items,
             selected: 0,
             inserted: false,
             prefix,
             active_len,
+            anchor_line: cursor_line,
+            anchor_col,
         }
     }
 
