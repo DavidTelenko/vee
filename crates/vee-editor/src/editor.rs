@@ -39,6 +39,7 @@ pub use prompt::PromptKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorPopupKind {
     LspHover,
+    DiagnosticFloat,
     GitHunkPreview,
     GitBlameLine,
 }
@@ -2762,6 +2763,7 @@ impl Editor {
                 KeyAction::LspGotoDefinition => self.lsp_goto_definition().await,
                 KeyAction::LspReferences => self.lsp_references().await,
                 KeyAction::LspHover => self.lsp_hover().await,
+                KeyAction::DiagnosticFloat => self.show_diagnostic_float(),
                 KeyAction::FormatBuffer => {
                     self.format_active_buffer(false).await;
                 }
@@ -3449,6 +3451,8 @@ impl Editor {
                     KeyCode::Char('u') => self.toggle_undotree(),
                     // Zen mode: `<leader>z`
                     KeyCode::Char('z') => self.toggle_zen_mode(),
+                    // Detailed diagnostic popup: `<leader>e`
+                    KeyCode::Char('e') => self.show_diagnostic_float(),
                     // Search prefix: `<leader>s...` (fff + telescope)
                     KeyCode::Char('s') => self.pending = Pending::LeaderSearch,
                     // Git prefix: `<leader>g...` (fugitive + diffview + gitsigns)
@@ -9499,6 +9503,137 @@ impl Editor {
             focused: false,
             border: BorderStyle::Rounded,
         });
+    }
+
+    /// Shows all diagnostics on the current line in a rounded cursor-anchored floating popup (`<leader>e`).
+    /// Pressing `<leader>e` a second time while open focuses the popup (matching double-`K` hover).
+    pub fn show_diagnostic_float(&mut self) {
+        if self
+            .cursor_popup
+            .as_ref()
+            .is_some_and(|p| p.kind == CursorPopupKind::DiagnosticFloat && !p.focused)
+        {
+            self.focus_cursor_popup();
+            return;
+        }
+
+        let cur_line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+        let mut line_diags: Vec<vee_core::Diagnostic> = self
+            .active()
+            .diagnostics
+            .iter()
+            .filter(|d| cur_line >= d.line && cur_line <= d.end_line.max(d.line))
+            .cloned()
+            .collect();
+        if line_diags.is_empty() {
+            self.status_message = "No diagnostics on current line".into();
+            return;
+        }
+        line_diags.sort_by_key(|d| (d.severity, d.col));
+
+        let max_inner_w = (self.last_surface_size.0 as usize)
+            .saturating_sub(6)
+            .clamp(24, 84);
+        let nerd = self.config.nerd_font;
+        let mut out = String::new();
+        let mut highlights = Vec::new();
+
+        for (idx, d) in line_diags.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let (icon, label, scope) = match d.severity {
+                DiagnosticSeverity::Error => (if nerd { "󰅚" } else { "E" }, "ERROR", "diagnostic.error"),
+                DiagnosticSeverity::Warning => (if nerd { "󰀪" } else { "W" }, "WARN", "diagnostic.warning"),
+                DiagnosticSeverity::Info => (if nerd { "󰋽" } else { "I" }, "INFO", "diagnostic.info"),
+                DiagnosticSeverity::Hint => (if nerd { "󰌶" } else { "H" }, "HINT", "diagnostic.hint"),
+            };
+
+            let hdr_start = out.len();
+            out.push_str(&format!("{icon} {label}"));
+            let hdr_end = out.len();
+            highlights.push(HighlightSpan {
+                start_byte: hdr_start,
+                end_byte: hdr_end,
+                capture: std::borrow::Cow::Borrowed(scope),
+            });
+
+            if d.source.is_some() || d.code.is_some() {
+                let meta_start = out.len();
+                out.push_str(" [");
+                if let Some(src) = &d.source {
+                    out.push_str(src);
+                    if d.code.is_some() {
+                        out.push(' ');
+                    }
+                }
+                if let Some(code) = &d.code {
+                    out.push_str(code);
+                }
+                out.push(']');
+                let meta_end = out.len();
+                highlights.push(HighlightSpan {
+                    start_byte: meta_start,
+                    end_byte: meta_end,
+                    capture: std::borrow::Cow::Borrowed("comment"),
+                });
+            }
+            out.push('\n');
+
+            for raw_line in d.message.lines() {
+                for wrapped in Self::wrap_popup_line(raw_line, max_inner_w) {
+                    out.push_str(&wrapped);
+                    out.push('\n');
+                }
+            }
+        }
+        if out.ends_with('\n') {
+            out.pop();
+        }
+
+        self.open_cursor_popup(
+            CursorPopupKind::DiagnosticFloat,
+            "Diagnostics".into(),
+            out,
+            highlights,
+        );
+    }
+
+    fn wrap_popup_line(line: &str, max_w: usize) -> Vec<String> {
+        if line.chars().count() <= max_w || max_w < 8 {
+            return vec![line.to_string()];
+        }
+        let mut result = Vec::new();
+        let mut current = String::new();
+        let mut cur_len = 0usize;
+        for word in line.split_inclusive(' ') {
+            let wlen = word.chars().count();
+            if cur_len > 0 && cur_len + wlen > max_w {
+                result.push(current.trim_end().to_string());
+                current.clear();
+                cur_len = 0;
+            }
+            if wlen > max_w {
+                for ch in word.chars() {
+                    if cur_len >= max_w {
+                        result.push(std::mem::take(&mut current));
+                        cur_len = 0;
+                    }
+                    current.push(ch);
+                    cur_len += 1;
+                }
+            } else {
+                current.push_str(word);
+                cur_len += wlen;
+            }
+        }
+        if !current.is_empty() || result.is_empty() {
+            result.push(current.trim_end().to_string());
+        }
+        result
     }
 
     /// Enters (focuses) the active cursor popup so regular Vim motions navigate inside its buffer.
@@ -15667,6 +15802,7 @@ show_line_numbers = false
                 severity: DiagnosticSeverity::Error,
                 message: "stale error".into(),
                 source: None,
+                code: None,
             }],
         });
         ed.poll_lsp_events();
@@ -18394,5 +18530,71 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.execute_ex_command("q").await;
         assert_eq!(ed.windows.window_count(), 1);
         assert_eq!(ed.active_buffer, orig_buf);
+    }
+
+    #[tokio::test]
+    async fn e2e_diagnostic_float_popup_and_double_press_focus() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("diag.rs");
+        std::fs::write(&file, "let x: i32 = \"oops\";\nlet ok = 1;\n").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        ed.last_surface_size = (80, 24);
+        let orig_buf = ed.active_buffer;
+
+        ed.active_mut().diagnostics = vec![
+            vee_core::Diagnostic {
+                line: 0,
+                col: 13,
+                end_line: 0,
+                end_col: 19,
+                severity: DiagnosticSeverity::Warning,
+                message: "unused variable `x`".into(),
+                source: Some("rustc".into()),
+                code: Some("unused_variables".into()),
+            },
+            vee_core::Diagnostic {
+                line: 0,
+                col: 13,
+                end_line: 0,
+                end_col: 19,
+                severity: DiagnosticSeverity::Error,
+                message: "mismatched types: expected `i32`, found `&str` because this string literal cannot be assigned to an integer binding".into(),
+                source: Some("rust-analyzer".into()),
+                code: Some("E0308".into()),
+            },
+        ];
+
+        // `<leader>e` opens DiagnosticFloat popup with Error sorted before Warning and wrapped text
+        send_keys(&mut ed, &[key(' '), key('e')]).await;
+        let popup = ed.cursor_popup.as_ref().expect("diagnostic float should open");
+        assert_eq!(popup.kind, CursorPopupKind::DiagnosticFloat);
+        assert!(!popup.focused);
+        let popup_text = ed.buffers[&popup.buffer_id].text();
+        let err_idx = popup_text.find("ERROR [rust-analyzer E0308]").unwrap();
+        let warn_idx = popup_text.find("WARN [rustc unused_variables]").unwrap();
+        assert!(err_idx < warn_idx, "errors should be sorted before warnings");
+        assert!(popup_text.lines().all(|l| l.chars().count() <= 80));
+
+        // Second `<leader>e` focuses the popup; `<Esc>` dismisses and restores parent buffer
+        send_keys(&mut ed, &[key(' '), key('e')]).await;
+        assert!(ed.cursor_popup.as_ref().unwrap().focused);
+        assert_ne!(ed.active_buffer, orig_buf);
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.cursor_popup.is_none());
+        assert_eq!(ed.active_buffer, orig_buf);
+
+        // On a line without diagnostics, `<leader>e` shows status message and does not open popup
+        send_keys(&mut ed, &[key('j'), key(' '), key('e')]).await;
+        assert!(ed.cursor_popup.is_none());
+        assert!(ed.status_message.contains("No diagnostics"));
     }
 }

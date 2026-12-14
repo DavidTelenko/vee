@@ -551,6 +551,7 @@ mod tests {
             severity: DiagnosticSeverity::Error,
             message: "err".into(),
             source: Some("rustc".into()),
+            code: None,
         });
         buf.git_signs.insert(0, GitSignKind::Added);
 

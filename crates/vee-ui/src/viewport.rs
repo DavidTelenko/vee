@@ -3390,6 +3390,7 @@ mod tests {
             severity: DiagnosticSeverity::Warning,
             message: "warn".into(),
             source: None,
+            code: None,
         });
         buf.diagnostics.push(Diagnostic {
             line: 0,
@@ -3399,6 +3400,7 @@ mod tests {
             severity: DiagnosticSeverity::Error,
             message: "err".into(),
             source: None,
+            code: None,
         });
         // Line 1: git Modified only -> git sign at col 0
         buf.git_signs.insert(1, GitSignKind::Modified);

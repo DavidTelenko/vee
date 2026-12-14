@@ -648,6 +648,11 @@ fn handle_notification(
                         _ => DiagnosticSeverity::Hint,
                     };
                     let range = &d["range"];
+                    let code = d.get("code").and_then(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    });
                     diags.push(Diagnostic {
                         line: range["start"]["line"].as_u64().unwrap_or(0) as usize,
                         col: range["start"]["character"].as_u64().unwrap_or(0) as usize,
@@ -656,6 +661,7 @@ fn handle_notification(
                         severity,
                         message: d["message"].as_str().unwrap_or("").to_string(),
                         source: d.get("source").and_then(|v| v.as_str()).map(String::from),
+                        code,
                     });
                 }
             }

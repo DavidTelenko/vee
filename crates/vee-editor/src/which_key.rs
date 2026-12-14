@@ -132,6 +132,7 @@ impl Editor {
                     } else {
                         item("z", "Zen mode")
                     },
+                    item("e", "Show diagnostic"),
                     item("<CR>", "Focus current window"),
                 ];
                 if self.active().cursors.is_multi() {
