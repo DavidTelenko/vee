@@ -72,6 +72,7 @@ cS = "surround_change_line"
 "[w" = "prev_warning"
 "]<Space>" = "insert_blank_line_below"
 "[<Space>" = "insert_blank_line_above"
+zz = "center_cursor"
 
 [keys.normal.g]
 m = "match_brackets"

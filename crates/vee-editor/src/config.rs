@@ -322,6 +322,7 @@ struct EditorOverrides {
     undodir: Option<PathBuf>,
     ignorecase: Option<bool>,
     smartcase: Option<bool>,
+    center_on_half_page_scroll: Option<bool>,
 }
 
 /// Invisible whitespace symbol configuration (`[listchars]` in `config.toml`),
@@ -936,6 +937,8 @@ pub struct EditorConfig {
     pub ignorecase: bool,
     /// Override `ignorecase` when search pattern contains an uppercase letter (`vim.o.smartcase = true`).
     pub smartcase: bool,
+    /// Center cursor vertically (`zz`) after `half_page_up` / `half_page_down`.
+    pub center_on_half_page_scroll: bool,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
     #[serde(default, skip_serializing)]
     editor: Option<EditorOverrides>,
@@ -1125,6 +1128,7 @@ impl Default for EditorConfig {
             undodir: None,
             ignorecase: true,
             smartcase: true,
+            center_on_half_page_scroll: true,
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
@@ -1206,6 +1210,9 @@ impl EditorConfig {
             }
             if let Some(v) = ov.smartcase {
                 self.smartcase = v;
+            }
+            if let Some(v) = ov.center_on_half_page_scroll {
+                self.center_on_half_page_scroll = v;
             }
         }
     }

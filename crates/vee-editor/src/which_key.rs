@@ -206,6 +206,14 @@ impl Editor {
                     item("V", "Restore multicursors"),
                 ],
             ),
+            Pending::Z => (
+                " z · +Viewport ".into(),
+                vec![
+                    item("z", "Center cursor line"),
+                    item("t", "Cursor line to top"),
+                    item("b", "Cursor line to bottom"),
+                ],
+            ),
             Pending::CtrlW => (
                 " <C-w> · +Window ".into(),
                 vec![

@@ -115,6 +115,7 @@ pub enum Pending {
     },
     VisualTextObj(bool), // inner = true
     G,
+    Z,
     FindChar {
         forward: bool,
         till: bool,
@@ -2651,6 +2652,7 @@ impl Editor {
                 }
                 KeyAction::HalfPageUp => self.half_page_scroll(false, is_visual),
                 KeyAction::HalfPageDown => self.half_page_scroll(true, is_visual),
+                KeyAction::CenterCursor => self.scroll_cursor_viewport(0),
                 KeyAction::JumpBack => self.jump_back(),
                 KeyAction::JumpForward => self.jump_forward(),
                 KeyAction::BufferPrev => self.buffer_prev(),
@@ -3065,6 +3067,16 @@ impl Editor {
                 self.pending = Pending::None;
                 if let KeyCode::Char(c) = key.code {
                     self.active_register = Some(c);
+                }
+                return;
+            }
+            Pending::Z => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('z') => self.scroll_cursor_viewport(0),
+                    KeyCode::Char('t') => self.scroll_cursor_viewport(-1),
+                    KeyCode::Char('b') => self.scroll_cursor_viewport(1),
+                    _ => {}
                 }
                 return;
             }
@@ -3813,6 +3825,10 @@ impl Editor {
                 }
                 KeyCode::Char('[') => {
                     self.pending = Pending::BracketPrev;
+                    return;
+                }
+                KeyCode::Char('z') => {
+                    self.pending = Pending::Z;
                     return;
                 }
                 _ => {}
@@ -5255,6 +5271,16 @@ impl Editor {
                 }
                 return;
             }
+            Pending::Z => {
+                self.pending = Pending::None;
+                match key.code {
+                    KeyCode::Char('z') => self.scroll_cursor_viewport(0),
+                    KeyCode::Char('t') => self.scroll_cursor_viewport(-1),
+                    KeyCode::Char('b') => self.scroll_cursor_viewport(1),
+                    _ => {}
+                }
+                return;
+            }
             Pending::FindChar { forward, till } => {
                 self.pending = Pending::None;
                 if let KeyCode::Char(ch) = key.code {
@@ -5693,6 +5719,7 @@ impl Editor {
             KeyCode::Char('i') => self.pending = Pending::VisualTextObj(true),
             KeyCode::Char('a') => self.pending = Pending::VisualTextObj(false),
             KeyCode::Char('g') => self.pending = Pending::G,
+            KeyCode::Char('z') => self.pending = Pending::Z,
             KeyCode::Char(']') => self.pending = Pending::BracketNext,
             KeyCode::Char('[') => self.pending = Pending::BracketPrev,
             // Visual `p` -> paste WITHOUT overwriting unnamed register (keymaps.lua: `map('v', 'p', 'P')`)
@@ -9739,7 +9766,25 @@ impl Editor {
         }
     }
 
-    /// Half-page scroll (`<A-u>`/`<PageUp>`, `<A-d>`/`<PageDown>`) + center cursor (`zz`).
+    /// Viewport alignment (`zz` = center `0`, `zt` = top `-1`, `zb` = bottom `1`).
+    fn scroll_cursor_viewport(&mut self, align: i8) {
+        let vh = self.last_viewport_height.max(1);
+        let eff_so = self.config.scrolloff.min(vh.saturating_sub(1) / 2);
+        let buf = self.active_mut();
+        let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
+        let total = buf.line_count();
+        let max_scroll = total.saturating_sub(1);
+        buf.scroll_line = match align {
+            0 => line.saturating_sub(vh / 2),
+            -1 => line.saturating_sub(eff_so),
+            _ => line
+                .saturating_add(eff_so + 1)
+                .saturating_sub(vh),
+        }
+        .min(max_scroll);
+    }
+
+    /// Half-page scroll (`<A-u>`/`<PageUp>`, `<A-d>`/`<PageDown>`), optionally centering cursor (`zz`).
     fn half_page_scroll(&mut self, down: bool, visual: bool) {
         self.record_current_point_jump();
         let half = (self.last_viewport_height / 2).max(1);
@@ -9760,11 +9805,20 @@ impl Editor {
                 }
             });
         }
-        // Center primary cursor in viewport (`zz`)
         let vh = self.last_viewport_height;
-        let buf = self.active_mut();
-        let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
-        buf.scroll_line = line.saturating_sub(vh / 2);
+        if self.config.center_on_half_page_scroll {
+            let buf = self.active_mut();
+            let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
+            buf.scroll_line = line.saturating_sub(vh / 2);
+        } else {
+            let buf = self.active_mut();
+            let max_scroll = buf.line_count().saturating_sub(1);
+            buf.scroll_line = if down {
+                buf.scroll_line.saturating_add(half).min(max_scroll)
+            } else {
+                buf.scroll_line.saturating_sub(half)
+            };
+        }
     }
 
     fn close_all_buffers(&mut self) {
@@ -17528,5 +17582,54 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         // `]o` no longer inserts blank lines
         send_keys(&mut ed, &[key(']'), key('o')]).await;
         assert_eq!(ed.active().text(), "alpha\n\nbeta\n\ngamma\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_zz_and_half_page_scroll_centering_option() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("scroll.txt");
+        let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&file, &text).unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.scrolloff = 2;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        ed.last_viewport_height = 20;
+
+        // Move cursor to line 50 with scroll_line = 48
+        let pos50 = ed.active().rope.line_to_char(50);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(pos50));
+        ed.active_mut().scroll_line = 48;
+
+        // `zz` centers line 50 in viewport of height 20 -> scroll_line = 40
+        send_keys(&mut ed, &[key('z'), key('z')]).await;
+        assert_eq!(ed.active().scroll_line, 40);
+
+        // `zt` puts line 50 at top + scrolloff(2) -> scroll_line = 48
+        send_keys(&mut ed, &[key('z'), key('t')]).await;
+        assert_eq!(ed.active().scroll_line, 48);
+
+        // `zb` puts line 50 at bottom - scrolloff(2) -> scroll_line = 50 + 3 - 20 = 33
+        send_keys(&mut ed, &[key('z'), key('b')]).await;
+        assert_eq!(ed.active().scroll_line, 33);
+
+        // With center_on_half_page_scroll = false, half_page_down shifts scroll_line by +10
+        ed.config.center_on_half_page_scroll = false;
+        ed.active_mut().scroll_line = 45;
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT)]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 60);
+        assert_eq!(ed.active().scroll_line, 55); // shifted by +10, NOT centered to 50
+
+        // With center_on_half_page_scroll = true, half_page_up centers cursor
+        ed.config.center_on_half_page_scroll = true;
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT)]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 50);
+        assert_eq!(ed.active().scroll_line, 40); // centered to 50 - 10
     }
 }
