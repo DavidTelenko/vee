@@ -218,6 +218,8 @@ pub enum KeyAction {
 
     // Buffers & UI
     OpenUndotree,
+    UndoTreeJump,
+    UndoTreeClose,
     ToggleZenMode,
     CloseAllBuffers,
     YankRelativePath,
@@ -383,6 +385,8 @@ impl KeyAction {
             "multicursor_delete_primary" => Self::MulticursorDeletePrimary,
 
             "open_undotree" | "undotree" => Self::OpenUndotree,
+            "undotree_jump" => Self::UndoTreeJump,
+            "undotree_close" => Self::UndoTreeClose,
             "toggle_zen_mode" | "zen_mode" => Self::ToggleZenMode,
             "close_all_buffers" => Self::CloseAllBuffers,
             "yank_relative_path" => Self::YankRelativePath,
@@ -551,6 +555,8 @@ impl KeyAction {
             Self::NextWarning => "Next warning".into(),
             Self::PrevWarning => "Prev warning".into(),
             Self::OpenUndotree => "Undotree".into(),
+            Self::UndoTreeJump => "Jump to undo node".into(),
+            Self::UndoTreeClose => "Close undotree".into(),
             Self::ToggleZenMode => "Zen mode".into(),
             Self::CloseAllBuffers => "Close all buffers".into(),
             Self::YankRelativePath => "Yank relative path".into(),
@@ -737,6 +743,55 @@ impl KeyTrie {
         insert_into(&mut self.root, seq, action);
     }
 
+    /// Parses a key sequence specification and inserts `action` into the trie.
+    pub fn bind(&mut self, spec: &str, leader: char, action: KeyAction) {
+        if let Ok(seq) = parse_key_sequence(spec, leader) {
+            self.insert(&seq, action);
+        }
+    }
+
+    /// Resolves `seq` across a prioritized slice of keymap tries (highest priority first).
+    ///
+    /// A higher-priority `Matched` wins immediately; a higher-priority `Pending` defers
+    /// lower-priority matches so longer overlay sequences can complete; `NoMatch` falls
+    /// through to the next layer.
+    pub fn lookup_layered(tries: &[&KeyTrie], seq: &[KeyCombo]) -> LookupResult {
+        let mut any_pending = false;
+        for trie in tries {
+            match trie.lookup(seq) {
+                LookupResult::Matched(action) => {
+                    if !any_pending {
+                        return LookupResult::Matched(action);
+                    }
+                }
+                LookupResult::Pending => {
+                    any_pending = true;
+                }
+                LookupResult::NoMatch => {}
+            }
+        }
+        if any_pending {
+            LookupResult::Pending
+        } else {
+            LookupResult::NoMatch
+        }
+    }
+
+    /// Collects merged immediate children under `prefix` across prioritized tries
+    /// (for which-key guides). Earlier tries win on duplicate key combos.
+    pub fn children_layered(
+        tries: &[&KeyTrie],
+        prefix: &[KeyCombo],
+    ) -> Vec<(KeyCombo, Option<KeyAction>)> {
+        let mut merged: HashMap<KeyCombo, Option<KeyAction>> = HashMap::new();
+        for trie in tries {
+            for (combo, act) in trie.children(prefix) {
+                merged.entry(combo).or_insert(act);
+            }
+        }
+        merged.into_iter().collect()
+    }
+
     pub fn lookup(&self, seq: &[KeyCombo]) -> LookupResult {
         if seq.is_empty() {
             return LookupResult::NoMatch;
@@ -839,6 +894,7 @@ pub struct KeysConfig {
     #[serde(alias = "select")]
     pub visual: toml::Table,
     pub oil: toml::Table,
+    pub undotree: toml::Table,
     pub fugitive: toml::Table,
 }
 
@@ -849,6 +905,7 @@ pub struct Keymaps {
     pub insert: KeyTrie,
     pub visual: KeyTrie,
     pub oil: KeyTrie,
+    pub undotree: KeyTrie,
     pub fugitive: KeyTrie,
 }
 
@@ -859,6 +916,7 @@ impl KeysConfig {
         km.insert.load_toml_table(&self.insert, leader);
         km.visual.load_toml_table(&self.visual, leader);
         km.oil.load_toml_table(&self.oil, leader);
+        km.undotree.load_toml_table(&self.undotree, leader);
         km.fugitive.load_toml_table(&self.fugitive, leader);
         km
     }

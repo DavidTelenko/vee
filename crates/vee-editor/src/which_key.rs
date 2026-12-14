@@ -1,6 +1,6 @@
 use vee_ui::{BorderStyle, WhichKeyItem, WhichKeyPopup, WhichKeyPreset};
 
-use crate::editor::{Editor, Mode, Operator, Pending};
+use crate::editor::{Editor, Operator, Pending};
 use crate::fugitive::FugitivePrefix;
 
 fn item(key: &str, desc: &str) -> WhichKeyItem {
@@ -66,15 +66,10 @@ impl Editor {
         let border = BorderStyle::parse(&self.config.which_key.border);
         let nerd = self.config.nerd_font;
 
-        // 1. Custom keymap trie prefix (e.g. from `[keys.*]` in `config.toml`)
+        // 1. Layered keymap overlay prefix (user buffer-local -> special buffer -> user global)
         if !self.pending_custom_keys.is_empty() {
-            let trie = match self.mode {
-                Mode::Insert => &self.keymaps.insert,
-                Mode::Visual | Mode::VisualLine | Mode::VisualBlock => &self.keymaps.visual,
-                _ => &self.keymaps.normal,
-            };
             let combos: Vec<_> = self.pending_custom_keys.iter().map(|(c, _)| *c).collect();
-            let mut children = trie.children(&combos);
+            let mut children = self.custom_keymap_children(&combos);
             if !children.is_empty() {
                 let prefix_str: String = combos
                     .iter()

@@ -32,7 +32,113 @@ pub enum BufferKind {
     Scratch(String),
 }
 
+/// Classification of non-regular (special) buffer types that carry dedicated
+/// traits and contextual keymap overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecialBufferType {
+    Oil,
+    UndoTree,
+    GitStatus,
+    GitDiff,
+    GitBlame,
+    GitLog,
+    GitObject,
+    GitGrep,
+    Finder,
+    CommandWindow,
+}
+
+/// Behavioral traits describing how a buffer integrates with editing, saving,
+/// and reloading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferTraits {
+    /// Whether text edits are permitted by default.
+    pub modifiable: bool,
+    /// Whether the buffer appears in normal buffer lists/history.
+    pub listed: bool,
+    /// Whether `:e!` / reload can refresh this buffer.
+    pub reloadable: bool,
+    /// Whether automatic background saving applies to this buffer.
+    pub auto_save: bool,
+}
+
 impl BufferKind {
+    pub fn special_type(&self) -> Option<SpecialBufferType> {
+        match self {
+            BufferKind::File(_) | BufferKind::Scratch(_) | BufferKind::GitCommit { .. } => None,
+            BufferKind::Oil(_) => Some(SpecialBufferType::Oil),
+            BufferKind::UndoTree { .. } => Some(SpecialBufferType::UndoTree),
+            BufferKind::GitStatus(_) => Some(SpecialBufferType::GitStatus),
+            BufferKind::GitDiff { .. } => Some(SpecialBufferType::GitDiff),
+            BufferKind::GitBlame { .. } => Some(SpecialBufferType::GitBlame),
+            BufferKind::GitLog { .. } => Some(SpecialBufferType::GitLog),
+            BufferKind::GitObject { .. } => Some(SpecialBufferType::GitObject),
+            BufferKind::GitGrep { .. } => Some(SpecialBufferType::GitGrep),
+            BufferKind::FinderPrompt | BufferKind::FinderResults | BufferKind::FinderPreview => {
+                Some(SpecialBufferType::Finder)
+            }
+            BufferKind::CommandWindow => Some(SpecialBufferType::CommandWindow),
+        }
+    }
+
+    pub fn is_special(&self) -> bool {
+        self.special_type().is_some()
+    }
+
+    pub fn traits(&self) -> BufferTraits {
+        match self {
+            BufferKind::File(_) => BufferTraits {
+                modifiable: true,
+                listed: true,
+                reloadable: true,
+                auto_save: true,
+            },
+            BufferKind::Scratch(_) | BufferKind::GitCommit { .. } => BufferTraits {
+                modifiable: true,
+                listed: true,
+                reloadable: false,
+                auto_save: false,
+            },
+            BufferKind::Oil(_) => BufferTraits {
+                modifiable: true,
+                listed: true,
+                reloadable: true,
+                auto_save: false,
+            },
+            BufferKind::GitStatus(_)
+            | BufferKind::GitDiff { .. }
+            | BufferKind::GitBlame { .. }
+            | BufferKind::GitLog { .. }
+            | BufferKind::GitObject { .. }
+            | BufferKind::GitGrep { .. } => BufferTraits {
+                modifiable: false,
+                listed: true,
+                reloadable: true,
+                auto_save: false,
+            },
+            BufferKind::UndoTree { .. } => BufferTraits {
+                modifiable: false,
+                listed: false,
+                reloadable: false,
+                auto_save: false,
+            },
+            BufferKind::FinderPrompt | BufferKind::FinderResults | BufferKind::FinderPreview => {
+                BufferTraits {
+                    modifiable: false,
+                    listed: false,
+                    reloadable: false,
+                    auto_save: false,
+                }
+            }
+            BufferKind::CommandWindow => BufferTraits {
+                modifiable: true,
+                listed: false,
+                reloadable: false,
+                auto_save: false,
+            },
+        }
+    }
+
     pub fn display_name(&self) -> String {
         match self {
             BufferKind::File(p) => p

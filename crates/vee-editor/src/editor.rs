@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use vee_core::motion;
 use vee_core::{
     Assoc, Buffer, BufferId, BufferKind, Change, Cursor, CursorSet, DiagnosticSeverity,
-    HighlightSpan, RegisterBank, RegisterContent, Transaction, UndoNodeId,
+    HighlightSpan, RegisterBank, RegisterContent, SpecialBufferType, Transaction, UndoNodeId,
 };
 use vee_finder::{
     FffEngine, FinderGrepMode, PickerItem, PickerKind, filter_items, load_preview_data,
@@ -29,7 +29,8 @@ use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
 use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
 use crate::fugitive::FugitivePrefix;
 use crate::grapple::{GrappleStore, GrappleTag, resolve_scope};
-use crate::keymap::{KeyAction, KeyCombo, Keymaps, LookupResult};
+use crate::keymap::{KeyAction, KeyCombo, KeyTrie, Keymaps, LookupResult};
+use crate::special_buffer::SpecialBufferRegistry;
 use crate::window::{FocusDir, SplitDirection, SplitPlacement, WindowTree};
 
 mod prompt;
@@ -341,6 +342,7 @@ pub struct Editor {
     pub restart_args: Vec<String>,
     pub theme: Theme,
     pub keymaps: Keymaps,
+    pub special_buffers: SpecialBufferRegistry,
     pub(crate) pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
     pub(crate) pending_since: Option<std::time::Instant>,
     pub overlay: Option<Overlay>,
@@ -475,6 +477,7 @@ impl Editor {
 
         let theme = crate::config::load_theme(&config.theme);
         let keymaps = config.keys.compile(config.leader);
+        let special_buffers = SpecialBufferRegistry::new(config.leader);
         let saved_line_numbers = config.show_line_numbers;
         let saved_signcolumn = config.show_signcolumn;
         let saved_listchars_enabled = config.listchars.enabled;
@@ -521,6 +524,7 @@ impl Editor {
             restart_args: Vec::new(),
             theme,
             keymaps,
+            special_buffers,
             pending_custom_keys: Vec::new(),
             pending_since: None,
             overlay: None,
@@ -2635,60 +2639,115 @@ impl Editor {
         }
     }
 
-    fn has_custom_keymaps_for_current_mode(&self) -> bool {
+    /// Returns the prioritized keymap overlay layers active for the current mode and buffer
+    /// (highest priority first: user buffer-local override -> built-in special buffer overlay
+    /// -> user global override).
+    fn active_keymap_layers(&self, seq: Option<&[KeyCombo]>) -> ([Option<&KeyTrie>; 3], usize) {
+        let mut layers: [Option<&KeyTrie>; 3] = [None, None, None];
+        let mut len = 0;
+
+        let active = self.active();
+        let spec = self.special_buffers.for_kind(&active.kind);
+        let bypassed = match (spec, seq) {
+            (Some(s), Some(combos)) => s.should_bypass_key(combos, active),
+            _ => false,
+        };
+
         match self.mode {
             Mode::Normal => {
-                !self.keymaps.normal.is_empty()
-                    || (matches!(self.active().kind, BufferKind::Oil(_))
-                        && !self.keymaps.oil.is_empty())
-                    || (self.is_fugitive_buffer() && !self.keymaps.fugitive.is_empty())
+                if !bypassed {
+                    let user_buf = match active.kind.special_type() {
+                        Some(SpecialBufferType::Oil) => Some(&self.keymaps.oil),
+                        Some(SpecialBufferType::UndoTree) => Some(&self.keymaps.undotree),
+                        Some(
+                            SpecialBufferType::GitStatus
+                            | SpecialBufferType::GitDiff
+                            | SpecialBufferType::GitBlame
+                            | SpecialBufferType::GitLog
+                            | SpecialBufferType::GitObject
+                            | SpecialBufferType::GitGrep,
+                        ) => Some(&self.keymaps.fugitive),
+                        _ => None,
+                    };
+                    if let Some(t) = user_buf
+                        && !t.is_empty()
+                    {
+                        layers[len] = Some(t);
+                        len += 1;
+                    }
+                    if let Some(s) = spec
+                        && !s.normal_keymap().is_empty()
+                    {
+                        layers[len] = Some(s.normal_keymap());
+                        len += 1;
+                    }
+                }
+                if !self.keymaps.normal.is_empty() {
+                    layers[len] = Some(&self.keymaps.normal);
+                    len += 1;
+                }
             }
-            Mode::Insert => !self.keymaps.insert.is_empty(),
-            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => !self.keymaps.visual.is_empty(),
-            _ => false,
+            Mode::Insert => {
+                if !self.keymaps.insert.is_empty() {
+                    layers[len] = Some(&self.keymaps.insert);
+                    len += 1;
+                }
+            }
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                if !bypassed
+                    && let Some(s) = spec
+                    && !s.visual_keymap().is_empty()
+                {
+                    layers[len] = Some(s.visual_keymap());
+                    len += 1;
+                }
+                if !self.keymaps.visual.is_empty() {
+                    layers[len] = Some(&self.keymaps.visual);
+                    len += 1;
+                }
+            }
+            _ => {}
         }
+        (layers, len)
+    }
+
+    pub(crate) fn custom_keymap_children(
+        &self,
+        prefix: &[KeyCombo],
+    ) -> Vec<(KeyCombo, Option<KeyAction>)> {
+        let (layers, len) = self.active_keymap_layers(Some(prefix));
+        let mut refs: [&KeyTrie; 3] = [&self.keymaps.normal; 3];
+        for i in 0..len {
+            refs[i] = layers[i].unwrap();
+        }
+        KeyTrie::children_layered(&refs[..len], prefix)
+    }
+
+    fn has_custom_keymaps_for_current_mode(&self) -> bool {
+        let (_, len) = self.active_keymap_layers(None);
+        len > 0
     }
 
     fn lookup_custom_keymap(&self, seq: &[KeyCombo]) -> LookupResult {
-        match self.mode {
-            Mode::Normal => {
-                if matches!(self.active().kind, BufferKind::Oil(_)) && !self.keymaps.oil.is_empty()
-                {
-                    let suppress_hl = self.active().cursors.len() > 1
-                        && matches!(
-                            seq,
-                            [KeyCombo {
-                                code: KeyCode::Char('h' | 'l'),
-                                modifiers: KeyModifiers::NONE,
-                            }]
-                        );
-                    if !suppress_hl {
-                        let res = self.keymaps.oil.lookup(seq);
-                        if res != LookupResult::NoMatch {
-                            return res;
-                        }
-                    }
-                }
-                if self.is_fugitive_buffer() && !self.keymaps.fugitive.is_empty() {
-                    let res = self.keymaps.fugitive.lookup(seq);
-                    if let LookupResult::Matched(
-                        KeyAction::CmdlinePrefill(ref tpl) | KeyAction::ExCommand(ref tpl),
-                    ) = res
-                        && (tpl.contains('<') || tpl.contains('{'))
-                        && self.expand_fugitive_template(tpl).is_err()
-                    {
-                        return LookupResult::NoMatch;
-                    }
-                    if res != LookupResult::NoMatch {
-                        return res;
-                    }
-                }
-                self.keymaps.normal.lookup(seq)
-            }
-            Mode::Insert => self.keymaps.insert.lookup(seq),
-            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.keymaps.visual.lookup(seq),
-            _ => LookupResult::NoMatch,
+        let (layers, len) = self.active_keymap_layers(Some(seq));
+        if len == 0 {
+            return LookupResult::NoMatch;
         }
+        let mut refs: [&KeyTrie; 3] = [&self.keymaps.normal; 3];
+        for i in 0..len {
+            refs[i] = layers[i].unwrap();
+        }
+        let res = KeyTrie::lookup_layered(&refs[..len], seq);
+        if self.is_fugitive_buffer()
+            && let LookupResult::Matched(
+                KeyAction::CmdlinePrefill(ref tpl) | KeyAction::ExCommand(ref tpl),
+            ) = res
+            && (tpl.contains('<') || tpl.contains('{'))
+            && self.expand_fugitive_template(tpl).is_err()
+        {
+            return LookupResult::NoMatch;
+        }
+        res
     }
 
     fn execute_key_action<'a>(
@@ -3143,6 +3202,8 @@ impl Editor {
                 }
                 KeyAction::MulticursorDeletePrimary => self.active_mut().cursors.remove_primary(),
                 KeyAction::OpenUndotree => self.toggle_undotree(),
+                KeyAction::UndoTreeJump => self.undotree_jump_at_cursor(),
+                KeyAction::UndoTreeClose => self.undotree_close_active(),
                 KeyAction::ToggleZenMode => self.toggle_zen_mode(),
                 KeyAction::CloseAllBuffers => self.close_all_buffers(),
                 KeyAction::YankRelativePath => self.yank_relative_path(),
@@ -3363,13 +3424,9 @@ impl Editor {
 
         let kind = self.active().kind.clone();
 
-        // Buffer-local keymaps for Oil, GitStatus, Fugitive aux buffers, UndoTree
+        // Buffer-local keymaps for legacy Fugitive buffers (Oil & UndoTree use SpecialBuffer overlays)
         if matches!(self.pending, Pending::None) {
-            if let BufferKind::Oil(_) = &kind {
-                if self.handle_oil_normal_key(key).await {
-                    return;
-                }
-            } else if let BufferKind::GitStatus(_) = &kind {
+            if let BufferKind::GitStatus(_) = &kind {
                 if self.handle_fugitive_normal_key(key).await {
                     return;
                 }
@@ -3382,10 +3439,6 @@ impl Editor {
                     | BufferKind::GitGrep { .. }
             ) {
                 if self.handle_fugitive_aux_normal_key(key).await {
-                    return;
-                }
-            } else if let BufferKind::UndoTree { .. } = &kind {
-                if self.handle_undotree_normal_key(key) {
                     return;
                 }
             }
@@ -3628,21 +3681,6 @@ impl Editor {
                             op: Operator::Comment,
                             op_count,
                         };
-                    }
-                    KeyCode::Char('.') => {
-                        if let BufferKind::Oil(dir) = self.active().kind.clone() {
-                            let show = !self
-                                .oil_views
-                                .get(&self.active_buffer)
-                                .map(|v| v.show_hidden)
-                                .unwrap_or(true);
-                            let _ = self.open_oil(&dir, show);
-                        }
-                    }
-                    KeyCode::Char('?') => {
-                        if matches!(self.active().kind, BufferKind::Oil(_)) {
-                            self.show_oil_help();
-                        }
                     }
                     _ => {}
                 }
@@ -4784,96 +4822,6 @@ impl Editor {
         }
     }
 
-    async fn handle_oil_normal_key(&mut self, key: KeyEvent) -> bool {
-        let id = self.active_buffer;
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                // `<C-l>` refreshes oil directory (oil.lua)
-                KeyCode::Char('l') => {
-                    if matches!(self.active().kind, BufferKind::Oil(_)) {
-                        self.refresh_oil_buffer(id);
-                        self.clamp_oil_cursors();
-                        self.status_message = "oil: refreshed".into();
-                    }
-                    return true;
-                }
-                // `<C-c>` closes oil buffer (oil.lua)
-                KeyCode::Char('c') => {
-                    if let Some(prev) = self.previous_buffer {
-                        self.switch_buffer(prev);
-                    }
-                    return true;
-                }
-                // `<C-s>` opens entry in vertical split (oil.lua)
-                KeyCode::Char('s') => {
-                    self.oil_select_at_cursor(Some(SplitDirection::Vertical)).await;
-                    return true;
-                }
-                // `<C-h>` opens entry in horizontal split (oil.lua)
-                KeyCode::Char('h') => {
-                    self.oil_select_at_cursor(Some(SplitDirection::Horizontal)).await;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return false;
-        }
-        match key.code {
-            // `<CR>` and `l` open entry (oil.lua); in multicursor mode `l` falls back to default motion
-            KeyCode::Enter => {
-                self.oil_select_at_cursor(None).await;
-                true
-            }
-            KeyCode::Char('l') => {
-                if self.active().cursors.len() > 1 {
-                    return false;
-                }
-                self.oil_select_at_cursor(None).await;
-                true
-            }
-            // `h` and `-` open parent directory (oil.lua); in multicursor mode `h` falls back to default motion
-            KeyCode::Char('h') => {
-                if self.active().cursors.len() > 1 {
-                    return false;
-                }
-                self.open_oil_parent_of_active();
-                true
-            }
-            KeyCode::Char('-') => {
-                self.open_oil_parent_of_active();
-                true
-            }
-            // `_` opens workspace root / cwd (oil.lua)
-            KeyCode::Char('_') => {
-                let show = self
-                    .oil_views
-                    .get(&id)
-                    .map(|v| v.show_hidden)
-                    .unwrap_or(true);
-                let root = self.workspace_root.clone();
-                let _ = self.open_oil(&root, show);
-                true
-            }
-            // `~` sets current oil directory as workspace root (oil.lua actions.tcd)
-            KeyCode::Char('~') => {
-                if let BufferKind::Oil(dir) = self.active().kind.clone() {
-                    self.set_workspace_root(dir);
-                }
-                true
-            }
-            KeyCode::Char('?') => {
-                self.show_oil_help();
-                true
-            }
-            _ => false,
-        }
-    }
-
     fn show_oil_help(&mut self) {
         self.overlay = Some(Overlay::Popup {
             title: "oil.nvim Help".into(),
@@ -4892,46 +4840,40 @@ impl Editor {
         });
     }
 
-    fn handle_undotree_normal_key(&mut self, key: KeyEvent) -> bool {
+    fn undotree_jump_at_cursor(&mut self) {
         let id = self.active_buffer;
-        match key.code {
-            KeyCode::Enter => {
-                let line = self
-                    .active()
-                    .cursor_line_col(self.active().cursors.primary().head)
-                    .0;
-                if let Some((target_id, mapping)) = self.undotree_maps.get(&id).cloned() {
-                    if let Some(Some(node_id)) = mapping.get(line).copied() {
-                        if let Some(target_buf) = self.buffers.get_mut(&target_id) {
-                            if let Some(cursors) =
-                                target_buf.undo_tree.jump_to(&mut target_buf.rope, node_id)
-                            {
-                                target_buf.cursors = cursors;
-                                target_buf.version += 1;
-                                target_buf.dirty = !target_buf.undo_tree.is_at_saved();
-                            }
-                            let (txt, new_map) = target_buf.undo_tree.render_tree();
-                            self.undotree_maps.insert(id, (target_id, new_map));
-                            if let Some(ut_buf) = self.buffers.get_mut(&id) {
-                                ut_buf.set_virtual_content(&txt);
-                            }
-                            self.status_message =
-                                format!("Undotree: jumped buffer to node #{}", node_id.0);
-                        }
-                        self.resync_buffer_after_undo(target_id);
-                    }
+        let line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+        if let Some((target_id, mapping)) = self.undotree_maps.get(&id).cloned()
+            && let Some(Some(node_id)) = mapping.get(line).copied()
+        {
+            if let Some(target_buf) = self.buffers.get_mut(&target_id) {
+                if let Some(cursors) =
+                    target_buf.undo_tree.jump_to(&mut target_buf.rope, node_id)
+                {
+                    target_buf.cursors = cursors;
+                    target_buf.version += 1;
+                    target_buf.dirty = !target_buf.undo_tree.is_at_saved();
                 }
-                true
-            }
-            KeyCode::Char('q') => {
-                if !self.window_close() {
-                    if let Some(target_id) = self.undotree_maps.get(&id).map(|(t, _)| *t) {
-                        self.switch_buffer(target_id);
-                    }
+                let (txt, new_map) = target_buf.undo_tree.render_tree();
+                self.undotree_maps.insert(id, (target_id, new_map));
+                if let Some(ut_buf) = self.buffers.get_mut(&id) {
+                    ut_buf.set_virtual_content(&txt);
                 }
-                true
+                self.status_message = format!("Undotree: jumped buffer to node #{}", node_id.0);
             }
-            _ => false,
+            self.resync_buffer_after_undo(target_id);
+        }
+    }
+
+    fn undotree_close_active(&mut self) {
+        let id = self.active_buffer;
+        if !self.window_close()
+            && let Some(target_id) = self.undotree_maps.get(&id).map(|(t, _)| *t)
+        {
+            self.switch_buffer(target_id);
         }
     }
 
@@ -9269,6 +9211,7 @@ impl Editor {
     pub fn apply_config(&mut self, cfg: EditorConfig, langs: LanguagesConfig) {
         self.theme = crate::config::load_theme(&cfg.theme);
         self.keymaps = cfg.keys.compile(cfg.leader);
+        self.special_buffers = SpecialBufferRegistry::new(cfg.leader);
         self.saved_line_numbers = cfg.show_line_numbers;
         self.saved_signcolumn = cfg.show_signcolumn;
         self.saved_listchars_enabled = cfg.listchars.enabled;

@@ -7,5 +7,6 @@ pub mod fugitive;
 pub mod grapple;
 pub mod keyboard;
 pub mod keymap;
+pub mod special_buffer;
 pub mod which_key;
 pub mod window;

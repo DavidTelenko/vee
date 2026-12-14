@@ -7,8 +7,8 @@ pub mod transaction;
 pub mod undotree;
 
 pub use buffer::{
-    Buffer, BufferId, BufferKind, Diagnostic, DiagnosticSeverity, GitSignKind, HighlightSpan,
-    detect_language_from_path,
+    Buffer, BufferId, BufferKind, BufferTraits, Diagnostic, DiagnosticSeverity, GitSignKind,
+    HighlightSpan, SpecialBufferType, detect_language_from_path,
 };
 pub use registers::{RegisterBank, RegisterContent};
 pub use selection::{Cursor, CursorSet};
