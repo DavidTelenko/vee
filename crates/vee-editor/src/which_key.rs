@@ -171,6 +171,9 @@ impl Editor {
                 vec![
                     item("f", "Format buffer"),
                     item("r", "Replace word"),
+                    item("n", "LSP rename"),
+                    item("e", "LSP extract"),
+                    item("i", "LSP inline"),
                 ],
             ),
             Pending::LeaderFile => (

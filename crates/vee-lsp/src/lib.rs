@@ -39,12 +39,59 @@ pub struct HoverResponse {
     pub range: Option<HoverRange>,
 }
 
+/// A single LSP `TextEdit` with 0-based lines and UTF-16 character columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextEdit {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub new_text: String,
+}
+
+/// File-level resource operations inside an LSP `WorkspaceEdit.documentChanges`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceOp {
+    Create { path: PathBuf, overwrite: bool },
+    Rename { old_path: PathBuf, new_path: PathBuf, overwrite: bool },
+    Delete { path: PathBuf, recursive: bool },
+}
+
+/// Parsed LSP `WorkspaceEdit` supporting both `changes` and `documentChanges`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceEdit {
+    pub file_edits: Vec<(PathBuf, Vec<LspTextEdit>)>,
+    pub resource_ops: Vec<ResourceOp>,
+}
+
+/// Result of `textDocument/prepareRename`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareRenameResult {
+    pub range: Option<HoverRange>,
+    pub placeholder: Option<String>,
+}
+
+/// A single item returned by `textDocument/codeAction`.
+#[derive(Debug, Clone)]
+pub struct CodeActionItem {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub edit: Option<WorkspaceEdit>,
+    pub command: Option<(String, Vec<Value>)>,
+    pub raw: Value,
+}
+
 /// Server-initiated events delivered to the editor's async event loop.
 pub enum LspEvent {
     Diagnostics {
         path: PathBuf,
         version: Option<i64>,
         diagnostics: Vec<Diagnostic>,
+    },
+    ApplyEdit {
+        label: Option<String>,
+        edit: WorkspaceEdit,
     },
     ClientReady {
         language: String,
@@ -65,6 +112,10 @@ pub struct LspClient {
     next_id: AtomicI64,
     save_include_text: AtomicBool,
     document_formatting_provider: AtomicBool,
+    rename_provider: AtomicBool,
+    rename_prepare_provider: AtomicBool,
+    code_action_provider: AtomicBool,
+    code_action_resolve_provider: AtomicBool,
     outbound_tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
     uri_cache: StdRwLock<HashMap<PathBuf, Arc<str>>>,
@@ -176,6 +227,23 @@ impl LspClient {
                                 .map_or(0, |a| a.len());
                             Value::Array(vec![Value::Null; count])
                         }
+                        "workspace/applyEdit" => {
+                            let applied = msg
+                                .get("params")
+                                .and_then(|p| p.get("edit"))
+                                .and_then(parse_workspace_edit)
+                                .is_some_and(|edit| {
+                                    let label = msg
+                                        .get("params")
+                                        .and_then(|p| p.get("label"))
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from);
+                                    events_tx
+                                        .send(LspEvent::ApplyEdit { label, edit })
+                                        .is_ok()
+                                });
+                            json!({ "applied": applied })
+                        }
                         _ => Value::Null,
                     };
                     let reply = json!({
@@ -197,6 +265,10 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             save_include_text: AtomicBool::new(false),
             document_formatting_provider: AtomicBool::new(false),
+            rename_provider: AtomicBool::new(false),
+            rename_prepare_provider: AtomicBool::new(false),
+            code_action_provider: AtomicBool::new(false),
+            code_action_resolve_provider: AtomicBool::new(false),
             outbound_tx,
             pending,
             uri_cache: StdRwLock::new(HashMap::new()),
@@ -268,6 +340,11 @@ impl LspClient {
                     "rootUri": root_uri,
                     "capabilities": {
                         "workspace": {
+                            "applyEdit": true,
+                            "workspaceEdit": {
+                                "documentChanges": true,
+                                "resourceOperations": ["create", "rename", "delete"]
+                            },
                             "didChangeWatchedFiles": { "dynamicRegistration": true }
                         },
                         "textDocument": {
@@ -279,26 +356,69 @@ impl LspClient {
                             },
                             "hover": { "contentFormat": ["markdown", "plaintext"] },
                             "completion": { "completionItem": { "snippetSupport": false } },
-                            "publishDiagnostics": { "versionSupport": true }
+                            "publishDiagnostics": { "versionSupport": true },
+                            "rename": {
+                                "dynamicRegistration": false,
+                                "prepareSupport": true
+                            },
+                            "codeAction": {
+                                "dynamicRegistration": false,
+                                "isPreferredSupport": true,
+                                "resolveSupport": { "properties": ["edit"] },
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {
+                                        "valueSet": [
+                                            "",
+                                            "quickfix",
+                                            "refactor",
+                                            "refactor.extract",
+                                            "refactor.inline",
+                                            "refactor.rewrite",
+                                            "source",
+                                            "source.organizeImports"
+                                        ]
+                                    }
+                                }
+                            }
                         }
                     }
                 }),
             )
             .await?;
-        let include_text = res
-            .get("capabilities")
+        let caps = res.get("capabilities");
+        let include_text = caps
             .and_then(|c| c.get("textDocumentSync"))
             .and_then(|sync| sync.get("save"))
             .and_then(|save| save.get("includeText"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         self.save_include_text.store(include_text, Ordering::Relaxed);
-        let fmt_provider = res
-            .get("capabilities")
+        let fmt_provider = caps
             .and_then(|c| c.get("documentFormattingProvider"))
             .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
         self.document_formatting_provider
             .store(fmt_provider, Ordering::Relaxed);
+        let rename_cap = caps.and_then(|c| c.get("renameProvider"));
+        let rename_provider =
+            rename_cap.is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        let rename_prepare = rename_cap
+            .and_then(|v| v.get("prepareProvider"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.rename_provider
+            .store(rename_provider, Ordering::Relaxed);
+        self.rename_prepare_provider
+            .store(rename_prepare, Ordering::Relaxed);
+        let ca_cap = caps.and_then(|c| c.get("codeActionProvider"));
+        let ca_provider = ca_cap.is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        let ca_resolve = ca_cap
+            .and_then(|v| v.get("resolveProvider"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.code_action_provider
+            .store(ca_provider, Ordering::Relaxed);
+        self.code_action_resolve_provider
+            .store(ca_resolve, Ordering::Relaxed);
         self.notify("initialized", json!({}))?;
         Ok(res)
     }
@@ -306,6 +426,22 @@ impl LspClient {
     /// Returns whether the server advertised `documentFormattingProvider` during `initialize`.
     pub fn supports_formatting(&self) -> bool {
         self.document_formatting_provider.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_rename(&self) -> bool {
+        self.rename_provider.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_prepare_rename(&self) -> bool {
+        self.rename_prepare_provider.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_code_action(&self) -> bool {
+        self.code_action_provider.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_code_action_resolve(&self) -> bool {
+        self.code_action_resolve_provider.load(Ordering::Relaxed)
     }
 
     pub fn did_open(&self, path: &Path, language_id: &str, version: i32, text: &str) -> Result<()> {
@@ -579,6 +715,310 @@ impl LspClient {
         }
         Ok(edits)
     }
+
+    pub async fn prepare_rename(
+        &self,
+        path: &Path,
+        line: usize,
+        col: usize,
+    ) -> Result<Option<PrepareRenameResult>> {
+        let uri = self.cached_uri(path)?;
+        let res = self
+            .request(
+                "textDocument/prepareRename",
+                json!({
+                    "textDocument": { "uri": uri.as_ref() },
+                    "position": { "line": line, "character": col }
+                }),
+            )
+            .await?;
+        Ok(parse_prepare_rename(&res))
+    }
+
+    pub async fn rename(
+        &self,
+        path: &Path,
+        line: usize,
+        col: usize,
+        new_name: &str,
+    ) -> Result<Option<WorkspaceEdit>> {
+        let uri = self.cached_uri(path)?;
+        let res = self
+            .request(
+                "textDocument/rename",
+                json!({
+                    "textDocument": { "uri": uri.as_ref() },
+                    "position": { "line": line, "character": col },
+                    "newName": new_name
+                }),
+            )
+            .await?;
+        Ok(parse_workspace_edit(&res))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn code_actions(
+        &self,
+        path: &Path,
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+        only_kinds: Option<&[&str]>,
+        diagnostics: &[Diagnostic],
+    ) -> Result<Vec<CodeActionItem>> {
+        let uri = self.cached_uri(path)?;
+        let lsp_diags: Vec<Value> = diagnostics
+            .iter()
+            .filter(|d| d.end_line >= start_line && d.line <= end_line)
+            .map(|d| {
+                let sev = match d.severity {
+                    DiagnosticSeverity::Error => 1,
+                    DiagnosticSeverity::Warning => 2,
+                    DiagnosticSeverity::Info => 3,
+                    DiagnosticSeverity::Hint => 4,
+                };
+                let mut obj = json!({
+                    "range": {
+                        "start": { "line": d.line, "character": d.col },
+                        "end": { "line": d.end_line, "character": d.end_col }
+                    },
+                    "severity": sev,
+                    "message": d.message,
+                });
+                if let Some(src) = &d.source {
+                    obj["source"] = json!(src);
+                }
+                if let Some(code) = &d.code {
+                    obj["code"] = json!(code);
+                }
+                obj
+            })
+            .collect();
+        let mut context = json!({ "diagnostics": lsp_diags });
+        if let Some(kinds) = only_kinds {
+            context["only"] = json!(kinds);
+        }
+        let res = self
+            .request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": uri.as_ref() },
+                    "range": {
+                        "start": { "line": start_line, "character": start_col },
+                        "end": { "line": end_line, "character": end_col }
+                    },
+                    "context": context
+                }),
+            )
+            .await?;
+        Ok(parse_code_actions(&res))
+    }
+
+    pub async fn resolve_code_action(&self, raw: Value) -> Result<Option<CodeActionItem>> {
+        let res = self.request("codeAction/resolve", raw).await?;
+        Ok(parse_single_code_action(&res))
+    }
+
+    pub async fn execute_command(&self, command: &str, arguments: Vec<Value>) -> Result<Value> {
+        self.request(
+            "workspace/executeCommand",
+            json!({
+                "command": command,
+                "arguments": arguments
+            }),
+        )
+        .await
+    }
+}
+
+pub fn parse_prepare_rename(val: &Value) -> Option<PrepareRenameResult> {
+    if val.is_null() {
+        return None;
+    }
+    if val.get("defaultBehavior").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(PrepareRenameResult {
+            range: None,
+            placeholder: None,
+        });
+    }
+    let range_val = val.get("range").unwrap_or(val);
+    let range = parse_hover_range(range_val);
+    let placeholder = val
+        .get("placeholder")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    if range.is_some() || placeholder.is_some() {
+        Some(PrepareRenameResult { range, placeholder })
+    } else {
+        None
+    }
+}
+
+fn parse_hover_range(range: &Value) -> Option<HoverRange> {
+    let s = range.get("start")?;
+    let e = range.get("end")?;
+    Some(HoverRange {
+        start_line: s.get("line")?.as_u64()? as usize,
+        start_col: s.get("character")?.as_u64()? as usize,
+        end_line: e.get("line")?.as_u64()? as usize,
+        end_col: e.get("character")?.as_u64()? as usize,
+    })
+}
+
+fn parse_text_edits(arr: &[Value]) -> Vec<LspTextEdit> {
+    let mut edits = Vec::new();
+    for e in arr {
+        let Some(range) = e.get("range") else {
+            continue;
+        };
+        let Some(s) = range.get("start") else {
+            continue;
+        };
+        let Some(end) = range.get("end") else {
+            continue;
+        };
+        edits.push(LspTextEdit {
+            start_line: s["line"].as_u64().unwrap_or(0) as usize,
+            start_col: s["character"].as_u64().unwrap_or(0) as usize,
+            end_line: end["line"].as_u64().unwrap_or(0) as usize,
+            end_col: end["character"].as_u64().unwrap_or(0) as usize,
+            new_text: e["newText"].as_str().unwrap_or("").to_string(),
+        });
+    }
+    edits
+}
+
+pub fn parse_workspace_edit(val: &Value) -> Option<WorkspaceEdit> {
+    if val.is_null() || !val.is_object() {
+        return None;
+    }
+    let mut out = WorkspaceEdit::default();
+    if let Some(doc_changes) = val.get("documentChanges").and_then(|v| v.as_array()) {
+        for item in doc_changes {
+            if let Some(kind) = item.get("kind").and_then(|v| v.as_str()) {
+                match kind {
+                    "create" => {
+                        if let Some(uri) = item.get("uri").and_then(|v| v.as_str())
+                            && let Some(path) = uri_to_path(uri)
+                        {
+                            let overwrite = item
+                                .get("options")
+                                .and_then(|o| o.get("overwrite"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            out.resource_ops.push(ResourceOp::Create { path, overwrite });
+                        }
+                    }
+                    "rename" => {
+                        if let (Some(old_u), Some(new_u)) = (
+                            item.get("oldUri").and_then(|v| v.as_str()),
+                            item.get("newUri").and_then(|v| v.as_str()),
+                        ) && let (Some(old_path), Some(new_path)) =
+                            (uri_to_path(old_u), uri_to_path(new_u))
+                        {
+                            let overwrite = item
+                                .get("options")
+                                .and_then(|o| o.get("overwrite"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            out.resource_ops.push(ResourceOp::Rename {
+                                old_path,
+                                new_path,
+                                overwrite,
+                            });
+                        }
+                    }
+                    "delete" => {
+                        if let Some(uri) = item.get("uri").and_then(|v| v.as_str())
+                            && let Some(path) = uri_to_path(uri)
+                        {
+                            let recursive = item
+                                .get("options")
+                                .and_then(|o| o.get("recursive"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            out.resource_ops.push(ResourceOp::Delete { path, recursive });
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(uri) = item
+                .get("textDocument")
+                .and_then(|td| td.get("uri"))
+                .and_then(|v| v.as_str())
+                && let Some(path) = uri_to_path(uri)
+                && let Some(edits_arr) = item.get("edits").and_then(|v| v.as_array())
+            {
+                let edits = parse_text_edits(edits_arr);
+                if !edits.is_empty() {
+                    out.file_edits.push((path, edits));
+                }
+            }
+        }
+    } else if let Some(changes) = val.get("changes").and_then(|v| v.as_object()) {
+        for (uri, edits_val) in changes {
+            if let Some(path) = uri_to_path(uri)
+                && let Some(arr) = edits_val.as_array()
+            {
+                let edits = parse_text_edits(arr);
+                if !edits.is_empty() {
+                    out.file_edits.push((path, edits));
+                }
+            }
+        }
+    }
+    if out.file_edits.is_empty() && out.resource_ops.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn parse_command(val: &Value) -> Option<(String, Vec<Value>)> {
+    let cmd = val.get("command")?.as_str()?.to_string();
+    let args = val
+        .get("arguments")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Some((cmd, args))
+}
+
+pub fn parse_single_code_action(item: &Value) -> Option<CodeActionItem> {
+    let title = item.get("title")?.as_str()?.to_string();
+    if item.get("command").is_some_and(|v| v.is_string()) {
+        let command = parse_command(item);
+        return Some(CodeActionItem {
+            title,
+            kind: None,
+            is_preferred: false,
+            edit: None,
+            command,
+            raw: item.clone(),
+        });
+    }
+    let kind = item.get("kind").and_then(|v| v.as_str()).map(String::from);
+    let is_preferred = item
+        .get("isPreferred")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let edit = item.get("edit").and_then(parse_workspace_edit);
+    let command = item.get("command").and_then(parse_command);
+    Some(CodeActionItem {
+        title,
+        kind,
+        is_preferred,
+        edit,
+        command,
+        raw: item.clone(),
+    })
+}
+
+pub fn parse_code_actions(val: &Value) -> Vec<CodeActionItem> {
+    val.as_array()
+        .map(|arr| arr.iter().filter_map(parse_single_code_action).collect())
+        .unwrap_or_default()
 }
 
 fn path_to_uri(path: &Path) -> Result<String> {
@@ -936,5 +1376,76 @@ mod tests {
             }
             _ => panic!("expected cleared diagnostics after save"),
         }
+    }
+
+    #[test]
+    fn parse_workspace_edit_prepare_rename_and_code_actions() {
+        let p1 = std::env::temp_dir().join("vee_lsp_refactor_a.rs");
+        let p2 = std::env::temp_dir().join("vee_lsp_refactor_b.rs");
+        let u1 = Url::from_file_path(&p1).unwrap().to_string();
+        let u2 = Url::from_file_path(&p2).unwrap().to_string();
+
+        let doc_edit = parse_workspace_edit(&json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": u1, "version": 1 },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 7 } },
+                        "newText": "bar"
+                    }]
+                },
+                {
+                    "kind": "create",
+                    "uri": u2,
+                    "options": { "overwrite": true }
+                }
+            ]
+        }))
+        .expect("should parse documentChanges");
+        assert_eq!(doc_edit.file_edits.len(), 1);
+        assert_eq!(doc_edit.file_edits[0].0, p1);
+        assert_eq!(doc_edit.file_edits[0].1[0].new_text, "bar");
+        assert_eq!(
+            doc_edit.resource_ops,
+            vec![ResourceOp::Create {
+                path: p2.clone(),
+                overwrite: true
+            }]
+        );
+
+        let prep = parse_prepare_rename(&json!({
+            "range": { "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 5 } },
+            "placeholder": "foo"
+        }))
+        .expect("should parse prepareRename");
+        assert_eq!(prep.placeholder.as_deref(), Some("foo"));
+        assert_eq!(prep.range.unwrap().start_line, 1);
+
+        let actions = parse_code_actions(&json!([
+            {
+                "title": "Extract into function",
+                "kind": "refactor.extract",
+                "isPreferred": true,
+                "edit": {
+                    "changes": {
+                        u1: [{
+                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                            "newText": "extracted()"
+                        }]
+                    }
+                }
+            },
+            {
+                "title": "Inline variable",
+                "kind": "refactor.inline",
+                "command": { "title": "inline", "command": "ra.inline", "arguments": [1] }
+            }
+        ]));
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].kind.as_deref(), Some("refactor.extract"));
+        assert!(actions[0].is_preferred);
+        assert!(actions[0].edit.is_some());
+        assert_eq!(actions[1].kind.as_deref(), Some("refactor.inline"));
+        assert_eq!(actions[1].command.as_ref().unwrap().0, "ra.inline");
     }
 }

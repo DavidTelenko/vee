@@ -39,6 +39,7 @@ pub use prompt::PromptKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorPopupKind {
     LspHover,
+    LspRename,
     DiagnosticFloat,
     GitHunkPreview,
     GitBlameLine,
@@ -64,6 +65,14 @@ pub enum CmdKind {
     SearchForward,
     SearchBackward,
     HopPattern { for_visual: bool },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodeActionMenuState {
+    pub title: String,
+    pub language: String,
+    pub items: Vec<vee_lsp::CodeActionItem>,
+    pub selected: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +345,7 @@ pub struct Editor {
     pub(crate) pending_since: Option<std::time::Instant>,
     pub overlay: Option<Overlay>,
     pub cursor_popup: Option<CursorPopupState>,
+    code_action_menu: Option<CodeActionMenuState>,
 
     // Navigation & UI state (per-buffer jumplist + buffer history + Zen mode + viewport height)
     pub jumplist: Vec<(BufferId, usize)>,
@@ -514,6 +524,7 @@ impl Editor {
             pending_since: None,
             overlay: None,
             cursor_popup: None,
+            code_action_menu: None,
             jumplist: Vec::new(),
             jump_index: 0,
             buffer_history: Vec::new(),
@@ -2006,6 +2017,10 @@ impl Editor {
                         }
                     }
                 }
+                LspEvent::ApplyEdit { label, edit } => {
+                    let lbl = label.as_deref().unwrap_or("lsp applyEdit");
+                    self.apply_workspace_edit(edit, lbl);
+                }
                 LspEvent::ClientReady { language, client } => {
                     self.lsp_spawning.remove(&language);
                     // Send didOpen once for any open buffers of this language (with latest text & version).
@@ -2194,6 +2209,12 @@ impl Editor {
             return;
         }
 
+        // 2c. Active LSP code-action picker menu
+        if self.code_action_menu.is_some() {
+            self.handle_code_action_menu_key(key).await;
+            return;
+        }
+
         // 3. Active Popup overlay (Esc/q/Alt+o dismisses)
         if matches!(self.overlay, Some(Overlay::Popup { .. }))
             && (matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
@@ -2203,7 +2224,21 @@ impl Editor {
             return;
         }
 
-        // 3b. Active "on cursor" popup: Esc/q in Normal mode dismisses (both unfocused and focused)
+        // 3b. Active "on cursor" popup:
+        // - LspRename floating buffer input: `<CR>` in Insert/Normal confirms and applies rename
+        if self
+            .cursor_popup
+            .as_ref()
+            .is_some_and(|p| p.kind == CursorPopupKind::LspRename && p.focused)
+            && matches!(self.mode, Mode::Insert | Mode::Normal)
+            && self.pending == Pending::None
+            && self.pending_custom_keys.is_empty()
+            && key.code == KeyCode::Enter
+        {
+            self.lsp_rename_confirm().await;
+            return;
+        }
+        // - Esc/q in Normal mode dismisses (both unfocused and focused)
         if self.cursor_popup.is_some()
             && self.mode == Mode::Normal
             && self.pending == Pending::None
@@ -2869,6 +2904,16 @@ impl Editor {
                 KeyAction::LspGotoDefinition => self.lsp_goto_definition().await,
                 KeyAction::LspReferences => self.lsp_references().await,
                 KeyAction::LspHover => self.lsp_hover().await,
+                KeyAction::LspRename => self.lsp_rename_start().await,
+                KeyAction::LspCodeAction => self.lsp_code_actions(None, is_visual).await,
+                KeyAction::LspRefactorExtract => {
+                    self.lsp_code_actions(Some(&["refactor.extract"]), is_visual)
+                        .await
+                }
+                KeyAction::LspRefactorInline => {
+                    self.lsp_code_actions(Some(&["refactor.inline"]), is_visual)
+                        .await
+                }
                 KeyAction::DiagnosticFloat => self.show_diagnostic_float(),
                 KeyAction::FormatBuffer => {
                     self.format_active_buffer(false).await;
@@ -3649,7 +3694,15 @@ impl Editor {
                         self.mode = Mode::Command(CmdKind::Ex);
                     }
                     KeyCode::Char('n') => {
-                        self.status_message = "LSP rename: use :%s/old/new/g or <leader>rr".into();
+                        self.lsp_rename_start().await;
+                    }
+                    KeyCode::Char('e') => {
+                        self.lsp_code_actions(Some(&["refactor.extract"]), false)
+                            .await;
+                    }
+                    KeyCode::Char('i') => {
+                        self.lsp_code_actions(Some(&["refactor.inline"]), false)
+                            .await;
                     }
                     _ => {}
                 }
@@ -9237,6 +9290,14 @@ impl Editor {
     }
 
     pub(crate) async fn save_active_buffer_with(&mut self, path_override: Option<&str>, force: bool) {
+        if self
+            .cursor_popup
+            .as_ref()
+            .is_some_and(|p| p.kind == CursorPopupKind::LspRename && p.focused)
+        {
+            self.lsp_rename_confirm().await;
+            return;
+        }
         let id = self.active_buffer;
         let kind = self.active().kind.clone();
 
@@ -9630,6 +9691,444 @@ impl Editor {
         });
     }
 
+    /// Converts an LSP UTF-16 column offset on `line` into a Rope char offset.
+    fn utf16_col_to_char_offset(rope: &ropey::Rope, line: usize, utf16_col: usize) -> usize {
+        let max_line = rope.len_lines().saturating_sub(1);
+        let clamped_line = line.min(max_line);
+        let line_start = rope.line_to_char(clamped_line);
+        let line_slice = rope.line(clamped_line);
+        let mut u16_acc = 0usize;
+        let mut char_off = 0usize;
+        for ch in line_slice.chars() {
+            if ch == '\n' || ch == '\r' || u16_acc >= utf16_col {
+                break;
+            }
+            u16_acc += ch.len_utf16();
+            char_off += 1;
+        }
+        (line_start + char_off).min(rope.len_chars())
+    }
+
+    /// Converts a char column on `line` to a UTF-16 column offset for LSP requests.
+    fn char_col_to_utf16(rope: &ropey::Rope, line: usize, char_col: usize) -> usize {
+        if line >= rope.len_lines() {
+            return 0;
+        }
+        rope.line(line)
+            .chars()
+            .take(char_col)
+            .map(char::len_utf16)
+            .sum()
+    }
+
+    /// Applies an LSP `WorkspaceEdit` (text edits across open & unopened files + resource ops).
+    /// Returns `(files_touched, edits_applied)`.
+    pub fn apply_workspace_edit(&mut self, edit: vee_lsp::WorkspaceEdit, label: &str) -> (usize, usize) {
+        let mut files_touched = 0usize;
+        let mut edits_applied = 0usize;
+
+        for (path, lsp_edits) in edit.file_edits {
+            if lsp_edits.is_empty() {
+                continue;
+            }
+            // Find existing open buffer or load the file into a buffer so edits are undoable
+            let buf_id = self
+                .buffers
+                .iter()
+                .find_map(|(&id, b)| {
+                    b.kind
+                        .file_path()
+                        .is_some_and(|p| p == path.as_path())
+                        .then_some(id)
+                })
+                .or_else(|| {
+                    let text = std::fs::read_to_string(&path).ok()?;
+                    let id = self.create_buffer(BufferKind::File(path.clone()), &text);
+                    if let Ok(meta) = std::fs::metadata(&path)
+                        && let Ok(mtime) = meta.modified()
+                    {
+                        self.buffer_mtimes.insert(id, mtime);
+                    }
+                    Some(id)
+                });
+            let Some(buf_id) = buf_id else {
+                continue;
+            };
+            let changes: Vec<Change> = {
+                let rope = &self.buffers[&buf_id].rope;
+                lsp_edits
+                    .into_iter()
+                    .map(|e| {
+                        let from = Self::utf16_col_to_char_offset(rope, e.start_line, e.start_col);
+                        let to = Self::utf16_col_to_char_offset(rope, e.end_line, e.end_col);
+                        Change::new(from.min(to), from.max(to), e.new_text)
+                    })
+                    .collect()
+            };
+            if !changes.is_empty() {
+                edits_applied += changes.len();
+                files_touched += 1;
+                self.apply_tx_to_buffer(
+                    buf_id,
+                    Transaction::from_changes(changes),
+                    label,
+                    Assoc::Before,
+                );
+            }
+        }
+
+        for op in edit.resource_ops {
+            match op {
+                vee_lsp::ResourceOp::Create { path, overwrite } => {
+                    if overwrite || !path.exists() {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(&path, "");
+                    }
+                }
+                vee_lsp::ResourceOp::Rename {
+                    old_path,
+                    new_path,
+                    overwrite,
+                } => {
+                    if old_path.exists() && (overwrite || !new_path.exists()) {
+                        if let Some(parent) = new_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::rename(&old_path, &new_path).is_ok() {
+                            for buf in self.buffers.values_mut() {
+                                if buf.kind.file_path() == Some(old_path.as_path()) {
+                                    buf.kind = BufferKind::File(new_path.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                vee_lsp::ResourceOp::Delete { path, recursive } => {
+                    if path.is_dir() && recursive {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else if path.is_file() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+
+        if files_touched > 0 {
+            self.status_message = format!(
+                "{label}: applied {edits_applied} edit(s) across {files_touched} file(s)"
+            );
+        }
+        (files_touched, edits_applied)
+    }
+
+    async fn lsp_rename_start(&mut self) {
+        let Some((lang, path, line, u16_col, word)) = ({
+            let buf = self.active();
+            let head = buf.cursors.primary().head;
+            let (line, col) = buf.cursor_line_col(head);
+            let u16_col = Self::char_col_to_utf16(&buf.rope, line, col);
+            let word = motion::word_range_at(&buf.rope, head, false)
+                .map(|(s, e)| buf.rope.slice(s..e).to_string())
+                .unwrap_or_default();
+            match (buf.language.clone(), buf.kind.file_path()) {
+                (Some(l), Some(p)) => Some((l, p.to_path_buf(), line, u16_col, word)),
+                _ => None,
+            }
+        }) else {
+            self.status_message = "LSP rename: not a file buffer".into();
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = format!("LSP rename: no active client for {lang}");
+            return;
+        };
+        if !client.supports_rename() {
+            self.status_message = format!("LSP rename: {lang} server does not support rename");
+            return;
+        }
+        let mut initial = word;
+        if client.supports_prepare_rename() {
+            match client.prepare_rename(&path, line, u16_col).await {
+                Ok(Some(prep)) => {
+                    if let Some(ph) = prep.placeholder {
+                        initial = ph;
+                    } else if let Some(r) = prep.range {
+                        let rope = &self.active().rope;
+                        let s = Self::utf16_col_to_char_offset(rope, r.start_line, r.start_col);
+                        let e = Self::utf16_col_to_char_offset(rope, r.end_line, r.end_col);
+                        if s < e {
+                            initial = rope.slice(s..e).to_string();
+                        }
+                    }
+                }
+                Ok(None) => {
+                    self.status_message = "LSP rename: symbol cannot be renamed".into();
+                    return;
+                }
+                Err(err) => {
+                    self.status_message = format!("LSP prepareRename error: {err}");
+                    return;
+                }
+            }
+        }
+        self.open_lsp_rename_popup(initial);
+    }
+
+    /// Opens an editable floating buffer popup anchored at the cursor for LSP rename input.
+    /// Starts in Insert mode at the end of `initial`; `<Esc>` switches to Normal mode inside
+    /// the popup for full Vim editing; `<CR>` (or `:w`) confirms; `<Esc>`/`q` in Normal cancels.
+    pub(crate) fn open_lsp_rename_popup(&mut self, initial: String) {
+        self.dismiss_cursor_popup();
+        let parent_buffer = self.active_buffer;
+        let parent_cursor = self.active().cursors.primary().head;
+        let end_col = initial.chars().count();
+        let buf_id = self.create_buffer(BufferKind::Scratch("Rename".into()), &initial);
+        if let Some(b) = self.buffers.get_mut(&buf_id) {
+            b.readonly = false;
+            b.cursors = CursorSet::single(Cursor::point(end_col));
+            b.scroll_line = 0;
+            b.scroll_col = 0;
+            b.begin_undo_group();
+        }
+        self.cursor_popup = Some(CursorPopupState {
+            kind: CursorPopupKind::LspRename,
+            title: "Rename".into(),
+            buffer_id: buf_id,
+            parent_buffer,
+            parent_cursor,
+            focused: true,
+            border: BorderStyle::Rounded,
+        });
+        self.active_buffer = buf_id;
+        self.mode = Mode::Insert;
+        self.pending = Pending::None;
+        self.cmp = None;
+        self.cmp_lsp_pending = None;
+    }
+
+    async fn lsp_rename_confirm(&mut self) {
+        let new_name = self
+            .active()
+            .text()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        self.dismiss_cursor_popup();
+        if !new_name.is_empty() {
+            self.lsp_rename_apply(&new_name).await;
+        }
+    }
+
+    async fn lsp_rename_apply(&mut self, new_name: &str) {
+        let Some((lang, path, line, u16_col)) = ({
+            let buf = self.active();
+            let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
+            let u16_col = Self::char_col_to_utf16(&buf.rope, line, col);
+            match (buf.language.clone(), buf.kind.file_path()) {
+                (Some(l), Some(p)) => Some((l, p.to_path_buf(), line, u16_col)),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            return;
+        };
+        match client.rename(&path, line, u16_col, new_name).await {
+            Ok(Some(edit)) => {
+                self.apply_workspace_edit(edit, "LSP rename");
+            }
+            Ok(None) => {
+                self.status_message = "LSP rename: no edits returned".into();
+            }
+            Err(err) => {
+                self.status_message = format!("LSP rename error: {err}");
+            }
+        }
+    }
+
+    async fn lsp_code_actions(&mut self, only_kinds: Option<&[&str]>, is_visual: bool) {
+        let Some((lang, path, sl, sc, el, ec, diags)) = ({
+            let buf = self.active();
+            let (start_pos, end_pos) = if is_visual {
+                let (s, e) = buf.cursors.primary().range();
+                (s, (e + 1).min(buf.rope.len_chars()))
+            } else {
+                let p = buf.cursors.primary().head;
+                (p, p)
+            };
+            let (sl, sc_char) = buf.cursor_line_col(start_pos);
+            let (el, ec_char) = buf.cursor_line_col(end_pos);
+            let sc = Self::char_col_to_utf16(&buf.rope, sl, sc_char);
+            let ec = Self::char_col_to_utf16(&buf.rope, el, ec_char);
+            match (buf.language.clone(), buf.kind.file_path()) {
+                (Some(l), Some(p)) => Some((
+                    l,
+                    p.to_path_buf(),
+                    sl,
+                    sc,
+                    el,
+                    ec,
+                    buf.diagnostics.clone(),
+                )),
+                _ => None,
+            }
+        }) else {
+            self.status_message = "LSP code action: not a file buffer".into();
+            return;
+        };
+        if is_visual {
+            self.mode = Mode::Normal;
+            self.active_mut().cursors.collapse_selections();
+        }
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = format!("LSP code action: no active client for {lang}");
+            return;
+        };
+        if !client.supports_code_action() {
+            self.status_message = format!("LSP: {lang} server does not support code actions");
+            return;
+        }
+        match client
+            .code_actions(&path, sl, sc, el, ec, only_kinds, &diags)
+            .await
+        {
+            Ok(items) if items.is_empty() => {
+                let label = only_kinds
+                    .and_then(|k| k.first().copied())
+                    .unwrap_or("code action");
+                self.status_message = format!("LSP: no {label} actions available");
+            }
+            Ok(mut items) if only_kinds.is_some() && items.len() == 1 => {
+                let item = items.remove(0);
+                self.execute_code_action_item(&lang, item).await;
+            }
+            Ok(items) => {
+                let title = match only_kinds.and_then(|k| k.first().copied()) {
+                    Some("refactor.extract") => "LSP Extract".to_string(),
+                    Some("refactor.inline") => "LSP Inline".to_string(),
+                    _ => "LSP Code Actions".to_string(),
+                };
+                self.open_code_action_menu(title, lang, items);
+            }
+            Err(err) => {
+                self.status_message = format!("LSP codeAction error: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn open_code_action_menu(
+        &mut self,
+        title: String,
+        language: String,
+        items: Vec<vee_lsp::CodeActionItem>,
+    ) {
+        self.code_action_menu = Some(CodeActionMenuState {
+            title,
+            language,
+            items,
+            selected: 0,
+        });
+        self.sync_code_action_overlay();
+    }
+
+    fn sync_code_action_overlay(&mut self) {
+        let Some(menu) = &self.code_action_menu else {
+            return;
+        };
+        let mut lines = Vec::with_capacity(menu.items.len() + 2);
+        for (i, item) in menu.items.iter().enumerate() {
+            let marker = if i == menu.selected { "▶" } else { " " };
+            let star = if item.is_preferred { " ★" } else { "" };
+            let kind_tag = item
+                .kind
+                .as_deref()
+                .map(|k| format!("[{k}] "))
+                .unwrap_or_default();
+            lines.push(format!("{marker} {}. {kind_tag}{}{star}", i + 1, item.title));
+        }
+        lines.push(String::new());
+        lines.push("j/k: navigate · <CR>/1-9: apply · <Esc>/q: cancel".into());
+        self.overlay = Some(Overlay::Popup {
+            title: menu.title.clone(),
+            lines,
+        });
+    }
+
+    async fn handle_code_action_menu_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.code_action_menu = None;
+                self.overlay = None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(menu) = &mut self.code_action_menu
+                    && !menu.items.is_empty()
+                {
+                    menu.selected = (menu.selected + 1) % menu.items.len();
+                }
+                self.sync_code_action_overlay();
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(menu) = &mut self.code_action_menu
+                    && !menu.items.is_empty()
+                {
+                    menu.selected = menu
+                        .selected
+                        .checked_sub(1)
+                        .unwrap_or(menu.items.len() - 1);
+                }
+                self.sync_code_action_overlay();
+            }
+            KeyCode::Enter => {
+                if let Some(mut menu) = self.code_action_menu.take() {
+                    self.overlay = None;
+                    if menu.selected < menu.items.len() {
+                        let item = menu.items.remove(menu.selected);
+                        self.execute_code_action_item(&menu.language, item).await;
+                    }
+                }
+            }
+            KeyCode::Char(d @ '1'..='9') => {
+                let idx = (d as usize) - ('1' as usize);
+                if let Some(mut menu) = self.code_action_menu.take() {
+                    self.overlay = None;
+                    if idx < menu.items.len() {
+                        let item = menu.items.remove(idx);
+                        self.execute_code_action_item(&menu.language, item).await;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn execute_code_action_item(&mut self, language: &str, mut item: vee_lsp::CodeActionItem) {
+        let client = self.lsp_clients.get(language).cloned();
+        if item.edit.is_none()
+            && let Some(c) = &client
+            && c.supports_code_action_resolve()
+            && let Ok(Some(resolved)) = c.resolve_code_action(item.raw.clone()).await
+        {
+            item = resolved;
+        }
+        let title = item.title.clone();
+        if let Some(edit) = item.edit {
+            self.apply_workspace_edit(edit, &title);
+        }
+        if let Some((cmd, args)) = item.command
+            && let Some(c) = client
+        {
+            if let Err(err) = c.execute_command(&cmd, args).await {
+                self.status_message = format!("LSP executeCommand error: {err}");
+            }
+        }
+    }
+
     /// Shows all diagnostics on the current line in a rounded cursor-anchored floating popup (`<leader>e`).
     /// Pressing `<leader>e` a second time while open focuses the popup (matching double-`K` hover).
     pub fn show_diagnostic_float(&mut self) {
@@ -9782,6 +10281,7 @@ impl Editor {
                 self.pending = Pending::None;
             }
             self.buffers.remove(&popup.buffer_id);
+            self.buffer_order.retain(|&id| id != popup.buffer_id);
             self.highlight_cache.remove(&popup.buffer_id);
             self.syntax_states.remove(&popup.buffer_id);
         }
@@ -10060,7 +10560,12 @@ impl Editor {
     /// Evaluates fast local `cmp` sources (`path`, `buffer`) synchronously and dispatches
     /// `lsp` completion asynchronously (non-blocking) so Insert mode typing never stalls.
     pub async fn trigger_cmp(&mut self, manual: bool) {
-        if !self.config.cmp.enabled {
+        if !self.config.cmp.enabled
+            || self
+                .cursor_popup
+                .as_ref()
+                .is_some_and(|p| p.kind == CursorPopupKind::LspRename && p.focused)
+        {
             self.cmp = None;
             self.cmp_lsp_pending = None;
             return;
@@ -18816,5 +19321,185 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         )
         .await;
         assert!(!ed.auto_save_buffer(scratch));
+    }
+
+    #[tokio::test]
+    async fn e2e_lsp_workspace_edit_multifile_and_utf16_and_code_action_menu() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("a.rs");
+        let f2 = dir.path().join("b.rs");
+        // Line 0 contains a 4-byte emoji (2 UTF-16 code units!) before `foo`
+        std::fs::write(&f1, "let s = \"🦀\"; let foo = 1;\n").unwrap();
+        std::fs::write(&f2, "fn use_foo() { foo }\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let id1 = ed.open_path(&f1).await.unwrap();
+
+        // Compute UTF-16 column of `foo` in f1: `let s = "` (9) + `🦀` (2 UTF-16) + `"; let ` (7) = 18
+        let edit = vee_lsp::WorkspaceEdit {
+            file_edits: vec![
+                (
+                    f1.clone(),
+                    vec![vee_lsp::LspTextEdit {
+                        start_line: 0,
+                        start_col: 18,
+                        end_line: 0,
+                        end_col: 21,
+                        new_text: "bar".into(),
+                    }],
+                ),
+                (
+                    f2.clone(),
+                    vec![vee_lsp::LspTextEdit {
+                        start_line: 0,
+                        start_col: 15,
+                        end_line: 0,
+                        end_col: 18,
+                        new_text: "bar".into(),
+                    }],
+                ),
+            ],
+            resource_ops: Vec::new(),
+        };
+
+        let (files, edits) = ed.apply_workspace_edit(edit, "LSP rename");
+        assert_eq!((files, edits), (2, 2));
+        assert_eq!(ed.buffers[&id1].text(), "let s = \"🦀\"; let bar = 1;\n");
+
+        // Unopened file f2 was loaded as an undoable dirty buffer with the edit applied
+        let id2 = ed
+            .buffers
+            .iter()
+            .find_map(|(&id, b)| (b.kind.file_path() == Some(f2.as_path())).then_some(id))
+            .expect("f2 should be loaded into buffers");
+        assert_eq!(ed.buffers[&id2].text(), "fn use_foo() { bar }\n");
+        assert!(ed.buffers[&id2].dirty);
+
+        // Undo reverts f1 cleanly in 1 step
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.buffers[&id1].text(), "let s = \"🦀\"; let foo = 1;\n");
+
+        // Code action menu navigation (`j` + `<CR>`) applies selected extract action
+        ed.open_code_action_menu(
+            "LSP Extract".into(),
+            "rust".into(),
+            vec![
+                vee_lsp::CodeActionItem {
+                    title: "Extract variable".into(),
+                    kind: Some("refactor.extract".into()),
+                    is_preferred: false,
+                    edit: None,
+                    command: None,
+                    raw: serde_json::Value::Null,
+                },
+                vee_lsp::CodeActionItem {
+                    title: "Extract into function".into(),
+                    kind: Some("refactor.extract".into()),
+                    is_preferred: true,
+                    edit: Some(vee_lsp::WorkspaceEdit {
+                        file_edits: vec![(
+                            f1.clone(),
+                            vec![vee_lsp::LspTextEdit {
+                                start_line: 0,
+                                start_col: 24,
+                                end_line: 0,
+                                end_col: 25,
+                                new_text: "compute()".into(),
+                            }],
+                        )],
+                        resource_ops: Vec::new(),
+                    }),
+                    command: None,
+                    raw: serde_json::Value::Null,
+                },
+            ],
+        );
+        assert!(ed.code_action_menu.is_some());
+        send_keys(
+            &mut ed,
+            &[key('j'), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(ed.code_action_menu.is_none());
+        assert!(ed.overlay.is_none());
+        assert_eq!(
+            ed.buffers[&id1].text(),
+            "let s = \"🦀\"; let foo = compute();\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_lsp_rename_uses_editable_floating_buffer_popup() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("rename.rs");
+        std::fs::write(&file, "let old_name = 1;\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let orig_buf = ed.open_path(&file).await.unwrap();
+
+        // Open rename buffer popup pre-filled with "old_name"
+        ed.open_lsp_rename_popup("old_name".into());
+        assert_eq!(ed.mode, Mode::Insert);
+        let popup = ed.cursor_popup.as_ref().expect("rename popup should be open");
+        assert_eq!(popup.kind, CursorPopupKind::LspRename);
+        assert!(popup.focused);
+        assert_ne!(ed.active_buffer, orig_buf);
+        assert_eq!(ed.active().text(), "old_name");
+
+        // Type in Insert mode
+        send_keys(&mut ed, &[key('_'), key('v'), key('2')]).await;
+        assert_eq!(ed.active().text(), "old_name_v2");
+        assert_eq!(ed.buffers[&orig_buf].text(), "let old_name = 1;\n");
+
+        // `<Esc>` exits Insert -> Normal mode inside the rename buffer popup (does not cancel yet)
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert!(ed.cursor_popup.is_some());
+        assert_ne!(ed.active_buffer, orig_buf);
+
+        // Full Vim motions work inside the rename popup (`0` then `c$` -> "new_name")
+        send_keys(&mut ed, &[key('0'), key('c'), key('$')]).await;
+        for ch in "new_name".chars() {
+            ed.handle_key(key(ch)).await;
+        }
+        assert_eq!(ed.active().text(), "new_name");
+
+        // `<Esc>` to Normal then `<Esc>` again cancels and restores parent buffer
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert!(ed.cursor_popup.is_none());
+        assert_eq!(ed.active_buffer, orig_buf);
+        assert_eq!(ed.mode, Mode::Normal);
+
+        // Re-open and press `<CR>` in Insert mode -> confirms and dismisses popup cleanly
+        ed.open_lsp_rename_popup("old_name".into());
+        send_keys(
+            &mut ed,
+            &[key('2'), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(ed.cursor_popup.is_none());
+        assert_eq!(ed.active_buffer, orig_buf);
+        assert_eq!(ed.mode, Mode::Normal);
     }
 }
