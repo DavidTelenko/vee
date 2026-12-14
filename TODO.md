@@ -1,6 +1,6 @@
 # TODO
 
-- [ ] feat: add support for all devicons of languages currently supported by https://github.com/nvim-tree/nvim-web-devicons
+- [x] feat: add support for all devicons of languages currently supported by https://github.com/nvim-tree/nvim-web-devicons
 - [x] feat: implement refactor features for lsps that support it, rename, extract, inline.
 - [x] feat: Ensure backspace in insert mode removes the whole block of spaces if they're treated as "tab".
 - [x] feat: Add `]o` and `[o` motions, to add empty line below the current line from normal mode.
