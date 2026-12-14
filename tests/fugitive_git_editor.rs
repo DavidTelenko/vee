@@ -153,4 +153,102 @@ async fn readonly_git_command_keeps_output_split_open_and_unfocused() {
         out_win.is_some(),
         "read-only `:Git branch` must keep bottom output split open"
     );
+
+    // Focusing the output split and pressing `q` closes it via GitOutputSpecialBuffer overlay
+    ed.window_focus_next();
+    assert!(matches!(ed.active().kind, BufferKind::GitOutput { .. }));
+    send_keys(&mut ed, &[key('q')]).await;
+    assert_eq!(ed.windows.window_count(), 1);
+}
+
+#[tokio::test]
+async fn interactive_rebase_opens_git_rebase_todo_via_shim_and_completes_on_x() {
+    let dir = init_test_repo();
+    let root = dir.path();
+    let f = root.join("file.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    vee_git::run_git(root, &["add", "file.txt"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "first"]).unwrap();
+
+    std::fs::write(&f, "two\n").unwrap();
+    vee_git::run_git(root, &["add", "file.txt"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "second"]).unwrap();
+
+    std::fs::write(&f, "three\n").unwrap();
+    vee_git::run_git(root, &["add", "file.txt"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "third"]).unwrap();
+
+    let mut ed = new_test_editor(root.to_path_buf());
+    ed.open_path(&f).await.unwrap();
+    ed.execute_ex_command("Git rebase -i HEAD~2").await;
+
+    // Wait for `git rebase -i` to invoke `GIT_SEQUENCE_EDITOR` -> `git-rebase-todo`
+    assert!(ed.wait_for_git_editor_request().await);
+    assert!(
+        matches!(&ed.active().kind, BufferKind::File(p) if p.file_name().and_then(|n| n.to_str()) == Some("git-rebase-todo")),
+        "expected git-rebase-todo file buffer, got {:?}",
+        ed.active().kind
+    );
+    assert!(!ed.active().highlights.is_empty());
+
+    // Close with `:x` to proceed with the rebase; output split auto-closes on exit 0
+    ed.execute_ex_command("x").await;
+    assert!(!ed.should_quit);
+    ed.wait_for_git_jobs().await;
+    let out_win = ed.windows.find_window(|w| {
+        ed.buffers
+            .get(&w.buffer)
+            .is_some_and(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+    });
+    assert!(out_win.is_none(), "successful rebase should auto-close output split");
+}
+
+#[tokio::test]
+async fn subdirectory_staging_and_detached_head_status_and_error_output() {
+    let dir = init_repo_with_nested();
+    let root = dir.path();
+    let nested = root.join("src").join("nested").join("mod.rs");
+
+    let mut ed = new_test_editor(root.to_path_buf());
+    ed.open_path(&nested).await.unwrap();
+    ed.execute_ex_command("Git").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+    assert!(ed.active().text().contains("src/nested/mod.rs"));
+
+    // Stage nested file and commit via `-m`
+    send_keys(&mut ed, &[key('s')]).await;
+    assert!(ed.active().text().contains("Staged (1)"));
+    ed.execute_ex_command("Git commit -m \"nested update\"").await;
+    ed.wait_for_git_jobs().await;
+
+    // Detach HEAD and verify status renders cleanly
+    let head = vee_git::run_git(root, &["rev-parse", "HEAD"]).unwrap();
+    vee_git::run_git(root, &["checkout", head.trim()]).unwrap();
+    send_keys(&mut ed, &[key('R')]).await;
+    assert!(ed.active().text().contains("Head:"));
+
+    // Non-zero command keeps output split open (unfocused)
+    let status_buf = ed.active_buffer;
+    ed.execute_ex_command("Git checkout nonexistent-ref-xyz").await;
+    ed.wait_for_git_jobs().await;
+    assert_eq!(ed.active_buffer, status_buf);
+    let err_win = ed.windows.find_window(|w| {
+        ed.buffers
+            .get(&w.buffer)
+            .is_some_and(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+    });
+    assert!(err_win.is_some(), "failed command must keep output split open");
+}
+
+fn init_repo_with_nested() -> tempfile::TempDir {
+    let dir = init_test_repo();
+    let root = dir.path();
+    let nested_dir = root.join("src").join("nested");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let nested = nested_dir.join("mod.rs");
+    std::fs::write(&nested, "pub fn a() {}\n").unwrap();
+    vee_git::run_git(root, &["add", "."]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "initial"]).unwrap();
+    std::fs::write(&nested, "pub fn a() {}\npub fn b() {}\n").unwrap();
+    dir
 }

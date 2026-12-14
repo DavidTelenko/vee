@@ -2057,12 +2057,9 @@ impl Editor {
             self.buffer_mtimes.insert(id, mtime);
         }
         self.refresh_git_buffer_highlights(id);
-        // Open in a split above/below if we're currently in a special buffer (like GitStatus)
-        if self.active().kind.is_special() {
-            self.window_split(SplitDirection::Horizontal, SplitPlacement::After, Some(id));
-        } else {
-            self.switch_buffer(id);
-        }
+        // Always open interactive GIT_EDITOR files in their own split so `:x`/`:q`/`:cq`
+        // closes only the prompt split and returns cleanly to the user's previous window.
+        self.window_split(SplitDirection::Horizontal, SplitPlacement::Before, Some(id));
         self.git_editor_sessions.insert(id, req.reply_tx);
     }
 
