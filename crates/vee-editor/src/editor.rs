@@ -3393,9 +3393,10 @@ impl Editor {
                 self.pending = Pending::None;
                 if let KeyCode::Char(ch) = key.code {
                     let count = self.take_count();
+                    let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                     self.last_find_char = Some((ch, forward, till));
                     self.move_all_cursors(|rope, c| {
-                        motion::find_char_on_line(rope, c.head, ch, forward, till, count)
+                        Self::oil_find_char_on_line(rope, is_oil, c.head, ch, forward, till, count, false)
                             .unwrap_or(c.head)
                     });
                 }
@@ -3486,33 +3487,42 @@ impl Editor {
                         let line = self.count.take().unwrap_or(1).saturating_sub(1);
                         let max_line = self.active().line_count().saturating_sub(1);
                         let target_line = line.min(max_line);
+                        let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                         self.move_all_cursors_keep_sticky(|rope, c| {
-                            let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
-                            let cur_col = c.head - rope.line_to_char(cur_line);
-                            let col = *c.sticky_col.get_or_insert(cur_col);
-                            let start = rope.line_to_char(target_line);
-                            let end = motion::line_last_char(rope, target_line, false);
-                            (start + col).min(end)
+                            if is_oil {
+                                Self::oil_move_to_line(rope, c.head, target_line, &mut c.sticky_col, false)
+                            } else {
+                                let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
+                                let cur_col = c.head - rope.line_to_char(cur_line);
+                                let col = *c.sticky_col.get_or_insert(cur_col);
+                                let start = rope.line_to_char(target_line);
+                                let end = motion::line_last_char(rope, target_line, false);
+                                (start + col).min(end)
+                            }
                         });
                     }
                     KeyCode::Char('e') => {
                         let count = self.take_count();
                         let spider = self.config.spider.enabled;
                         let opts = self.config.spider.to_options();
+                        let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                         self.move_all_cursors(|rope, c| {
                             c.sticky_col = None;
+                            let start = Self::oil_backward_word_start(rope, is_oil, c.head);
                             if spider {
-                                motion::spider_move_ge(rope, c.head, count, opts)
+                                motion::spider_move_ge(rope, start, count, opts)
                             } else {
-                                motion::move_word_end_backward(rope, c.head, count, false)
+                                motion::move_word_end_backward(rope, start, count, false)
                             }
                         });
                     }
                     KeyCode::Char('E') => {
                         let count = self.take_count();
+                        let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                         self.move_all_cursors(|rope, c| {
                             c.sticky_col = None;
-                            motion::move_word_end_backward(rope, c.head, count, true)
+                            let start = Self::oil_backward_word_start(rope, is_oil, c.head);
+                            motion::move_word_end_backward(rope, start, count, true)
                         });
                     }
                     KeyCode::Char('_') => {
@@ -4207,8 +4217,11 @@ impl Editor {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 let wrap_w = self.active_wrap_width();
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 self.move_all_cursors_keep_sticky(|rope, c| {
-                    if let Some(w) = wrap_w {
+                    if is_oil {
+                        Self::oil_move_down(rope, c.head, count, &mut c.sticky_col, false)
+                    } else if let Some(w) = wrap_w {
                         motion::move_down_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
                     } else {
                         motion::move_down(rope, c.head, count, &mut c.sticky_col, false)
@@ -4217,8 +4230,11 @@ impl Editor {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 let wrap_w = self.active_wrap_width();
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 self.move_all_cursors_keep_sticky(|rope, c| {
-                    if let Some(w) = wrap_w {
+                    if is_oil {
+                        Self::oil_move_up(rope, c.head, count, &mut c.sticky_col, false)
+                    } else if let Some(w) = wrap_w {
                         motion::move_up_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
                     } else {
                         motion::move_up(rope, c.head, count, &mut c.sticky_col, false)
@@ -4279,32 +4295,48 @@ impl Editor {
             KeyCode::Char('b') => {
                 let spider = self.config.spider.enabled;
                 let opts = self.config.spider.to_options();
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 self.move_all_cursors(|rope, c| {
+                    let start = Self::oil_backward_word_start(rope, is_oil, c.head);
                     if spider {
-                        motion::spider_move_b(rope, c.head, count, opts)
+                        motion::spider_move_b(rope, start, count, opts)
                     } else {
-                        motion::move_word_backward(rope, c.head, count, false)
+                        motion::move_word_backward(rope, start, count, false)
                     }
                 });
             }
             KeyCode::Char('B') => {
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 self.move_all_cursors(|rope, c| {
-                    motion::move_word_backward(rope, c.head, count, true)
+                    let start = Self::oil_backward_word_start(rope, is_oil, c.head);
+                    motion::move_word_backward(rope, start, count, true)
                 });
             }
             KeyCode::Char('e') => {
                 let spider = self.config.spider.enabled;
                 let opts = self.config.spider.to_options();
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 self.move_all_cursors(|rope, c| {
-                    if spider {
+                    let pos = if spider {
                         motion::spider_move_e(rope, c.head, count, opts)
                     } else {
                         motion::move_word_end(rope, c.head, count, false)
-                    }
+                    };
+                    Self::oil_adjust_word_end_forward(
+                        rope,
+                        is_oil,
+                        pos,
+                        false,
+                        spider.then_some(opts),
+                    )
                 });
             }
             KeyCode::Char('E') => {
-                self.move_all_cursors(|rope, c| motion::move_word_end(rope, c.head, count, true));
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
+                self.move_all_cursors(|rope, c| {
+                    let pos = motion::move_word_end(rope, c.head, count, true);
+                    Self::oil_adjust_word_end_forward(rope, is_oil, pos, true, None)
+                });
             }
             KeyCode::Char('s') if self.config.hop.enabled => {
                 self.pending = Pending::HopPrefix;
@@ -4318,13 +4350,18 @@ impl Editor {
                 } else {
                     last_line
                 };
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 self.move_all_cursors_keep_sticky(|rope, c| {
-                    let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
-                    let cur_col = c.head - rope.line_to_char(cur_line);
-                    let col = *c.sticky_col.get_or_insert(cur_col);
-                    let start = rope.line_to_char(target_line);
-                    let end = motion::line_last_char(rope, target_line, false);
-                    (start + col).min(end)
+                    if is_oil {
+                        Self::oil_move_to_line(rope, c.head, target_line, &mut c.sticky_col, false)
+                    } else {
+                        let cur_line = rope.char_to_line(c.head.min(rope.len_chars()));
+                        let cur_col = c.head - rope.line_to_char(cur_line);
+                        let col = *c.sticky_col.get_or_insert(cur_col);
+                        let start = rope.line_to_char(target_line);
+                        let end = motion::line_last_char(rope, target_line, false);
+                        (start + col).min(end)
+                    }
                 });
             }
             KeyCode::Char('%') => {
@@ -4367,16 +4404,18 @@ impl Editor {
             }
             KeyCode::Char(';') => {
                 if let Some((ch, fwd, till)) = self.last_find_char {
+                    let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                     self.move_all_cursors(|rope, c| {
-                        motion::find_char_on_line_ex(rope, c.head, ch, fwd, till, count, true)
+                        Self::oil_find_char_on_line(rope, is_oil, c.head, ch, fwd, till, count, true)
                             .unwrap_or(c.head)
                     });
                 }
             }
             KeyCode::Char(',') => {
                 if let Some((ch, fwd, till)) = self.last_find_char {
+                    let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                     self.move_all_cursors(|rope, c| {
-                        motion::find_char_on_line_ex(rope, c.head, ch, !fwd, till, count, true)
+                        Self::oil_find_char_on_line(rope, is_oil, c.head, ch, !fwd, till, count, true)
                             .unwrap_or(c.head)
                     });
                 }
@@ -4493,6 +4532,7 @@ impl Editor {
                 }
             }
             KeyCode::Char('X') => {
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 let mut deleted_all = String::new();
                 let changes: Vec<Change> = self
                     .active()
@@ -4502,7 +4542,12 @@ impl Editor {
                     .filter_map(|c| {
                         let rope = &self.active().rope;
                         let line = rope.char_to_line(c.head.min(rope.len_chars()));
-                        let sol = rope.line_to_char(line);
+                        let sol = rope.line_to_char(line)
+                            + if is_oil {
+                                Self::oil_line_prefix_len(rope, line)
+                            } else {
+                                0
+                            };
                         if c.head > sol {
                             let start = c.head.saturating_sub(count).max(sol);
                             deleted_all.push_str(&rope.slice(start..c.head).to_string());
@@ -5877,8 +5922,11 @@ impl Editor {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 let wrap_w = self.active_wrap_width();
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 self.move_visual_heads_keep_sticky(|rope, c| {
-                    if let Some(w) = wrap_w {
+                    if is_oil {
+                        Self::oil_move_down(rope, c.head, count, &mut c.sticky_col, false)
+                    } else if let Some(w) = wrap_w {
                         motion::move_down_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
                     } else {
                         motion::move_down(rope, c.head, count, &mut c.sticky_col, false)
@@ -5887,8 +5935,11 @@ impl Editor {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 let wrap_w = self.active_wrap_width();
+                let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
                 self.move_visual_heads_keep_sticky(|rope, c| {
-                    if let Some(w) = wrap_w {
+                    if is_oil {
+                        Self::oil_move_up(rope, c.head, count, &mut c.sticky_col, false)
+                    } else if let Some(w) = wrap_w {
                         motion::move_up_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
                     } else {
                         motion::move_up(rope, c.head, count, &mut c.sticky_col, false)
@@ -7521,7 +7572,20 @@ impl Editor {
         self.yank_highlight = Some((self.active_buffer, ranges, std::time::Instant::now() + dur));
     }
 
-    fn apply_operator_ranges(&mut self, op: Operator, ranges: Vec<(usize, usize)>, linewise: bool) {
+    fn apply_operator_ranges(&mut self, op: Operator, mut ranges: Vec<(usize, usize)>, linewise: bool) {
+        if !linewise && matches!(self.active().kind, BufferKind::Oil(_)) {
+            let rope = &self.active().rope;
+            let len = rope.len_chars();
+            ranges = ranges
+                .into_iter()
+                .filter_map(|(s, e)| {
+                    let s_line = rope.char_to_line(s.min(len));
+                    let min_s = rope.line_to_char(s_line) + Self::oil_line_prefix_len(rope, s_line);
+                    let clamped_s = s.max(min_s);
+                    (clamped_s < e).then_some((clamped_s, e))
+                })
+                .collect();
+        }
         if ranges.is_empty() {
             return;
         }
@@ -10980,7 +11044,120 @@ impl Editor {
         0
     }
 
-    /// Keeps cursors out of the concealed `/001 ` ID prefix in oil buffers (mirroring `oil.nvim`).
+    /// Moves cursor vertically in an oil buffer while preserving visible column across lines
+    /// that may have different concealed `/NNN ` prefix lengths (`../`, `/001 file`, `new_file`).
+    fn oil_move_to_line(
+        rope: &ropey::Rope,
+        head: usize,
+        target_line: usize,
+        sticky_col: &mut Option<usize>,
+        insert_mode: bool,
+    ) -> usize {
+        let len = rope.len_chars();
+        let cur_line = rope.char_to_line(head.min(len));
+        let cur_prefix = Self::oil_line_prefix_len(rope, cur_line);
+        let cur_vis_col = head
+            .saturating_sub(rope.line_to_char(cur_line))
+            .saturating_sub(cur_prefix);
+        let desired = *sticky_col.get_or_insert(cur_vis_col);
+        let total = motion::effective_line_count(rope).max(1);
+        let target = target_line.min(total - 1);
+        let target_prefix = Self::oil_line_prefix_len(rope, target);
+        let target_min = rope.line_to_char(target) + target_prefix;
+        let target_max = motion::line_last_char(rope, target, insert_mode).max(target_min);
+        (target_min + desired).min(target_max)
+    }
+
+    fn oil_move_down(
+        rope: &ropey::Rope,
+        head: usize,
+        count: usize,
+        sticky_col: &mut Option<usize>,
+        insert_mode: bool,
+    ) -> usize {
+        let cur_line = rope.char_to_line(head.min(rope.len_chars()));
+        Self::oil_move_to_line(rope, head, cur_line.saturating_add(count), sticky_col, insert_mode)
+    }
+
+    fn oil_move_up(
+        rope: &ropey::Rope,
+        head: usize,
+        count: usize,
+        sticky_col: &mut Option<usize>,
+        insert_mode: bool,
+    ) -> usize {
+        let cur_line = rope.char_to_line(head.min(rope.len_chars()));
+        Self::oil_move_to_line(rope, head, cur_line.saturating_sub(count), sticky_col, insert_mode)
+    }
+
+    /// In oil buffers, starting a backward word motion from the first visible character of a line
+    /// rewinds to `line_start` so the motion crosses cleanly to the previous line instead of
+    /// getting trapped inside the concealed `/NNN ` prefix.
+    fn oil_backward_word_start(rope: &ropey::Rope, is_oil: bool, head: usize) -> usize {
+        if !is_oil {
+            return head;
+        }
+        let line = rope.char_to_line(head.min(rope.len_chars()));
+        let line_start = rope.line_to_char(line);
+        let prefix = Self::oil_line_prefix_len(rope, line);
+        if prefix > 0 && head <= line_start + prefix {
+            line_start
+        } else {
+            head
+        }
+    }
+
+    /// In oil buffers, if a forward word-end motion (`e`/`E`) lands inside the concealed `/NNN `
+    /// prefix on a new line, advance to the end of the first visible word on that line.
+    fn oil_adjust_word_end_forward(
+        rope: &ropey::Rope,
+        is_oil: bool,
+        pos: usize,
+        big_word: bool,
+        spider: Option<motion::SpiderOptions>,
+    ) -> usize {
+        if !is_oil {
+            return pos;
+        }
+        let line = rope.char_to_line(pos.min(rope.len_chars()));
+        let line_start = rope.line_to_char(line);
+        let prefix = Self::oil_line_prefix_len(rope, line);
+        if prefix > 0 && pos < line_start + prefix {
+            let before_name = line_start + prefix - 1;
+            if let Some(opts) = spider {
+                motion::spider_move_e(rope, before_name, 1, opts)
+            } else {
+                motion::move_word_end(rope, before_name, 1, big_word)
+            }
+        } else {
+            pos
+        }
+    }
+
+    /// Runs `find_char_on_line_ex` while ignoring matches inside the concealed `/NNN ` prefix.
+    fn oil_find_char_on_line(
+        rope: &ropey::Rope,
+        is_oil: bool,
+        head: usize,
+        ch: char,
+        forward: bool,
+        till: bool,
+        count: usize,
+        repeat: bool,
+    ) -> Option<usize> {
+        let pos = motion::find_char_on_line_ex(rope, head, ch, forward, till, count, repeat)?;
+        if is_oil {
+            let line = rope.char_to_line(pos.min(rope.len_chars()));
+            let min_pos = rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line);
+            if pos < min_pos {
+                return None;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Keeps cursors out of the concealed `/001 ` ID prefix in oil buffers (mirroring `oil.nvim`),
+    /// while preserving `sticky_col` so vertical navigation matches normal buffers.
     fn clamp_oil_cursors(&mut self) {
         if !matches!(self.active().kind, BufferKind::Oil(_)) {
             return;
@@ -10998,15 +11175,17 @@ impl Editor {
             let line = rope.char_to_line(clamped_head);
             let min_pos = rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line);
             let new_head = clamped_head.max(min_pos).min(len);
-            if is_visual {
+            let mut next = if is_visual {
                 let clamped_anchor = c.anchor.min(len);
                 let a_line = rope.char_to_line(clamped_anchor);
                 let a_min = rope.line_to_char(a_line) + Self::oil_line_prefix_len(rope, a_line);
                 let new_anchor = clamped_anchor.max(a_min).min(len);
-                updated.push(Cursor::selection(new_anchor, new_head));
+                Cursor::selection(new_anchor, new_head)
             } else {
-                updated.push(Cursor::point(new_head));
-            }
+                Cursor::point(new_head)
+            };
+            next.sticky_col = c.sticky_col;
+            updated.push(next);
         }
         let primary_idx = buf.cursors.primary_index();
         let mut set = CursorSet::from_cursors(updated, primary_idx);
@@ -11323,9 +11502,16 @@ impl Editor {
     fn half_page_scroll(&mut self, down: bool, visual: bool) {
         self.record_current_point_jump();
         let half = (self.last_viewport_height / 2).max(1);
+        let is_oil = matches!(self.active().kind, BufferKind::Oil(_));
         if visual {
             self.move_visual_heads_keep_sticky(|rope, c| {
-                if down {
+                if is_oil {
+                    if down {
+                        Self::oil_move_down(rope, c.head, half, &mut c.sticky_col, false)
+                    } else {
+                        Self::oil_move_up(rope, c.head, half, &mut c.sticky_col, false)
+                    }
+                } else if down {
                     motion::move_down(rope, c.head, half, &mut c.sticky_col, false)
                 } else {
                     motion::move_up(rope, c.head, half, &mut c.sticky_col, false)
@@ -11333,7 +11519,13 @@ impl Editor {
             });
         } else {
             self.move_all_cursors_keep_sticky(|rope, c| {
-                if down {
+                if is_oil {
+                    if down {
+                        Self::oil_move_down(rope, c.head, half, &mut c.sticky_col, false)
+                    } else {
+                        Self::oil_move_up(rope, c.head, half, &mut c.sticky_col, false)
+                    }
+                } else if down {
                     motion::move_down(rope, c.head, half, &mut c.sticky_col, false)
                 } else {
                     motion::move_up(rope, c.head, half, &mut c.sticky_col, false)
@@ -13420,6 +13612,118 @@ mod tests {
                 "row {row} must not show '+' after save"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_cursor_behavior_matches_normal_buffers() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha_file.rs"), "").unwrap();
+        std::fs::write(dir.path().join("beta_file.rs"), "").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.spider.enabled = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_oil(dir.path(), true).unwrap();
+
+        // Append an unsaved entry without `/NNN ` prefix:
+        // Line 0: `../` (prefix 0)
+        // Line 1: `/001 alpha_file.rs` (prefix 5)
+        // Line 2: `/002 beta_file.rs` (prefix 5)
+        // Line 3: `new_entry_long.rs` (prefix 0)
+        let len = ed.active().rope.len_chars();
+        ed.apply_tx(
+            Transaction::from_changes(vec![Change::insert(len, "\nnew_entry_long.rs")]),
+            "append new",
+            Assoc::Before,
+        );
+        // Place cursor at line 1, visible col 0 (`'a'`, raw col 5)
+        let pos_l1 = ed.active().rope.line_to_char(1) + 5;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(pos_l1));
+
+        // 1. Move right 4 chars to visible col 4 (`'a'` in `alpha`, raw col 9)
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (1, 9)
+        );
+
+        // 2. Press `k` to short line `../` (clamps to col 2 `'/'`), then `j` back to line 1:
+        //    `sticky_col` must be preserved so we return to visible col 4 (raw col 9)!
+        send_keys(&mut ed, &[key('k')]).await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (0, 2)
+        );
+        send_keys(&mut ed, &[key('j')]).await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (1, 9),
+            "sticky_col must be preserved across short line `../`"
+        );
+
+        // 3. Press `j` -> line 2 (`/002 beta_file.rs` vis col 4 = raw col 9),
+        //    then `j` -> line 3 (`new_entry_long.rs`, prefix 0): must land at visible col 4 (raw col 4, NOT 9)!
+        send_keys(&mut ed, &[key('j'), key('j')]).await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (3, 4),
+            "vertical motion across different prefix lengths must preserve visible column"
+        );
+
+        // 4. Press `k` back to line 2 -> visible col 4 (raw col 9), then `0` -> visible col 0 (raw col 5)
+        send_keys(&mut ed, &[key('k'), key('0')]).await;
+        assert_eq!(
+            ed.active().cursor_line_col(ed.active().cursors.primary().head),
+            (2, 5)
+        );
+
+        // 5. `b` at start of visible filename on line 2 must cross to previous line's last word (`rs` on line 1),
+        //    NOT get trapped in `/002 `!
+        send_keys(&mut ed, &[key('b')]).await;
+        let (b_line, b_col) = ed.active().cursor_line_col(ed.active().cursors.primary().head);
+        assert_eq!(b_line, 1, "`b` at start of visible filename must move to previous line");
+        assert!(b_col >= 5);
+
+        // 6. `F1` must ignore the concealed `1` in `/001 ` and leave cursor untouched
+        let before_f = ed.active().cursors.primary().head;
+        send_keys(&mut ed, &[key('F'), key('1')]).await;
+        assert_eq!(
+            ed.active().cursors.primary().head,
+            before_f,
+            "`F1` must not match inside concealed `/001 ` prefix"
+        );
+
+        // 7. `d0` and `X` must NEVER delete into the concealed `/001 ` prefix
+        //    Move to `'p'` (raw col 7 in `/001 alpha_file.rs`), press `d0` -> deletes `al`, keeps `/001 `
+        let p_pos = ed.active().rope.line_to_char(1) + 7;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p_pos));
+        send_keys(&mut ed, &[key('d'), key('0')]).await;
+        assert!(
+            ed.active().rope.line(1).to_string().starts_with("/001 pha_file.rs"),
+            "`d0` must stop at visible filename start, got: {}",
+            ed.active().rope.line(1)
+        );
+        // Pressing `X` at start of visible filename must be a no-op (not eat `/001 `)
+        send_keys(&mut ed, &[key('X')]).await;
+        assert!(
+            ed.active().rope.line(1).to_string().starts_with("/001 pha_file.rs"),
+            "`X` at start of visible filename must not eat `/001 ` prefix"
+        );
     }
 
     #[tokio::test]
