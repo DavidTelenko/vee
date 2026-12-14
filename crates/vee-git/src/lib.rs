@@ -165,10 +165,92 @@ impl GitHunk {
     }
 }
 
+/// Computes a git-compatible (forward-slash separated) path for `file_path` relative to
+/// `repo_root`. Handles Windows `\\?\` verbatim prefixes, drive-letter / path casing differences,
+/// and symlinked repository roots.
+pub fn repo_rel_path(repo_root: &Path, file_path: &Path) -> Option<String> {
+    if let Ok(rel) = file_path.strip_prefix(repo_root) {
+        return Some(path_to_git_slashes(rel));
+    }
+
+    #[cfg(windows)]
+    if let Some(rel) = strip_prefix_windows(file_path, repo_root) {
+        return Some(path_to_git_slashes(&rel));
+    }
+
+    let canon_root = std::fs::canonicalize(repo_root).ok()?;
+    let canon_file = canonicalize_maybe_missing(file_path)?;
+    let rel = canon_file.strip_prefix(&canon_root).ok()?;
+    Some(path_to_git_slashes(rel))
+}
+
+pub(crate) fn path_to_git_slashes(rel: &Path) -> String {
+    #[cfg(windows)]
+    {
+        rel.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        rel.to_string_lossy().into_owned()
+    }
+}
+
+fn canonicalize_maybe_missing(path: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return Some(p);
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    Some(std::fs::canonicalize(parent).ok()?.join(name))
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return std::borrow::Cow::Owned(PathBuf::from(rest));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+fn strip_prefix_windows(file_path: &Path, repo_root: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let file = strip_verbatim_prefix(file_path);
+    let root = strip_verbatim_prefix(repo_root);
+    if let Ok(rel) = file.strip_prefix(root.as_ref()) {
+        return Some(rel.to_path_buf());
+    }
+    let mut file_comps = file.components();
+    for root_comp in root.components() {
+        let file_comp = file_comps.next()?;
+        let eq = match (root_comp, file_comp) {
+            (Component::Prefix(a), Component::Prefix(b)) => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Normal(a), Component::Normal(b)) => a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()),
+            (a, b) => a == b,
+        };
+        if !eq {
+            return None;
+        }
+    }
+    Some(file_comps.as_path().to_path_buf())
+}
+
 /// Loads the git index (`:0:<rel_path>`) text once for caching in memory.
 pub fn load_git_index_base(repo_root: &Path, file_path: &Path) -> Option<String> {
-    let rel = file_path.strip_prefix(repo_root).ok()?;
-    let spec = format!(":0:{}", rel.to_string_lossy());
+    let rel = repo_rel_path(repo_root, file_path)?;
+    let spec = format!(":0:{rel}");
     run_git(repo_root, &["show", &spec]).ok()
 }
 
@@ -302,8 +384,9 @@ pub fn prev_hunk_line(hunks: &[GitHunk], cur_line: usize) -> Option<usize> {
 }
 
 pub fn stage_hunk(repo_root: &Path, file_path: &Path, hunk: &GitHunk) -> Result<()> {
-    let rel = file_path.strip_prefix(repo_root)?;
-    let patch = hunk.to_patch(&rel.to_string_lossy());
+    let rel = repo_rel_path(repo_root, file_path)
+        .ok_or_else(|| anyhow!("path is outside git repository: {}", file_path.display()))?;
+    let patch = hunk.to_patch(&rel);
     let mut child = Command::new("git")
         .current_dir(repo_root)
         .args(["apply", "--cached", "--unidiff-zero", "-"])
@@ -324,12 +407,10 @@ pub fn stage_hunk(repo_root: &Path, file_path: &Path, hunk: &GitHunk) -> Result<
 }
 
 pub fn blame_line(repo_root: &Path, file_path: &Path, line_1based: usize) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root)?;
+    let rel = repo_rel_path(repo_root, file_path)
+        .ok_or_else(|| anyhow!("path is outside git repository: {}", file_path.display()))?;
     let range = format!("{line_1based},{line_1based}");
-    run_git(
-        repo_root,
-        &["blame", "-L", &range, "--porcelain", &rel.to_string_lossy()],
-    )
+    run_git(repo_root, &["blame", "-L", &range, "--porcelain", &rel])
 }
 
 #[cfg(test)]
@@ -452,5 +533,84 @@ mod tests {
             .to_string();
         git_revert(root, &head_hash, false).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn gitsigns_nested_and_canonical_paths() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+        let nested_dir = root.join("crates").join("sub");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let file = nested_dir.join("mod.rs");
+        std::fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
+
+        // Use find_repo_root (forward slashes on Windows) + canonicalized file path (\\?\ on Windows)
+        let discovered_root = find_repo_root(&file).expect("should find repo root");
+        let canon_file = std::fs::canonicalize(&file).unwrap();
+
+        git_write(&discovered_root, &canon_file).unwrap();
+        git_commit(&discovered_root, "add nested file", false).unwrap();
+
+        // Clean tracked file in subdirectory must have NO signs (not all '+')
+        let clean = "fn a() {}\nfn b() {}\n";
+        assert_eq!(
+            load_git_index_base(&discovered_root, &canon_file).as_deref(),
+            Some(clean)
+        );
+        let (signs, hunks) = compute_git_signs(&discovered_root, &canon_file, clean);
+        assert!(signs.is_empty(), "expected no signs for clean file, got {signs:?}");
+        assert!(hunks.is_empty());
+
+        // Edited file produces accurate signs & hunk staging works with forward-slash patch paths
+        let edited = "fn a() {}\nfn b_changed() {}\n";
+        std::fs::write(&canon_file, edited).unwrap();
+        let (signs, hunks) = compute_git_signs(&discovered_root, &canon_file, edited);
+        assert_eq!(signs.len(), 1);
+        assert_eq!(signs.get(&1), Some(&GitSignKind::Modified));
+        assert_eq!(hunks.len(), 1);
+
+        // :Gread and stage_hunk also work on nested canonical paths
+        assert_eq!(git_read(&discovered_root, &canon_file).unwrap(), clean);
+        stage_hunk(&discovered_root, &canon_file, &hunks[0]).unwrap();
+        let (after_stage, _) = compute_git_signs(&discovered_root, &canon_file, edited);
+        assert!(after_stage.is_empty());
+
+        // Fugitive % expansion uses forward slashes
+        let obj = resolve_fugitive_object(&discovered_root, ":0:%", Some(&canon_file)).unwrap();
+        match obj {
+            ResolvedFugitiveObject::GitObject { content, .. } => assert_eq!(content, edited),
+            other => panic!("expected GitObject, got {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repo_rel_path_windows_formats() {
+        let root = Path::new("C:/Users/dev/repo");
+        assert_eq!(
+            repo_rel_path(root, Path::new(r"\\?\C:\Users\dev\repo\src\main.rs")).as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            repo_rel_path(
+                Path::new("c:/Users/dev/repo"),
+                Path::new(r"C:\Users\dev\repo\a\b\c.rs"),
+            )
+            .as_deref(),
+            Some("a/b/c.rs")
+        );
+        assert_eq!(
+            repo_rel_path(root, Path::new(r"\\?\C:\Users\dev\repo\does_not_exist\f.rs")).as_deref(),
+            Some("does_not_exist/f.rs")
+        );
+        assert_eq!(
+            repo_rel_path(root, Path::new(r"C:\Users\other\file.rs")),
+            None
+        );
     }
 }

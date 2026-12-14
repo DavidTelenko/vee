@@ -534,20 +534,16 @@ impl Editor {
                 .and_then(|li| li.file_entry())
                 .map(|e| e.path.clone()),
             BufferKind::GitBlame { path, repo_root, .. } => Some(
-                path.strip_prefix(repo_root)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .into_owned(),
+                vee_git::repo_rel_path(repo_root, path)
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
             ),
             BufferKind::GitDiff { title, .. } if !title.is_empty() && title != "repo" => {
                 Some(title.clone())
             }
             _ => kind.file_path().map(|p| {
                 if let Some(root) = &repo_root {
-                    p.strip_prefix(root)
-                        .unwrap_or(p)
-                        .to_string_lossy()
-                        .into_owned()
+                    vee_git::repo_rel_path(root, p)
+                        .unwrap_or_else(|| p.to_string_lossy().into_owned())
                 } else {
                     p.to_string_lossy().into_owned()
                 }

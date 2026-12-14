@@ -439,14 +439,16 @@ pub fn append_to_exclude(repo_root: &Path, rel_path: &str, use_gitignore: bool) 
 
 /// `:Gwrite` — stage a file.
 pub fn git_write(repo_root: &Path, file_path: &Path) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root)?;
-    run_git(repo_root, &["add", "--", &rel.to_string_lossy()])
+    let rel = crate::repo_rel_path(repo_root, file_path)
+        .ok_or_else(|| anyhow!("path is outside git repository: {}", file_path.display()))?;
+    run_git(repo_root, &["add", "--", &rel])
 }
 
 /// `:Gread` — read file from index (`:0:<rel>`) or a given fugitive object.
 pub fn git_read(repo_root: &Path, file_path: &Path) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root)?;
-    run_git(repo_root, &["show", &format!(":0:{}", rel.to_string_lossy())])
+    let rel = crate::repo_rel_path(repo_root, file_path)
+        .ok_or_else(|| anyhow!("path is outside git repository: {}", file_path.display()))?;
+    run_git(repo_root, &["show", &format!(":0:{rel}")])
 }
 
 /// `:GMove` / `:GRename` — `git mv` with optional `-f`.
@@ -455,18 +457,14 @@ pub fn git_move(repo_root: &Path, from: &Path, to: &Path) -> Result<String> {
 }
 
 pub fn git_move_force(repo_root: &Path, from: &Path, to: &Path, force: bool) -> Result<String> {
-    let f = from.strip_prefix(repo_root).unwrap_or(from);
-    let t = to.strip_prefix(repo_root).unwrap_or(to);
+    let f = crate::repo_rel_path(repo_root, from)
+        .unwrap_or_else(|| crate::path_to_git_slashes(from));
+    let t = crate::repo_rel_path(repo_root, to)
+        .unwrap_or_else(|| crate::path_to_git_slashes(to));
     if force {
-        run_git(
-            repo_root,
-            &["mv", "-f", &f.to_string_lossy(), &t.to_string_lossy()],
-        )
+        run_git(repo_root, &["mv", "-f", &f, &t])
     } else {
-        run_git(
-            repo_root,
-            &["mv", &f.to_string_lossy(), &t.to_string_lossy()],
-        )
+        run_git(repo_root, &["mv", &f, &t])
     }
 }
 
@@ -481,8 +479,8 @@ pub fn git_delete_opts(
     force: bool,
     cached: bool,
 ) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root)?;
-    let rel_s = rel.to_string_lossy().into_owned();
+    let rel_s = crate::repo_rel_path(repo_root, file_path)
+        .ok_or_else(|| anyhow!("path is outside git repository: {}", file_path.display()))?;
     let mut args = vec!["rm"];
     if force {
         args.push("-f");
@@ -506,8 +504,8 @@ pub fn git_blame_at(
     rev: Option<&str>,
     extra_flags: &[&str],
 ) -> Result<String> {
-    let rel = file_path.strip_prefix(repo_root).unwrap_or(file_path);
-    let rel_s = rel.to_string_lossy().into_owned();
+    let rel_s = crate::repo_rel_path(repo_root, file_path)
+        .unwrap_or_else(|| crate::path_to_git_slashes(file_path));
     let mut args: Vec<&str> = vec!["blame"];
     args.extend_from_slice(extra_flags);
     if let Some(r) = rev {
@@ -550,15 +548,15 @@ pub fn git_log_args(repo_root: &Path, args: &[&str]) -> Result<String> {
 
 /// `:Gdiffsplit` / `:Git diff` — supports file, staged, or arbitrary rev comparison.
 pub fn git_diff(repo_root: &Path, file_path: Option<&Path>) -> Result<String> {
-    match file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
-        Some(rel) => run_git(repo_root, &["diff", "--", &rel.to_string_lossy()]),
+    match file_path.and_then(|p| crate::repo_rel_path(repo_root, p)) {
+        Some(rel) => run_git(repo_root, &["diff", "--", &rel]),
         None => run_git(repo_root, &["diff"]),
     }
 }
 
 pub fn git_diff_staged(repo_root: &Path, file_path: Option<&Path>) -> Result<String> {
-    match file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
-        Some(rel) => run_git(repo_root, &["diff", "--cached", "--", &rel.to_string_lossy()]),
+    match file_path.and_then(|p| crate::repo_rel_path(repo_root, p)) {
+        Some(rel) => run_git(repo_root, &["diff", "--cached", "--", &rel]),
         None => run_git(repo_root, &["diff", "--cached"]),
     }
 }
@@ -568,8 +566,8 @@ pub fn git_diff_against(
     rev: &str,
     file_path: Option<&Path>,
 ) -> Result<String> {
-    match file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
-        Some(rel) => run_git(repo_root, &["diff", rev, "--", &rel.to_string_lossy()]),
+    match file_path.and_then(|p| crate::repo_rel_path(repo_root, p)) {
+        Some(rel) => run_git(repo_root, &["diff", rev, "--", &rel]),
         None => run_git(repo_root, &["diff", rev]),
     }
 }
@@ -611,9 +609,7 @@ pub fn resolve_fugitive_object(
         return Ok(ResolvedFugitiveObject::Status);
     }
 
-    let rel_current = current_file
-        .and_then(|p| p.strip_prefix(repo_root).ok())
-        .map(|p| p.to_string_lossy().into_owned());
+    let rel_current = current_file.and_then(|p| crate::repo_rel_path(repo_root, p));
 
     // Default when omitted: index version of current file (`:0:%`)
     let expanded = if spec.is_empty() {
@@ -692,8 +688,7 @@ pub fn build_browse_url(
         })
         .unwrap_or_else(|| "main".to_string());
 
-    if let Some(rel) = file_path.and_then(|p| p.strip_prefix(repo_root).ok()) {
-        let rel_s = rel.to_string_lossy();
+    if let Some(rel_s) = file_path.and_then(|p| crate::repo_rel_path(repo_root, p)) {
         let is_gitlab = base_url.contains("gitlab.");
         let blob_seg = if is_gitlab { "-/blob" } else { "blob" };
         let mut url = format!("{base_url}/{blob_seg}/{rev}/{rel_s}");
