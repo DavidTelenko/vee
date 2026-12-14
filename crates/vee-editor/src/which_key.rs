@@ -202,6 +202,7 @@ impl Editor {
                     item("-", "Undo earlier"),
                     item("+", "Undo later"),
                     item("q", "Format buffer"),
+                    item("c", "Comment (gcc / gc<motion>)"),
                     item("A", "Multicursor all"),
                     item("V", "Restore multicursors"),
                 ],
@@ -289,6 +290,7 @@ impl Editor {
                     Operator::Yank => ("y", "Yank"),
                     Operator::Indent => (">", "Indent"),
                     Operator::Outdent => ("<", "Outdent"),
+                    Operator::Comment => ("gc", "Comment"),
                 };
                 let mut v = vec![
                     item(sym, &format!("{name} line")),
@@ -307,7 +309,7 @@ impl Editor {
                         Operator::Yank => v.push(item("s", "Add surround")),
                         Operator::Delete => v.push(item("s", "Delete surround")),
                         Operator::Change => v.push(item("s", "Change surround")),
-                        Operator::Indent | Operator::Outdent => {}
+                        Operator::Indent | Operator::Outdent | Operator::Comment => {}
                     }
                 }
                 (format!(" {sym} · +{name} "), v)

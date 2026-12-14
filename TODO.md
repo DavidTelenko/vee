@@ -10,4 +10,4 @@
 - [ ] feat: Add auto-save option, add configuration for it.
 - [x] feat: undo is really cumbersome, every time I enter one letter it is a single operation, so to undo an insert operation I need to hold undo keybind for every letter entered. I think better approach would be to follow neovim's example and record each insert operation as single "get-in" "get-out" cycle, please review nvim's `:help` to get more info about it.
 - [x] feat: add `zz` motion and add option to center when scrolling with `half_page_up` / `half_page_down`
-- [ ] feat: add `gcc` motion to comment current line
+- [x] feat: add `gcc` motion to comment current line

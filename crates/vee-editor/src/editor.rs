@@ -97,6 +97,7 @@ pub enum Operator {
     Yank,
     Indent,
     Outdent,
+    Comment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3274,6 +3275,13 @@ impl Editor {
                     KeyCode::Char('q') => {
                         self.format_active_buffer(false).await;
                     }
+                    KeyCode::Char('c') => {
+                        let op_count = self.count.take();
+                        self.pending = Pending::Operator {
+                            op: Operator::Comment,
+                            op_count,
+                        };
+                    }
                     KeyCode::Char('.') => {
                         if let BufferKind::Oil(dir) = self.active().kind.clone() {
                             let show = !self
@@ -5344,6 +5352,7 @@ impl Editor {
                     KeyCode::Char('a') => self.multicursor_add_for_visual_selection(),
                     KeyCode::Char('V') => self.multicursor_restore(),
                     KeyCode::Char('J') => self.visual_join_lines(false),
+                    KeyCode::Char('c') => self.apply_visual_comment(),
                     KeyCode::Char('m') => {
                         self.move_visual_heads(|rope, c| {
                             motion::match_bracket(rope, c.head).unwrap_or(c.head)
@@ -5856,7 +5865,7 @@ impl Editor {
                 };
                 self.clamp_normal_cursors();
             }
-            Operator::Indent | Operator::Outdent => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
         }
     }
 
@@ -5916,7 +5925,7 @@ impl Editor {
                     Operator::Change => {
                         self.pending = Pending::SurroundChangeTarget { linewise: false };
                     }
-                    Operator::Indent | Operator::Outdent => unreachable!(),
+                    Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
                 }
                 return;
             }
@@ -5931,7 +5940,9 @@ impl Editor {
                     Operator::Change => {
                         self.pending = Pending::SurroundChangeTarget { linewise: true };
                     }
-                    Operator::Delete | Operator::Indent | Operator::Outdent => unreachable!(),
+                    Operator::Delete | Operator::Indent | Operator::Outdent | Operator::Comment => {
+                        unreachable!()
+                    }
                 }
                 return;
             }
@@ -6002,6 +6013,11 @@ impl Editor {
             KeyCode::Char('c') if op == Operator::Change => {
                 self.pending = Pending::None;
                 self.apply_linewise_operator(Operator::Change, count);
+                return;
+            }
+            KeyCode::Char('c') if op == Operator::Comment => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(Operator::Comment, count);
                 return;
             }
             KeyCode::Char('y') if op == Operator::Yank => {
@@ -6809,6 +6825,10 @@ impl Editor {
             self.apply_indent_line_ranges(op == Operator::Indent, line_ranges, 1);
             return;
         }
+        if op == Operator::Comment {
+            self.apply_comment_line_ranges(line_ranges);
+            return;
+        }
         let buf = self.active();
         let total_lines = buf.rope.len_lines();
         let len = buf.rope.len_chars();
@@ -6849,7 +6869,7 @@ impl Editor {
                         delete_ranges.push((line_start, slice_end));
                     }
                 }
-                Operator::Indent | Operator::Outdent => unreachable!(),
+                Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
             }
         }
 
@@ -6894,8 +6914,177 @@ impl Editor {
                 }
                 self.mode = Mode::Insert;
             }
-            Operator::Indent | Operator::Outdent => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
         }
+    }
+
+    fn apply_visual_comment(&mut self) {
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        let line_ranges: Vec<(usize, usize)> = buf
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| {
+                let (s, e) = c.range();
+                let sl = buf.rope.char_to_line(s.min(len)).min(max_line);
+                let el = buf.rope.char_to_line(e.min(len)).min(max_line);
+                (sl, el.max(sl))
+            })
+            .collect();
+        self.apply_comment_line_ranges(line_ranges);
+    }
+
+    fn comment_tokens_for_language(lang: Option<&str>) -> Option<(&'static str, &'static str)> {
+        match lang? {
+            "rust" | "c" | "c3" | "cpp" | "go" | "javascript" | "typescript" | "tsx" | "gleam"
+            | "odin" | "zig" | "typst" | "json" => Some(("//", "")),
+            "python" | "bash" | "yaml" | "toml" | "elixir" | "nu" | "caddy" => Some(("#", "")),
+            "lua" | "sql" => Some(("--", "")),
+            "vim" => Some(("\"", "")),
+            "html" | "svelte" | "markdown" => Some(("<!--", "-->")),
+            "css" => Some(("/*", "*/")),
+            _ => None,
+        }
+    }
+
+    fn apply_comment_line_ranges(&mut self, line_ranges: Vec<(usize, usize)>) {
+        if line_ranges.is_empty() {
+            return;
+        }
+        if self.active().readonly {
+            self.status_message = "Buffer is readonly".into();
+            return;
+        }
+        let Some((prefix, suffix)) =
+            Self::comment_tokens_for_language(self.active().language.as_deref())
+        else {
+            self.status_message = "No comment string for buffer language".into();
+            return;
+        };
+
+        let buf = self.active();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        let mut lines: Vec<usize> = Vec::new();
+        for (sl, el) in line_ranges {
+            let s = sl.min(max_line);
+            let e = el.min(max_line);
+            for line_idx in s..=e {
+                lines.push(line_idx);
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+
+        let non_blank: Vec<usize> = lines
+            .iter()
+            .copied()
+            .filter(|&l| {
+                !buf.rope
+                    .line(l)
+                    .to_string()
+                    .trim_matches(&[' ', '\t', '\r', '\n'][..])
+                    .is_empty()
+            })
+            .collect();
+        let target_lines = if non_blank.is_empty() {
+            lines
+        } else {
+            non_blank
+        };
+
+        let first_line = target_lines.first().copied();
+        let all_commented = target_lines.iter().all(|&l| {
+            let raw = buf.rope.line(l).to_string();
+            let trimmed = raw.trim_matches(&[' ', '\t', '\r', '\n'][..]);
+            trimmed.starts_with(prefix) && (suffix.is_empty() || trimmed.ends_with(suffix))
+        });
+
+        let mut changes = Vec::new();
+        if all_commented {
+            for l in target_lines {
+                let raw = buf.rope.line(l).to_string();
+                let line_start = buf.rope.line_to_char(l);
+                let lead_chars = raw.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let lead_bytes: usize = raw.chars().take(lead_chars).map(char::len_utf8).sum();
+                let after_lead = &raw[lead_bytes..];
+                let mut remove_prefix_chars = prefix.chars().count();
+                if after_lead[prefix.len()..].starts_with(' ') {
+                    remove_prefix_chars += 1;
+                }
+                changes.push(Change::delete(
+                    line_start + lead_chars,
+                    line_start + lead_chars + remove_prefix_chars,
+                ));
+                if !suffix.is_empty() {
+                    let line_no_nl = raw.trim_end_matches(&['\r', '\n'][..]);
+                    let trimmed_end = line_no_nl.trim_end_matches(&[' ', '\t'][..]);
+                    if let Some(before_suffix) = trimmed_end.strip_suffix(suffix) {
+                        let mut del_start_chars = before_suffix.chars().count();
+                        let del_end_chars = trimmed_end.chars().count();
+                        if before_suffix.ends_with(' ')
+                            && del_start_chars > lead_chars + remove_prefix_chars
+                        {
+                            del_start_chars -= 1;
+                        }
+                        changes.push(Change::delete(
+                            line_start + del_start_chars,
+                            line_start + del_end_chars,
+                        ));
+                    }
+                }
+            }
+        } else {
+            let min_indent = target_lines
+                .iter()
+                .map(|&l| {
+                    buf.rope
+                        .line(l)
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .count()
+                })
+                .min()
+                .unwrap_or(0);
+            for l in target_lines {
+                let line_start = buf.rope.line_to_char(l);
+                let line_end = motion::line_last_char(&buf.rope, l, true);
+                let ins_col = (line_start + min_indent).min(line_end);
+                let ins_prefix = if ins_col == line_end && suffix.is_empty() {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix} ")
+                };
+                changes.push(Change::insert(ins_col, ins_prefix));
+                if !suffix.is_empty() {
+                    changes.push(Change::insert(line_end, format!(" {suffix}")));
+                }
+            }
+        }
+
+        if !changes.is_empty() {
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                if all_commented { "uncomment" } else { "comment" },
+                Assoc::After,
+            );
+        }
+        let was_visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
+        self.mode = Mode::Normal;
+        self.active_mut().cursors.collapse_selections();
+        if was_visual && let Some(fl) = first_line {
+            let buf = self.active_mut();
+            let pos = motion::line_first_non_blank(&buf.rope, fl);
+            let c = buf.cursors.primary_mut();
+            c.head = pos;
+            c.anchor = pos;
+            c.sticky_col = None;
+        }
+        self.clamp_normal_cursors();
     }
 
     fn apply_indent_line_ranges(
@@ -7008,7 +7197,7 @@ impl Editor {
         if ranges.is_empty() {
             return;
         }
-        if matches!(op, Operator::Indent | Operator::Outdent) {
+        if matches!(op, Operator::Indent | Operator::Outdent | Operator::Comment) {
             let rope = &self.active().rope;
             let len = rope.len_chars();
             let max_line = motion::effective_line_count(rope).saturating_sub(1);
@@ -7025,7 +7214,11 @@ impl Editor {
                     (sl, el.max(sl))
                 })
                 .collect();
-            self.apply_indent_line_ranges(op == Operator::Indent, line_ranges, 1);
+            if op == Operator::Comment {
+                self.apply_comment_line_ranges(line_ranges);
+            } else {
+                self.apply_indent_line_ranges(op == Operator::Indent, line_ranges, 1);
+            }
             return;
         }
         let mut yanked: String = ranges
@@ -7066,7 +7259,7 @@ impl Editor {
                 self.apply_tx(Transaction::from_changes(changes), "change", Assoc::Before);
                 self.mode = Mode::Insert;
             }
-            Operator::Indent | Operator::Outdent => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
         }
     }
 
@@ -17631,5 +17824,62 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT)]).await;
         assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head).0, 50);
         assert_eq!(ed.active().scroll_line, 40); // centered to 50 - 10
+    }
+
+    #[tokio::test]
+    async fn e2e_gcc_and_visual_gc_toggle_comments_across_languages() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // 1. Rust: gcc comments and uncomments, 2gcc comments 2 lines at min indent, undo in 1 step
+        let rs = dir.path().join("main.rs");
+        std::fs::write(&rs, "fn main() {\n    let x = 1;\n        let y = 2;\n}\n").unwrap();
+        ed.open_path(&rs).await.unwrap();
+
+        send_keys(&mut ed, &[key('g'), key('c'), key('c')]).await;
+        assert_eq!(ed.active().rope.line(0).to_string(), "// fn main() {\n");
+        send_keys(&mut ed, &[key('g'), key('c'), key('c')]).await;
+        assert_eq!(ed.active().rope.line(0).to_string(), "fn main() {\n");
+
+        // Move to line 1 and run `2gcc`
+        send_keys(&mut ed, &[key('j'), key('2'), key('g'), key('c'), key('c')]).await;
+        assert_eq!(ed.active().rope.line(1).to_string(), "    // let x = 1;\n");
+        assert_eq!(ed.active().rope.line(2).to_string(), "    //     let y = 2;\n");
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().rope.line(1).to_string(), "    let x = 1;\n");
+        assert_eq!(ed.active().rope.line(2).to_string(), "        let y = 2;\n");
+
+        // Visual-line `Vjgc` comments and `Vjgc` uncomments
+        send_keys(&mut ed, &[key('V'), key('j'), key('g'), key('c')]).await;
+        assert_eq!(ed.active().rope.line(1).to_string(), "    // let x = 1;\n");
+        assert_eq!(ed.active().rope.line(2).to_string(), "    //     let y = 2;\n");
+        send_keys(&mut ed, &[key('V'), key('j'), key('g'), key('c')]).await;
+        assert_eq!(ed.active().rope.line(1).to_string(), "    let x = 1;\n");
+        assert_eq!(ed.active().rope.line(2).to_string(), "        let y = 2;\n");
+
+        // 2. Python (`#`)
+        let py = dir.path().join("app.py");
+        std::fs::write(&py, "x = 1\n").unwrap();
+        ed.open_path(&py).await.unwrap();
+        send_keys(&mut ed, &[key('g'), key('c'), key('c')]).await;
+        assert_eq!(ed.active().text(), "# x = 1\n");
+        send_keys(&mut ed, &[key('g'), key('c'), key('c')]).await;
+        assert_eq!(ed.active().text(), "x = 1\n");
+
+        // 3. HTML (`<!-- ... -->`)
+        let html = dir.path().join("index.html");
+        std::fs::write(&html, "  <div>hi</div>\n").unwrap();
+        ed.open_path(&html).await.unwrap();
+        send_keys(&mut ed, &[key('g'), key('c'), key('c')]).await;
+        assert_eq!(ed.active().text(), "  <!-- <div>hi</div> -->\n");
+        send_keys(&mut ed, &[key('g'), key('c'), key('c')]).await;
+        assert_eq!(ed.active().text(), "  <div>hi</div>\n");
     }
 }
