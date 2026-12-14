@@ -1,6 +1,7 @@
 pub mod archive;
+pub mod mutator;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,10 @@ use anyhow::{Context, Result};
 pub use archive::{
     ArchiveEntry, ArchiveKind, ArchiveLineTarget, ArchiveView, archive_stem, create_archive,
     detect_archive, is_archive, list_archive_entries, read_archive_file, unpack_archive,
+};
+pub use mutator::{
+    OilDiff, ParseError, ParsedLine, create_actions_from_diffs, enforce_action_order, parse_buffer,
+    parse_line, try_plan_multi_buffer_operations,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,28 +70,114 @@ impl FsOp {
     }
 }
 
-/// Snapshot of a directory rendered as an editable text buffer (`oil.nvim` philosophy).
+/// Global entry cache across all open oil buffers (mirrors `oil.nvim/lua/oil/cache.lua`).
+///
+/// Assigning globally unique monotonic IDs across directories ensures that cutting (`dd`) or
+/// copying (`yy`) a line from directory A and pasting (`p`) it into directory B unambiguously
+/// resolves to the source entry in directory A — never colliding with entries in directory B.
 #[derive(Debug, Clone)]
-pub struct OilView {
-    pub dir: PathBuf,
-    pub show_hidden: bool,
-    pub entries: Vec<OilEntry>,
-    id_map: HashMap<u32, OilEntry>,
+pub struct OilCache {
+    next_id: u32,
+    dir_entries: HashMap<PathBuf, HashMap<String, OilEntry>>,
+    entries_by_id: HashMap<u32, OilEntry>,
+    parent_dir_by_id: HashMap<u32, PathBuf>,
 }
 
-impl OilView {
-    pub fn open(dir: impl AsRef<Path>, show_hidden: bool) -> Result<Self> {
+impl Default for OilCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OilCache {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            dir_entries: HashMap::new(),
+            entries_by_id: HashMap::new(),
+            parent_dir_by_id: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.next_id = 1;
+        self.dir_entries.clear();
+        self.entries_by_id.clear();
+        self.parent_dir_by_id.clear();
+    }
+
+    /// Returns the zero-padding width for formatted IDs (`>= 3`, matching `oil.nvim`).
+    pub fn id_width(&self) -> usize {
+        let digits = self.next_id.to_string().len();
+        digits.max(3)
+    }
+
+    /// Formats an entry ID like `/001` (or wider if `next_id >= 1000`).
+    pub fn format_id(&self, id: u32) -> String {
+        format!("/{:0width$}", id, width = self.id_width())
+    }
+
+    pub fn get_entry_by_id(&self, id: u32) -> Option<&OilEntry> {
+        self.entries_by_id.get(&id)
+    }
+
+    pub fn get_parent_dir(&self, id: u32) -> Option<&Path> {
+        self.parent_dir_by_id.get(&id).map(PathBuf::as_path)
+    }
+
+    pub fn list_dir(&self, dir: &Path) -> Option<&HashMap<String, OilEntry>> {
+        self.dir_entries.get(dir)
+    }
+
+    /// Registers a synthetic entry directly into the cache (useful for unit tests and in-memory
+    /// diff/mutator testing, mirroring `oil.cache.create_and_store_entry`).
+    pub fn create_and_store_entry(
+        &mut self,
+        parent_dir: impl AsRef<Path>,
+        name: impl Into<String>,
+        kind: EntryKind,
+        link_target: Option<String>,
+        link_is_dir: bool,
+    ) -> OilEntry {
+        let parent_dir = parent_dir.as_ref().to_path_buf();
+        let name = name.into();
+        if let Some(existing) = self
+            .dir_entries
+            .get(&parent_dir)
+            .and_then(|m| m.get(&name))
+        {
+            return existing.clone();
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let entry = OilEntry {
+            id,
+            name: name.clone(),
+            kind,
+            link_target,
+            link_is_dir,
+        };
+        self.dir_entries
+            .entry(parent_dir.clone())
+            .or_default()
+            .insert(name, entry.clone());
+        self.entries_by_id.insert(id, entry.clone());
+        self.parent_dir_by_id.insert(id, parent_dir);
+        entry
+    }
+
+    /// Opens or refreshes a directory view from disk, preserving existing entry IDs for
+    /// unchanged names in `dir` and removing IDs for entries that no longer exist in `dir`.
+    pub fn open_view(&mut self, dir: impl AsRef<Path>, show_hidden: bool) -> Result<OilView> {
         let dir = dir
             .as_ref()
             .canonicalize()
             .unwrap_or_else(|_| dir.as_ref().to_path_buf());
+
         let mut raw = Vec::new();
         for entry in fs::read_dir(&dir).with_context(|| format!("reading dir {}", dir.display()))? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !show_hidden && name.starts_with('.') {
-                continue;
-            }
             let meta = entry.file_type()?;
             let (kind, link_target, link_is_dir) = if meta.is_symlink() {
                 let entry_path = entry.path();
@@ -110,33 +201,80 @@ impl OilView {
             b_dir.cmp(&a_dir).then_with(|| a.0.cmp(&b.0))
         });
 
-        let mut entries = Vec::with_capacity(raw.len());
-        let mut id_map = HashMap::with_capacity(raw.len());
-        for (i, (name, kind, link_target, link_is_dir)) in raw.into_iter().enumerate() {
-            let id = (i + 1) as u32;
-            let e = OilEntry {
+        // begin_update_url / end_update_url semantics: preserve IDs for entries still in `dir`,
+        // assign fresh globally unique IDs to new ones, and evict vanished ones from `dir`.
+        let mut prev_dir_map = self.dir_entries.remove(&dir).unwrap_or_default();
+        let mut new_dir_map = HashMap::with_capacity(raw.len());
+        let mut visible_entries = Vec::with_capacity(raw.len());
+
+        for (name, kind, link_target, link_is_dir) in raw {
+            let id = if let Some(prev) = prev_dir_map.remove(&name) {
+                prev.id
+            } else {
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            };
+            let entry = OilEntry {
                 id,
-                name,
+                name: name.clone(),
                 kind,
                 link_target,
                 link_is_dir,
             };
-            id_map.insert(id, e.clone());
-            entries.push(e);
+            self.entries_by_id.insert(id, entry.clone());
+            self.parent_dir_by_id.insert(id, dir.clone());
+            new_dir_map.insert(name.clone(), entry.clone());
+            if show_hidden || !name.starts_with('.') {
+                visible_entries.push(entry);
+            }
         }
 
-        Ok(Self {
+        for (_, removed) in prev_dir_map {
+            self.entries_by_id.remove(&removed.id);
+            self.parent_dir_by_id.remove(&removed.id);
+        }
+        self.dir_entries.insert(dir.clone(), new_dir_map);
+
+        Ok(OilView {
             dir,
             show_hidden,
-            entries,
-            id_map,
+            entries: visible_entries,
+            id_width: self.id_width(),
         })
+    }
+
+    /// Plans validated, dependency-ordered filesystem operations across one or more oil buffers.
+    pub fn try_plan_multi_buffer_operations(
+        &self,
+        buffers: &[(&OilView, &str)],
+    ) -> Result<Vec<FsOp>> {
+        mutator::try_plan_multi_buffer_operations(self, buffers)
+    }
+}
+
+/// Snapshot of a directory rendered as an editable text buffer (`oil.nvim` philosophy).
+#[derive(Debug, Clone)]
+pub struct OilView {
+    pub dir: PathBuf,
+    pub show_hidden: bool,
+    pub entries: Vec<OilEntry>,
+    pub id_width: usize,
+}
+
+impl OilView {
+    /// Opens a standalone `OilView` with local IDs starting at 1.
+    /// Prefer `OilCache::open_view` when multiple oil buffers may be open simultaneously.
+    pub fn open(dir: impl AsRef<Path>, show_hidden: bool) -> Result<Self> {
+        let mut cache = OilCache::new();
+        cache.open_view(dir, show_hidden)
     }
 
     /// Renders the directory listing into editable buffer text (without a trailing newline).
     /// Format: `../` at top (when parent exists), then `/001 dirname/` or `/002 filename`
     /// (stable IDs allow copy/rename/move/delete).
     pub fn render_buffer_text(&self) -> String {
+        let width = self.id_width.max(3);
         let mut lines = Vec::with_capacity(self.entries.len() + 1);
         if self.dir.parent().is_some() {
             lines.push("../".to_string());
@@ -144,21 +282,39 @@ impl OilView {
         for e in &self.entries {
             match (&e.kind, &e.link_target) {
                 (EntryKind::Dir, _) => {
-                    lines.push(format!("/{:03} {}/", e.id, e.name));
+                    lines.push(format!("/{:0width$} {}/", e.id, e.name, width = width));
                 }
                 (EntryKind::Symlink, Some(target)) => {
                     if e.link_is_dir {
                         if target.ends_with('/') {
-                            lines.push(format!("/{:03} {}/ -> {}", e.id, e.name, target));
+                            lines.push(format!(
+                                "/{:0width$} {}/ -> {}",
+                                e.id,
+                                e.name,
+                                target,
+                                width = width
+                            ));
                         } else {
-                            lines.push(format!("/{:03} {}/ -> {}/", e.id, e.name, target));
+                            lines.push(format!(
+                                "/{:0width$} {}/ -> {}/",
+                                e.id,
+                                e.name,
+                                target,
+                                width = width
+                            ));
                         }
                     } else {
-                        lines.push(format!("/{:03} {} -> {}", e.id, e.name, target));
+                        lines.push(format!(
+                            "/{:0width$} {} -> {}",
+                            e.id,
+                            e.name,
+                            target,
+                            width = width
+                        ));
                     }
                 }
                 _ => {
-                    lines.push(format!("/{:03} {}", e.id, e.name));
+                    lines.push(format!("/{:0width$} {}", e.id, e.name, width = width));
                 }
             }
         }
@@ -189,242 +345,32 @@ impl OilView {
         Some((path, kind))
     }
 
-    /// Diffs the edited buffer text against the original snapshot and plans atomic `FsOp`s,
-    /// returning an error immediately if the buffer contains duplicate target paths or tries
-    /// to create/overwrite a file, directory, or symlink that already exists on disk.
+    /// Builds a temporary `OilCache` populated with this view's entries (for standalone planning).
+    fn local_cache(&self) -> OilCache {
+        let mut cache = OilCache::new();
+        let mut dir_map = HashMap::with_capacity(self.entries.len());
+        let mut max_id = 0u32;
+        for e in &self.entries {
+            max_id = max_id.max(e.id);
+            cache.entries_by_id.insert(e.id, e.clone());
+            cache.parent_dir_by_id.insert(e.id, self.dir.clone());
+            dir_map.insert(e.name.clone(), e.clone());
+        }
+        cache.next_id = max_id + 1;
+        cache.dir_entries.insert(self.dir.clone(), dir_map);
+        cache
+    }
+
+    /// Diffs the edited buffer text against this single view's snapshot and plans atomic `FsOp`s.
+    /// For multi-buffer moves/copies across directories, use `OilCache::try_plan_multi_buffer_operations`.
     pub fn try_plan_operations(&self, buffer_text: &str) -> Result<Vec<FsOp>> {
-        let mut seen_ids: HashMap<u32, Vec<(String, bool, Option<String>)>> = HashMap::new();
-        let mut new_entries: Vec<(String, bool, Option<String>)> = Vec::new();
-        let mut target_paths: HashSet<PathBuf> = HashSet::new();
-
-        for raw_line in buffer_text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let (maybe_id, name, is_dir, link_target) = parse_oil_line(line);
-            let clean = normalize_entry_name(name);
-            if clean.is_empty() || clean == ".." || clean == "." {
-                continue;
-            }
-            let dest_path = self.dir.join(&clean);
-            if !target_paths.insert(dest_path) {
-                anyhow::bail!("oil: duplicate entry '{clean}'");
-            }
-            let link_target = link_target.map(str::to_string);
-            if let Some(id) = maybe_id
-                && self.id_map.contains_key(&id)
-            {
-                seen_ids
-                    .entry(id)
-                    .or_default()
-                    .push((clean, is_dir, link_target));
-                continue;
-            }
-            new_entries.push((clean, is_dir, link_target));
-        }
-
-        let mut ops = Vec::new();
-        let mut vacated_paths: HashSet<PathBuf> = HashSet::new();
-
-        // 1. Deletes: any original ID no longer present in the buffer
-        for entry in &self.entries {
-            if !seen_ids.contains_key(&entry.id) {
-                let path = self.dir.join(&entry.name);
-                vacated_paths.insert(path.clone());
-                ops.push(FsOp::Delete {
-                    path,
-                    is_dir: entry.kind == EntryKind::Dir,
-                });
-            }
-        }
-
-        // 2. Renames, Copies, and Symlink target updates
-        let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut copies: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut recreate_links: Vec<(PathBuf, PathBuf)> = Vec::new();
-
-        for (id, targets) in &seen_ids {
-            let orig = &self.id_map[id];
-            let orig_path = self.dir.join(&orig.name);
-
-            if orig.kind == EntryKind::Symlink {
-                let kept_exact = targets.iter().any(|(name, _, lt)| {
-                    name == &orig.name
-                        && same_link_target(orig.link_target.as_deref(), lt.as_deref())
-                });
-                if kept_exact {
-                    for (name, _, lt) in targets {
-                        if name == &orig.name
-                            && same_link_target(orig.link_target.as_deref(), lt.as_deref())
-                        {
-                            continue;
-                        }
-                        if same_link_target(orig.link_target.as_deref(), lt.as_deref()) {
-                            copies.push((orig_path.clone(), self.dir.join(name)));
-                        } else if let Some(new_target) = lt {
-                            recreate_links.push((
-                                self.dir.join(name),
-                                PathBuf::from(normalize_link_target(new_target)),
-                            ));
-                        }
-                    }
-                } else if let Some((first_name, _, first_lt)) = targets.first() {
-                    if same_link_target(orig.link_target.as_deref(), first_lt.as_deref()) {
-                        let first_dst = self.dir.join(first_name);
-                        renames.push((orig_path.clone(), first_dst.clone()));
-                        for (extra_name, _, extra_lt) in targets.iter().skip(1) {
-                            if same_link_target(orig.link_target.as_deref(), extra_lt.as_deref()) {
-                                copies.push((first_dst.clone(), self.dir.join(extra_name)));
-                            } else if let Some(new_target) = extra_lt {
-                                recreate_links.push((
-                                    self.dir.join(extra_name),
-                                    PathBuf::from(normalize_link_target(new_target)),
-                                ));
-                            }
-                        }
-                    } else {
-                        // Symlink target changed (and possibly renamed as well): delete original and recreate.
-                        vacated_paths.insert(orig_path.clone());
-                        ops.push(FsOp::Delete {
-                            path: orig_path.clone(),
-                            is_dir: false,
-                        });
-                        for (name, is_dir, lt) in targets {
-                            if let Some(new_target) = lt {
-                                recreate_links.push((
-                                    self.dir.join(name),
-                                    PathBuf::from(normalize_link_target(new_target)),
-                                ));
-                            } else {
-                                new_entries.push((name.clone(), *is_dir, None));
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let kept_original = targets.iter().any(|(name, _, _)| name == &orig.name);
-            if kept_original {
-                // Any additional occurrence of the same ID is a copy!
-                for (name, _, _) in targets {
-                    if name != &orig.name {
-                        copies.push((orig_path.clone(), self.dir.join(name)));
-                    }
-                }
-            } else if let Some((first_name, _, _)) = targets.first() {
-                let first_dst = self.dir.join(first_name);
-                renames.push((orig_path.clone(), first_dst.clone()));
-                for (extra_name, _, _) in targets.iter().skip(1) {
-                    copies.push((first_dst.clone(), self.dir.join(extra_name)));
-                }
-            }
-        }
-
-        // All rename sources are vacated as part of this batch (allowing cycles like a <-> b).
-        for (from, _) in &renames {
-            vacated_paths.insert(from.clone());
-        }
-
-        // Reject any destination that already exists on disk unless vacated in this batch.
-        let check_not_exists = |dst: &Path| -> Result<()> {
-            if !vacated_paths.contains(dst) && dst.symlink_metadata().is_ok() {
-                let rel = dst.strip_prefix(&self.dir).unwrap_or(dst);
-                anyhow::bail!("oil: '{}' already exists", rel.display());
-            }
-            Ok(())
-        };
-
-        for (_, to) in &renames {
-            check_not_exists(to)?;
-        }
-        for (_, to) in &copies {
-            check_not_exists(to)?;
-        }
-        for (path, _) in &recreate_links {
-            check_not_exists(path)?;
-        }
-        for (name, _, _) in &new_entries {
-            check_not_exists(&self.dir.join(name))?;
-        }
-
-        // Handle rename cycles (e.g. a -> b and b -> a) safely via temporary paths
-        let rename_sources: HashSet<PathBuf> = renames.iter().map(|(f, _)| f.clone()).collect();
-        let mut temp_renames = Vec::new();
-        let mut final_renames = Vec::new();
-
-        for (i, (from, to)) in renames.into_iter().enumerate() {
-            if rename_sources.contains(&to) {
-                let tmp = self.dir.join(format!(".vee_oil_tmp_{i}"));
-                temp_renames.push(FsOp::Rename {
-                    from,
-                    to: tmp.clone(),
-                });
-                final_renames.push(FsOp::Rename { from: tmp, to });
-            } else {
-                final_renames.push(FsOp::Rename { from, to });
-            }
-        }
-
-        ops.extend(temp_renames);
-        ops.extend(final_renames);
-        for (from, to) in copies {
-            ops.push(FsOp::Copy { from, to });
-        }
-        for (path, target) in recreate_links {
-            ops.push(FsOp::CreateSymlink { path, target });
-        }
-
-        // 3. Creates
-        for (name, is_dir, link_target) in new_entries {
-            let path = self.dir.join(&name);
-            if let Some(target) = link_target {
-                ops.push(FsOp::CreateSymlink {
-                    path,
-                    target: PathBuf::from(normalize_link_target(&target)),
-                });
-            } else if is_dir {
-                ops.push(FsOp::CreateDir(path));
-            } else {
-                ops.push(FsOp::CreateFile(path));
-            }
-        }
-
-        Ok(ops)
+        let cache = self.local_cache();
+        cache.try_plan_multi_buffer_operations(&[(self, buffer_text)])
     }
 
     /// Convenience wrapper around `try_plan_operations` for callers that ignore validation errors.
     pub fn plan_operations(&self, buffer_text: &str) -> Vec<FsOp> {
         self.try_plan_operations(buffer_text).unwrap_or_default()
-    }
-}
-
-fn normalize_entry_name(name: &str) -> String {
-    let trimmed = name.trim().trim_end_matches('/');
-    let mut parts = Vec::new();
-    for part in trimmed.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        parts.push(part);
-    }
-    parts.join("/")
-}
-
-fn normalize_link_target(target: &str) -> &str {
-    if target.len() > 1 {
-        target.trim_end_matches('/')
-    } else {
-        target
-    }
-}
-
-fn same_link_target(orig: Option<&str>, parsed: Option<&str>) -> bool {
-    match (orig, parsed) {
-        (Some(a), Some(b)) => normalize_link_target(a) == normalize_link_target(b),
-        (None, None) => true,
-        _ => false,
     }
 }
 
@@ -495,35 +441,30 @@ pub fn execute_operations(ops: &[FsOp]) -> Result<()> {
                 if let Some(parent) = to.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::rename(from, to).with_context(|| {
-                    format!("renaming {} -> {}", from.display(), to.display())
-                })?;
+                if let Err(err) = fs::rename(from, to) {
+                    // Cross-device move (EXDEV): fall back to copy + remove.
+                    let is_cross_device = err.kind() == std::io::ErrorKind::CrossesDevices
+                        || err.raw_os_error() == Some(18);
+                    if is_cross_device {
+                        copy_entry(from, to)?;
+                        let meta = from.symlink_metadata()?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            fs::remove_file(from)?;
+                        } else {
+                            fs::remove_dir_all(from)?;
+                        }
+                    } else {
+                        return Err(err).with_context(|| {
+                            format!("renaming {} -> {}", from.display(), to.display())
+                        });
+                    }
+                }
             }
             FsOp::Copy { from, to } => {
                 if let Some(parent) = to.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                if from
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink())
-                {
-                    let target = fs::read_link(from)
-                        .with_context(|| format!("reading symlink {}", from.display()))?;
-                    create_symlink(&target, to).with_context(|| {
-                        format!(
-                            "copying symlink {} -> {} (target {})",
-                            from.display(),
-                            to.display(),
-                            target.display()
-                        )
-                    })?;
-                } else if from.is_dir() {
-                    copy_dir_recursive(from, to)?;
-                } else {
-                    fs::copy(from, to).with_context(|| {
-                        format!("copying {} -> {}", from.display(), to.display())
-                    })?;
-                }
+                copy_entry(from, to)?;
             }
             FsOp::Delete { path, is_dir } => {
                 let Ok(meta) = path.symlink_metadata() else {
@@ -541,6 +482,30 @@ pub fn execute_operations(ops: &[FsOp]) -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn copy_entry(from: &Path, to: &Path) -> Result<()> {
+    if from
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        let target = fs::read_link(from)
+            .with_context(|| format!("reading symlink {}", from.display()))?;
+        create_symlink(&target, to).with_context(|| {
+            format!(
+                "copying symlink {} -> {} (target {})",
+                from.display(),
+                to.display(),
+                target.display()
+            )
+        })?;
+    } else if from.is_dir() {
+        copy_dir_recursive(from, to)?;
+    } else {
+        fs::copy(from, to)
+            .with_context(|| format!("copying {} -> {}", from.display(), to.display()))?;
     }
     Ok(())
 }

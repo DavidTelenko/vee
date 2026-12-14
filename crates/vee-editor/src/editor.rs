@@ -16,7 +16,7 @@ use vee_finder::{
 use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_path};
 use vee_git::{CommitOptions, GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent};
-use vee_oil::{EntryKind, FsOp, OilView, execute_operations};
+use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
 use vee_ui::{
     BorderStyle, CmdSuggestion, GrappleItem, HopHint, IndentScope, Overlay, Rect, Surface, Theme,
@@ -378,6 +378,7 @@ pub struct Editor {
     pub incsearch_matches: Vec<(usize, usize)>,
 
     // Subsystem state
+    pub oil_cache: OilCache,
     pub oil_views: HashMap<BufferId, OilView>,
     pub archive_views: HashMap<BufferId, vee_oil::ArchiveView>,
     pub pending_oil_ops: Option<(BufferId, Vec<FsOp>)>,
@@ -545,6 +546,7 @@ impl Editor {
             yank_highlight: None,
             search_origin: None,
             incsearch_matches: Vec::new(),
+            oil_cache: OilCache::new(),
             oil_views: HashMap::new(),
             archive_views: HashMap::new(),
             pending_oil_ops: None,
@@ -1047,31 +1049,69 @@ impl Editor {
     }
 
     /// Opens an `oil.nvim`-style directory buffer and optionally places the cursor on `select_entry`.
+    /// Reuses an existing oil buffer for the same directory so unsaved edits (e.g. `dd` before
+    /// navigating to another directory to paste) are preserved across directory switches.
     pub fn open_oil_selecting(
         &mut self,
         dir: impl AsRef<Path>,
         show_hidden: bool,
         select_entry: Option<&str>,
     ) -> Result<BufferId> {
-        let view = OilView::open(dir, show_hidden)?;
-        let text = view.render_buffer_text();
-        let target_line = select_entry.and_then(|name| {
-            let offset = usize::from(view.dir.parent().is_some());
-            view.entries
-                .iter()
-                .position(|e| e.name == name)
-                .map(|idx| idx + offset)
-        });
-        let dir_path = view.dir.clone();
-        let id = self.create_buffer(BufferKind::Oil(dir_path), &text);
-        self.oil_views.insert(id, view);
+        let canon_dir = dir
+            .as_ref()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.as_ref().to_path_buf());
+
+        let existing_id = self
+            .oil_views
+            .iter()
+            .find(|(bid, v)| {
+                v.dir == canon_dir
+                    && !self.archive_views.contains_key(bid)
+                    && self.buffers.contains_key(bid)
+            })
+            .map(|(bid, _)| *bid);
+
+        let id = if let Some(existing_id) = existing_id {
+            let is_dirty = self.buffers.get(&existing_id).is_some_and(|b| b.dirty);
+            let same_hidden = self
+                .oil_views
+                .get(&existing_id)
+                .is_some_and(|v| v.show_hidden == show_hidden);
+            if !is_dirty || !same_hidden {
+                let view = self.oil_cache.open_view(&canon_dir, show_hidden)?;
+                let text = view.render_buffer_text();
+                self.oil_views.insert(existing_id, view);
+                if let Some(b) = self.buffers.get_mut(&existing_id) {
+                    b.set_virtual_content(&text);
+                }
+            }
+            existing_id
+        } else {
+            let view = self.oil_cache.open_view(&canon_dir, show_hidden)?;
+            let text = view.render_buffer_text();
+            let dir_path = view.dir.clone();
+            let id = self.create_buffer(BufferKind::Oil(dir_path), &text);
+            self.oil_views.insert(id, view);
+            id
+        };
+
         self.switch_buffer(id);
-        if let Some(line_idx) = target_line {
-            let buf = self.active_mut();
-            if line_idx < buf.rope.len_lines() {
-                let pos = buf.rope.line_to_char(line_idx)
-                    + Self::oil_line_prefix_len(&buf.rope, line_idx);
-                buf.cursors = CursorSet::single(Cursor::point(pos));
+        if let Some(name) = select_entry {
+            let target_line = self.oil_views.get(&id).and_then(|view| {
+                let offset = usize::from(view.dir.parent().is_some());
+                view.entries
+                    .iter()
+                    .position(|e| e.name == name)
+                    .map(|idx| idx + offset)
+            });
+            if let Some(line_idx) = target_line {
+                let buf = self.active_mut();
+                if line_idx < buf.rope.len_lines() {
+                    let pos = buf.rope.line_to_char(line_idx)
+                        + Self::oil_line_prefix_len(&buf.rope, line_idx);
+                    buf.cursors = CursorSet::single(Cursor::point(pos));
+                }
             }
         }
         self.clamp_oil_cursors();
@@ -1080,6 +1120,81 @@ impl Editor {
             self.active().kind.display_name()
         );
         Ok(id)
+    }
+
+    /// Force-refreshes an oil buffer from disk (discarding unsaved buffer edits).
+    fn refresh_oil_buffer(&mut self, id: BufferId) {
+        let Some((dir, show_hidden)) = self
+            .oil_views
+            .get(&id)
+            .map(|v| (v.dir.clone(), v.show_hidden))
+        else {
+            return;
+        };
+        if let Ok(refreshed) = self.oil_cache.open_view(&dir, show_hidden) {
+            let text = refreshed.render_buffer_text();
+            self.oil_views.insert(id, refreshed);
+            if let Some(b) = self.buffers.get_mut(&id) {
+                b.set_virtual_content(&text);
+            }
+        }
+    }
+
+    /// Updates open file and oil buffers whose paths were affected by `FsOp::Rename`
+    /// (mirrors `oil.nvim/lua/oil/util.lua:update_moved_buffers`).
+    fn update_moved_buffers(&mut self, ops: &[FsOp]) {
+        for op in ops {
+            let FsOp::Rename { from, to } = op else {
+                continue;
+            };
+            let from_canon = from.canonicalize().unwrap_or_else(|_| from.clone());
+            let to_canon = to.canonicalize().unwrap_or_else(|_| to.clone());
+            for (bid, buf) in self.buffers.iter_mut() {
+                match &mut buf.kind {
+                    BufferKind::File(path) => {
+                        if *path == *from || *path == from_canon {
+                            *path = to_canon.clone();
+                        } else if let Ok(rel) = path.strip_prefix(from) {
+                            *path = to_canon.join(rel);
+                        } else if let Ok(rel) = path.strip_prefix(&from_canon) {
+                            *path = to_canon.join(rel);
+                        }
+                    }
+                    BufferKind::Oil(dir) if !self.archive_views.contains_key(bid) => {
+                        let new_dir = if *dir == *from || *dir == from_canon {
+                            Some(to_canon.clone())
+                        } else if let Ok(rel) = dir.strip_prefix(from) {
+                            Some(to_canon.join(rel))
+                        } else if let Ok(rel) = dir.strip_prefix(&from_canon) {
+                            Some(to_canon.join(rel))
+                        } else {
+                            None
+                        };
+                        if let Some(nd) = new_dir {
+                            *dir = nd.clone();
+                            if let Some(v) = self.oil_views.get_mut(bid) {
+                                v.dir = nd;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Refreshes all open oil buffers from disk and marks them clean (mirrors `rerender_all_oil_buffers`).
+    fn refresh_all_oil_buffers(&mut self) {
+        let oil_ids: Vec<BufferId> = self
+            .oil_views
+            .keys()
+            .copied()
+            .filter(|bid| !self.archive_views.contains_key(bid) && self.buffers.contains_key(bid))
+            .collect();
+        for bid in oil_ids {
+            self.refresh_oil_buffer(bid);
+        }
+        self.clamp_oil_cursors();
     }
 
     /// Opens the interactive `:Undotree` buffer in a vertical split on the left.
@@ -2156,7 +2271,7 @@ impl Editor {
         }
 
         // 1. Oil confirmation modal takes priority
-        if let Some((oil_buf_id, ops)) = self.pending_oil_ops.take() {
+        if let Some((_oil_buf_id, ops)) = self.pending_oil_ops.take() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     self.overlay = None;
@@ -2164,18 +2279,8 @@ impl Editor {
                         Ok(()) => {
                             self.status_message =
                                 format!("oil: applied {} filesystem operation(s)", ops.len());
-                            if let Some(view) = self.oil_views.get(&oil_buf_id) {
-                                let dir = view.dir.clone();
-                                let hidden = view.show_hidden;
-                                if let Ok(refreshed) = OilView::open(&dir, hidden) {
-                                    let text = refreshed.render_buffer_text();
-                                    self.oil_views.insert(oil_buf_id, refreshed);
-                                    if let Some(b) = self.buffers.get_mut(&oil_buf_id) {
-                                        b.set_virtual_content(&text);
-                                    }
-                                    self.clamp_oil_cursors();
-                                }
-                            }
+                            self.update_moved_buffers(&ops);
+                            self.refresh_all_oil_buffers();
                         }
                         Err(e) => {
                             let msg = format!("oil error: {e}");
@@ -2878,13 +2983,10 @@ impl Editor {
                 KeyAction::OilUnpack => self.oil_unpack_at_cursor(),
                 KeyAction::OilArchive => self.oil_archive_at_cursor(None),
                 KeyAction::OilRefresh => {
-                    if let BufferKind::Oil(dir) = self.active().kind.clone() {
-                        let show = self
-                            .oil_views
-                            .get(&self.active_buffer)
-                            .map(|v| v.show_hidden)
-                            .unwrap_or(true);
-                        let _ = self.open_oil(&dir, show);
+                    if matches!(self.active().kind, BufferKind::Oil(_)) {
+                        self.refresh_oil_buffer(self.active_buffer);
+                        self.clamp_oil_cursors();
+                        self.status_message = "oil: refreshed".into();
                     }
                 }
                 KeyAction::OilClose => {
@@ -4614,13 +4716,9 @@ impl Editor {
             match key.code {
                 // `<C-l>` refreshes oil directory (oil.lua)
                 KeyCode::Char('l') => {
-                    if let BufferKind::Oil(dir) = self.active().kind.clone() {
-                        let show = self
-                            .oil_views
-                            .get(&id)
-                            .map(|v| v.show_hidden)
-                            .unwrap_or(true);
-                        let _ = self.open_oil(&dir, show);
+                    if matches!(self.active().kind, BufferKind::Oil(_)) {
+                        self.refresh_oil_buffer(id);
+                        self.clamp_oil_cursors();
                         self.status_message = "oil: refreshed".into();
                     }
                     return true;
@@ -9354,40 +9452,80 @@ impl Editor {
                             .into();
                     return;
                 }
-                let text = self.active().text();
-                if let Some(view) = self.oil_views.get(&id) {
-                    let ops = match view.try_plan_operations(&text) {
-                        Ok(ops) => ops,
-                        Err(err) => {
-                            let msg = err.to_string();
-                            self.pending_oil_ops = None;
-                            self.status_message = msg.clone();
-                            self.overlay = Some(Overlay::Confirm {
-                                title: "Confirm oil.nvim changes (aborted)".into(),
-                                lines: vec![
-                                    format!("Error: {msg}"),
-                                    String::new(),
-                                    "Operation aborted. Resolve the issue in the buffer and run :w again.".into(),
-                                    "Press any key to dismiss.".into(),
-                                ],
-                            });
-                            return;
-                        }
-                    };
-                    if ops.is_empty() {
-                        self.status_message = "oil: no filesystem changes".into();
+                // Gather all modified oil buffers plus the active oil buffer (mirrors oil.nvim mutator).
+                let mut target_ids: Vec<BufferId> = self
+                    .oil_views
+                    .keys()
+                    .copied()
+                    .filter(|bid| {
+                        !self.archive_views.contains_key(bid)
+                            && (*bid == id
+                                || self.buffers.get(bid).is_some_and(|b| b.dirty))
+                    })
+                    .collect();
+                target_ids.sort_by_key(|b| b.0);
+
+                if target_ids.is_empty() {
+                    return;
+                }
+
+                let snapshots: Vec<(OilView, String)> = target_ids
+                    .iter()
+                    .filter_map(|bid| {
+                        let view = self.oil_views.get(bid)?.clone();
+                        let text = self.buffers.get(bid)?.text();
+                        Some((view, text))
+                    })
+                    .collect();
+                let inputs: Vec<(&OilView, &str)> = snapshots
+                    .iter()
+                    .map(|(v, t)| (v, t.as_str()))
+                    .collect();
+
+                let ops = match self.oil_cache.try_plan_multi_buffer_operations(&inputs) {
+                    Ok(ops) => ops,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.pending_oil_ops = None;
+                        self.status_message = msg.clone();
+                        self.overlay = Some(Overlay::Confirm {
+                            title: "Confirm oil.nvim changes (aborted)".into(),
+                            lines: vec![
+                                format!("Error: {msg}"),
+                                String::new(),
+                                "Operation aborted. Resolve the issue in the buffer and run :w again.".into(),
+                                "Press any key to dismiss.".into(),
+                            ],
+                        });
                         return;
                     }
-                    let mut lines: Vec<String> =
-                        ops.iter().map(|o| o.describe(&view.dir)).collect();
-                    lines.push(String::new());
-                    lines.push("Apply these filesystem changes? [y/N]".into());
-                    self.pending_oil_ops = Some((id, ops));
-                    self.overlay = Some(Overlay::Confirm {
-                        title: "Confirm oil.nvim changes".into(),
-                        lines,
-                    });
+                };
+                if ops.is_empty() {
+                    for bid in &target_ids {
+                        if let Some(b) = self.buffers.get_mut(bid) {
+                            b.dirty = false;
+                        }
+                    }
+                    self.status_message = "oil: no filesystem changes".into();
+                    return;
                 }
+                let base_dir = if target_ids.len() > 1 {
+                    self.workspace_root.clone()
+                } else {
+                    self.oil_views
+                        .get(&id)
+                        .map(|v| v.dir.clone())
+                        .unwrap_or_else(|| self.workspace_root.clone())
+                };
+                let mut lines: Vec<String> =
+                    ops.iter().map(|o| o.describe(&base_dir)).collect();
+                lines.push(String::new());
+                lines.push("Apply these filesystem changes? [y/N]".into());
+                self.pending_oil_ops = Some((id, ops));
+                self.overlay = Some(Overlay::Confirm {
+                    title: "Confirm oil.nvim changes".into(),
+                    lines,
+                });
             }
             BufferKind::GitCommit { repo_root, amend } => {
                 let msg = self.active().text();
@@ -11222,6 +11360,7 @@ impl Editor {
         self.buffers.clear();
         self.buffer_order.clear();
         self.oil_views.clear();
+        self.oil_cache.clear();
         self.git_status_views.clear();
         self.git_commit_opts.clear();
         self.undotree_maps.clear();
@@ -13068,6 +13207,149 @@ mod tests {
             "hello"
         );
         assert!(dir.path().join("added.rs").is_file());
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_cross_dir_delete_and_paste_moves_file_without_id_collision() {
+        let dir = tempdir().unwrap();
+        let dir_a = dir.path().join("dir_a");
+        let dir_b = dir.path().join("dir_b");
+        let above_dir = dir_b.join("above_dir");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&above_dir).unwrap();
+        std::fs::write(dir_a.join("alpha.txt"), "from alpha").unwrap();
+        std::fs::write(above_dir.join("inside.txt"), "inside above dir").unwrap();
+        std::fs::write(dir_b.join("other.txt"), "other").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // Open dir_a: line 0 is `../`, line 1 is `/001 alpha.txt`
+        let buf_a = ed.open_oil(&dir_a, true).unwrap();
+        assert!(ed.active().text().contains("/001 alpha.txt"));
+
+        // Cut `alpha.txt` via `j` then `dd`
+        send_keys(&mut ed, &[key('j'), key('d'), key('d')]).await;
+        assert!(ed.buffers[&buf_a].dirty);
+        assert!(!ed.buffers[&buf_a].text().contains("alpha.txt"));
+
+        // Open dir_b: `above_dir/` MUST NOT collide with `/001`!
+        let buf_b = ed.open_oil(&dir_b, true).unwrap();
+        assert_ne!(buf_a, buf_b);
+        assert!(
+            !ed.active().text().contains("/001 above_dir/"),
+            "dir_b entries must have globally unique IDs, got:\n{}",
+            ed.active().text()
+        );
+
+        // Paste `/001 alpha.txt` into dir_b via `p`
+        send_keys(&mut ed, &[key('p')]).await;
+        assert!(ed.buffers[&buf_b].dirty);
+        assert!(ed.active().text().contains("/001 alpha.txt"));
+
+        // Save with `:w` and confirm with `y`
+        ed.execute_ex_command("w").await;
+        assert!(ed.pending_oil_ops.is_some());
+        ed.handle_key(key('y')).await;
+
+        // `alpha.txt` must have been MOVED from dir_a to dir_b (NOT a copy of `above_dir/`!)
+        assert!(!dir_a.join("alpha.txt").exists(), "source file must be moved");
+        assert!(dir_b.join("alpha.txt").is_file(), "destination must be a file, not a dir");
+        assert_eq!(
+            std::fs::read_to_string(dir_b.join("alpha.txt")).unwrap(),
+            "from alpha"
+        );
+        assert_eq!(
+            std::fs::read_to_string(above_dir.join("inside.txt")).unwrap(),
+            "inside above dir"
+        );
+        // Both oil buffers must be marked clean after save
+        assert!(!ed.buffers[&buf_a].dirty, "source oil buffer must be clean after save");
+        assert!(!ed.buffers[&buf_b].dirty, "dest oil buffer must be clean after save");
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_cross_dir_yank_and_paste_copies_file() {
+        let dir = tempdir().unwrap();
+        let dir_a = dir.path().join("dir_a");
+        let dir_b = dir.path().join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("beta.txt"), "from beta").unwrap();
+        std::fs::create_dir(dir_b.join("existing_dir")).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // Open dir_a, yank `beta.txt` with `j` then `yy` (source buffer stays unmodified!)
+        let buf_a = ed.open_oil(&dir_a, true).unwrap();
+        send_keys(&mut ed, &[key('j'), key('y'), key('y')]).await;
+        assert!(!ed.buffers[&buf_a].dirty);
+
+        // Open dir_b, paste with `p`
+        let buf_b = ed.open_oil(&dir_b, true).unwrap();
+        send_keys(&mut ed, &[key('p')]).await;
+        assert!(ed.buffers[&buf_b].dirty);
+
+        // Save with `:w` and confirm with `y`
+        ed.execute_ex_command("w").await;
+        assert!(ed.pending_oil_ops.is_some());
+        ed.handle_key(key('y')).await;
+
+        // `beta.txt` must exist in BOTH dir_a and dir_b with identical content
+        assert_eq!(
+            std::fs::read_to_string(dir_a.join("beta.txt")).unwrap(),
+            "from beta"
+        );
+        assert!(dir_b.join("beta.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir_b.join("beta.txt")).unwrap(),
+            "from beta"
+        );
+        assert!(!ed.buffers[&buf_b].dirty);
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_rename_updates_open_file_buffer_path() {
+        let dir = tempdir().unwrap();
+        let old_path = dir.path().join("old.rs");
+        std::fs::write(&old_path, "fn main() {}").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        let file_buf = ed.open_path(&old_path).await.unwrap();
+        ed.open_oil(dir.path(), true).unwrap();
+        let edited = ed.active().text().replace("old.rs", "renamed.rs");
+        let tx = Transaction::from_changes(vec![Change::new(
+            0,
+            ed.active().rope.len_chars(),
+            edited,
+        )]);
+        ed.apply_tx(tx, "rename", Assoc::Before);
+        ed.execute_ex_command("w").await;
+        ed.handle_key(key('y')).await;
+
+        let expected = dir.path().join("renamed.rs").canonicalize().unwrap();
+        assert_eq!(ed.buffers[&file_buf].kind, BufferKind::File(expected));
     }
 
     #[tokio::test]
