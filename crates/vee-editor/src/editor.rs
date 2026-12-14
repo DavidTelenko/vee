@@ -309,6 +309,10 @@ pub struct Editor {
     pub registers: RegisterBank,
     pub clipboard: Arc<dyn ClipboardBackend>,
     pub cmd_input: String,
+    pub cmd_cursor: usize,
+    pub cmd_history: Vec<String>,
+    cmd_history_idx: Option<usize>,
+    cmd_history_draft: String,
     last_shell_cmd: Option<String>,
     pub cmd_suggestions: Vec<CmdSuggestion>,
     pub cmd_suggestion_idx: Option<usize>,
@@ -482,6 +486,10 @@ impl Editor {
                 Arc::new(SystemClipboard::detect())
             },
             cmd_input: String::new(),
+            cmd_cursor: 0,
+            cmd_history: Vec::new(),
+            cmd_history_idx: None,
+            cmd_history_draft: String::new(),
             last_shell_cmd: None,
             cmd_suggestions: Vec::new(),
             cmd_suggestion_idx: None,
@@ -2600,7 +2608,7 @@ impl Editor {
                 }
                 KeyAction::HopLine => self.start_hop_lines(is_visual),
                 KeyAction::HopPattern => {
-                    self.cmd_input.clear();
+                    self.cmd_clear_input();
                     self.mode = Mode::Command(CmdKind::HopPattern {
                         for_visual: is_visual,
                     });
@@ -2766,14 +2774,14 @@ impl Editor {
                             .map(|(s, e)| buf.rope.slice(s..e).to_string())
                             .unwrap_or_default()
                     };
-                    self.cmd_input = format!("%s/{word}/");
+                    self.cmd_set_input(format!("%s/{word}/"));
                     self.mode = Mode::Command(CmdKind::Ex);
                 }
                 KeyAction::ReplaceSelection => {
                     let sel = self.visual_primary_selection_text();
                     self.mode = Mode::Normal;
                     self.active_mut().cursors.collapse_selections();
-                    self.cmd_input = format!("%s/{sel}/");
+                    self.cmd_set_input(format!("%s/{sel}/"));
                     self.mode = Mode::Command(CmdKind::Ex);
                 }
                 KeyAction::NextDiagnostic => self.jump_diagnostic(true, None),
@@ -3103,7 +3111,7 @@ impl Editor {
                     }
                     KeyCode::Char('l') => self.start_hop_lines(false),
                     KeyCode::Char('/') => {
-                        self.cmd_input.clear();
+                        self.cmd_clear_input();
                         self.mode = Mode::Command(CmdKind::HopPattern { for_visual: false });
                     }
                     _ => {}
@@ -3517,7 +3525,7 @@ impl Editor {
                                 .map(|(s, e)| buf.rope.slice(s..e).to_string())
                                 .unwrap_or_default()
                         };
-                        self.cmd_input = format!("%s/{word}/");
+                        self.cmd_set_input(format!("%s/{word}/"));
                         self.mode = Mode::Command(CmdKind::Ex);
                     }
                     KeyCode::Char('n') => {
@@ -4344,16 +4352,16 @@ impl Editor {
 
             // Command & Search
             KeyCode::Char(':') => {
-                self.cmd_input.clear();
+                self.cmd_clear_input();
                 self.mode = Mode::Command(CmdKind::Ex);
             }
             KeyCode::Char('/') => {
-                self.cmd_input.clear();
+                self.cmd_clear_input();
                 self.begin_incsearch();
                 self.mode = Mode::Command(CmdKind::SearchForward);
             }
             KeyCode::Char('?') => {
-                self.cmd_input.clear();
+                self.cmd_clear_input();
                 self.begin_incsearch();
                 self.mode = Mode::Command(CmdKind::SearchBackward);
             }
@@ -5311,7 +5319,7 @@ impl Editor {
                     }
                     KeyCode::Char('l') => self.start_hop_lines(true),
                     KeyCode::Char('/') => {
-                        self.cmd_input.clear();
+                        self.cmd_clear_input();
                         self.mode = Mode::Command(CmdKind::HopPattern { for_visual: true });
                     }
                     _ => {}
@@ -5416,7 +5424,7 @@ impl Editor {
                     let sel = self.visual_primary_selection_text();
                     self.mode = Mode::Normal;
                     self.active_mut().cursors.collapse_selections();
-                    self.cmd_input = format!("%s/{sel}/");
+                    self.cmd_set_input(format!("%s/{sel}/"));
                     self.mode = Mode::Command(CmdKind::Ex);
                 }
                 return;
@@ -8063,17 +8071,182 @@ impl Editor {
         }
     }
 
+    pub(crate) fn cmd_set_input(&mut self, s: String) {
+        self.cmd_cursor = s.chars().count();
+        self.cmd_input = s;
+        self.cmd_history_idx = None;
+    }
+
+    pub(crate) fn cmd_clear_input(&mut self) {
+        self.cmd_input.clear();
+        self.cmd_cursor = 0;
+        self.cmd_history_idx = None;
+    }
+
+    fn cmd_char_len(&self) -> usize {
+        self.cmd_input.chars().count()
+    }
+
+    fn cmd_byte_pos(&self) -> usize {
+        let clamped = self.cmd_cursor.min(self.cmd_char_len());
+        self.cmd_input
+            .char_indices()
+            .nth(clamped)
+            .map(|(b, _)| b)
+            .unwrap_or(self.cmd_input.len())
+    }
+
+    fn cmd_insert_char(&mut self, ch: char) {
+        let len = self.cmd_char_len();
+        self.cmd_cursor = self.cmd_cursor.min(len);
+        let byte_idx = self.cmd_byte_pos();
+        self.cmd_input.insert(byte_idx, ch);
+        self.cmd_cursor += 1;
+        self.cmd_history_idx = None;
+    }
+
+    /// Deletes char before cursor. Returns `false` if `cmd_input` was already empty (caller exits cmdline).
+    fn cmd_backspace(&mut self) -> bool {
+        if self.cmd_input.is_empty() {
+            return false;
+        }
+        let len = self.cmd_char_len();
+        self.cmd_cursor = self.cmd_cursor.min(len);
+        if self.cmd_cursor == 0 {
+            return true;
+        }
+        let end_b = self.cmd_byte_pos();
+        self.cmd_cursor -= 1;
+        let start_b = self.cmd_byte_pos();
+        self.cmd_input.drain(start_b..end_b);
+        self.cmd_history_idx = None;
+        true
+    }
+
+    fn cmd_delete(&mut self) {
+        let len = self.cmd_char_len();
+        if self.cmd_cursor >= len {
+            return;
+        }
+        let start_b = self.cmd_byte_pos();
+        let next_b = self.cmd_input[start_b..]
+            .chars()
+            .next()
+            .map(|c| start_b + c.len_utf8())
+            .unwrap_or(self.cmd_input.len());
+        self.cmd_input.drain(start_b..next_b);
+        self.cmd_history_idx = None;
+    }
+
+    fn cmd_move_word_back(&mut self) {
+        let chars: Vec<char> = self.cmd_input.chars().collect();
+        let mut idx = self.cmd_cursor.min(chars.len());
+        while idx > 0 && (chars[idx - 1].is_whitespace() || chars[idx - 1] == '/') {
+            idx -= 1;
+        }
+        while idx > 0 && !chars[idx - 1].is_whitespace() && chars[idx - 1] != '/' {
+            idx -= 1;
+        }
+        self.cmd_cursor = idx;
+    }
+
+    fn cmd_move_word_forward(&mut self) {
+        let chars: Vec<char> = self.cmd_input.chars().collect();
+        let len = chars.len();
+        let mut idx = self.cmd_cursor.min(len);
+        while idx < len && !chars[idx].is_whitespace() && chars[idx] != '/' {
+            idx += 1;
+        }
+        while idx < len && (chars[idx].is_whitespace() || chars[idx] == '/') {
+            idx += 1;
+        }
+        self.cmd_cursor = idx;
+    }
+
+    fn cmd_delete_word_back(&mut self) {
+        let end_c = self.cmd_cursor.min(self.cmd_char_len());
+        let end_b = self.cmd_byte_pos();
+        self.cmd_move_word_back();
+        if self.cmd_cursor < end_c {
+            let start_b = self.cmd_byte_pos();
+            self.cmd_input.drain(start_b..end_b);
+            self.cmd_history_idx = None;
+        }
+    }
+
+    fn cmd_delete_word_forward(&mut self) {
+        let start_c = self.cmd_cursor.min(self.cmd_char_len());
+        let start_b = self.cmd_byte_pos();
+        self.cmd_move_word_forward();
+        if self.cmd_cursor > start_c {
+            let end_b = self.cmd_byte_pos();
+            self.cmd_input.drain(start_b..end_b);
+            self.cmd_cursor = start_c;
+            self.cmd_history_idx = None;
+        }
+    }
+
+    fn cmd_history_step(&mut self, older: bool) -> bool {
+        if self.cmd_history.is_empty() {
+            return false;
+        }
+        if older {
+            let next_idx = match self.cmd_history_idx {
+                None => {
+                    self.cmd_history_draft = self.cmd_input.clone();
+                    self.cmd_history.len() - 1
+                }
+                Some(0) => 0,
+                Some(i) => i - 1,
+            };
+            self.cmd_history_idx = Some(next_idx);
+            self.cmd_input = self.cmd_history[next_idx].clone();
+            self.cmd_cursor = self.cmd_input.chars().count();
+            true
+        } else {
+            match self.cmd_history_idx {
+                None => false,
+                Some(i) if i + 1 < self.cmd_history.len() => {
+                    let next_idx = i + 1;
+                    self.cmd_history_idx = Some(next_idx);
+                    self.cmd_input = self.cmd_history[next_idx].clone();
+                    self.cmd_cursor = self.cmd_input.chars().count();
+                    true
+                }
+                Some(_) => {
+                    self.cmd_history_idx = None;
+                    self.cmd_input = std::mem::take(&mut self.cmd_history_draft);
+                    self.cmd_cursor = self.cmd_input.chars().count();
+                    true
+                }
+            }
+        }
+    }
+
+    fn notify_cmd_input_changed(&mut self, kind: CmdKind) {
+        match kind {
+            CmdKind::Ex => self.update_cmdline_suggestions(),
+            CmdKind::SearchForward => self.update_incsearch(true),
+            CmdKind::SearchBackward => self.update_incsearch(false),
+            _ => {}
+        }
+    }
+
     async fn handle_command_key(&mut self, key: KeyEvent, kind: CmdKind) {
-        // Ex command-line auto-suggestion navigation (`<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>`/`<Down>`/`<Up>`/`<C-y>`)
+        // Ex command-line auto-suggestion navigation (`<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>`/`<C-y>`)
+        // `<Up>`/`<Down>` navigate suggestions when the popup is visible, otherwise Ex history.
         if kind == CmdKind::Ex {
-            if matches!(key.code, KeyCode::Tab | KeyCode::Down)
+            let popup_visible = self.cmdline_suggestions_visible();
+            if matches!(key.code, KeyCode::Tab)
+                || (popup_visible && key.code == KeyCode::Down)
                 || (key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')))
             {
                 if self.apply_cmdline_suggestion(true) {
                     return;
                 }
-            } else if matches!(key.code, KeyCode::BackTab | KeyCode::Up)
+            } else if matches!(key.code, KeyCode::BackTab)
+                || (popup_visible && key.code == KeyCode::Up)
                 || (key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')))
             {
@@ -8088,55 +8261,144 @@ impl Editor {
             }
         }
 
-        // `<C-h>` / `<C-BS>` / `<A-BS>` delete word backward in cmdline (keymaps.lua)
-        if (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(
-                key.code,
-                KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Backspace | KeyCode::Char('w')
-            ))
-            || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Backspace)
-        {
-            while self.cmd_input.ends_with(' ') {
-                self.cmd_input.pop();
-            }
-            while let Some(ch) = self.cmd_input.chars().last() {
-                if ch.is_whitespace() || ch == '/' {
-                    break;
+        // Control-key navigation & editing in cmdline
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                // `<C-h>` / `<C-BS>` / `<C-w>` delete word backward
+                KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Backspace | KeyCode::Char('w') => {
+                    self.cmd_delete_word_back();
+                    self.notify_cmd_input_changed(kind);
+                    return;
                 }
-                self.cmd_input.pop();
-            }
-            match kind {
-                CmdKind::Ex => self.update_cmdline_suggestions(),
-                CmdKind::SearchForward => self.update_incsearch(true),
-                CmdKind::SearchBackward => self.update_incsearch(false),
+                // `<C-d>` delete word forward (matching insert mode)
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.cmd_delete_word_forward();
+                    self.notify_cmd_input_changed(kind);
+                    return;
+                }
+                // `<C-a>` Home / `<C-e>` End
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    self.cmd_cursor = 0;
+                    return;
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    self.cmd_cursor = self.cmd_char_len();
+                    return;
+                }
+                // `<C-u>` delete to start of line / `<C-k>` delete to end of line
+                KeyCode::Char('u') | KeyCode::Char('U') => {
+                    let b = self.cmd_byte_pos();
+                    if b > 0 {
+                        self.cmd_input.drain(..b);
+                        self.cmd_cursor = 0;
+                        self.cmd_history_idx = None;
+                        self.notify_cmd_input_changed(kind);
+                    }
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    let b = self.cmd_byte_pos();
+                    if b < self.cmd_input.len() {
+                        self.cmd_input.truncate(b);
+                        self.cmd_history_idx = None;
+                        self.notify_cmd_input_changed(kind);
+                    }
+                    return;
+                }
+                KeyCode::Left => {
+                    self.cmd_move_word_back();
+                    return;
+                }
+                KeyCode::Right => {
+                    self.cmd_move_word_forward();
+                    return;
+                }
                 _ => {}
             }
-            return;
+        }
+
+        // Alt-key navigation in cmdline (matching insert-mode `<A-h/l/b/w/k/j>` & `<A-BS>`)
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('h') => {
+                    self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Char('l') => {
+                    self.cmd_cursor = (self.cmd_cursor + 1).min(self.cmd_char_len());
+                    return;
+                }
+                KeyCode::Char('b') => {
+                    self.cmd_move_word_back();
+                    return;
+                }
+                KeyCode::Char('w') => {
+                    self.cmd_move_word_forward();
+                    return;
+                }
+                KeyCode::Char('k') if kind == CmdKind::Ex => {
+                    self.clear_cmdline_suggestions();
+                    self.cmd_history_step(true);
+                    return;
+                }
+                KeyCode::Char('j') if kind == CmdKind::Ex => {
+                    self.clear_cmdline_suggestions();
+                    self.cmd_history_step(false);
+                    return;
+                }
+                KeyCode::Backspace => {
+                    self.cmd_delete_word_back();
+                    self.notify_cmd_input_changed(kind);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
             KeyCode::Esc => {
-                self.cmd_input.clear();
+                self.cmd_clear_input();
                 self.clear_cmdline_suggestions();
                 self.cancel_incsearch();
                 self.mode = Mode::Normal;
             }
+            KeyCode::Left => {
+                self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                self.cmd_cursor = (self.cmd_cursor + 1).min(self.cmd_char_len());
+            }
+            KeyCode::Home => {
+                self.cmd_cursor = 0;
+            }
+            KeyCode::End => {
+                self.cmd_cursor = self.cmd_char_len();
+            }
+            KeyCode::Up if kind == CmdKind::Ex => {
+                self.clear_cmdline_suggestions();
+                self.cmd_history_step(true);
+            }
+            KeyCode::Down if kind == CmdKind::Ex => {
+                self.clear_cmdline_suggestions();
+                self.cmd_history_step(false);
+            }
             KeyCode::Backspace => {
-                if self.cmd_input.pop().is_none() {
+                if !self.cmd_backspace() {
                     self.clear_cmdline_suggestions();
                     self.cancel_incsearch();
                     self.mode = Mode::Normal;
                 } else {
-                    match kind {
-                        CmdKind::Ex => self.update_cmdline_suggestions(),
-                        CmdKind::SearchForward => self.update_incsearch(true),
-                        CmdKind::SearchBackward => self.update_incsearch(false),
-                        _ => {}
-                    }
+                    self.notify_cmd_input_changed(kind);
                 }
+            }
+            KeyCode::Delete => {
+                self.cmd_delete();
+                self.notify_cmd_input_changed(kind);
             }
             KeyCode::Enter => {
                 let input = std::mem::take(&mut self.cmd_input);
+                self.cmd_cursor = 0;
+                self.cmd_history_idx = None;
                 self.clear_cmdline_suggestions();
                 self.mode = Mode::Normal;
                 match kind {
@@ -8155,13 +8417,8 @@ impl Editor {
                 }
             }
             KeyCode::Char(c) => {
-                self.cmd_input.push(c);
-                match kind {
-                    CmdKind::Ex => self.update_cmdline_suggestions(),
-                    CmdKind::SearchForward => self.update_incsearch(true),
-                    CmdKind::SearchBackward => self.update_incsearch(false),
-                    _ => {}
-                }
+                self.cmd_insert_char(c);
+                self.notify_cmd_input_changed(kind);
             }
             _ => {}
         }
@@ -8272,6 +8529,9 @@ impl Editor {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
+        }
+        if self.cmd_history.last().map(String::as_str) != Some(trimmed) {
+            self.cmd_history.push(trimmed.to_string());
         }
         // Handle `:!<command>` shell command execution (and `:!!` to repeat last)
         if let Some(shell_raw) = trimmed.strip_prefix('!') {
@@ -10887,8 +11147,13 @@ impl Editor {
             lualine: self.config.lualine.to_options(),
         };
 
-        let cmdline_cursor = opts.cmdline.as_ref().map(|c| {
-            let cx = (c.chars().count() as u16).min(surface.width.saturating_sub(1));
+        let cmdline_cursor = opts.cmdline.as_ref().map(|_| {
+            let prefix_len = match self.mode {
+                Mode::Command(CmdKind::HopPattern { .. }) => 5, // "Hop /"
+                _ => 1,                                         // ":", "/", "?"
+            };
+            let cx = ((prefix_len + self.cmd_cursor.min(self.cmd_input.chars().count())) as u16)
+                .min(surface.width.saturating_sub(1));
             (cx, surface.height.saturating_sub(1))
         });
 
@@ -17881,5 +18146,83 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(ed.active().text(), "  <!-- <div>hi</div> -->\n");
         send_keys(&mut ed, &[key('g'), key('c'), key('c')]).await;
         assert_eq!(ed.active().text(), "  <div>hi</div>\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_cmdline_navigation_and_history() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("cmd.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Execute two Ex commands to populate history
+        ed.execute_ex_command("set wrap").await;
+        ed.execute_ex_command("set nowrap").await;
+        assert_eq!(ed.cmd_history, vec!["set wrap", "set nowrap"]);
+
+        // Enter `:` mode, type "foo bar baz", navigate with <A-b>, <A-h>, <Home>, <End>, insert mid-line
+        send_keys(&mut ed, &[key(':')]).await;
+        for ch in "foo bar baz".chars() {
+            ed.handle_key(key(ch)).await;
+        }
+        assert_eq!(ed.cmd_input, "foo bar baz");
+        assert_eq!(ed.cmd_cursor, 11);
+
+        // `<A-b>` jumps to start of "baz" (8), `<A-h>` moves to 7, insert 'X'
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+                KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT),
+                key('X'),
+            ],
+        )
+        .await;
+        assert_eq!(ed.cmd_input, "foo barX baz");
+        assert_eq!(ed.cmd_cursor, 8);
+
+        // Verify rendered cursor column matches prefix(1) + cmd_cursor(8) = 9
+        let mut surface = Surface::new(40, 10);
+        let cur = ed.render(&mut surface).unwrap();
+        assert_eq!(cur.0, 9);
+
+        // `<C-a>` -> start, `<C-d>` deletes "foo " forward, `<C-e>` -> end, `<C-w>` deletes "baz" backward
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            ],
+        )
+        .await;
+        assert_eq!(ed.cmd_input, "barX ");
+
+        // `<Esc>` clears and exits; re-enter `:` and recall history with `<Up>` / `<Down>`
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[
+                key(':'),
+                KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.cmd_input, "set nowrap");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.cmd_input, "set wrap");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.cmd_input, "set nowrap");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.cmd_input, "");
     }
 }

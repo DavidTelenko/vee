@@ -466,7 +466,7 @@ impl Editor {
 
     /// Starts command mode pre-populated with `prefill` (e.g. `Git commit `).
     pub(crate) fn populate_ex_cmdline(&mut self, prefill: &str) {
-        self.cmd_input = prefill.to_string();
+        self.cmd_set_input(prefill.to_string());
         self.mode = Mode::Command(CmdKind::Ex);
         self.cmd_suggestion_idx = None;
         self.cmd_suggestion_base = self.cmd_input.clone();
@@ -1107,7 +1107,7 @@ impl Editor {
         } else {
             ""
         };
-        self.cmd_input = format!("{prefix}{chosen}");
+        self.cmd_set_input(format!("{prefix}{chosen}"));
         true
     }
 
