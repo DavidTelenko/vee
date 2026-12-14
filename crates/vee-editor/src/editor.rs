@@ -4766,6 +4766,32 @@ impl Editor {
         }
     }
 
+    /// Computes how many characters `<Backspace>` in Insert mode should delete:
+    /// when `soft_tab_w > 1` and the character immediately before `head` is a space,
+    /// deletes consecutive spaces back to the previous tab stop (matching Neovim's `softtabstop`).
+    fn soft_tab_backspace_len(
+        rope: &ropey::Rope,
+        head: usize,
+        line_start: usize,
+        min_pos: usize,
+        soft_tab_w: usize,
+    ) -> usize {
+        if soft_tab_w <= 1 || head <= line_start || head <= min_pos {
+            return 1;
+        }
+        if rope.char(head - 1) != ' ' {
+            return 1;
+        }
+        let col = head - line_start;
+        let prev_stop = ((col - 1) / soft_tab_w) * soft_tab_w;
+        let max_del = (col - prev_stop).min(head - min_pos);
+        let mut del = 0usize;
+        while del < max_del && rope.char(head - 1 - del) == ' ' {
+            del += 1;
+        }
+        del.max(1)
+    }
+
     async fn handle_insert_key(&mut self, key: KeyEvent) {
         // Handle pending insert-mode surround (`<C-g>s{ch}`, `<C-g>S{ch}`)
         match self.pending.clone() {
@@ -5007,6 +5033,14 @@ impl Editor {
                 if let Some(tx) = pair_tx {
                     self.apply_tx(tx, "autopair backspace", Assoc::Before);
                 } else {
+                    let rope = &self.active().rope;
+                    let indent_unit =
+                        crate::autopairs::detect_indent_unit(rope, self.config.tab_size);
+                    let soft_tab_w = if indent_unit == "\t" {
+                        1
+                    } else {
+                        indent_unit.len().max(1)
+                    };
                     let changes: Vec<Change> = self
                         .active()
                         .cursors
@@ -5016,16 +5050,24 @@ impl Editor {
                             if c.head == 0 {
                                 return None;
                             }
-                            if is_oil {
-                                let rope = &self.active().rope;
-                                let line = rope.char_to_line(c.head.min(rope.len_chars()));
-                                let min_pos =
-                                    rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line);
-                                if c.head <= min_pos {
-                                    return None;
-                                }
+                            let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                            let line_start = rope.line_to_char(line);
+                            let min_pos = if is_oil {
+                                line_start + Self::oil_line_prefix_len(rope, line)
+                            } else {
+                                0
+                            };
+                            if c.head <= min_pos {
+                                return None;
                             }
-                            Some(Change::delete(c.head - 1, c.head))
+                            let del = Self::soft_tab_backspace_len(
+                                rope,
+                                c.head,
+                                line_start,
+                                min_pos,
+                                soft_tab_w,
+                            );
+                            Some(Change::delete(c.head - del, c.head))
                         })
                         .collect();
                     self.apply_tx(
@@ -17343,5 +17385,62 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(ed.active().text(), "hello worldab");
         send_keys(&mut ed, &[key('u')]).await;
         assert_eq!(ed.active().text(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn e2e_insert_backspace_deletes_soft_tab_blocks() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("indent.rs");
+        std::fs::write(&file, "").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.tab_size = 4;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // <Tab> inserts 4 spaces; single <BS> removes all 4
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "        ");
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().text(), "    ");
+
+        // Add 2 spaces (col 6): <BS> snaps back to col 4, next <BS> removes remaining 4
+        send_keys(&mut ed, &[key(' '), key(' ')]).await;
+        assert_eq!(ed.active().text(), "      ");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().text(), "    ");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().text(), "");
+
+        // Regular characters and single space after text delete 1 char at a time
+        send_keys(&mut ed, &[key('a'), key('b'), key(' ')]).await;
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().text(), "ab");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().text(), "a");
+
+        // 2-space indented buffer detects width 2 and deletes 2 spaces at a time
+        let file2 = dir.path().join("two.lua");
+        std::fs::write(&file2, "if true then\n  x = 1\n    \nend\n").unwrap();
+        ed.open_path(&file2).await.unwrap();
+        let line2_end = ed.active().rope.line_to_char(2) + 4;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(line2_end));
+        ed.mode = Mode::Insert;
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().rope.line(2).to_string(), "  \n");
     }
 }
