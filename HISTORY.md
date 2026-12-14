@@ -83,3 +83,27 @@
 - [x] Add > and < motions.
 - [x] When window is not focused show cursor as empty square, same as nvim.
 - [x] Make `o` motion adhere to same rules as enter in insert mode (insert same "tab" space heuristically)
+- [x] fix: If the buffer was closed, then git push of the file opened in buffer, git sign still lingers until I manually reload the buffer with `:w` or `:e`.
+- [x] fix: Implement W12: Warning: File "<file>" has changed and the buffer was changed in Vim as well
+      See ":help W12" for more info.
+- [x] fix: When git status is "changed" on the last line of the file it shows `~` instead of git sign.
+- [x] fix: Don't let user close the editor before modified buffers are saved.
+- [x] fix: In markdown when I press enter after `:` it should not add tab.
+- [x] feat: implement refactor features for lsps that support it, rename, extract, inline.
+- [x] feat: Ensure backspace in insert mode removes the whole block of spaces if they're treated as "tab".
+- [x] feat: Add `]o` and `[o` motions, to add empty line below the current line from normal mode.
+- [x] feat: Add action and keybinding for showing detailed error in floating popup (`<leader>e` in nvim).
+- [x] feat: Add extended command mode, when you press `q:` it opens new split buffer below where you can enter your command using the full force of motions, then run it by saving the buffer.
+- [x] feat: Add simple navigation in regular command buffer similar to insert mode navigation.
+- [x] feat: Add auto-save option, add configuration for it.
+- [x] feat: undo is really cumbersome, every time I enter one letter it is a single operation, so to undo an insert operation I need to hold undo keybind for every letter entered. I think better approach would be to follow neovim's example and record each insert operation as single "get-in" "get-out" cycle, please review nvim's `:help` to get more info about it.
+- [x] feat: add `zz` motion and add option to center when scrolling with `half_page_up` / `half_page_down`
+- [x] feat: add `gcc` motion to comment current line
+- [x] feat: For rename feature, change the input field to be buffer query not command one
+- [x] feat: Instead of ]o use ]space, for motion that inserts space below
+- [x] feat: Improve git signs, check my nvim config, instead of lines, use + - ~ symbols.
+- [x] feat: Add ^w support for insert buffer.
+- [x] feat: Add subword visual motions (vis, vas)
+- [x] fix: When rename buffer is focused the word `focused` is cut, make sure it can fit the prompt no matter what.
+- [x] cmp: add colorization, set type of suggestion before the suggestion not after (<type> <suggestion>), add icons, each lsp entity should get it's own and other "sources" should get it too. Review how nvim-cmp works.
+- [x] cmp: change the behavior of selection, if on cmp completion window I press <arrow-down> it should insert the completion i land on right away, if I press tab it should insert first completion.

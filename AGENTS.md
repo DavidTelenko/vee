@@ -1,6 +1,7 @@
 # Requirements
 
 - Add yourself as coauthor to all commits
+- When I say "grill-me" anywhere it means ask me as much questions as necessary to understand the task better.
 - For each task implement small local PLAN.md, after you've finished commit the change.
 - Go methodically from one task to another, don't try to mix and match tasks.
 - Benchmark changes and measure performance against helix.
