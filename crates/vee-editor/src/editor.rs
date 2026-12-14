@@ -335,6 +335,9 @@ pub struct Editor {
     pub buffer_history_idx: usize,
     pub buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>,
     pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
+    /// Last disk mtime for which a `W12` prompt was already shown for a buffer, kept separate
+    /// from `buffer_mtimes` (read/written mtime) so `:w` still warns after choosing `[O]K`.
+    buffer_w12_mtimes: HashMap<BufferId, std::time::SystemTime>,
     last_mtime_check: std::time::Instant,
     /// Last observed stamp (mtime/len/inode) of the git index; a change (stage/commit/checkout/pull,
     /// inside or outside the editor) re-reads cached index bases so stale gitsigns never linger.
@@ -501,6 +504,7 @@ impl Editor {
             buffer_history_idx: 0,
             buffer_jumplists: HashMap::new(),
             buffer_mtimes: HashMap::new(),
+            buffer_w12_mtimes: HashMap::new(),
             last_mtime_check: std::time::Instant::now(),
             git_index_stamp: git_root.as_deref().map(read_git_index_stamp),
             saved_multicursors: None,
@@ -902,6 +906,7 @@ impl Editor {
         {
             self.buffer_mtimes.insert(id, mtime);
         }
+        self.buffer_w12_mtimes.remove(&id);
         self.init_syntax_for_buffer(id);
         self.reload_git_base_and_signs(id);
         self.highlight_cache.remove(&id);
@@ -947,9 +952,12 @@ impl Editor {
                             .unwrap_or_else(|| path.display().to_string())
                     );
                 }
-            } else if self.can_open_prompt() {
-                // `W12`: postpone until no other modal is open (mtime is only acknowledged here).
-                self.buffer_mtimes.insert(id, disk_mtime);
+            } else if self.buffer_w12_mtimes.get(&id).copied() != Some(disk_mtime)
+                && self.can_open_prompt()
+            {
+                // `W12`: postpone until no other modal is open. Record the warned mtime
+                // separately from `buffer_mtimes` so `:w` still warns if the user picks `[O]K`.
+                self.buffer_w12_mtimes.insert(id, disk_mtime);
                 self.open_prompt(PromptKind::FileChanged { buffer: id });
             }
         } else if prev_mtime.is_none() {
@@ -1810,6 +1818,7 @@ impl Editor {
                                 {
                                     self.buffer_mtimes.insert(ready.buffer_id, mtime);
                                 }
+                                self.buffer_w12_mtimes.remove(&ready.buffer_id);
                                 self.reload_git_base_and_signs(ready.buffer_id);
                                 if let Some(lang) = self
                                     .buffers
@@ -8429,6 +8438,7 @@ impl Editor {
                         {
                             self.buffer_mtimes.insert(id, mtime);
                         }
+                        self.buffer_w12_mtimes.remove(&id);
                         self.reload_git_base_and_signs(id);
                         let lang_opt = self.active().language.clone();
                         if let Some(lang) = &lang_opt {
@@ -9594,6 +9604,8 @@ impl Editor {
         self.highlight_cache.clear();
         self.git_base_cache.clear();
         self.git_hunks.clear();
+        self.buffer_mtimes.clear();
+        self.buffer_w12_mtimes.clear();
         let scratch = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
         self.active_buffer = scratch;
         self.buffer_history = vec![scratch];
@@ -10142,7 +10154,11 @@ impl Editor {
 
     /// Updates whether the host terminal window currently has OS focus.
     pub fn set_terminal_focused(&mut self, focused: bool) {
+        let regained = focused && !self.terminal_focused;
         self.terminal_focused = focused;
+        if regained {
+            self.check_external_modifications(true);
+        }
     }
 
     /// Returns the configured terminal cursor shape for the current editor mode.
@@ -12521,14 +12537,21 @@ mod tests {
         assert_eq!(ed.active().text(), "one!\n");
         ed.check_external_modifications(true);
         assert!(ed.pending_prompt.is_none());
+        // After `[O]K`, `:w` must STILL warn because disk mtime differs from read mtime!
+        ed.execute_ex_command("w").await;
+        assert!(matches!(ed.pending_prompt, Some(PromptKind::WriteConflict { .. })));
+        send_keys(&mut ed, &[key('n')]).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "disk\n");
         // Keys after the prompt behave normally again
         send_keys(&mut ed, &[key('x')]).await;
         assert_eq!(ed.active().text(), "one\n");
 
-        // (L)oad File reloads from disk
+        // (L)oad File reloads from disk (triggered via FocusGained)
         let (_d, file, mut ed) = dirty_file_editor("one\n").await;
+        ed.set_terminal_focused(false);
         write_externally(&file, "disk\n");
-        ed.check_external_modifications(true);
+        ed.set_terminal_focused(true);
+        assert!(matches!(ed.pending_prompt, Some(PromptKind::FileChanged { .. })));
         send_keys(&mut ed, &[key('L')]).await;
         assert!(ed.pending_prompt.is_none());
         assert_eq!(ed.active().text(), "disk\n");
