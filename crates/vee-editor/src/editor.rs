@@ -5103,8 +5103,11 @@ impl Editor {
                     self.execute_ex_command("q").await;
                     return;
                 }
-                // `<C-h>` / `<C-BS>` -> delete word backward (keymaps.lua)
-                KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Backspace => {
+                // `<C-h>` / `<C-BS>` / `<C-w>` -> delete word backward (Neovim `i_CTRL-W`)
+                KeyCode::Char('h')
+                | KeyCode::Char('H')
+                | KeyCode::Backspace
+                | KeyCode::Char('w') => {
                     self.delete_word_backward_insert();
                     return;
                 }
@@ -19501,5 +19504,56 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert!(ed.cursor_popup.is_none());
         assert_eq!(ed.active_buffer, orig_buf);
         assert_eq!(ed.mode, Mode::Normal);
+    }
+
+    #[tokio::test]
+    async fn e2e_insert_ctrl_w_deletes_word_backward() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("ctrl_w.txt");
+        std::fs::write(&file, "hello world\n    foo bar\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Move to line 1 ("    foo bar") and append at end
+        send_keys(&mut ed, &[key('j'), key('A')]).await;
+        assert_eq!(ed.mode, Mode::Insert);
+
+        // First `<C-w>` deletes "bar"
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)]).await;
+        assert_eq!(ed.active().text(), "hello world\n    foo \n");
+
+        // Second `<C-w>` deletes "foo "
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)]).await;
+        assert_eq!(ed.active().text(), "hello world\n    \n");
+
+        // Third `<C-w>` deletes leading spaces without crossing the newline
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)]).await;
+        assert_eq!(ed.active().text(), "hello world\n\n");
+
+        // Fourth `<C-w>` at column 0 deletes only the preceding newline
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)]).await;
+        assert_eq!(ed.active().text(), "hello world\n");
+
+        // `<C-w>` also works inside the floating LSP rename buffer popup
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        ed.open_lsp_rename_popup("my_var".into());
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)]).await;
+        assert_eq!(ed.active().text(), "");
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
     }
 }
