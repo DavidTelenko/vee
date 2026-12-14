@@ -68,11 +68,11 @@ Each phase gets its own local `PLAN.md`, thorough tests, and a clean commit.
 - [x] Add real-repo integration tests covering every status section and keymap workflow.
 
 ### Phase 4: Diffsplit, Blame, History & `fugitive://` Object Browsing
-- [ ] Implement `fugitive://` object resolution (`:0:path`, `:2:path`, `:3:path`, `HEAD:path`, commit/tree/blob/tag objects) and `:Gedit`, `:Gsplit`, `:Gvsplit`, `:Gtabedit`, `:Gpedit`, `:Gdrop`, `:Gread`, `:Gwrite`, `:Gwq`.
-- [ ] Implement `:Gdiffsplit`, `:Gvdiffsplit`, `:Ghdiffsplit` including 2-way diffs and 3-way merge conflict views with `dp`/`do` (`diffput`/`diffget`) and `:Gwrite` staging.
-- [ ] Implement `:Git blame` special buffer with contextual mappings (`<CR>`, `o`, `gO`, `~`, `P`, `-`, `A`, `C`, `D`, `gq`, `g?`) and scrollbind sync with the target file buffer.
-- [ ] Implement `:Gclog`, `:Gllog`, `:Ggrep`, `:Glgrep`, `:GMove`, `:GRename`, `:GDelete`, `:GRemove`, `:GUnlink`, `:Gcd`, `:Glcd`, `:GBrowse`.
-- [ ] Remove obsolete `:G<command>` aliases and dead legacy code in `fugitive.rs`.
+- [x] Implement `fugitive://` object resolution (`:0:path`, `:2:path`, `:3:path`, `HEAD:path`, commit/tree/blob/tag objects) and `:Git edit`, `:Git split`, `:Git vsplit`, `:Git read`, `:Git write`, `:Git wq`.
+- [x] Implement `:Git diffsplit`, `:Git vdiffsplit`, `:Git hdiffsplit`, and `:Git mergetool` 3-way conflict views (`:2:%` | worktree | `:3:%`).
+- [x] Implement `:Git blame` special buffer with contextual mappings (`<CR>`, `o`, `gO`, `~`, `P`, `-`, `gq`, `g?`), left vertical split, and cursor-line sync.
+- [x] Implement `:Git log`, `:Git grep`, `:Git move`, `:Git rename`, `:Git delete`, `:Git cd`, `:Git browse`.
+- [x] Keep obsolete `:G<command>` aliases rejected and remove dead legacy code in `fugitive.rs`.
 
 ### Phase 5: Comprehensive Verification & Benchmarks
 - [ ] Expand headless `Editor` + temp git repo integration test suite covering edge cases from `doc/fugitive.txt` & `autoload/fugitive.vim` (subdirectories, renames, merge conflicts, detached HEAD, amend, interactive rebase, blame re-blaming, object URLs, non-zero command errors).

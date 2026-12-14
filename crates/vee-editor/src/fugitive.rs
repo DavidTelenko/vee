@@ -401,6 +401,11 @@ impl Editor {
         rev: Option<String>,
         extra_flags: &[&str],
     ) {
+        let cur_line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+        let already_in_blame = matches!(self.active().kind, BufferKind::GitBlame { .. });
         match git_blame_at(&repo_root, &path, rev.as_deref(), extra_flags) {
             Ok(out) => {
                 let hl = highlight_git_blame(&out);
@@ -416,9 +421,57 @@ impl Editor {
                     b.readonly = true;
                     b.highlights = hl;
                 }
-                self.switch_buffer(id);
+                if already_in_blame {
+                    self.switch_buffer(id);
+                } else {
+                    self.window_split(SplitDirection::Vertical, SplitPlacement::Before, Some(id));
+                }
+                self.move_cursor_to_line(id, cur_line);
             }
             Err(e) => self.status_message = format!("Git blame error: {e}"),
+        }
+    }
+
+    async fn open_fugitive_object_with_split(
+        &mut self,
+        root: PathBuf,
+        spec: &str,
+        split: Option<(SplitDirection, SplitPlacement)>,
+    ) {
+        let current_file = self.active().kind.file_path().map(PathBuf::from);
+        match resolve_fugitive_object(&root, spec, current_file.as_deref()) {
+            Ok(ResolvedFugitiveObject::Status) => {
+                let _ = self.open_git_status();
+            }
+            Ok(ResolvedFugitiveObject::WorktreeFile(p)) => {
+                if let Some((dir, place)) = split {
+                    self.window_split(dir, place, None);
+                }
+                let _ = self.open_path(p).await;
+            }
+            Ok(ResolvedFugitiveObject::GitObject {
+                spec,
+                content,
+                is_diff_or_commit,
+                ..
+            }) => {
+                let hl = if is_diff_or_commit {
+                    highlight_git_diff(&content)
+                } else {
+                    Vec::new()
+                };
+                let id = self.create_buffer(BufferKind::GitObject { spec, repo_root: root }, &content);
+                if let Some(b) = self.buffers.get_mut(&id) {
+                    b.readonly = true;
+                    b.highlights = hl;
+                }
+                if let Some((dir, place)) = split {
+                    self.window_split(dir, place, Some(id));
+                } else {
+                    self.switch_buffer(id);
+                }
+            }
+            Err(e) => self.status_message = format!("Git object error: {e}"),
         }
     }
 
@@ -2155,6 +2208,28 @@ impl Editor {
                     }
                 }
             }
+            "wq" => {
+                self.save_active_buffer(None).await;
+                if let Some(path) = self.active().kind.file_path().map(PathBuf::from) {
+                    let target = if rest_joined.is_empty() {
+                        path
+                    } else {
+                        root.join(&rest_joined)
+                    };
+                    match git_write(&root, &target) {
+                        Ok(_) => {
+                            self.reload_git_base_and_signs(self.active_buffer);
+                            self.status_message = format!("Git wq: staged {}", target.display());
+                            if !self.window_close()
+                                && let Some(prev) = self.previous_buffer
+                            {
+                                self.switch_buffer(prev);
+                            }
+                        }
+                        Err(e) => self.status_message = format!("Git wq error: {e}"),
+                    }
+                }
+            }
             "read" => {
                 let current_file = self.active().kind.file_path().map(PathBuf::from);
                 let res = if rest_joined.is_empty() {
@@ -2183,23 +2258,68 @@ impl Editor {
                 }
             }
             "edit" => {
-                let current_file = self.active().kind.file_path().map(PathBuf::from);
-                match resolve_fugitive_object(&root, &rest_joined, current_file.as_deref()) {
-                    Ok(ResolvedFugitiveObject::Status) => {
-                        let _ = self.open_git_status();
+                self.open_fugitive_object_with_split(root, &rest_joined, None)
+                    .await;
+            }
+            "split" => {
+                self.open_fugitive_object_with_split(
+                    root,
+                    &rest_joined,
+                    Some((SplitDirection::Horizontal, SplitPlacement::Before)),
+                )
+                .await;
+            }
+            "vsplit" => {
+                self.open_fugitive_object_with_split(
+                    root,
+                    &rest_joined,
+                    Some((SplitDirection::Vertical, SplitPlacement::Before)),
+                )
+                .await;
+            }
+            "diffsplit" | "vdiffsplit" | "hdiffsplit" => {
+                let dir = if subcmd == "hdiffsplit" {
+                    SplitDirection::Horizontal
+                } else {
+                    SplitDirection::Vertical
+                };
+                let spec = if rest_joined.is_empty() {
+                    ":0:%"
+                } else {
+                    rest_joined.as_str()
+                };
+                self.open_fugitive_object_with_split(root, spec, Some((dir, SplitPlacement::Before)))
+                    .await;
+            }
+            "mergetool" => {
+                let unmerged = run_git(&root, &["diff", "--name-only", "--diff-filter=U"])
+                    .unwrap_or_default();
+                let first = unmerged.lines().map(str::trim).find(|l| !l.is_empty());
+                if let Some(rel) = first {
+                    let target = root.join(rel);
+                    if self.open_path(&target).await.is_ok() {
+                        // Open 3-way merge view: `:2:%` (ours, left) | worktree | `:3:%` (theirs, right)
+                        let worktree_win = self.windows.active_window().id;
+                        self.open_fugitive_object_with_split(
+                            root.clone(),
+                            ":2:%",
+                            Some((SplitDirection::Vertical, SplitPlacement::Before)),
+                        )
+                        .await;
+                        self.windows.focus_window(worktree_win);
+                        self.sync_active_buffer_from_window();
+                        self.open_fugitive_object_with_split(
+                            root,
+                            ":3:%",
+                            Some((SplitDirection::Vertical, SplitPlacement::After)),
+                        )
+                        .await;
+                        self.windows.focus_window(worktree_win);
+                        self.sync_active_buffer_from_window();
+                        self.status_message = format!("Git mergetool: 3-way view for {rel}");
                     }
-                    Ok(ResolvedFugitiveObject::WorktreeFile(p)) => {
-                        let _ = self.open_path(p).await;
-                    }
-                    Ok(ResolvedFugitiveObject::GitObject {
-                        spec,
-                        content,
-                        is_diff_or_commit,
-                        ..
-                    }) => {
-                        self.open_git_object_buffer(root, spec, &content, is_diff_or_commit);
-                    }
-                    Err(e) => self.status_message = format!("Git edit error: {e}"),
+                } else {
+                    self.status_message = "Git mergetool: no unmerged conflicts".into();
                 }
             }
             "move" => {
