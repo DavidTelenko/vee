@@ -291,14 +291,15 @@ pub fn plan_backspace_pair(
 
 /// Returns `true` if the trimmed prefix before cursor on the current line ends with a syntax
 /// block opener (e.g. `{`, `(`, `[`, Python/YAML `:`, Lua `then`/`do`/`else`, Rust/JS `=>`).
-fn line_prefix_opens_block(prefix_trimmed: &str) -> bool {
+fn line_prefix_opens_block(prefix_trimmed: &str, language: Option<&str>) -> bool {
     if prefix_trimmed.is_empty() {
         return false;
     }
+    let colon_opens_block = !matches!(language, Some("markdown"));
     if prefix_trimmed.ends_with('{')
         || prefix_trimmed.ends_with('(')
         || prefix_trimmed.ends_with('[')
-        || prefix_trimmed.ends_with(':')
+        || (colon_opens_block && prefix_trimmed.ends_with(':'))
         || prefix_trimmed.ends_with("=>")
     {
         return true;
@@ -321,6 +322,7 @@ pub fn plan_enter(
     rope: &Rope,
     cursors: &[Cursor],
     default_tab_size: usize,
+    language: Option<&str>,
     enclosing_block_start_row: impl Fn(usize) -> Option<usize>,
 ) -> AutopairEditPlan {
     let indent_unit = detect_indent_unit(rope, default_tab_size);
@@ -357,7 +359,7 @@ pub fn plan_enter(
 
         // Case 2: Line ends with a block opener OR Tree-sitter block starts on this line
         let ts_block_row = enclosing_block_start_row(pos);
-        let target_indent = if line_prefix_opens_block(trimmed_prefix) {
+        let target_indent = if line_prefix_opens_block(trimmed_prefix, language) {
             format!("{base_indent}{indent_unit}")
         } else if let Some(block_row) = ts_block_row {
             if block_row == line_idx {
@@ -441,7 +443,7 @@ mod tests {
         // Tab-formatted file
         let rope_tab = Rope::from_str("func main() {\n\tif ok {}\n}\n");
         let pos = rope_tab.to_string().find("{}").unwrap() + 1;
-        let plan = plan_enter(&rope_tab, &[Cursor::point(pos)], 4, |_| None);
+        let plan = plan_enter(&rope_tab, &[Cursor::point(pos)], 4, Some("go"), |_| None);
         let mut out = rope_tab.clone();
         plan.tx.apply(&mut out);
         assert_eq!(out.to_string(), "func main() {\n\tif ok {\n\t\t\n\t}\n}\n");
@@ -451,7 +453,7 @@ mod tests {
         // 2-space formatted file
         let rope_2 = Rope::from_str("function a() {\n  if (ok) {}\n}\n");
         let pos2 = rope_2.to_string().find("{}").unwrap() + 1;
-        let plan2 = plan_enter(&rope_2, &[Cursor::point(pos2)], 4, |_| None);
+        let plan2 = plan_enter(&rope_2, &[Cursor::point(pos2)], 4, Some("javascript"), |_| None);
         let mut out2 = rope_2.clone();
         plan2.tx.apply(&mut out2);
         assert_eq!(
@@ -459,5 +461,22 @@ mod tests {
             "function a() {\n  if (ok) {\n    \n  }\n}\n"
         );
         assert_eq!(plan2.next_cursors, vec![pos2 + 5]);
+    }
+
+    #[test]
+    fn enter_after_colon_does_not_indent_in_markdown_but_does_in_python() {
+        let md = Rope::from_str("Note:\n");
+        let md_pos = md.to_string().find(':').unwrap() + 1;
+        let plan_md = plan_enter(&md, &[Cursor::point(md_pos)], 4, Some("markdown"), |_| None);
+        let mut out_md = md.clone();
+        plan_md.tx.apply(&mut out_md);
+        assert_eq!(out_md.to_string(), "Note:\n\n");
+
+        let py = Rope::from_str("def foo():\n");
+        let py_pos = py.to_string().find(':').unwrap() + 1;
+        let plan_py = plan_enter(&py, &[Cursor::point(py_pos)], 4, Some("python"), |_| None);
+        let mut out_py = py.clone();
+        plan_py.tx.apply(&mut out_py);
+        assert_eq!(out_py.to_string(), "def foo():\n    \n");
     }
 }

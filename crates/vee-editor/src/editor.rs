@@ -9148,7 +9148,13 @@ impl Editor {
             let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
             let tab_size = self.config.tab_size;
             let check_ts = self.config.autopairs.check_ts;
-            let plan = crate::autopairs::plan_enter(&rope, &cursors, tab_size, |char_pos| {
+            let language = self.active().language.clone();
+            let plan = crate::autopairs::plan_enter(
+                &rope,
+                &cursors,
+                tab_size,
+                language.as_deref(),
+                |char_pos| {
                 if !check_ts {
                     return None;
                 }
@@ -12684,6 +12690,44 @@ mod tests {
         ed.switch_buffer(id_b);
         ed.execute_ex_command("q").await;
         assert!(ed.should_quit);
+    }
+
+    #[tokio::test]
+    async fn e2e_markdown_enter_and_o_after_colon_do_not_add_indent() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_file = dir.path().join("notes.md");
+        std::fs::write(&md_file, "Summary:\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        ed.open_path(&md_file).await.unwrap();
+
+        // Insert mode: A + Enter + "line" + Esc should NOT indent
+        send_keys(
+            &mut ed,
+            &[
+                key('A'),
+                KeyEvent::from(KeyCode::Enter),
+                key('a'),
+                KeyEvent::from(KeyCode::Esc),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "Summary:\na\n");
+
+        // Normal mode `o` on line ending with `:` also should NOT indent
+        send_keys(
+            &mut ed,
+            &[
+                key('k'),
+                key('o'),
+                key('b'),
+                KeyEvent::from(KeyCode::Esc),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "Summary:\nb\na\n");
     }
 
     #[tokio::test]

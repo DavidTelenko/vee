@@ -5,7 +5,7 @@
       See ":help W12" for more info.
 - [x] fix: When git status is "changed" on the last line of the file it shows `~` instead of git sign.
 - [x] fix: Don't let user close the editor before modified buffers are saved.
-- [ ] fix: In markdown when I press enter after `:` it should not add tab.
+- [x] fix: In markdown when I press enter after `:` it should not add tab.
 - [ ] feat: add support for all devicons of languages currently supported by https://github.com/nvim-tree/nvim-web-devicons
 - [ ] feat: implement refactor features for lsps that support it, rename, extract, inline.
 - [ ] feat: Ensure backspace in insert mode removes the whole block of spaces if they're treated as "tab".
