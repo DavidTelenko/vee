@@ -105,6 +105,10 @@ fn poll_stdin_bytes(buf: &mut Vec<u8>, timeout_ms: i32) -> Result<bool> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--editor-shim") {
+        let code = vee_editor::git_runner::run_editor_shim_cli(&args[1..]);
+        std::process::exit(code);
+    }
     let cwd = std::env::current_dir()?;
     let (cfg, langs, config_err) = match try_load_config() {
         Ok((c, l)) => (c, l, None),

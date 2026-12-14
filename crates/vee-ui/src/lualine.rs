@@ -244,7 +244,7 @@ fn build_component(
                     BufferKind::Oil(_) => icons::DIRECTORY_ICON,
                     BufferKind::GitStatus(_)
                     | BufferKind::GitDiff { .. }
-                    | BufferKind::GitCommit { .. }
+                    | BufferKind::GitOutput { .. }
                     | BufferKind::GitBlame { .. }
                     | BufferKind::GitLog { .. }
                     | BufferKind::GitObject { .. }
@@ -592,9 +592,9 @@ mod tests {
                 title: "src/main.rs".into(),
                 repo_root: PathBuf::from("/repo"),
             },
-            BufferKind::GitCommit {
+            BufferKind::GitOutput {
+                title: "git push".into(),
                 repo_root: PathBuf::from("/repo"),
-                amend: false,
             },
             BufferKind::GitBlame {
                 path: PathBuf::from("src/main.rs"),

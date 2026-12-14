@@ -4,6 +4,7 @@ pub mod cmp;
 pub mod config;
 pub mod editor;
 pub mod fugitive;
+pub mod git_runner;
 pub mod grapple;
 pub mod keyboard;
 pub mod keymap;

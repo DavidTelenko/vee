@@ -5,24 +5,24 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vee_core::{Assoc, BufferId, BufferKind, Cursor, CursorSet, RegisterContent};
 use vee_git::{
     CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
-    StatusLineInfo, StatusSection, append_to_exclude, build_browse_url, build_commit_template,
+    StatusLineInfo, StatusSection, append_to_exclude, build_browse_url,
     extract_blame_hash, git_blame_at, git_checkout, git_commit_amend_no_edit, git_commit_fixup,
     git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged,
-    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_push, git_read,
+    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_read,
     git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
     git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
     git_stash_show, git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
     highlight_git_commit, highlight_git_diff, highlight_git_grep, highlight_git_log,
     highlight_git_rebase_todo, list_git_aliases, list_git_files, list_git_refs, next_file_line,
     next_item_line, next_section_line, prev_file_line, prev_item_line, prev_section_line,
-    rebase_upstream_for_commit, resolve_fugitive_object, run_git, run_git_with_env,
+    rebase_upstream_for_commit, resolve_fugitive_object, run_git,
     section_first_item_line,
 };
 use vee_ui::{CmdSuggestion, Overlay};
 
 use crate::window::{FocusDir, SplitDirection, SplitPlacement};
 
-use crate::editor::{CmdKind, Editor, GitPushResult, GitPushState, Mode, Pending};
+use crate::editor::{CmdKind, Editor, Mode, Pending};
 
 /// Default height ratio for the top Git Fugitive status split (48% of screen).
 const FUGITIVE_SPLIT_RATIO: f32 = 0.48;
@@ -345,16 +345,37 @@ impl Editor {
         repo_root: PathBuf,
         opts: CommitOptions,
     ) {
-        let template = build_commit_template(&repo_root, &opts);
-        let hl = highlight_git_commit(&template);
-        let amend = opts.amend;
-        let id = self.create_buffer(BufferKind::GitCommit { repo_root, amend }, &template);
-        if let Some(b) = self.buffers.get_mut(&id) {
-            b.highlights = hl;
+        let mut args: Vec<String> = vec!["commit".into()];
+        if opts.amend {
+            args.push("--amend".into());
         }
-        self.git_commit_opts.insert(id, opts);
-        self.switch_buffer(id);
-        self.mode = Mode::Insert;
+        if opts.verbose {
+            args.push("--verbose".into());
+        }
+        if opts.only {
+            args.push("--only".into());
+        }
+        if opts.reset_author {
+            args.push("--reset-author".into());
+        }
+        if opts.no_edit {
+            args.push("--no-edit".into());
+        }
+        if let Some(ref target) = opts.fixup {
+            args.push(format!("--fixup={target}"));
+        }
+        if let Some(ref target) = opts.squash {
+            args.push(format!("--squash={target}"));
+        }
+        if let Some(ref target) = opts.reword_target {
+            args.push(format!("--reedit-message={target}"));
+        }
+        let title = if opts.amend {
+            "git commit --amend".to_string()
+        } else {
+            "git commit".to_string()
+        };
+        self.spawn_git_command(repo_root, args, title, Some(true), true);
     }
 
     pub(crate) fn open_git_diff_buffer(&mut self, repo_root: PathBuf, title: String, diff_text: &str) {
@@ -1107,29 +1128,21 @@ impl Editor {
         true
     }
 
-    /// Re-highlights non-Tree-sitter git buffers (like `GitCommit` or `git-rebase-todo`) lazily.
+    /// Re-highlights non-Tree-sitter git buffers (like `COMMIT_EDITMSG` or `git-rebase-todo`) lazily.
     pub(crate) fn refresh_git_buffer_highlights(&mut self, id: BufferId) {
         let Some(buf) = self.buffers.get_mut(&id) else {
             return;
         };
-        match &buf.kind {
-            BufferKind::GitCommit { .. } => {
-                let text = buf.text();
+        if let BufferKind::File(p) = &buf.kind
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && (name == "git-rebase-todo" || name == "COMMIT_EDITMSG" || name == "TAG_EDITMSG")
+        {
+            let text = buf.text();
+            if name == "git-rebase-todo" {
+                buf.highlights = highlight_git_rebase_todo(&text);
+            } else {
                 buf.highlights = highlight_git_commit(&text);
             }
-            BufferKind::File(p)
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == "git-rebase-todo" || n == "COMMIT_EDITMSG") =>
-            {
-                let text = buf.text();
-                if p.file_name().and_then(|n| n.to_str()) == Some("git-rebase-todo") {
-                    buf.highlights = highlight_git_rebase_todo(&text);
-                } else {
-                    buf.highlights = highlight_git_commit(&text);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -2647,35 +2660,9 @@ impl Editor {
                 }
             }
             "commit" => {
-                // If `-m` or `--no-edit` or `--fixup=` is passed, run directly; otherwise open commit buffer
-                let has_direct_flag = rest.iter().any(|a| {
-                    *a == "-m"
-                        || a.starts_with("-m")
-                        || *a == "--message"
-                        || *a == "--no-edit"
-                        || a.starts_with("--fixup=")
-                });
-                if has_direct_flag {
-                    match run_git(&root, &tokens) {
-                        Ok(out) => {
-                            self.status_message =
-                                out.lines().next().unwrap_or("Committed").into();
-                            if matches!(self.active().kind, BufferKind::GitStatus(_)) {
-                                self.refresh_fugitive_status_buffer(self.active_buffer);
-                            }
-                        }
-                        Err(e) => self.status_message = format!("{e}"),
-                    }
-                } else {
-                    let opts = CommitOptions {
-                        amend: rest.contains(&"--amend"),
-                        verbose: rest.contains(&"-v") || rest.contains(&"--verbose"),
-                        only: rest.contains(&"--only"),
-                        reset_author: rest.contains(&"--reset-author"),
-                        ..Default::default()
-                    };
-                    self.open_git_commit_buffer_with_opts(root, opts);
-                }
+                let args: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
+                let title = format!("git {trimmed}");
+                self.spawn_git_command(root, args, title, Some(true), true);
             }
             "diff" | "difftool" => {
                 if rest.is_empty() {
@@ -2720,40 +2707,17 @@ impl Editor {
             "push" => {
                 let args: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
                 let label = if rest.is_empty() {
-                    "Pushing...".to_string()
+                    "git push".to_string()
                 } else {
-                    format!("Pushing {}...", rest.join(" "))
+                    format!("git push {}", rest.join(" "))
                 };
                 self.spawn_git_push_args(root, args, label);
             }
-            _ => match run_git_with_env(&root, &tokens, &[("GIT_TERMINAL_PROMPT", "0")]) {
-                Ok(out) => {
-                    self.git_branch = vee_git::current_branch(&root);
-                    self.invalidate_git_completion_caches();
-                    // Refresh all open Fugitive status buffers for this repo
-                    let status_ids: Vec<BufferId> = self
-                        .buffers
-                        .iter()
-                        .filter_map(|(&bid, b)| {
-                            matches!(&b.kind, BufferKind::GitStatus(r) if r == &root)
-                                .then_some(bid)
-                        })
-                        .collect();
-                    for sid in status_ids {
-                        self.refresh_fugitive_status_buffer(sid);
-                    }
-                    let line_count = out.lines().count();
-                    if out.trim().is_empty() {
-                        self.status_message = format!("git {trimmed}: ok");
-                    } else if !paginate && line_count <= 2 {
-                        self.status_message = out.lines().next().unwrap_or("ok").to_string();
-                    } else {
-                        let is_diff = out.contains("diff --git ") || out.contains("@@ ");
-                        self.open_git_object_buffer(root, format!("git {trimmed}"), &out, is_diff);
-                    }
-                }
-                Err(e) => self.status_message = format!("{e}"),
-            },
+            _ => {
+                let args: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
+                let auto_close = if paginate { Some(false) } else { None };
+                self.spawn_git_command(root, args, format!("git {trimmed}"), auto_close, true);
+            }
         }
     }
 
@@ -2762,26 +2726,7 @@ impl Editor {
     // =========================================================================
 
     fn spawn_git_push_args(&mut self, root: PathBuf, args: Vec<String>, label: String) {
-        if self.git_push_in_flight.is_some() {
-            self.status_message = "Git push already in progress...".into();
-            return;
-        }
-        self.git_push_in_flight = Some(GitPushState {
-            repo_root: root.clone(),
-            started_at: std::time::Instant::now(),
-            label: label.clone(),
-        });
-        self.status_message = label;
-        let tx = self.git_push_tx.clone();
-        std::thread::spawn(move || {
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let outcome = run_git_with_env(&root, &refs, &[("GIT_TERMINAL_PROMPT", "0")])
-                .map_err(|e| e.to_string());
-            let _ = tx.send(GitPushResult {
-                repo_root: root,
-                outcome,
-            });
-        });
+        self.spawn_git_command(root, args, label, Some(true), false);
     }
 
     fn fugitive_push(&mut self, _id: BufferId, opts: PushOptions) {
@@ -2789,35 +2734,29 @@ impl Editor {
             self.status_message = "Not inside a git repository".into();
             return;
         };
-        if self.git_push_in_flight.is_some() {
-            self.status_message = "Git push already in progress...".into();
-            return;
-        }
-        let label = if opts.force_with_lease {
-            "Pushing (--force-with-lease)...".to_string()
+        let mut args: Vec<String> = vec!["push".into()];
+        if opts.force_with_lease {
+            args.push("--force-with-lease".into());
         } else if opts.force {
-            "Pushing (--force)...".to_string()
+            args.push("--force".into());
+        }
+        if opts.set_upstream {
+            args.push("-u".into());
+        }
+        if opts.tags {
+            args.push("--tags".into());
+        }
+        if let Some(ref remote) = opts.remote {
+            args.push(remote.clone());
+            if let Some(ref refspec) = opts.refspec {
+                args.push(refspec.clone());
+            }
         } else if opts.set_upstream {
-            "Pushing (-u)...".to_string()
-        } else if opts.tags {
-            "Pushing (--tags)...".to_string()
-        } else {
-            "Pushing...".to_string()
-        };
-        self.git_push_in_flight = Some(GitPushState {
-            repo_root: root.clone(),
-            started_at: std::time::Instant::now(),
-            label: label.clone(),
-        });
-        self.status_message = label;
-        let tx = self.git_push_tx.clone();
-        std::thread::spawn(move || {
-            let outcome = git_push(&root, &opts).map_err(|e| e.to_string());
-            let _ = tx.send(GitPushResult {
-                repo_root: root,
-                outcome,
-            });
-        });
+            args.push("origin".into());
+            args.push("HEAD".into());
+        }
+        let label = format!("git {}", args.join(" "));
+        self.spawn_git_command(root, args, label, Some(true), false);
     }
 
     fn fugitive_stage_at_line(&mut self, id: BufferId, line_info: Option<StatusLineInfo>) {

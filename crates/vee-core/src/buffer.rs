@@ -19,7 +19,7 @@ pub enum BufferKind {
     Oil(PathBuf),
     GitStatus(PathBuf),
     GitDiff { title: String, repo_root: PathBuf },
-    GitCommit { repo_root: PathBuf, amend: bool },
+    GitOutput { title: String, repo_root: PathBuf },
     GitBlame { path: PathBuf, repo_root: PathBuf, rev: Option<String> },
     GitLog { repo_root: PathBuf },
     GitObject { spec: String, repo_root: PathBuf },
@@ -40,6 +40,7 @@ pub enum SpecialBufferType {
     UndoTree,
     GitStatus,
     GitDiff,
+    GitOutput,
     GitBlame,
     GitLog,
     GitObject,
@@ -65,11 +66,12 @@ pub struct BufferTraits {
 impl BufferKind {
     pub fn special_type(&self) -> Option<SpecialBufferType> {
         match self {
-            BufferKind::File(_) | BufferKind::Scratch(_) | BufferKind::GitCommit { .. } => None,
+            BufferKind::File(_) | BufferKind::Scratch(_) => None,
             BufferKind::Oil(_) => Some(SpecialBufferType::Oil),
             BufferKind::UndoTree { .. } => Some(SpecialBufferType::UndoTree),
             BufferKind::GitStatus(_) => Some(SpecialBufferType::GitStatus),
             BufferKind::GitDiff { .. } => Some(SpecialBufferType::GitDiff),
+            BufferKind::GitOutput { .. } => Some(SpecialBufferType::GitOutput),
             BufferKind::GitBlame { .. } => Some(SpecialBufferType::GitBlame),
             BufferKind::GitLog { .. } => Some(SpecialBufferType::GitLog),
             BufferKind::GitObject { .. } => Some(SpecialBufferType::GitObject),
@@ -93,7 +95,7 @@ impl BufferKind {
                 reloadable: true,
                 auto_save: true,
             },
-            BufferKind::Scratch(_) | BufferKind::GitCommit { .. } => BufferTraits {
+            BufferKind::Scratch(_) => BufferTraits {
                 modifiable: true,
                 listed: true,
                 reloadable: false,
@@ -103,6 +105,12 @@ impl BufferKind {
                 modifiable: true,
                 listed: true,
                 reloadable: true,
+                auto_save: false,
+            },
+            BufferKind::GitOutput { .. } => BufferTraits {
+                modifiable: false,
+                listed: false,
+                reloadable: false,
                 auto_save: false,
             },
             BufferKind::GitStatus(_)
@@ -148,13 +156,7 @@ impl BufferKind {
             BufferKind::Oil(p) => format!("oil://{}", p.display()),
             BufferKind::GitStatus(_) => "fugitive://status".to_string(),
             BufferKind::GitDiff { title, .. } => format!("fugitive://diff/{title}"),
-            BufferKind::GitCommit { amend, .. } => {
-                if *amend {
-                    "fugitive://commit (amend)".to_string()
-                } else {
-                    "fugitive://commit".to_string()
-                }
-            }
+            BufferKind::GitOutput { title, .. } => format!("fugitive://output/{title}"),
             BufferKind::GitBlame { path, rev, .. } => match rev {
                 Some(r) => format!("fugitive://blame/{r}:{}", path.display()),
                 None => format!("fugitive://blame/{}", path.display()),

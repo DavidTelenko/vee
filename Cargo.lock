@@ -1984,8 +1984,11 @@ dependencies = [
  "anyhow",
  "crossterm",
  "libc",
+ "tempfile",
  "tokio",
+ "vee-core",
  "vee-editor",
+ "vee-git",
  "vee-ui",
 ]
 

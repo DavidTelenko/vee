@@ -47,12 +47,12 @@ Each phase gets its own local `PLAN.md`, thorough tests, and a clean commit.
 - [x] Add unit & headless editor tests pinning keymap overlay precedence, fallback to default motions, and Oil/UndoTree behavior.
 
 ### Phase 2: Async Git Runner, Output Split & `GIT_EDITOR` IPC Shim
-- [ ] Implement the localhost TCP/IPC editor-shim listener in `Editor` and `--editor-shim <addr>` CLI entrypoint in `src/main.rs`.
-- [ ] Wire buffer close/save/`:cq` hooks so regular `BufferKind::File` buffers opened via the shim report exit `0` or `1` back to the waiting git process.
-- [ ] Implement the async git command runner (`GIT_EDITOR`, `GIT_TERMINAL_PROMPT=0`) with live streaming into a bottom output split.
-- [ ] Implement output split auto-close on exit `0` for mutating commands, keep-open (unfocused) on error or read-only output commands, and auto-refresh of open `GitStatus` buffers on completion.
-- [ ] Remove `BufferKind::GitCommit` and replace commit/amend/rebase-i flows with real git invocations via the shim.
-- [ ] Add integration tests using real temporary git repos for `:x`, `:wq`, `:q` (empty message abort), `:cq` (explicit abort), streaming output, and auto-close vs error retention.
+- [x] Implement the localhost TCP/IPC editor-shim listener in `Editor` and `--editor-shim <addr>` CLI entrypoint in `src/main.rs`.
+- [x] Wire buffer close/save/`:cq` hooks so regular `BufferKind::File` buffers opened via the shim report exit `0` or `1` back to the waiting git process.
+- [x] Implement the async git command runner (`GIT_EDITOR`, `GIT_TERMINAL_PROMPT=0`) with live streaming into a bottom output split.
+- [x] Implement output split auto-close on exit `0` for mutating commands, keep-open (unfocused) on error or read-only output commands, and auto-refresh of open `GitStatus` buffers on completion.
+- [x] Remove `BufferKind::GitCommit` and replace commit/amend/rebase-i flows with real git invocations via the shim.
+- [x] Add integration tests using real temporary git repos for `:x`, `:wq`, `:q` (empty message abort), `:cq` (explicit abort), streaming output, and auto-close vs error retention.
 
 ### Phase 3: Core Fugitive Status Buffer (`:Git` / `:G`)
 - [ ] Reimplement the `:Git` status buffer on top of `SpecialBuffer` and `vim-fugitive`'s section layout (Head, Merge/Rebase/Cherry-pick/Revert state, Untracked, Unstaged, Staged, Stashes, Unpushed, Unpulled).

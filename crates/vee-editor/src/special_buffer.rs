@@ -123,6 +123,46 @@ impl SpecialBuffer for UndoTreeSpecialBuffer {
     }
 }
 
+/// Special buffer descriptor for `:Git` streaming output splits (`BufferKind::GitOutput`).
+pub struct GitOutputSpecialBuffer {
+    normal: KeyTrie,
+    visual: KeyTrie,
+}
+
+impl GitOutputSpecialBuffer {
+    pub fn new(leader: char) -> Self {
+        let mut normal = KeyTrie::default();
+        normal.bind("q", leader, KeyAction::WindowClose);
+        normal.bind("gq", leader, KeyAction::WindowClose);
+        Self {
+            normal,
+            visual: KeyTrie::default(),
+        }
+    }
+}
+
+impl SpecialBuffer for GitOutputSpecialBuffer {
+    fn buffer_type(&self) -> SpecialBufferType {
+        SpecialBufferType::GitOutput
+    }
+
+    fn traits(&self) -> BufferTraits {
+        BufferKind::GitOutput {
+            title: String::new(),
+            repo_root: Default::default(),
+        }
+        .traits()
+    }
+
+    fn normal_keymap(&self) -> &KeyTrie {
+        &self.normal
+    }
+
+    fn visual_keymap(&self) -> &KeyTrie {
+        &self.visual
+    }
+}
+
 /// Registry of built-in `SpecialBuffer` descriptors owned by `Editor`.
 pub struct SpecialBufferRegistry {
     entries: HashMap<SpecialBufferType, Box<dyn SpecialBuffer>>,
@@ -135,6 +175,7 @@ impl SpecialBufferRegistry {
         };
         reg.register(Box::new(OilSpecialBuffer::new(leader)));
         reg.register(Box::new(UndoTreeSpecialBuffer::new(leader)));
+        reg.register(Box::new(GitOutputSpecialBuffer::new(leader)));
         reg
     }
 

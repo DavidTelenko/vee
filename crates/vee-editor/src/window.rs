@@ -317,6 +317,19 @@ impl WindowTree {
             .find(|id| self.windows.get(id).is_some_and(&pred))
     }
 
+    pub fn focus_window(&mut self, target: WindowId) -> bool {
+        if self.windows.contains_key(&target) {
+            self.active = target;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_buffer_visible(&self, buffer: BufferId) -> bool {
+        self.windows.values().any(|w| w.buffer == buffer)
+    }
+
     /// Computes non-overlapping screen rectangles for all windows plus 1-cell separators.
     pub fn layout(&self, area: Rect) -> (Vec<(WindowId, Rect)>, Vec<SplitSeparator>) {
         let mut rects = Vec::with_capacity(self.windows.len());

@@ -14,7 +14,7 @@ use vee_finder::{
     FffEngine, FinderGrepMode, PickerItem, PickerKind, filter_items, load_preview_data,
 };
 use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_path};
-use vee_git::{CommitOptions, GitHunk, GitStatusView, StatusLineInfo};
+use vee_git::{GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
 use vee_syntax::{SyntaxRegistry, SyntaxState};
@@ -28,6 +28,10 @@ use vee_ui::{
 use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
 use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
 use crate::fugitive::FugitivePrefix;
+use crate::git_runner::{
+    EditorShimRequest, EditorShimServer, GitJobEvent, GitJobSpec, format_git_editor_command,
+    is_auto_close_subcommand, spawn_git_job,
+};
 use crate::grapple::{GrappleStore, GrappleTag, resolve_scope};
 use crate::keymap::{KeyAction, KeyCombo, KeyTrie, Keymaps, LookupResult};
 use crate::special_buffer::SpecialBufferRegistry;
@@ -227,15 +231,11 @@ pub struct GrappleSession {
 }
 
 #[derive(Debug, Clone)]
-pub struct GitPushState {
+pub struct GitJobState {
     pub repo_root: PathBuf,
     pub started_at: std::time::Instant,
     pub label: String,
-}
-
-pub(crate) struct GitPushResult {
-    pub repo_root: PathBuf,
-    pub outcome: std::result::Result<String, String>,
+    pub output_buf: BufferId,
 }
 
 /// Cached LSP hover result keyed by `(buffer_id, buffer_version)` and `(range | (line, col))`.
@@ -390,14 +390,20 @@ pub struct Editor {
     pub git_root: Option<PathBuf>,
     pub git_branch: Option<String>,
     pub git_status_views: HashMap<BufferId, (GitStatusView, Vec<StatusLineInfo>)>,
-    pub git_commit_opts: HashMap<BufferId, CommitOptions>,
     pub git_hunks: HashMap<BufferId, Vec<GitHunk>>,
     /// Cached git index (`:0:<path>`) text per buffer so typing never spawns a git subprocess.
     git_base_cache: HashMap<BufferId, Option<String>>,
-    /// Active background `git push` task state (for push indicator).
-    pub git_push_in_flight: Option<GitPushState>,
-    pub(crate) git_push_tx: mpsc::UnboundedSender<GitPushResult>,
-    git_push_rx: mpsc::UnboundedReceiver<GitPushResult>,
+    /// Localhost TCP server and active sessions for `GIT_EDITOR` / `GIT_SEQUENCE_EDITOR` shim.
+    git_shim_server: Option<EditorShimServer>,
+    git_shim_tx: mpsc::UnboundedSender<EditorShimRequest>,
+    git_shim_rx: mpsc::UnboundedReceiver<EditorShimRequest>,
+    pub(crate) git_editor_sessions: HashMap<BufferId, std::sync::mpsc::SyncSender<i32>>,
+    git_editor_exe_override: Option<PathBuf>,
+    /// Active background streaming git jobs (`:Git ...`, commit, push, pull, fetch, rebase).
+    pub(crate) git_active_jobs: HashMap<u64, GitJobState>,
+    git_next_job_id: u64,
+    git_job_tx: mpsc::UnboundedSender<GitJobEvent>,
+    git_job_rx: mpsc::UnboundedReceiver<GitJobEvent>,
     /// Lazy caches for `:Git` command-line auto-suggestions.
     pub(crate) git_aliases_cache: Option<(PathBuf, Vec<(String, String)>)>,
     pub(crate) git_refs_cache: Option<(PathBuf, Vec<String>)>,
@@ -464,7 +470,8 @@ impl Editor {
         let (hover_ready_tx, hover_ready_rx) = mpsc::unbounded_channel();
         let (format_ready_tx, format_ready_rx) = mpsc::unbounded_channel();
         let (syntax_ready_tx, syntax_ready_rx) = mpsc::unbounded_channel();
-        let (git_push_tx, git_push_rx) = mpsc::unbounded_channel();
+        let (git_shim_tx, git_shim_rx) = mpsc::unbounded_channel();
+        let (git_job_tx, git_job_rx) = mpsc::unbounded_channel();
         let git_root = vee_git::find_repo_root(&workspace_root);
         let git_branch = git_root.as_deref().and_then(vee_git::current_branch);
 
@@ -558,12 +565,17 @@ impl Editor {
             git_root,
             git_branch,
             git_status_views: HashMap::new(),
-            git_commit_opts: HashMap::new(),
             git_hunks: HashMap::new(),
             git_base_cache: HashMap::new(),
-            git_push_in_flight: None,
-            git_push_tx,
-            git_push_rx,
+            git_shim_server: None,
+            git_shim_tx,
+            git_shim_rx,
+            git_editor_sessions: HashMap::new(),
+            git_editor_exe_override: None,
+            git_active_jobs: HashMap::new(),
+            git_next_job_id: 1,
+            git_job_tx,
+            git_job_rx,
             git_aliases_cache: None,
             git_refs_cache: None,
             git_files_cache: None,
@@ -709,8 +721,12 @@ impl Editor {
     }
 
     pub fn window_close(&mut self) -> bool {
+        let closing_buf = self.active_buffer;
         if self.windows.close_active() {
             self.sync_active_buffer_from_window();
+            if !self.windows.is_buffer_visible(closing_buf) {
+                self.notify_git_editor_session(closing_buf, 0);
+            }
             true
         } else {
             false
@@ -1874,66 +1890,310 @@ impl Editor {
         }
     }
 
-    /// Returns the animated push indicator text while a background `git push` is running.
+    /// Overrides the executable path used for `GIT_EDITOR` shim invocations (useful in tests).
+    pub fn set_git_editor_exe(&mut self, exe: PathBuf) {
+        self.git_editor_exe_override = Some(exe);
+    }
+
+    /// Lazily starts the `GIT_EDITOR` localhost IPC server and returns the `GIT_EDITOR` command string.
+    fn ensure_git_editor_command(&mut self) -> Option<String> {
+        if self.git_shim_server.is_none() {
+            match EditorShimServer::start(self.git_shim_tx.clone()) {
+                Ok(srv) => self.git_shim_server = Some(srv),
+                Err(e) => {
+                    self.status_message = format!("Failed to start GIT_EDITOR shim: {e}");
+                    return None;
+                }
+            }
+        }
+        let addr = self.git_shim_server.as_ref()?.addr();
+        let exe = self
+            .git_editor_exe_override
+            .clone()
+            .or_else(|| std::env::current_exe().ok())?;
+        Some(format_git_editor_command(&exe, addr))
+    }
+
+    /// Spawns an async streaming git command with live output in a bottom split.
+    /// Keeps focus in the current window while output streams.
+    pub(crate) fn spawn_git_command(
+        &mut self,
+        repo_root: PathBuf,
+        args: Vec<String>,
+        title: String,
+        auto_close_override: Option<bool>,
+        use_editor_shim: bool,
+    ) -> u64 {
+        let auto_close_on_success =
+            auto_close_override.unwrap_or_else(|| is_auto_close_subcommand(&args));
+        let editor_cmd = if use_editor_shim {
+            self.ensure_git_editor_command()
+        } else {
+            None
+        };
+
+        let out_buf = self.open_git_output_split(repo_root.clone(), title.clone());
+        let job_id = self.git_next_job_id;
+        self.git_next_job_id += 1;
+
+        self.git_active_jobs.insert(
+            job_id,
+            GitJobState {
+                repo_root: repo_root.clone(),
+                started_at: std::time::Instant::now(),
+                label: title.clone(),
+                output_buf: out_buf,
+            },
+        );
+        self.status_message = format!("{title}...");
+
+        let spec = GitJobSpec {
+            repo_root,
+            args,
+            title,
+            auto_close_on_success,
+            editor_cmd,
+        };
+        spawn_git_job(job_id, spec, self.git_job_tx.clone());
+        job_id
+    }
+
+    /// Opens (or reuses) a bottom horizontal split for streaming git command output
+    /// while preserving focus in the currently active window.
+    fn open_git_output_split(&mut self, repo_root: PathBuf, title: String) -> BufferId {
+        let prev_win = self.windows.active_window().id;
+        // Reuse an existing GitOutput window if one is already open
+        if let Some(existing_win) = self.windows.find_window(|w| {
+            self.buffers
+                .get(&w.buffer)
+                .is_some_and(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+        }) {
+            let existing_buf = self.windows.windows.get(&existing_win).map(|w| w.buffer);
+            if let Some(bid) = existing_buf
+                && let Some(b) = self.buffers.get_mut(&bid)
+            {
+                b.kind = BufferKind::GitOutput { title, repo_root };
+                b.set_virtual_content("");
+                return bid;
+            }
+        }
+
+        let out_id = self.create_buffer(BufferKind::GitOutput { title, repo_root }, "");
+        if let Some(b) = self.buffers.get_mut(&out_id) {
+            b.readonly = true;
+        }
+        self.windows
+            .split_root(SplitDirection::Horizontal, SplitPlacement::After, out_id, 0.28);
+        self.windows.focus_window(prev_win);
+        self.sync_active_buffer_from_window();
+        out_id
+    }
+
+    /// Closes any window showing `out_buf` without disturbing the currently focused window.
+    fn close_git_output_window(&mut self, out_buf: BufferId) {
+        let prev_win = self.windows.active_window().id;
+        while let Some(win_id) = self.windows.find_window(|w| w.buffer == out_buf) {
+            if !self.windows.close_window(win_id) {
+                break;
+            }
+        }
+        if prev_win != self.windows.active_window().id {
+            self.windows.focus_window(prev_win);
+        }
+        self.sync_active_buffer_from_window();
+    }
+
+    /// Notifies a pending `GIT_EDITOR` shim session (if any) for `buf_id` with `exit_code`.
+    pub(crate) fn notify_git_editor_session(&mut self, buf_id: BufferId, exit_code: i32) -> bool {
+        if let Some(tx) = self.git_editor_sessions.remove(&buf_id) {
+            let _ = tx.send(exit_code);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes a `GIT_EDITOR` buffer cleanly without quitting the editor and notifies the shim.
+    fn close_git_editor_buffer(&mut self, buf_id: BufferId, exit_code: i32) {
+        if self.windows.window_count() > 1 {
+            let _ = self.windows.close_active();
+            self.sync_active_buffer_from_window();
+        } else if let Some(prev) = self.previous_buffer
+            && prev != buf_id
+            && self.buffers.contains_key(&prev)
+        {
+            self.switch_buffer(prev);
+        } else {
+            let fallback = self
+                .buffer_order
+                .iter()
+                .copied()
+                .find(|&id| id != buf_id && self.buffers.contains_key(&id));
+            if let Some(other) = fallback {
+                self.switch_buffer(other);
+            }
+        }
+        self.notify_git_editor_session(buf_id, exit_code);
+    }
+
+    fn handle_git_shim_request(&mut self, req: EditorShimRequest) {
+        let abs = req.path.canonicalize().unwrap_or(req.path);
+        let text = std::fs::read_to_string(&abs).unwrap_or_default();
+        // Open as a regular BufferKind::File (reusing if already open, reloading from disk)
+        let id = if let Some((&existing_id, _)) = self
+            .buffers
+            .iter()
+            .find(|(_, b)| matches!(&b.kind, BufferKind::File(p) if p == &abs))
+        {
+            if let Some(b) = self.buffers.get_mut(&existing_id) {
+                b.set_virtual_content(&text);
+                b.mark_saved();
+            }
+            existing_id
+        } else {
+            self.create_buffer(BufferKind::File(abs.clone()), &text)
+        };
+        if let Ok(meta) = std::fs::metadata(&abs)
+            && let Ok(mtime) = meta.modified()
+        {
+            self.buffer_mtimes.insert(id, mtime);
+        }
+        self.refresh_git_buffer_highlights(id);
+        // Open in a split above/below if we're currently in a special buffer (like GitStatus)
+        if self.active().kind.is_special() {
+            self.window_split(SplitDirection::Horizontal, SplitPlacement::After, Some(id));
+        } else {
+            self.switch_buffer(id);
+        }
+        self.git_editor_sessions.insert(id, req.reply_tx);
+    }
+
+    fn handle_git_job_event(&mut self, ev: GitJobEvent) {
+        match ev {
+            GitJobEvent::Output { job_id, chunk } => {
+                if let Some(state) = self.git_active_jobs.get(&job_id) {
+                    let out_id = state.output_buf;
+                    if let Some(buf) = self.buffers.get_mut(&out_id) {
+                        let mut cur = buf.text();
+                        cur.push_str(&chunk);
+                        buf.set_virtual_content(&cur);
+                        let last_line = buf.rope.len_lines().saturating_sub(1);
+                        buf.scroll_line = last_line.saturating_sub(8);
+                    }
+                }
+            }
+            GitJobEvent::Finished {
+                job_id,
+                repo_root,
+                title,
+                exit_code,
+                auto_close_on_success,
+            } => {
+                let out_buf = self
+                    .git_active_jobs
+                    .remove(&job_id)
+                    .map(|s| s.output_buf);
+                let last_line = out_buf
+                    .and_then(|bid| self.buffers.get(&bid))
+                    .and_then(|b| {
+                        b.text()
+                            .lines()
+                            .rev()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(String::from)
+                    });
+
+                if exit_code == 0 && auto_close_on_success {
+                    if let Some(bid) = out_buf {
+                        self.close_git_output_window(bid);
+                    }
+                    self.status_message = match last_line {
+                        Some(summary) => format!("{title}: {summary}"),
+                        None => format!("{title}: done"),
+                    };
+                } else if exit_code != 0 {
+                    self.status_message = match last_line {
+                        Some(err) => format!("{title} failed (exit {exit_code}): {err}"),
+                        None => format!("{title} failed (exit {exit_code})"),
+                    };
+                } else {
+                    self.status_message = format!("{title}: done");
+                }
+
+                self.git_branch = vee_git::current_branch(&repo_root);
+                self.invalidate_git_completion_caches();
+                let status_ids: Vec<BufferId> = self
+                    .buffers
+                    .iter()
+                    .filter_map(|(&id, b)| {
+                        matches!(&b.kind, BufferKind::GitStatus(r) if r == &repo_root)
+                            .then_some(id)
+                    })
+                    .collect();
+                for sid in status_ids {
+                    self.refresh_fugitive_status_buffer(sid);
+                }
+                let file_ids: Vec<BufferId> = self
+                    .buffers
+                    .iter()
+                    .filter_map(|(&id, b)| matches!(b.kind, BufferKind::File(_)).then_some(id))
+                    .collect();
+                for fid in file_ids {
+                    self.refresh_git_signs(fid);
+                }
+            }
+        }
+    }
+
+    /// Returns the animated indicator text while any background git job is running.
     pub fn git_push_indicator(&self) -> Option<String> {
-        let state = self.git_push_in_flight.as_ref()?;
+        let state = self.git_active_jobs.values().next()?;
         const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
         let frame = ((state.started_at.elapsed().as_millis() / 80) as usize) % SPINNER.len();
         Some(format!("↑ {} {}", SPINNER[frame], state.label))
     }
 
+    pub fn has_active_git_jobs(&self) -> bool {
+        !self.git_active_jobs.is_empty()
+    }
+
     pub fn is_git_push_in_flight(&self) -> bool {
-        self.git_push_in_flight.is_some()
+        self.has_active_git_jobs()
     }
 
-    /// Awaits completion of an in-flight background `git push` (primarily for deterministic tests).
+    /// Awaits the next `GIT_EDITOR` shim request and opens its buffer (primarily for tests).
+    pub async fn wait_for_git_editor_request(&mut self) -> bool {
+        if let Some(req) = self.git_shim_rx.recv().await {
+            self.handle_git_shim_request(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Awaits completion of all in-flight background git jobs (primarily for deterministic tests).
+    pub async fn wait_for_git_jobs(&mut self) {
+        while !self.git_active_jobs.is_empty() {
+            if let Some(ev) = self.git_job_rx.recv().await {
+                self.handle_git_job_event(ev);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Alias kept for existing tests waiting on background push jobs.
     pub async fn wait_for_git_push(&mut self) {
-        if self.git_push_in_flight.is_some()
-            && let Some(res) = self.git_push_rx.recv().await
-        {
-            self.handle_git_push_result(res);
-        }
+        self.wait_for_git_jobs().await;
     }
 
-    fn handle_git_push_result(&mut self, res: GitPushResult) {
-        self.git_push_in_flight = None;
-        match res.outcome {
-            Ok(out) => {
-                let summary = out
-                    .lines()
-                    .rev()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("Pushed");
-                if summary.eq_ignore_ascii_case("Everything up-to-date") {
-                    self.status_message = summary.to_string();
-                } else {
-                    self.status_message = format!("Pushed: {summary}");
-                }
-            }
-            Err(e) => {
-                self.status_message = format!("Push failed: {e}");
-            }
-        }
-        self.git_branch = vee_git::current_branch(&res.repo_root);
-        let status_ids: Vec<BufferId> = self
-            .buffers
-            .iter()
-            .filter_map(|(&id, b)| {
-                matches!(&b.kind, BufferKind::GitStatus(r) if r == &res.repo_root).then_some(id)
-            })
-            .collect();
-        for sid in status_ids {
-            self.refresh_fugitive_status_buffer(sid);
-        }
-    }
-
-    /// Returns `true` when any background async task (hover, formatting, git push) is in flight
+    /// Returns `true` when any background async task (hover, formatting, git job) is in flight
     /// so the main event loop can use a tighter poll interval for near-instant display.
     pub fn has_pending_async_work(&self) -> bool {
         self.hover_in_flight.is_some()
             || !self.format_in_flight.is_empty()
-            || self.git_push_in_flight.is_some()
+            || !self.git_active_jobs.is_empty()
             || self.cmp_lsp_pending.is_some()
     }
 
@@ -2067,8 +2327,11 @@ impl Editor {
     pub fn poll_lsp_events(&mut self) {
         self.check_external_modifications(false);
         self.poll_autosave();
-        while let Ok(res) = self.git_push_rx.try_recv() {
-            self.handle_git_push_result(res);
+        while let Ok(req) = self.git_shim_rx.try_recv() {
+            self.handle_git_shim_request(req);
+        }
+        while let Ok(ev) = self.git_job_rx.try_recv() {
+            self.handle_git_job_event(ev);
         }
         while let Ok(ready) = self.format_ready_rx.try_recv() {
             self.handle_format_ready(ready);
@@ -8942,6 +9205,13 @@ impl Editor {
                     self.dismiss_cursor_popup();
                 } else if matches!(self.active().kind, BufferKind::CommandWindow) {
                     self.close_command_window();
+                } else if self.git_editor_sessions.contains_key(&self.active_buffer) {
+                    if self.active().dirty {
+                        self.refuse_quit_for_dirty(self.active_buffer);
+                    } else {
+                        let bid = self.active_buffer;
+                        self.close_git_editor_buffer(bid, 0);
+                    }
                 } else if self.windows.window_count() > 1 {
                     self.window_close();
                 } else if let Some(dirty_id) = self.first_dirty_buffer() {
@@ -8955,10 +9225,21 @@ impl Editor {
                     self.dismiss_cursor_popup();
                 } else if matches!(self.active().kind, BufferKind::CommandWindow) {
                     self.close_command_window();
+                } else if self.git_editor_sessions.contains_key(&self.active_buffer) {
+                    let bid = self.active_buffer;
+                    self.close_git_editor_buffer(bid, 0);
                 } else if self.windows.window_count() > 1 {
                     self.window_close();
                 } else if let Some(dirty_id) = self.first_other_dirty_buffer() {
                     self.refuse_quit_for_dirty(dirty_id);
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            "cq" | "cquit" | "cq!" | "cquit!" => {
+                if self.git_editor_sessions.contains_key(&self.active_buffer) {
+                    let bid = self.active_buffer;
+                    self.close_git_editor_buffer(bid, 1);
                 } else {
                     self.should_quit = true;
                 }
@@ -8982,7 +9263,9 @@ impl Editor {
                 }
                 self.flush_pending_format(id).await;
                 if !self.active().dirty {
-                    if self.windows.window_count() > 1 {
+                    if self.git_editor_sessions.contains_key(&id) {
+                        self.close_git_editor_buffer(id, 0);
+                    } else if self.windows.window_count() > 1 {
                         self.window_close();
                     } else if let Some(dirty_id) = self.first_dirty_buffer() {
                         self.refuse_quit_for_dirty(dirty_id);
@@ -9575,21 +9858,6 @@ impl Editor {
                     title: "Confirm oil.nvim changes".into(),
                     lines,
                 });
-            }
-            BufferKind::GitCommit { repo_root, amend } => {
-                let msg = self.active().text();
-                let opts = self.git_commit_opts.remove(&id).unwrap_or(CommitOptions {
-                    amend,
-                    ..Default::default()
-                });
-                match vee_git::git_commit_with_options(&repo_root, &msg, &opts) {
-                    Ok(out) => {
-                        self.active_mut().mark_saved();
-                        self.status_message = out.lines().next().unwrap_or("Committed").into();
-                        let _ = self.open_git_status();
-                    }
-                    Err(e) => self.status_message = format!("Commit failed: {e}"),
-                }
             }
             BufferKind::File(existing_path) => {
                 if self.config.trim_trailing_whitespace {
@@ -11539,7 +11807,9 @@ impl Editor {
         self.oil_views.clear();
         self.oil_cache.clear();
         self.git_status_views.clear();
-        self.git_commit_opts.clear();
+        for (_, tx) in self.git_editor_sessions.drain() {
+            let _ = tx.send(1);
+        }
         self.undotree_maps.clear();
         self.syntax_states.clear();
         self.highlight_cache.clear();
@@ -15016,10 +15286,11 @@ mod tests {
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
         assert!(ed.status_message.contains("nothing staged"));
 
-        // Stage the untracked file with `s`, then `cc` opens GitCommit buffer
+        // Stage the untracked file with `s`, then `cc` spawns an async `git commit` job
         send_keys(&mut ed, &[key('s')]).await;
         send_keys(&mut ed, &[key('c'), key('c')]).await;
-        assert!(matches!(ed.active().kind, BufferKind::GitCommit { .. }));
+        assert!(ed.has_active_git_jobs());
+        ed.wait_for_git_jobs().await;
     }
 
     #[tokio::test]
@@ -15064,13 +15335,13 @@ mod tests {
         );
         assert!(
             ed.git_push_indicator()
-                .is_some_and(|s| s.contains("Pushing")),
+                .is_some_and(|s| s.to_lowercase().contains("push")),
             "push indicator should be active while pushing"
         );
         ed.wait_for_git_push().await;
         assert!(!ed.is_git_push_in_flight());
         assert!(
-            ed.status_message.starts_with("Pushed:"),
+            ed.status_message.starts_with("git push"),
             "unexpected status after pu: {}",
             ed.status_message
         );
@@ -15091,7 +15362,7 @@ mod tests {
         assert!(ed.is_git_push_in_flight());
         ed.wait_for_git_push().await;
         assert!(
-            ed.status_message.starts_with("Pushed:"),
+            ed.status_message.starts_with("git push"),
             "unexpected status after pp: {}",
             ed.status_message
         );
@@ -15297,24 +15568,10 @@ mod tests {
                 .any(|h| h.capture == "fugitive.heading.staged")
         );
 
-        // 4. `cvc` opens verbose commit buffer with diff & highlights; `:w` commits
-        send_keys(&mut ed, &[key('c'), key('v'), key('c')]).await;
-        assert!(matches!(ed.active().kind, BufferKind::GitCommit { .. }));
-        assert!(
-            ed.active()
-                .text()
-                .contains("# ------------------------ >8 ------------------------")
-        );
-        assert!(!ed.active().highlights.is_empty());
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
-        // Type commit subject and save
-        send_keys(&mut ed, &[key('i')]).await;
-        for ch in "initial commit".chars() {
-            send_keys(&mut ed, &[key(ch)]).await;
-        }
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
-        ed.execute_ex_command("w").await;
-        // Returns to status buffer with commit in Recent/Unpushed
+        // 4. Commit staged file via `:Git commit -m "initial commit"` (async runner auto-closes output split)
+        ed.execute_ex_command("Git commit -m \"initial commit\"").await;
+        ed.wait_for_git_jobs().await;
+        // Stays in status buffer with commit in Recent/Unpushed
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
 
         // 5. Modify file, refresh (`R`), expand inline diff (`=`), verify diff highlights, stash (`czz`) & pop (`czp`)
@@ -17788,7 +18045,17 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             .await;
         ed.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT))
             .await;
-        assert_eq!(ed.status_message, format!("{head_short}@main"));
+        ed.wait_for_git_jobs().await;
+        let echo_out = ed
+            .buffers
+            .values()
+            .find(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+            .map(|b| b.text())
+            .unwrap_or_default();
+        assert!(
+            echo_out.contains(&format!("{head_short}@main")),
+            "expected echo-info output, got {echo_out:?}"
+        );
 
         // 3. `:Git ` auto-suggestions include custom aliases (`auto-commit`, `stack`)
         ed.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
@@ -17830,15 +18097,33 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         }
         ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;
-        assert_eq!(ed.status_message, "auto-commit-ran:ship it");
+        ed.wait_for_git_jobs().await;
+        let out_text = ed
+            .buffers
+            .values()
+            .find(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+            .map(|b| b.text())
+            .unwrap_or_default();
+        assert!(
+            out_text.contains("auto-commit-ran:ship it")
+                || ed.status_message.contains("auto-commit-ran:ship it"),
+            "expected auto-commit output, status={}, out={out_text:?}",
+            ed.status_message
+        );
 
         // 4. `:Git stack` custom alias passthrough + `:Git checkout fe<Tab>` ref completion
         ed.execute_ex_command("Git stack").await;
+        ed.wait_for_git_jobs().await;
+        let stack_out = ed
+            .buffers
+            .values()
+            .find(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+            .map(|b| b.text())
+            .unwrap_or_default();
         assert!(
-            ed.status_message.contains("main") || ed.active().text().contains("feature/demo"),
-            "expected stack alias output, status={}, buf={}",
-            ed.status_message,
-            ed.active().text()
+            stack_out.contains("main") || stack_out.contains("feature/demo"),
+            "expected stack alias output, status={}, out={stack_out:?}",
+            ed.status_message
         );
 
         ed.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
@@ -18242,6 +18527,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         // 2. Pressing <CR> executes the reset and moves HEAD back to first_hash
         ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;
+        ed.wait_for_git_jobs().await;
         assert_eq!(ed.mode, Mode::Normal);
         let new_head = vee_git::run_git(root, &["rev-parse", "HEAD"])
             .unwrap()
