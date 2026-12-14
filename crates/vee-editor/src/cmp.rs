@@ -62,11 +62,28 @@ pub struct CompletionItem {
 #[derive(Debug, Clone)]
 pub struct CmpState {
     pub items: Vec<CompletionItem>,
-    pub selected: usize,
+    /// Currently selected item index (`None` on initial open, matching `completeopt = noinsert`).
+    pub selected: Option<usize>,
+    /// Original typed prefix before any `<Down>`/`<Up>` inline insertion (for match highlight & `<C-e>` abort).
     pub prefix: String,
+    /// Number of characters currently before the cursor belonging to the active completion slot.
+    pub active_len: usize,
 }
 
 impl CmpState {
+    pub fn new(items: Vec<CompletionItem>, prefix: String) -> Self {
+        let active_len = items
+            .first()
+            .map(|it| it.replace_len)
+            .unwrap_or_else(|| prefix.chars().count());
+        Self {
+            items,
+            selected: None,
+            prefix,
+            active_len,
+        }
+    }
+
     pub fn to_overlay_items(&self) -> Vec<CompletionOverlayItem> {
         self.items
             .iter()

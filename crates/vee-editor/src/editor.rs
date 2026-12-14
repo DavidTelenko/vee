@@ -1947,11 +1947,7 @@ impl Editor {
                         if !items.is_empty() {
                             let prefix =
                                 crate::cmp::active_completion_prefix(&buf.rope, line, col);
-                            self.cmp = Some(crate::cmp::CmpState {
-                                items,
-                                selected: 0,
-                                prefix,
-                            });
+                            self.cmp = Some(crate::cmp::CmpState::new(items, prefix));
                         }
                     }
                 }
@@ -2263,41 +2259,72 @@ impl Editor {
             let is_prev = key.code == KeyCode::Up
                 || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('k'))
                 || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p'));
-            let is_confirm = matches!(key.code, KeyCode::Tab | KeyCode::Enter)
+            let is_tab_confirm = key.code == KeyCode::Tab
                 || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('y'));
+            let is_enter = key.code == KeyCode::Enter;
             let is_abort =
                 key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('e');
 
-            if is_next {
-                if let Some(cmp) = &mut self.cmp {
-                    cmp.selected = (cmp.selected + 1) % cmp.items.len().max(1);
-                }
-                return;
-            }
-            if is_prev {
-                if let Some(cmp) = &mut self.cmp {
-                    cmp.selected = if cmp.selected == 0 {
-                        cmp.items.len().saturating_sub(1)
+            if is_next || is_prev {
+                let step = self.cmp.as_mut().and_then(|cmp| {
+                    let len = cmp.items.len();
+                    if len == 0 {
+                        return None;
+                    }
+                    let next_idx = if is_next {
+                        match cmp.selected {
+                            None => 0,
+                            Some(i) => (i + 1) % len,
+                        }
                     } else {
-                        cmp.selected - 1
+                        match cmp.selected {
+                            None | Some(0) => len - 1,
+                            Some(i) => i - 1,
+                        }
                     };
+                    let replace_len = cmp.active_len;
+                    let insert_text = cmp.items[next_idx].insert_text.clone();
+                    cmp.selected = Some(next_idx);
+                    cmp.active_len = insert_text.chars().count();
+                    Some((replace_len, insert_text))
+                });
+                if let Some((replace_len, insert_text)) = step {
+                    self.replace_cmp_text(replace_len, &insert_text);
                 }
                 return;
             }
-            if is_confirm {
-                if let Some(cmp) = self.cmp.take()
-                    && let Some(item) = cmp.items.get(cmp.selected)
-                {
-                    let is_dir_path = item.source == "path" && item.insert_text.ends_with('/');
-                    self.apply_cmp_item(item);
-                    if is_dir_path && self.config.cmp.auto_trigger {
-                        self.trigger_cmp(false).await;
+            if is_tab_confirm {
+                if let Some(cmp) = self.cmp.take() {
+                    let already_inserted = cmp.selected.is_some();
+                    let idx = cmp.selected.unwrap_or(0);
+                    if let Some(item) = cmp.items.get(idx) {
+                        if !already_inserted {
+                            self.replace_cmp_text(cmp.active_len, &item.insert_text);
+                        }
+                        self.finish_cmp_confirm(item).await;
                     }
                 }
                 return;
             }
-            if is_abort {
+            if is_enter {
+                let selected_idx = self.cmp.as_ref().and_then(|c| c.selected);
+                if let Some(idx) = selected_idx {
+                    if let Some(cmp) = self.cmp.take()
+                        && let Some(item) = cmp.items.get(idx)
+                    {
+                        self.finish_cmp_confirm(item).await;
+                    }
+                    return;
+                }
+                // Nothing selected (`noinsert`): dismiss popup and insert newline normally
                 self.cmp = None;
+            }
+            if is_abort {
+                if let Some(cmp) = self.cmp.take()
+                    && cmp.selected.is_some()
+                {
+                    self.replace_cmp_text(cmp.active_len, &cmp.prefix);
+                }
                 return;
             }
             if key.code == KeyCode::Esc {
@@ -10607,11 +10634,7 @@ impl Editor {
         if items.is_empty() {
             self.cmp = None;
         } else {
-            self.cmp = Some(crate::cmp::CmpState {
-                items,
-                selected: 0,
-                prefix,
-            });
+            self.cmp = Some(crate::cmp::CmpState::new(items, prefix));
         }
 
         // Dispatch non-blocking LSP completion request if an LSP client is attached
@@ -10690,8 +10713,7 @@ impl Editor {
         }
     }
 
-    fn apply_cmp_item(&mut self, item: &crate::cmp::CompletionItem) {
-        let replace_len = item.replace_len;
+    fn replace_cmp_text(&mut self, replace_len: usize, text: &str) {
         let changes: Vec<Change> = self
             .active()
             .cursors
@@ -10699,7 +10721,7 @@ impl Editor {
             .iter()
             .map(|c| {
                 let start = c.head.saturating_sub(replace_len);
-                Change::new(start, c.head, item.insert_text.clone())
+                Change::new(start, c.head, text.to_string())
             })
             .collect();
         self.apply_tx(
@@ -10707,6 +10729,9 @@ impl Editor {
             "complete",
             Assoc::After,
         );
+    }
+
+    async fn finish_cmp_confirm(&mut self, item: &crate::cmp::CompletionItem) {
         // `nvim-autopairs` cmp integration: append `()` after callable LSP completions
         let is_callable = item.source == "lsp"
             && (matches!(
@@ -10737,6 +10762,10 @@ impl Editor {
                 let plan = crate::autopairs::plan_char_input(&rope, &cursors, '(', &cfg, |_| false);
                 self.apply_autopair_plan(plan, "autopair cmp");
             }
+        }
+        let is_dir_path = item.source == "path" && item.insert_text.ends_with('/');
+        if is_dir_path && self.config.cmp.auto_trigger {
+            self.trigger_cmp(false).await;
         }
     }
 
@@ -19628,5 +19657,90 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.active_mut().cursors = CursorSet::single(Cursor::point(end_col + 1));
         send_keys(&mut ed, &[key('v'), key('a'), key('s'), key('d')]).await;
         assert_eq!(ed.active().text(), "let camelName = case;\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_cmp_down_inserts_immediately_and_tab_inserts_first_completion() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("cmp_sel.txt");
+        // Proximity puts `alpha_one` closest, then `alpha_two`
+        std::fs::write(&file, "let alpha_two = 2;\nlet alpha_one = 1;\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Open line at end and type `alp` -> popup opens with `selected == None` (noinsert)
+        send_keys(&mut ed, &[key('G'), key('o'), key('a'), key('l'), key('p')]).await;
+        assert_eq!(ed.mode, Mode::Insert);
+        let cmp = ed.cmp.as_ref().expect("cmp popup should be visible");
+        assert_eq!(cmp.selected, None);
+        assert!(cmp.items.len() >= 2);
+        let first = cmp.items[0].label.clone();
+        let second = cmp.items[1].label.clone();
+        assert_eq!(first, "alpha_one");
+        assert_eq!(second, "alpha_two");
+        assert!(ed.active().text().ends_with("\nalp\n") || ed.active().text().ends_with("\nalp"));
+
+        // Press `<Down>` #1: lands on item 0 and inserts `alpha_one` right away
+        ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
+        assert_eq!(ed.cmp.as_ref().and_then(|c| c.selected), Some(0));
+        assert!(
+            ed.active().text().contains(&format!("\n{first}")),
+            "first <Down> must immediately insert item 0, got: {:?}",
+            ed.active().text()
+        );
+
+        // Press `<Down>` #2: lands on item 1 and replaces `alpha_one` with `alpha_two` right away
+        ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
+        assert_eq!(ed.cmp.as_ref().and_then(|c| c.selected), Some(1));
+        assert!(
+            ed.active().text().contains(&format!("\n{second}")),
+            "second <Down> must immediately replace with item 1, got: {:?}",
+            ed.active().text()
+        );
+
+        // Press `<Up>`: lands back on item 0 and replaces `alpha_two` with `alpha_one`
+        ed.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)).await;
+        assert_eq!(ed.cmp.as_ref().and_then(|c| c.selected), Some(0));
+        assert!(ed.active().text().contains(&format!("\n{first}")));
+
+        // Press `<C-e>`: aborts and restores original `alp`
+        ed.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)).await;
+        assert!(ed.cmp.is_none());
+        assert!(
+            ed.active().text().ends_with("\nalp\n") || ed.active().text().ends_with("\nalp"),
+            "<C-e> must restore original prefix, got: {:?}",
+            ed.active().text()
+        );
+
+        // Re-trigger and press `<Tab>` with nothing selected -> inserts FIRST completion and closes popup
+        ed.trigger_cmp(true).await;
+        assert_eq!(ed.cmp.as_ref().and_then(|c| c.selected), None);
+        ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).await;
+        assert!(ed.cmp.is_none());
+        assert!(
+            ed.active().text().contains(&format!("\n{first}")),
+            "<Tab> must insert first completion, got: {:?}",
+            ed.active().text()
+        );
+
+        // Type ` alp`, press `<Down>` twice (inserts `alpha_two`), then `<Tab>` -> confirms without duplicating
+        send_keys(&mut ed, &[key(' '), key('a'), key('l'), key('p')]).await;
+        ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
+        ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).await;
+        ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).await;
+        assert!(ed.cmp.is_none());
+        assert!(
+            ed.active().text().contains(&format!("\n{first} {second}")),
+            "<Tab> after <Down> must confirm without duplicating, got: {:?}",
+            ed.active().text()
+        );
     }
 }
