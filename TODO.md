@@ -1,7 +1,7 @@
 # TODO
 
 - [x] fix: If the buffer was closed, then git push of the file opened in buffer, git sign still lingers until I manually reload the buffer with `:w` or `:e`.
-- [x] fix: Implement W12: Warning: File "<file>" has changed and the buffer was changed in Vim as well
+- [ ] fix: Implement W12: Warning: File "<file>" has changed and the buffer was changed in Vim as well
       See ":help W12" for more info.
 - [ ] fix: When git status is "changed" on the last line of the file it shows `~` instead of git sign.
 - [ ] fix: Don't let user close the editor before modified buffers are saved.

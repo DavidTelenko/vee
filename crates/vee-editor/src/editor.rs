@@ -268,6 +268,26 @@ struct FormatReady {
     outcome: FormatOutcome,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GitIndexStamp {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn read_git_index_stamp(repo_root: &Path) -> Option<GitIndexStamp> {
+    let meta = std::fs::metadata(vee_git::index_path(repo_root)).ok()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(GitIndexStamp {
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    })
+}
+
 pub struct Editor {
     pub config: EditorConfig,
     pub languages: LanguagesConfig,
@@ -316,9 +336,9 @@ pub struct Editor {
     pub buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>,
     pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
     last_mtime_check: std::time::Instant,
-    /// Last observed mtime of the git index; a change (stage/commit/checkout/pull, inside or
-    /// outside the editor) re-reads cached index bases so stale gitsigns never linger.
-    git_index_mtime: Option<Option<std::time::SystemTime>>,
+    /// Last observed stamp (mtime/len/inode) of the git index; a change (stage/commit/checkout/pull,
+    /// inside or outside the editor) re-reads cached index bases so stale gitsigns never linger.
+    git_index_stamp: Option<Option<GitIndexStamp>>,
     pub saved_multicursors: Option<(BufferId, CursorSet)>,
     pub zen_mode: bool,
     saved_line_numbers: bool,
@@ -482,7 +502,7 @@ impl Editor {
             buffer_jumplists: HashMap::new(),
             buffer_mtimes: HashMap::new(),
             last_mtime_check: std::time::Instant::now(),
-            git_index_mtime: None,
+            git_index_stamp: git_root.as_deref().map(read_git_index_stamp),
             saved_multicursors: None,
             zen_mode: false,
             saved_line_numbers,
@@ -565,10 +585,14 @@ impl Editor {
 
     pub fn switch_buffer(&mut self, id: BufferId) {
         if self.buffers.contains_key(&id) {
-            if self.active_buffer != id {
+            let switched = self.active_buffer != id;
+            if switched {
                 self.record_buffer_switch(id);
             }
             self.windows.active_window_mut().buffer = id;
+            if switched {
+                self.check_git_index_changed();
+            }
         }
     }
 
@@ -597,6 +621,7 @@ impl Editor {
         if self.buffers.contains_key(&win_buf) && self.active_buffer != win_buf {
             self.previous_buffer = Some(self.active_buffer);
             self.active_buffer = win_buf;
+            self.check_git_index_changed();
         }
     }
 
@@ -947,11 +972,9 @@ impl Editor {
         let Some(root) = self.git_root.clone() else {
             return;
         };
-        let mtime = std::fs::metadata(vee_git::index_path(&root))
-            .and_then(|m| m.modified())
-            .ok();
-        let prev = self.git_index_mtime.replace(mtime);
-        if prev.is_none_or(|p| p == mtime) {
+        let stamp = read_git_index_stamp(&root);
+        let prev = self.git_index_stamp.replace(stamp);
+        if prev.is_none_or(|p| p == stamp) {
             return;
         }
         let ids: Vec<BufferId> = self.git_base_cache.keys().copied().collect();
@@ -969,6 +992,7 @@ impl Editor {
         let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
         self.workspace_root = canonical.clone();
         self.git_root = vee_git::find_repo_root(&self.workspace_root);
+        self.git_index_stamp = self.git_root.as_deref().map(read_git_index_stamp);
         self.git_branch = self.git_root.as_deref().and_then(vee_git::current_branch);
         if self.fff.is_some() {
             let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
@@ -1573,6 +1597,9 @@ impl Editor {
         let Some(root) = self.git_root.clone() else {
             return;
         };
+        if self.git_index_stamp.is_none() {
+            self.git_index_stamp = Some(read_git_index_stamp(&root));
+        }
         let Some(path) = self
             .buffers
             .get(&id)
@@ -12428,16 +12455,29 @@ mod tests {
         cfg.enable_lsp = false;
         let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
         let id = ed.open_path(&file).await.unwrap();
-        ed.check_external_modifications(true);
         assert!(!ed.buffers[&id].git_signs.is_empty());
 
-        // Hide the buffer, commit the change outside of it, then come back.
+        // Hide the buffer (without waiting for the 1s tick), commit outside, then re-open.
         ed.execute_ex_command("Git").await;
         vee_git::run_git(root, &["commit", "-am", "extra"]).unwrap();
         ed.open_path(&file).await.unwrap();
         assert!(
             ed.buffers[&id].git_signs.is_empty(),
-            "stale gitsigns linger after commit: {:?}",
+            "stale gitsigns linger after commit + open_path: {:?}",
+            ed.buffers[&id].git_signs
+        );
+
+        // Make another edit, hide via switch_buffer, commit, then return via switch_buffer.
+        std::fs::write(&file, "fn main() {}\nfn extra() {}\nfn more() {}\n").unwrap();
+        ed.reload_buffer(id, true);
+        assert!(!ed.buffers[&id].git_signs.is_empty());
+        let scratch = ed.create_buffer(BufferKind::Scratch("other".into()), "");
+        ed.switch_buffer(scratch);
+        vee_git::run_git(root, &["commit", "-am", "more"]).unwrap();
+        ed.switch_buffer(id);
+        assert!(
+            ed.buffers[&id].git_signs.is_empty(),
+            "stale gitsigns linger after commit + switch_buffer: {:?}",
             ed.buffers[&id].git_signs
         );
     }
