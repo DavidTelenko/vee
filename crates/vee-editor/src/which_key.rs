@@ -1,7 +1,6 @@
 use vee_ui::{BorderStyle, WhichKeyItem, WhichKeyPopup, WhichKeyPreset};
 
 use crate::editor::{Editor, Operator, Pending};
-use crate::fugitive::FugitivePrefix;
 
 fn item(key: &str, desc: &str) -> WhichKeyItem {
     WhichKeyItem {
@@ -44,6 +43,19 @@ fn group_name_for_prefix(prefix: &str) -> Option<&'static str> {
         "g" => Some("Go to"),
         "gr" => Some("LSP defaults"),
         "<C-w>" => Some("Window"),
+        "c" => Some("Fugitive Commit"),
+        "cv" => Some("Fugitive Commit Verbose"),
+        "cR" => Some("Fugitive Reset Author"),
+        "cr" => Some("Fugitive Revert"),
+        "cm" => Some("Fugitive Merge"),
+        "cb" => Some("Fugitive Branch"),
+        "co" => Some("Fugitive Checkout"),
+        "cz" => Some("Fugitive Stash"),
+        "p" => Some("Fugitive Push"),
+        "r" => Some("Fugitive Rebase"),
+        "d" => Some("Fugitive Diff"),
+        "[" => Some("Prev"),
+        "]" => Some("Next"),
         _ => None,
     }
 }
@@ -417,74 +429,6 @@ impl Editor {
                     item("S", "Surround pair (newline)"),
                 ],
             ),
-            Pending::FugitivePrefix(fp) => match fp {
-                FugitivePrefix::C => (
-                    " c · +Fugitive Commit ".into(),
-                    vec![
-                        item("c", "Commit"),
-                        item("a", "Amend"),
-                        item("e", "Amend (no edit)"),
-                        item("f", "Fixup"),
-                        item("s", "Squash"),
-                        item("v", "Revert"),
-                    ],
-                ),
-                FugitivePrefix::P => (
-                    " p · +Fugitive Push ".into(),
-                    vec![
-                        item("p", "Push"),
-                        item("u", "Push & set upstream"),
-                        item("f", "Force push (with lease)"),
-                        item("F", "Force push"),
-                        item("t", "Push tags"),
-                        item("<Space>", "Git push ..."),
-                        item("?", "Push help"),
-                    ],
-                ),
-                FugitivePrefix::R => (
-                    " r · +Fugitive Rebase ".into(),
-                    vec![
-                        item("i", "Interactive rebase"),
-                        item("r", "Continue"),
-                        item("a", "Abort"),
-                        item("s", "Skip"),
-                    ],
-                ),
-                FugitivePrefix::D => (
-                    " d · +Fugitive Diff ".into(),
-                    vec![
-                        item("d", "Diff split"),
-                        item("v", "Diff vsplit"),
-                        item("s", "Diff staged"),
-                    ],
-                ),
-                FugitivePrefix::G => (
-                    " g · +Fugitive ".into(),
-                    vec![
-                        item("q", "Close Fugitive"),
-                        item("?", "Fugitive help"),
-                        item("O", "Open entry"),
-                        item("h", "Left pane"),
-                        item("j", "Bottom pane"),
-                        item("k", "Top pane"),
-                        item("l", "Right pane"),
-                        item("u", "Untracked/Unstaged"),
-                        item("s", "Staged"),
-                    ],
-                ),
-                FugitivePrefix::BracketNext | FugitivePrefix::BracketPrev => (
-                    " Fugitive Nav ".into(),
-                    vec![
-                        item("c", "Next/Prev hunk"),
-                        item("m", "Next/Prev file"),
-                        item("[ / ]", "Next/Prev section"),
-                    ],
-                ),
-                _ => (
-                    " Fugitive ".into(),
-                    vec![item("?", "Help")],
-                ),
-            },
         };
 
         Some(WhichKeyPopup {

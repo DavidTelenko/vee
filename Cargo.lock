@@ -1986,6 +1986,7 @@ dependencies = [
  "libc",
  "tempfile",
  "tokio",
+ "toml",
  "vee-core",
  "vee-editor",
  "vee-git",

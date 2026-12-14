@@ -54,9 +54,9 @@ Each phase gets its own local `PLAN.md`, thorough tests, and a clean commit.
 - [x] Remove `BufferKind::GitCommit` and replace commit/amend/rebase-i flows with real git invocations via the shim.
 - [x] Add integration tests using real temporary git repos for `:x`, `:wq`, `:q` (empty message abort), `:cq` (explicit abort), streaming output, and auto-close vs error retention.
 
-### Phase 3: Core Fugitive Status Buffer (`:Git` / `:G`)
-- [ ] Reimplement the `:Git` status buffer on top of `SpecialBuffer` and `vim-fugitive`'s section layout (Head, Merge/Rebase/Cherry-pick/Revert state, Untracked, Unstaged, Staged, Stashes, Unpushed, Unpulled).
-- [ ] Wire contextual keymaps matching `ftplugin/fugitive.vim` with user-config overrides:
+### Phase 3: Core Fugitive Status Buffer (`:Git`)
+- [x] Reimplement the `:Git` status buffer on top of `SpecialBuffer` and `vim-fugitive`'s section layout (Head, Merge/Rebase/Cherry-pick/Revert state, Untracked, Unstaged, Staged, Stashes, Unpushed, Unpulled).
+- [x] Wire contextual keymaps matching `ftplugin/fugitive.vim` with user-config overrides:
   - Staging/unstaging/discarding: `s`, `u`, `-`, `X` (normal & visual range / hunk-level)
   - Inline diffs & navigation: `=`, `>`, `<`, `[c`, `]c`, `[m`, `]m`, `[[`, `]]`, `gu`, `gU`, `gs`, `gp`, `gP`
   - Opening files/objects: `<CR>`, `o`, `gO`, `O`, `p` (preview)
@@ -64,8 +64,8 @@ Each phase gets its own local `PLAN.md`, thorough tests, and a clean commit.
   - Commits: `cc`, `ca`, `ce`, `cw`, `cva`, `cf`, `cF`, `cs`, `cS`, `crc`, `crn`
   - Rebasing: `ri`, `rf`, `rs`, `re`, `rw`, `rm`, `rd`, `rr`, `ra`, `r<Space>`
   - Remotes & stashes: `P` / `p` / `F` / `cz*` (matching `vim-fugitive` / user config), `g?` help, `gq` close, `R` reload
-- [ ] Keep `:Git` / `:G` command-line completion (subcommands, aliases, flags, refs, paths) clean and modular.
-- [ ] Add real-repo integration tests covering every status section and keymap workflow.
+- [x] Keep `:Git` command-line completion (subcommands, aliases, flags, refs, paths) clean and modular.
+- [x] Add real-repo integration tests covering every status section and keymap workflow.
 
 ### Phase 4: Diffsplit, Blame, History & `fugitive://` Object Browsing
 - [ ] Implement `fugitive://` object resolution (`:0:path`, `:2:path`, `:3:path`, `HEAD:path`, commit/tree/blob/tag objects) and `:Gedit`, `:Gsplit`, `:Gvsplit`, `:Gtabedit`, `:Gpedit`, `:Gdrop`, `:Gread`, `:Gwrite`, `:Gwq`.

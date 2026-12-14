@@ -27,7 +27,6 @@ use vee_ui::{
 
 use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
 use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
-use crate::fugitive::FugitivePrefix;
 use crate::git_runner::{
     EditorShimRequest, EditorShimServer, GitJobEvent, GitJobSpec, format_git_editor_command,
     is_auto_close_subcommand, spawn_git_job,
@@ -148,7 +147,6 @@ pub enum Pending {
     LeaderArchive,
     BracketNext,
     BracketPrev,
-    FugitivePrefix(FugitivePrefix),
     HopPrefix,
     HopChar1 {
         for_visual: bool,
@@ -2740,9 +2738,15 @@ impl Editor {
             self.current_edit_keys.push(key);
         }
 
-        // Check user-configured TOML keybindings ([keys.<mode>]) before built-in dispatch
+        // Check layered keymap overlays (user buffer-local -> special buffer -> user global)
+        // before built-in dispatch. Allow count-prefixed non-digit keys to hit Fugitive overlays
+        // (e.g. `2~`, `3)`, `2X`) while digits continue accumulating `self.count`.
+        let count_allows_overlay = self.count.is_none()
+            || (self.is_fugitive_buffer()
+                && !matches!(key.code, KeyCode::Char('0'..='9'))
+                && self.pending_custom_keys.is_empty());
         if self.pending == Pending::None
-            && self.count.is_none()
+            && count_allows_overlay
             && self.active_register.is_none()
             && self.has_custom_keymaps_for_current_mode()
         {
@@ -3000,17 +3004,26 @@ impl Editor {
         for i in 0..len {
             refs[i] = layers[i].unwrap();
         }
-        let res = KeyTrie::lookup_layered(&refs[..len], seq);
-        if self.is_fugitive_buffer()
-            && let LookupResult::Matched(
-                KeyAction::CmdlinePrefill(ref tpl) | KeyAction::ExCommand(ref tpl),
-            ) = res
-            && (tpl.contains('<') || tpl.contains('{'))
-            && self.expand_fugitive_template(tpl).is_err()
-        {
-            return LookupResult::NoMatch;
+        let mut start = 0;
+        while start < len {
+            let res = KeyTrie::lookup_layered(&refs[start..len], seq);
+            if self.is_fugitive_buffer()
+                && start == 0
+                && std::ptr::eq(refs[0], &self.keymaps.fugitive)
+                && let LookupResult::Matched(
+                    KeyAction::CmdlinePrefill(ref tpl) | KeyAction::ExCommand(ref tpl),
+                ) = res
+                && (tpl.contains('<') || tpl.contains('{'))
+                && self.expand_fugitive_template(tpl).is_err()
+            {
+                // Template doesn't apply on this line (e.g. `<commit>` on a file line):
+                // fall through to built-in SpecialBuffer overlay & global layers.
+                start += 1;
+                continue;
+            }
+            return res;
         }
-        res
+        LookupResult::NoMatch
     }
 
     fn execute_key_action<'a>(
@@ -3046,6 +3059,7 @@ impl Editor {
                         self.execute_key_action(act).await;
                     }
                 }
+                KeyAction::Fugitive(act) => self.execute_fugitive_action(act).await,
                 KeyAction::NormalMode => {
                     if self.mode == Mode::Insert {
                         self.active_mut().end_undo_group();
@@ -3685,28 +3699,6 @@ impl Editor {
             }
         }
 
-        let kind = self.active().kind.clone();
-
-        // Buffer-local keymaps for legacy Fugitive buffers (Oil & UndoTree use SpecialBuffer overlays)
-        if matches!(self.pending, Pending::None) {
-            if let BufferKind::GitStatus(_) = &kind {
-                if self.handle_fugitive_normal_key(key).await {
-                    return;
-                }
-            } else if matches!(
-                &kind,
-                BufferKind::GitBlame { .. }
-                    | BufferKind::GitLog { .. }
-                    | BufferKind::GitObject { .. }
-                    | BufferKind::GitDiff { .. }
-                    | BufferKind::GitGrep { .. }
-            ) {
-                if self.handle_fugitive_aux_normal_key(key).await {
-                    return;
-                }
-            }
-        }
-
         // Handle pending multi-key sequences first
         match self.pending.clone() {
             Pending::None => {}
@@ -4248,10 +4240,6 @@ impl Editor {
                     KeyCode::Char(' ') => self.insert_blank_lines(false),
                     _ => {}
                 }
-                return;
-            }
-            Pending::FugitivePrefix(prefix) => {
-                self.handle_fugitive_prefix(prefix, key).await;
                 return;
             }
         }
@@ -5831,13 +5819,7 @@ impl Editor {
 
         // Pending multi-key visual sequences (`]s`, `[s`, `]n`, `[n`, `gA`, `<leader>s`, `<leader>rr`, `i`/`a` textobjs)
         match self.pending.clone() {
-            Pending::None => {
-                if matches!(self.active().kind, BufferKind::GitStatus(_)) {
-                    if self.handle_fugitive_visual_key(key) {
-                        return;
-                    }
-                }
-            }
+            Pending::None => {}
             Pending::VisualTextObj(inner) => {
                 self.pending = Pending::None;
                 if let KeyCode::Char(obj) = key.code {

@@ -1,7 +1,6 @@
-use std::path::{Path, PathBuf};
+﻿use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vee_core::{Assoc, BufferId, BufferKind, Cursor, CursorSet, RegisterContent};
 use vee_git::{
     CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
@@ -22,29 +21,11 @@ use vee_ui::{CmdSuggestion, Overlay};
 
 use crate::window::{FocusDir, SplitDirection, SplitPlacement};
 
-use crate::editor::{CmdKind, Editor, Mode, Pending};
+use crate::editor::{CmdKind, Editor, Mode};
+use crate::keymap::FugitiveAction;
 
 /// Default height ratio for the top Git Fugitive status split (48% of screen).
 const FUGITIVE_SPLIT_RATIO: f32 = 0.48;
-
-/// Multi-key prefix states for `vim-fugitive` buffers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FugitivePrefix {
-    C,
-    Cv,
-    CR,
-    Cr,
-    Cm,
-    Cb,
-    Co,
-    Cz,
-    P,
-    R,
-    D,
-    G,
-    BracketPrev,
-    BracketNext,
-}
 
 impl Editor {
     pub(crate) fn resolve_git_root(&mut self) -> Result<PathBuf> {
@@ -1147,14 +1128,13 @@ impl Editor {
     }
 
     // =========================================================================
-    // Status buffer: Normal-mode key handler
+    // Unified SpecialBuffer Fugitive action dispatcher
     // =========================================================================
 
-    pub(crate) async fn handle_fugitive_normal_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            return false;
-        }
+    pub(crate) async fn execute_fugitive_action(&mut self, action: FugitiveAction) {
+        use FugitiveAction as F;
         let id = self.active_buffer;
+        let kind = self.active().kind.clone();
         let line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
@@ -1163,51 +1143,14 @@ impl Editor {
             .git_status_views
             .get(&id)
             .and_then(|(_, info)| info.get(line).cloned());
+        let commit_under_cursor = self.commit_hash_under_cursor(id, line);
 
-        // Ctrl-P / Ctrl-N navigation in status buffer
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('p') => {
-                    let count = self.take_count();
-                    if let Some(target) = self
-                        .git_status_views
-                        .get(&id)
-                        .and_then(|(_, info)| prev_item_line(info, line, count))
-                    {
-                        self.move_cursor_to_line(id, target);
-                    }
-                    return true;
-                }
-                KeyCode::Char('n') => {
-                    let count = self.take_count();
-                    if let Some(target) = self
-                        .git_status_views
-                        .get(&id)
-                        .and_then(|(_, info)| next_item_line(info, line, count))
-                    {
-                        self.move_cursor_to_line(id, target);
-                    }
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-
-        match key.code {
-            // Staging / unstaging / toggling (supports hunk, file, and section heading!)
-            KeyCode::Char('s') => {
-                self.fugitive_stage_at_line(id, line_info);
-                true
-            }
-            KeyCode::Char('u') => {
-                self.fugitive_unstage_at_line(id, line_info);
-                true
-            }
-            KeyCode::Char('-') => {
-                self.fugitive_toggle_stage_at_line(id, line_info);
-                true
-            }
-            KeyCode::Char('U') => {
+        match action {
+            // ---------------- Status staging / discard / inline diff ----------------
+            F::Stage => self.fugitive_stage_at_line(id, line_info),
+            F::Unstage => self.fugitive_unstage_at_line(id, line_info),
+            F::ToggleStage => self.fugitive_toggle_stage_at_line(id, line_info),
+            F::UnstageAll => {
                 if let Ok(root) = self.resolve_git_root() {
                     match git_unstage_all(&root) {
                         Ok(_) => {
@@ -1217,30 +1160,15 @@ impl Editor {
                         Err(e) => self.status_message = format!("Unstage all failed: {e}"),
                     }
                 }
-                true
             }
-            KeyCode::Char('X') => {
+            F::Discard => {
                 let raw_count = self.count.take();
                 self.fugitive_discard_at_line(id, line_info, raw_count);
-                true
             }
-
-            // Inline diffs (`=`, `>`, `<`)
-            KeyCode::Char('=') => {
-                self.fugitive_inline_diff_at_line(id, line_info, None);
-                true
-            }
-            KeyCode::Char('>') => {
-                self.fugitive_inline_diff_at_line(id, line_info, Some(true));
-                true
-            }
-            KeyCode::Char('<') => {
-                self.fugitive_inline_diff_at_line(id, line_info, Some(false));
-                true
-            }
-
-            // Intent-to-add (`I` / `P` on untracked, or expand inline diff for hunk staging)
-            KeyCode::Char('I') | KeyCode::Char('P') => {
+            F::InlineDiffToggle => self.fugitive_inline_diff_at_line(id, line_info, None),
+            F::InlineDiffExpand => self.fugitive_inline_diff_at_line(id, line_info, Some(true)),
+            F::InlineDiffCollapse => self.fugitive_inline_diff_at_line(id, line_info, Some(false)),
+            F::IntentToAddOrExpand => {
                 if let Some(ref li) = line_info {
                     if let Some(e) = li.file_entry() {
                         if e.section == StatusSection::Untracked {
@@ -1256,23 +1184,37 @@ impl Editor {
                         } else {
                             self.fugitive_inline_diff_at_line(id, line_info, Some(true));
                         }
-                    } else if let StatusLineInfo::Commit(c) = li {
-                        if c.section == StatusSection::Unpushed {
-                            self.populate_ex_cmdline(&format!("Git push origin {}:HEAD", c.hash));
-                        }
+                    } else if let StatusLineInfo::Commit(c) = li
+                        && c.section == StatusSection::Unpushed
+                    {
+                        self.populate_ex_cmdline(&format!("Git push origin {}:HEAD", c.hash));
                     }
                 }
-                true
+            }
+            F::OpenItem => self.fugitive_open_line_info(line_info).await,
+            F::Refresh => {
+                self.refresh_fugitive_status_buffer(id);
+                self.status_message = "Refreshed git status".into();
+            }
+            F::CmdlinePrepopulate => {
+                if let Some(li) = line_info {
+                    if let Some(e) = li.file_entry() {
+                        self.populate_ex_cmdline(&format!("Git  {}", e.path));
+                    } else if let Some(h) = li.commit_hash() {
+                        self.populate_ex_cmdline(&format!("Git  {h}"));
+                    }
+                }
+            }
+            F::Close => {
+                if !self.window_close()
+                    && let Some(prev) = self.previous_buffer
+                {
+                    self.switch_buffer(prev);
+                }
             }
 
-            // Open item under cursor (`<CR>`, `o`, `O`)
-            KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('O') => {
-                self.fugitive_open_line_info(line_info).await;
-                true
-            }
-
-            // Navigation (`(`, `)`, `i`, `J`, `K`)
-            KeyCode::Char('(') => {
+            // ---------------- Navigation ----------------
+            F::PrevItem => {
                 let count = self.take_count();
                 if let Some(target) = self
                     .git_status_views
@@ -1281,9 +1223,8 @@ impl Editor {
                 {
                     self.move_cursor_to_line(id, target);
                 }
-                true
             }
-            KeyCode::Char(')') => {
+            F::NextItem => {
                 let count = self.take_count();
                 if let Some(target) = self
                     .git_status_views
@@ -1292,94 +1233,758 @@ impl Editor {
                 {
                     self.move_cursor_to_line(id, target);
                 }
-                true
             }
-            KeyCode::Char('i') => {
-                // Jump to next file or hunk, auto-expanding inline diffs
-                self.fugitive_next_hunk_auto_expand(id, line);
-                true
+            F::NextHunkAutoExpand => self.fugitive_next_hunk_auto_expand(id, line),
+            F::PrevHunkAutoExpand => self.fugitive_prev_hunk_auto_expand(id, line),
+            F::PrevFile => {
+                let count = self.take_count();
+                if let Some(target) = self
+                    .git_status_views
+                    .get(&id)
+                    .and_then(|(_, info)| prev_file_line(info, line, count))
+                {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-            KeyCode::Char('J') => {
-                self.fugitive_next_hunk_auto_expand(id, line);
-                true
+            F::NextFile => {
+                let count = self.take_count();
+                if let Some(target) = self
+                    .git_status_views
+                    .get(&id)
+                    .and_then(|(_, info)| next_file_line(info, line, count))
+                {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-            KeyCode::Char('K') => {
-                self.fugitive_prev_hunk_auto_expand(id, line);
-                true
+            F::PrevSection => {
+                let count = self.take_count();
+                if let Some(target) = self
+                    .git_status_views
+                    .get(&id)
+                    .and_then(|(_, info)| prev_section_line(info, line, count))
+                {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-
-            // Prefixes (`c`, `p`, `r`, `d`, `g`, `[`, `]`)
-            KeyCode::Char('c') => {
-                self.pending = Pending::FugitivePrefix(FugitivePrefix::C);
-                true
+            F::NextSection => {
+                let count = self.take_count();
+                if let Some(target) = self
+                    .git_status_views
+                    .get(&id)
+                    .and_then(|(_, info)| next_section_line(info, line, count))
+                {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-            KeyCode::Char('p') => {
-                self.pending = Pending::FugitivePrefix(FugitivePrefix::P);
-                true
+            F::GotoUntracked => {
+                let count = self.take_count();
+                if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
+                    section_first_item_line(
+                        info,
+                        &[StatusSection::Untracked, StatusSection::Unstaged],
+                        count,
+                    )
+                }) {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-            KeyCode::Char('r') => {
-                self.pending = Pending::FugitivePrefix(FugitivePrefix::R);
-                true
+            F::GotoUnstaged => {
+                let count = self.take_count();
+                if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
+                    section_first_item_line(
+                        info,
+                        &[StatusSection::Unstaged, StatusSection::Untracked],
+                        count,
+                    )
+                }) {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-            KeyCode::Char('d') => {
-                self.pending = Pending::FugitivePrefix(FugitivePrefix::D);
-                true
+            F::GotoStaged => {
+                let count = self.take_count();
+                if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
+                    section_first_item_line(info, &[StatusSection::Staged], count)
+                }) {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-            KeyCode::Char('g') => {
-                self.pending = Pending::FugitivePrefix(FugitivePrefix::G);
-                true
+            F::GotoUnpushed => {
+                let count = self.take_count();
+                if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
+                    section_first_item_line(
+                        info,
+                        &[StatusSection::Unpushed, StatusSection::Recent],
+                        count,
+                    )
+                }) {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-            KeyCode::Char('[') => {
-                self.pending = Pending::FugitivePrefix(FugitivePrefix::BracketPrev);
-                true
+            F::GotoUnpulled => {
+                let count = self.take_count();
+                if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
+                    section_first_item_line(info, &[StatusSection::Unpulled], count)
+                }) {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-            KeyCode::Char(']') => {
-                self.pending = Pending::FugitivePrefix(FugitivePrefix::BracketNext);
-                true
+            F::GotoRecent => {
+                let count = self.take_count();
+                if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
+                    section_first_item_line(
+                        info,
+                        &[StatusSection::Rebasing, StatusSection::Sequencing],
+                        count,
+                    )
+                }) {
+                    self.move_cursor_to_line(id, target);
+                }
             }
-
-            // Refresh (`R`)
-            KeyCode::Char('R') => {
-                self.refresh_fugitive_status_buffer(id);
-                self.status_message = "Refreshed git status".into();
-                true
+            F::OpenGitignore => {
+                let raw_count = self.count.take();
+                if let Ok(root) = self.resolve_git_root() {
+                    let target = git_exclude_path(&root, raw_count.is_some());
+                    let _ = self.open_path(target).await;
+                }
             }
-
-            // Prepopulate command line with file/commit under cursor (`.`)
-            KeyCode::Char('.') => {
-                if let Some(li) = line_info {
-                    if let Some(e) = li.file_entry() {
-                        self.populate_ex_cmdline(&format!("Git  {}", e.path));
-                    } else if let Some(h) = li.commit_hash() {
-                        self.populate_ex_cmdline(&format!("Git  {h}"));
+            F::AddToExclude => {
+                let raw_count = self.count.take();
+                if let (Ok(root), Some(ref li)) = (self.resolve_git_root(), line_info)
+                    && let Some(e) = li.file_entry()
+                {
+                    match append_to_exclude(&root, &e.path, raw_count.is_some()) {
+                        Ok(p) => {
+                            self.status_message =
+                                format!("Added {} to {}", e.path, p.display());
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(err) => self.status_message = format!("Exclude failed: {err}"),
                     }
                 }
-                true
             }
 
-            // Close (`q`)
-            KeyCode::Char('q') => {
-                if !self.window_close() {
-                    if let Some(prev) = self.previous_buffer {
-                        self.switch_buffer(prev);
+            // ---------------- Help ----------------
+            F::Help => self.show_fugitive_help_overlay(),
+            F::HelpCommit => self.show_fugitive_help_section("Commit"),
+            F::HelpRevert => self.show_fugitive_help_section("Revert"),
+            F::HelpMerge => self.show_fugitive_help_section("Merge"),
+            F::HelpBranch => self.show_fugitive_help_section("Branch/Checkout"),
+            F::HelpPush => self.show_fugitive_help_section("Push"),
+            F::HelpRebase => self.show_fugitive_help_section("Rebase"),
+            F::HelpDiff => self.show_fugitive_help_section("Diff"),
+            F::HelpStash => self.show_fugitive_help_section("Stash"),
+
+            // ---------------- Commit / Revert / Checkout / Stash ----------------
+            F::Commit => {
+                if let Ok(root) = self.resolve_git_root() {
+                    let has_staged = git_diff_staged(&root, None)
+                        .map(|d| !d.trim().is_empty())
+                        .unwrap_or(false);
+                    if !has_staged {
+                        self.status_message = "Git commit: nothing staged to commit".into();
+                    } else {
+                        self.open_git_commit_buffer_with_opts(root, CommitOptions::default());
                     }
                 }
-                true
+            }
+            F::CommitAmend => {
+                if let Ok(root) = self.resolve_git_root() {
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            amend: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            F::CommitAmendNoEdit => {
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_commit_amend_no_edit(&root, false) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Amended (no edit)").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Amend failed: {e}"),
+                    }
+                }
+            }
+            F::CommitReword => {
+                if let Ok(root) = self.resolve_git_root() {
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            amend: true,
+                            only: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            F::CommitRewordTarget => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            reword_target: Some(hash),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    self.status_message = "No commit under cursor for cW".into();
+                }
+            }
+            F::CommitFixup => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    match git_commit_fixup(&root, &hash) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Created fixup commit").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Fixup failed: {e}"),
+                    }
+                } else {
+                    self.status_message = "No commit under cursor for cf".into();
+                }
+            }
+            F::CommitFixupRebase => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    match git_commit_fixup(&root, &hash) {
+                        Ok(_) => {
+                            let up = rebase_upstream_for_commit(&root, &hash);
+                            match git_rebase_autosquash(&root, &up) {
+                                Ok(_) => {
+                                    self.status_message =
+                                        format!("Fixup & autosquash rebased onto {up}");
+                                    self.refresh_fugitive_status_buffer(id);
+                                }
+                                Err(e) => self.status_message = format!("Autosquash failed: {e}"),
+                            }
+                        }
+                        Err(e) => self.status_message = format!("Fixup failed: {e}"),
+                    }
+                } else {
+                    self.status_message = "No commit under cursor for cF".into();
+                }
+            }
+            F::CommitSquash => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    match git_commit_squash_no_edit(&root, &hash) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Created squash commit").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Squash failed: {e}"),
+                    }
+                } else {
+                    self.status_message = "No commit under cursor for cs".into();
+                }
+            }
+            F::CommitSquashRebase => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    match git_commit_squash_no_edit(&root, &hash) {
+                        Ok(_) => {
+                            let up = rebase_upstream_for_commit(&root, &hash);
+                            match git_rebase_autosquash(&root, &up) {
+                                Ok(_) => {
+                                    self.status_message =
+                                        format!("Squashed & rebased onto {up}");
+                                    self.refresh_fugitive_status_buffer(id);
+                                }
+                                Err(e) => self.status_message = format!("Autosquash failed: {e}"),
+                            }
+                        }
+                        Err(e) => self.status_message = format!("Squash failed: {e}"),
+                    }
+                } else {
+                    self.status_message = "No commit under cursor for cS".into();
+                }
+            }
+            F::CommitInstantFixup => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            fixup: Some(hash),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    self.status_message = "No commit under cursor for cn".into();
+                }
+            }
+            F::CommitVerbose => {
+                if let Ok(root) = self.resolve_git_root() {
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            verbose: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            F::CommitVerboseAmend => {
+                if let Ok(root) = self.resolve_git_root() {
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            amend: true,
+                            verbose: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            F::CommitResetAuthorAmend => {
+                if let Ok(root) = self.resolve_git_root() {
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            amend: true,
+                            reset_author: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            F::CommitResetAuthorNoEdit => {
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_commit_amend_no_edit(&root, true) {
+                        Ok(out) => {
+                            self.status_message = out
+                                .lines()
+                                .next()
+                                .unwrap_or("Amended (reset author)")
+                                .into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Amend failed: {e}"),
+                    }
+                }
+            }
+            F::CommitResetAuthorReword => {
+                if let Ok(root) = self.resolve_git_root() {
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            amend: true,
+                            only: true,
+                            reset_author: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            F::RevertCommit => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    match git_revert(&root, &hash, false) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Reverted commit").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Revert failed: {e}"),
+                    }
+                } else {
+                    self.status_message = "No commit under cursor to revert".into();
+                }
+            }
+            F::RevertCommitNoCommit => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    match git_revert(&root, &hash, true) {
+                        Ok(_) => {
+                            self.status_message =
+                                format!("Reverted {hash} into working tree (--no-commit)");
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Revert failed: {e}"),
+                    }
+                } else {
+                    self.status_message = "No commit under cursor to revert".into();
+                }
+            }
+            F::CheckoutCommit => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    match git_checkout(&root, &hash) {
+                        Ok(_) => {
+                            self.status_message = format!("Checked out {hash}");
+                            self.git_branch = vee_git::current_branch(&root);
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Checkout failed: {e}"),
+                    }
+                } else {
+                    self.status_message = "No commit under cursor to checkout".into();
+                }
+            }
+            F::StashPush => {
+                let raw_count = self.count.take();
+                if let Ok(root) = self.resolve_git_root() {
+                    let untracked = raw_count == Some(1);
+                    let all = raw_count.is_some_and(|c| c >= 2);
+                    match git_stash_push(&root, false, false, untracked, all) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Stashed").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Stash failed: {e}"),
+                    }
+                }
+            }
+            F::StashPushWorktree => {
+                let raw_count = self.count.take();
+                if let Ok(root) = self.resolve_git_root() {
+                    let untracked = raw_count == Some(1);
+                    let all = raw_count.is_some_and(|c| c >= 2);
+                    match git_stash_push(&root, true, false, untracked, all) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Stashed worktree").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Stash failed: {e}"),
+                    }
+                }
+            }
+            F::StashPushAll => {
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_stash_push(&root, false, false, true, false) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Stashed all").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Stash failed: {e}"),
+                    }
+                }
+            }
+            F::StashPop => {
+                let raw_count = self.count.take();
+                let stash_idx = match line_info {
+                    Some(StatusLineInfo::Stash(ref s)) => s.index,
+                    _ => raw_count.unwrap_or(0),
+                };
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_stash_pop(&root, stash_idx, true) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Popped stash").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Stash pop failed: {e}"),
+                    }
+                }
+            }
+            F::StashApply => {
+                let raw_count = self.count.take();
+                let stash_idx = match line_info {
+                    Some(StatusLineInfo::Stash(ref s)) => s.index,
+                    _ => raw_count.unwrap_or(0),
+                };
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_stash_apply(&root, stash_idx, true) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Applied stash").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Stash apply failed: {e}"),
+                    }
+                }
+            }
+            F::StashShow => {
+                let raw_count = self.count.take();
+                let stash_idx = match line_info {
+                    Some(StatusLineInfo::Stash(ref s)) => s.index,
+                    _ => raw_count.unwrap_or(0),
+                };
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_stash_show(&root, stash_idx) {
+                        Ok(out) => {
+                            self.open_git_object_buffer(
+                                root,
+                                format!("stash@{{{stash_idx}}}"),
+                                &out,
+                                true,
+                            );
+                        }
+                        Err(e) => self.status_message = format!("Stash show failed: {e}"),
+                    }
+                }
+            }
+            F::StashDrop => {
+                let raw_count = self.count.take();
+                let stash_idx = match line_info {
+                    Some(StatusLineInfo::Stash(ref s)) => s.index,
+                    _ => raw_count.unwrap_or(0),
+                };
+                if let Ok(root) = self.resolve_git_root() {
+                    let target = format!("stash@{{{stash_idx}}}");
+                    self.spawn_git_command(
+                        root,
+                        vec!["stash".into(), "drop".into(), target.clone()],
+                        format!("git stash drop {target}"),
+                        Some(true),
+                        false,
+                    );
+                }
             }
 
-            _ => false,
+            // ---------------- Push ----------------
+            F::Push => self.fugitive_push(id, PushOptions::default()),
+            F::PushSetUpstream => self.fugitive_push(
+                id,
+                PushOptions {
+                    set_upstream: true,
+                    ..Default::default()
+                },
+            ),
+            F::PushForceWithLease => self.fugitive_push(
+                id,
+                PushOptions {
+                    force_with_lease: true,
+                    ..Default::default()
+                },
+            ),
+            F::PushForce => self.fugitive_push(
+                id,
+                PushOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            ),
+            F::PushTags => self.fugitive_push(
+                id,
+                PushOptions {
+                    tags: true,
+                    ..Default::default()
+                },
+            ),
+
+            // ---------------- Rebase ----------------
+            F::RebaseContinue => {
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_rebase_continue(&root) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Rebase continued").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Rebase continue failed: {e}"),
+                    }
+                }
+            }
+            F::RebaseSkip => {
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_rebase_skip(&root) {
+                        Ok(out) => {
+                            self.status_message =
+                                out.lines().next().unwrap_or("Rebase skipped").into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Rebase skip failed: {e}"),
+                    }
+                }
+            }
+            F::RebaseAbort => {
+                if let Ok(root) = self.resolve_git_root() {
+                    match git_rebase_abort(&root) {
+                        Ok(_) => {
+                            self.status_message = "Rebase aborted".into();
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Rebase abort failed: {e}"),
+                    }
+                }
+            }
+            F::RebaseEditTodo => {
+                if let Ok(root) = self.resolve_git_root()
+                    && let Some(gdir) = git_dir(&root)
+                {
+                    let todo = gdir.join("rebase-merge/git-rebase-todo");
+                    if todo.is_file() {
+                        let _ = self.open_path(todo).await;
+                    } else {
+                        self.status_message = "No active rebase todo file".into();
+                    }
+                }
+            }
+            F::RebaseAutosquash => {
+                if let Ok(root) = self.resolve_git_root() {
+                    let up = commit_under_cursor
+                        .as_deref()
+                        .map(|h| rebase_upstream_for_commit(&root, h))
+                        .unwrap_or_else(|| "@{upstream}".into());
+                    match git_rebase_autosquash(&root, &up) {
+                        Ok(_) => {
+                            self.status_message = format!("Autosquash rebase ({up}) complete");
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Autosquash failed: {e}"),
+                    }
+                }
+            }
+            F::RebaseDrop => {
+                if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
+                    match git_rebase_drop_commit(&root, &hash) {
+                        Ok(_) => {
+                            self.status_message = format!("Dropped commit {hash}");
+                            self.refresh_fugitive_status_buffer(id);
+                        }
+                        Err(e) => self.status_message = format!("Drop failed: {e}"),
+                    }
+                } else {
+                    self.status_message = "No commit under cursor to drop".into();
+                }
+            }
+            F::RebaseInteractive => {
+                if let Ok(root) = self.resolve_git_root() {
+                    let up = commit_under_cursor
+                        .as_deref()
+                        .map(|h| rebase_upstream_for_commit(&root, h))
+                        .unwrap_or_else(|| "@{upstream}".into());
+                    self.populate_ex_cmdline(&format!("Git rebase -i {up}"));
+                }
+            }
+            F::RebaseInteractiveReword | F::RebaseInteractiveModify => {
+                if let Some(hash) = commit_under_cursor {
+                    self.populate_ex_cmdline(&format!("Git rebase -i {hash}^"));
+                }
+            }
+
+            // ---------------- Diff ----------------
+            F::DiffOpen => {
+                if let (Ok(root), Some(ref li)) = (self.resolve_git_root(), line_info)
+                    && let Some(e) = li.file_entry()
+                {
+                    let full_path = root.join(&e.path);
+                    let diff = match e.section {
+                        StatusSection::Staged => {
+                            git_diff_staged(&root, Some(&full_path)).unwrap_or_default()
+                        }
+                        StatusSection::Untracked => std::fs::read_to_string(&full_path)
+                            .map(|c| {
+                                c.lines()
+                                    .map(|l| format!("+{l}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default(),
+                        _ => git_diff(&root, Some(&full_path)).unwrap_or_default(),
+                    };
+                    self.open_git_diff_buffer(root, e.path.clone(), &diff);
+                }
+            }
+            F::DiffClose => {
+                if let Some(prev) = self.previous_buffer {
+                    self.switch_buffer(prev);
+                }
+            }
+
+            // ---------------- Visual status actions ----------------
+            F::VisualStage
+            | F::VisualUnstage
+            | F::VisualToggleStage
+            | F::VisualDiscard
+            | F::VisualInlineDiffToggle
+            | F::VisualInlineDiffExpand
+            | F::VisualInlineDiffCollapse => {
+                self.execute_fugitive_visual_action(id, action);
+            }
+
+            // ---------------- Aux buffers: Blame / Log / Object / Grep ----------------
+            F::BlameOpenCommit => {
+                if let BufferKind::GitBlame { repo_root, .. } = kind {
+                    let line_text = self.active().rope.line(line).to_string();
+                    if let Some(h) = extract_blame_hash(&line_text)
+                        && let Ok(out) = git_show(&repo_root, &h)
+                    {
+                        self.open_git_object_buffer(repo_root, h, &out, true);
+                    }
+                }
+            }
+            F::BlameReblame => {
+                if let BufferKind::GitBlame { path, repo_root, .. } = kind {
+                    let line_text = self.active().rope.line(line).to_string();
+                    if let Some(h) = extract_blame_hash(&line_text) {
+                        self.open_git_blame_buffer(repo_root, path, Some(h), &[]);
+                    }
+                }
+            }
+            F::BlameParentTilde => {
+                let count = self.take_count();
+                if let BufferKind::GitBlame { path, repo_root, .. } = kind {
+                    let line_text = self.active().rope.line(line).to_string();
+                    if let Some(h) = extract_blame_hash(&line_text) {
+                        self.open_git_blame_buffer(repo_root, path, Some(format!("{h}~{count}")), &[]);
+                    }
+                }
+            }
+            F::BlameParentCaret => {
+                let count = self.take_count();
+                if let BufferKind::GitBlame { path, repo_root, .. } = kind {
+                    let line_text = self.active().rope.line(line).to_string();
+                    if let Some(h) = extract_blame_hash(&line_text) {
+                        self.open_git_blame_buffer(repo_root, path, Some(format!("{h}^{count}")), &[]);
+                    }
+                }
+            }
+            F::BlameCmdlinePrepopulate => {
+                let line_text = self.active().rope.line(line).to_string();
+                if let Some(h) = extract_blame_hash(&line_text) {
+                    self.populate_ex_cmdline(&format!("Git  {h}"));
+                }
+            }
+            F::BlameResetParent => {
+                let line_text = self.active().rope.line(line).to_string();
+                if let Some(h) = extract_blame_hash(&line_text) {
+                    self.populate_ex_cmdline(&format!("Git reset {h}^"));
+                }
+            }
+            F::LogOpenCommit => {
+                if let BufferKind::GitLog { repo_root } | BufferKind::GitObject { repo_root, .. } =
+                    kind
+                    && let Some(hash) = commit_under_cursor
+                    && let Ok(out) = git_show(&repo_root, &hash)
+                {
+                    self.open_git_object_buffer(repo_root, hash, &out, true);
+                }
+            }
+            F::LogResetParent => {
+                if let Some(hash) = commit_under_cursor {
+                    self.populate_ex_cmdline(&format!("Git reset {hash}^"));
+                }
+            }
+            F::GrepOpenLocation => {
+                if let BufferKind::GitGrep { repo_root, .. } = kind {
+                    let line_text = self.active().rope.line(line).to_string();
+                    if let Some((file_part, rest)) = line_text.split_once(':') {
+                        let line_num = rest
+                            .split_once(':')
+                            .and_then(|(n, _)| n.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .saturating_sub(1);
+                        let target_path = repo_root.join(file_part);
+                        if let Ok(opened) = self.open_path(target_path).await {
+                            self.move_cursor_to_line(opened, line_num);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    // =========================================================================
-    // Status buffer: Visual-mode key handler (multi-file staging/unstaging/etc.)
-    // =========================================================================
-
-    pub(crate) fn handle_fugitive_visual_key(&mut self, key: KeyEvent) -> bool {
-        let id = self.active_buffer;
+    fn execute_fugitive_visual_action(&mut self, id: BufferId, action: FugitiveAction) {
+        use FugitiveAction as F;
         let (start_char, end_char) = self.active().cursors.primary().range();
-        let start_line = self.active().rope.char_to_line(start_char.min(self.active().rope.len_chars()));
-        let end_line = self.active().rope.char_to_line(end_char.min(self.active().rope.len_chars()));
+        let len = self.active().rope.len_chars();
+        let start_line = self.active().rope.char_to_line(start_char.min(len));
+        let end_line = self.active().rope.char_to_line(end_char.min(len));
 
         let entries: Vec<vee_git::StatusEntry> = {
             let mut seen = std::collections::HashSet::new();
@@ -1397,8 +2002,8 @@ impl Editor {
             list
         };
 
-        match key.code {
-            KeyCode::Char('s') => {
+        match action {
+            F::VisualStage => {
                 for e in &entries {
                     if let Some((view, _)) = self.git_status_views.get_mut(&id) {
                         let _ = view.stage_entry(e);
@@ -1407,9 +2012,8 @@ impl Editor {
                 self.rerender_fugitive_status_buffer(id, Some(start_line));
                 self.mode = Mode::Normal;
                 self.status_message = format!("Staged {} file(s)", entries.len());
-                true
             }
-            KeyCode::Char('u') => {
+            F::VisualUnstage => {
                 for e in &entries {
                     if let Some((view, _)) = self.git_status_views.get_mut(&id) {
                         let _ = view.unstage_entry(e);
@@ -1418,9 +2022,8 @@ impl Editor {
                 self.rerender_fugitive_status_buffer(id, Some(start_line));
                 self.mode = Mode::Normal;
                 self.status_message = format!("Unstaged {} file(s)", entries.len());
-                true
             }
-            KeyCode::Char('-') => {
+            F::VisualToggleStage => {
                 for e in &entries {
                     if let Some((view, _)) = self.git_status_views.get_mut(&id) {
                         let _ = view.toggle_stage(e);
@@ -1428,12 +2031,11 @@ impl Editor {
                 }
                 self.rerender_fugitive_status_buffer(id, Some(start_line));
                 self.mode = Mode::Normal;
-                true
             }
-            KeyCode::Char('=') | KeyCode::Char('>') | KeyCode::Char('<') => {
-                let mode = match key.code {
-                    KeyCode::Char('>') => Some(true),
-                    KeyCode::Char('<') => Some(false),
+            F::VisualInlineDiffToggle | F::VisualInlineDiffExpand | F::VisualInlineDiffCollapse => {
+                let mode = match action {
+                    F::VisualInlineDiffExpand => Some(true),
+                    F::VisualInlineDiffCollapse => Some(false),
                     _ => None,
                 };
                 if let Some((view, _)) = self.git_status_views.get_mut(&id) {
@@ -1447,24 +2049,23 @@ impl Editor {
                 }
                 self.rerender_fugitive_status_buffer(id, Some(start_line));
                 self.mode = Mode::Normal;
-                true
             }
-            KeyCode::Char('X') => {
+            F::VisualDiscard => {
                 let raw_count = self.count.take();
                 if entries.is_empty() {
                     let reset_commit = self.git_status_views.get(&id).and_then(|(_, info)| {
-                        (start_line..=end_line).filter_map(|l| {
-                            match info.get(l)? {
+                        (start_line..=end_line)
+                            .filter_map(|l| match info.get(l)? {
                                 StatusLineInfo::Commit(c) => Some(format!("{}^", c.hash)),
                                 _ => None,
-                            }
-                        }).last()
+                            })
+                            .last()
                     });
                     self.mode = Mode::Normal;
                     if let Some(target) = reset_commit {
                         self.populate_ex_cmdline(&format!("Git reset {target}"));
                     }
-                    return true;
+                    return;
                 }
                 for e in &entries {
                     if let Some((view, _)) = self.git_status_views.get_mut(&id) {
@@ -1474,956 +2075,8 @@ impl Editor {
                 self.rerender_fugitive_status_buffer(id, Some(start_line));
                 self.mode = Mode::Normal;
                 self.status_message = format!("Discarded {} file(s)", entries.len());
-                true
             }
-            _ => false,
-        }
-    }
-
-    // =========================================================================
-    // Multi-key prefix dispatcher (`c*`, `r*`, `d*`, `g*`, `[*`, `]*`)
-    // =========================================================================
-
-    pub(crate) async fn handle_fugitive_prefix(&mut self, prefix: FugitivePrefix, key: KeyEvent) {
-        self.pending = Pending::None;
-        let id = self.active_buffer;
-        let kind = self.active().kind.clone();
-        let line = self
-            .active()
-            .cursor_line_col(self.active().cursors.primary().head)
-            .0;
-
-        let line_info = if matches!(kind, BufferKind::GitStatus(_)) {
-            self.git_status_views
-                .get(&id)
-                .and_then(|(_, info)| info.get(line).cloned())
-        } else {
-            None
-        };
-
-        let commit_under_cursor = self.commit_hash_under_cursor(id, line);
-
-        match prefix {
-            // ---------------- Commit / Revert / Merge / Branch / Checkout / Stash ----------------
-            FugitivePrefix::C => match key.code {
-                KeyCode::Char('c') | KeyCode::Enter => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        let has_staged = self
-                            .git_status_views
-                            .get(&id)
-                            .map(|(v, _)| !v.staged.is_empty())
-                            .unwrap_or_else(|| {
-                                GitStatusView::load(&root)
-                                    .map(|v| !v.staged.is_empty())
-                                    .unwrap_or(false)
-                            });
-                        if !has_staged {
-                            self.status_message = "git: nothing staged to commit".into();
-                        } else {
-                            self.open_git_commit_buffer_with_opts(root, CommitOptions::default());
-                        }
-                    }
-                }
-                KeyCode::Char('a') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        self.open_git_commit_buffer_with_opts(
-                            root,
-                            CommitOptions {
-                                amend: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                KeyCode::Char('e') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        match git_commit_amend_no_edit(&root, false) {
-                            Ok(out) => {
-                                self.status_message =
-                                    out.lines().next().unwrap_or("Amended HEAD").into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Amend failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('w') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        self.open_git_commit_buffer_with_opts(
-                            root,
-                            CommitOptions {
-                                amend: true,
-                                only: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                KeyCode::Char('W') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        self.open_git_commit_buffer_with_opts(
-                            root,
-                            CommitOptions {
-                                reword_target: Some(hash),
-                                ..Default::default()
-                            },
-                        );
-                    } else {
-                        self.status_message = "No commit under cursor for cW".into();
-                    }
-                }
-                KeyCode::Char('f') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        match git_commit_fixup(&root, &hash) {
-                            Ok(out) => {
-                                self.status_message =
-                                    out.lines().next().unwrap_or("Created fixup commit").into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Fixup failed: {e}"),
-                        }
-                    } else {
-                        self.status_message = "No commit under cursor for cf".into();
-                    }
-                }
-                KeyCode::Char('F') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        match git_commit_fixup(&root, &hash) {
-                            Ok(_) => {
-                                let up = rebase_upstream_for_commit(&root, &hash);
-                                match git_rebase_autosquash(&root, &up) {
-                                    Ok(_) => {
-                                        self.status_message =
-                                            format!("Fixup & autosquashed into {hash}");
-                                        self.refresh_fugitive_status_buffer(id);
-                                    }
-                                    Err(e) => self.status_message = format!("Autosquash failed: {e}"),
-                                }
-                            }
-                            Err(e) => self.status_message = format!("Fixup failed: {e}"),
-                        }
-                    } else {
-                        self.status_message = "No commit under cursor for cF".into();
-                    }
-                }
-                KeyCode::Char('s') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        match git_commit_squash_no_edit(&root, &hash) {
-                            Ok(out) => {
-                                self.status_message =
-                                    out.lines().next().unwrap_or("Created squash commit").into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Squash failed: {e}"),
-                        }
-                    } else {
-                        self.status_message = "No commit under cursor for cs".into();
-                    }
-                }
-                KeyCode::Char('S') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        match git_commit_squash_no_edit(&root, &hash) {
-                            Ok(_) => {
-                                let up = rebase_upstream_for_commit(&root, &hash);
-                                match git_rebase_autosquash(&root, &up) {
-                                    Ok(_) => {
-                                        self.status_message =
-                                            format!("Squashed & autosquashed into {hash}");
-                                        self.refresh_fugitive_status_buffer(id);
-                                    }
-                                    Err(e) => self.status_message = format!("Autosquash failed: {e}"),
-                                }
-                            }
-                            Err(e) => self.status_message = format!("Squash failed: {e}"),
-                        }
-                    } else {
-                        self.status_message = "No commit under cursor for cS".into();
-                    }
-                }
-                KeyCode::Char('n') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        self.open_git_commit_buffer_with_opts(
-                            root,
-                            CommitOptions {
-                                squash: Some(hash),
-                                ..Default::default()
-                            },
-                        );
-                    } else {
-                        self.status_message = "No commit under cursor for cn".into();
-                    }
-                }
-                KeyCode::Char('v') => self.pending = Pending::FugitivePrefix(FugitivePrefix::Cv),
-                KeyCode::Char('R') => self.pending = Pending::FugitivePrefix(FugitivePrefix::CR),
-                KeyCode::Char('r') => self.pending = Pending::FugitivePrefix(FugitivePrefix::Cr),
-                KeyCode::Char('m') => self.pending = Pending::FugitivePrefix(FugitivePrefix::Cm),
-                KeyCode::Char('b') => self.pending = Pending::FugitivePrefix(FugitivePrefix::Cb),
-                KeyCode::Char('o') => self.pending = Pending::FugitivePrefix(FugitivePrefix::Co),
-                KeyCode::Char('z') => self.pending = Pending::FugitivePrefix(FugitivePrefix::Cz),
-                KeyCode::Char(' ') => self.populate_ex_cmdline("Git commit "),
-                KeyCode::Char('?') => self.show_fugitive_help_section("Commit"),
-                _ => {}
-            },
-            FugitivePrefix::Cv => match key.code {
-                KeyCode::Char('c') | KeyCode::Enter => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        self.open_git_commit_buffer_with_opts(
-                            root,
-                            CommitOptions {
-                                verbose: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                KeyCode::Char('a') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        self.open_git_commit_buffer_with_opts(
-                            root,
-                            CommitOptions {
-                                amend: true,
-                                verbose: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                KeyCode::Char(' ') => self.populate_ex_cmdline("Git commit -v "),
-                _ => {}
-            },
-            FugitivePrefix::CR => match key.code {
-                KeyCode::Char('a') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        self.open_git_commit_buffer_with_opts(
-                            root,
-                            CommitOptions {
-                                amend: true,
-                                reset_author: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                KeyCode::Char('e') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        match git_commit_amend_no_edit(&root, true) {
-                            Ok(out) => {
-                                self.status_message =
-                                    out.lines().next().unwrap_or("Amended (reset author)").into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Amend failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('w') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        self.open_git_commit_buffer_with_opts(
-                            root,
-                            CommitOptions {
-                                amend: true,
-                                only: true,
-                                reset_author: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                _ => {}
-            },
-            FugitivePrefix::Cr => match key.code {
-                KeyCode::Char('c') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        match git_revert(&root, &hash, false) {
-                            Ok(out) => {
-                                self.status_message =
-                                    out.lines().next().unwrap_or("Reverted commit").into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Revert failed: {e}"),
-                        }
-                    } else {
-                        self.status_message = "No commit under cursor for crc".into();
-                    }
-                }
-                KeyCode::Char('n') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        match git_revert(&root, &hash, true) {
-                            Ok(_) => {
-                                self.status_message = format!("Reverted {hash} (no commit)");
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Revert failed: {e}"),
-                        }
-                    } else {
-                        self.status_message = "No commit under cursor for crn".into();
-                    }
-                }
-                KeyCode::Char(' ') | KeyCode::Enter => self.populate_ex_cmdline("Git revert "),
-                KeyCode::Char('?') => self.show_fugitive_help_section("Revert"),
-                _ => {}
-            },
-            FugitivePrefix::Cm => match key.code {
-                KeyCode::Char(' ') | KeyCode::Enter => self.populate_ex_cmdline("Git merge "),
-                KeyCode::Char('t') => self.execute_ex_command("Git mergetool").await,
-                KeyCode::Char('?') => self.show_fugitive_help_section("Merge"),
-                _ => {}
-            },
-            FugitivePrefix::Cb => match key.code {
-                KeyCode::Char(' ') | KeyCode::Enter => self.populate_ex_cmdline("Git branch "),
-                KeyCode::Char('?') => self.show_fugitive_help_section("Branch/Checkout"),
-                _ => {}
-            },
-            FugitivePrefix::Co => match key.code {
-                KeyCode::Char('o') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        match git_checkout(&root, &hash) {
-                            Ok(out) => {
-                                self.status_message =
-                                    out.lines().next().unwrap_or("Checked out").into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Checkout failed: {e}"),
-                        }
-                    } else {
-                        self.status_message = "No commit/ref under cursor for coo".into();
-                    }
-                }
-                KeyCode::Char(' ') | KeyCode::Enter => self.populate_ex_cmdline("Git checkout "),
-                KeyCode::Char('?') => self.show_fugitive_help_section("Branch/Checkout"),
-                _ => {}
-            },
-            FugitivePrefix::Cz => {
-                let raw_count = self.count.take();
-                let stash_idx = match line_info {
-                    Some(StatusLineInfo::Stash(ref s)) => s.index,
-                    _ => raw_count.unwrap_or(0),
-                };
-                match key.code {
-                    KeyCode::Char('z') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            let untracked = raw_count == Some(1);
-                            let all = raw_count.is_some_and(|c| c >= 2);
-                            match git_stash_push(&root, false, false, untracked, all) {
-                                Ok(out) => {
-                                    self.status_message =
-                                        out.lines().next().unwrap_or("Stashed").into();
-                                    self.refresh_fugitive_status_buffer(id);
-                                }
-                                Err(e) => self.status_message = format!("Stash failed: {e}"),
-                            }
-                        }
-                    }
-                    KeyCode::Char('w') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            let untracked = raw_count == Some(1);
-                            let all = raw_count.is_some_and(|c| c >= 2);
-                            match git_stash_push(&root, true, false, untracked, all) {
-                                Ok(out) => {
-                                    self.status_message =
-                                        out.lines().next().unwrap_or("Stashed worktree").into();
-                                    self.refresh_fugitive_status_buffer(id);
-                                }
-                                Err(e) => self.status_message = format!("Stash failed: {e}"),
-                            }
-                        }
-                    }
-                    KeyCode::Char('s') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            match git_stash_push(&root, false, true, false, false) {
-                                Ok(out) => {
-                                    self.status_message =
-                                        out.lines().next().unwrap_or("Stashed stage").into();
-                                    self.refresh_fugitive_status_buffer(id);
-                                }
-                                Err(e) => self.status_message = format!("Stash --staged failed: {e}"),
-                            }
-                        }
-                    }
-                    KeyCode::Char('a') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            match git_stash_apply(&root, stash_idx, true) {
-                                Ok(out) => {
-                                    self.status_message =
-                                        out.lines().next().unwrap_or("Applied stash").into();
-                                    self.refresh_fugitive_status_buffer(id);
-                                }
-                                Err(e) => self.status_message = format!("Stash apply failed: {e}"),
-                            }
-                        }
-                    }
-                    KeyCode::Char('A') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            match git_stash_apply(&root, stash_idx, false) {
-                                Ok(out) => {
-                                    self.status_message =
-                                        out.lines().next().unwrap_or("Applied stash").into();
-                                    self.refresh_fugitive_status_buffer(id);
-                                }
-                                Err(e) => self.status_message = format!("Stash apply failed: {e}"),
-                            }
-                        }
-                    }
-                    KeyCode::Char('p') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            match git_stash_pop(&root, stash_idx, true) {
-                                Ok(out) => {
-                                    self.status_message =
-                                        out.lines().next().unwrap_or("Popped stash").into();
-                                    self.refresh_fugitive_status_buffer(id);
-                                }
-                                Err(e) => self.status_message = format!("Stash pop failed: {e}"),
-                            }
-                        }
-                    }
-                    KeyCode::Char('P') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            match git_stash_pop(&root, stash_idx, false) {
-                                Ok(out) => {
-                                    self.status_message =
-                                        out.lines().next().unwrap_or("Popped stash").into();
-                                    self.refresh_fugitive_status_buffer(id);
-                                }
-                                Err(e) => self.status_message = format!("Stash pop failed: {e}"),
-                            }
-                        }
-                    }
-                    KeyCode::Char('v') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            match git_stash_show(&root, stash_idx) {
-                                Ok(out) => {
-                                    self.open_git_object_buffer(
-                                        root,
-                                        format!("stash@{{{stash_idx}}}"),
-                                        &out,
-                                        true,
-                                    );
-                                }
-                                Err(e) => self.status_message = format!("Stash show failed: {e}"),
-                            }
-                        }
-                    }
-                    KeyCode::Char(' ') | KeyCode::Enter => self.populate_ex_cmdline("Git stash "),
-                    KeyCode::Char('?') => self.show_fugitive_help_section("Stash"),
-                    _ => {}
-                }
-            }
-
-            // ---------------- Push maps (`p*`) ----------------
-            FugitivePrefix::P => match key.code {
-                KeyCode::Char('p') | KeyCode::Enter => {
-                    self.fugitive_push(id, PushOptions::default());
-                }
-                KeyCode::Char('u') => {
-                    self.fugitive_push(
-                        id,
-                        PushOptions {
-                            set_upstream: true,
-                            ..Default::default()
-                        },
-                    );
-                }
-                KeyCode::Char('f') => {
-                    self.fugitive_push(
-                        id,
-                        PushOptions {
-                            force_with_lease: true,
-                            ..Default::default()
-                        },
-                    );
-                }
-                KeyCode::Char('F') => {
-                    self.fugitive_push(
-                        id,
-                        PushOptions {
-                            force: true,
-                            ..Default::default()
-                        },
-                    );
-                }
-                KeyCode::Char('t') => {
-                    self.fugitive_push(
-                        id,
-                        PushOptions {
-                            tags: true,
-                            ..Default::default()
-                        },
-                    );
-                }
-                KeyCode::Char(' ') => self.populate_ex_cmdline("Git push "),
-                KeyCode::Char('?') => self.show_fugitive_help_section("Push"),
-                _ => {}
-            },
-
-            // ---------------- Rebase maps (`r*`) ----------------
-            FugitivePrefix::R => match key.code {
-                KeyCode::Char('r') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        match git_rebase_continue(&root) {
-                            Ok(out) => {
-                                self.status_message =
-                                    out.lines().next().unwrap_or("Rebase continued").into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Rebase continue failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('s') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        match git_rebase_skip(&root) {
-                            Ok(out) => {
-                                self.status_message =
-                                    out.lines().next().unwrap_or("Rebase skipped").into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Rebase skip failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('a') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        match git_rebase_abort(&root) {
-                            Ok(_) => {
-                                self.status_message = "Rebase aborted".into();
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Rebase abort failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('e') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        if let Some(gdir) = git_dir(&root) {
-                            let todo = gdir.join("rebase-merge/git-rebase-todo");
-                            if todo.is_file() {
-                                let _ = self.open_path(todo).await;
-                            } else {
-                                self.status_message = "No active rebase todo file".into();
-                            }
-                        }
-                    }
-                }
-                KeyCode::Char('f') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        let up = commit_under_cursor
-                            .as_deref()
-                            .map(|h| rebase_upstream_for_commit(&root, h))
-                            .unwrap_or_else(|| "@{upstream}".into());
-                        match git_rebase_autosquash(&root, &up) {
-                            Ok(_) => {
-                                self.status_message = format!("Autosquash rebase ({up}) complete");
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Autosquash failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('d') | KeyCode::Char('k') | KeyCode::Char('x') => {
-                    if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                        match git_rebase_drop_commit(&root, &hash) {
-                            Ok(_) => {
-                                self.status_message = format!("Dropped commit {hash}");
-                                self.refresh_fugitive_status_buffer(id);
-                            }
-                            Err(e) => self.status_message = format!("Drop failed: {e}"),
-                        }
-                    } else {
-                        self.status_message = "No commit under cursor to drop".into();
-                    }
-                }
-                KeyCode::Char('i') => {
-                    if let Ok(root) = self.resolve_git_root() {
-                        let up = commit_under_cursor
-                            .as_deref()
-                            .map(|h| rebase_upstream_for_commit(&root, h))
-                            .unwrap_or_else(|| "@{upstream}".into());
-                        self.populate_ex_cmdline(&format!("Git rebase -i {up}"));
-                    }
-                }
-                KeyCode::Char('u') => self.populate_ex_cmdline("Git rebase -i @{upstream}"),
-                KeyCode::Char('p') => self.populate_ex_cmdline("Git rebase -i @{push}"),
-                KeyCode::Char('w') => {
-                    if let Some(hash) = commit_under_cursor {
-                        self.populate_ex_cmdline(&format!("Git rebase -i {hash}^"));
-                    }
-                }
-                KeyCode::Char('m') => {
-                    if let Some(hash) = commit_under_cursor {
-                        self.populate_ex_cmdline(&format!("Git rebase -i {hash}^"));
-                    }
-                }
-                KeyCode::Char(' ') | KeyCode::Enter => self.populate_ex_cmdline("Git rebase "),
-                KeyCode::Char('?') => self.show_fugitive_help_section("Rebase"),
-                _ => {}
-            },
-
-            // ---------------- Diff maps (`d*`) ----------------
-            FugitivePrefix::D => match key.code {
-                KeyCode::Char('d')
-                | KeyCode::Char('v')
-                | KeyCode::Char('s')
-                | KeyCode::Char('h')
-                | KeyCode::Char('p') => {
-                    if let (Ok(root), Some(ref li)) = (self.resolve_git_root(), line_info) {
-                        if let Some(e) = li.file_entry() {
-                            let full_path = root.join(&e.path);
-                            let diff = match e.section {
-                                StatusSection::Staged => {
-                                    git_diff_staged(&root, Some(&full_path)).unwrap_or_default()
-                                }
-                                StatusSection::Untracked => std::fs::read_to_string(&full_path)
-                                    .map(|c| {
-                                        c.lines()
-                                            .map(|l| format!("+{l}"))
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                    })
-                                    .unwrap_or_default(),
-                                _ => git_diff(&root, Some(&full_path)).unwrap_or_default(),
-                            };
-                            self.open_git_diff_buffer(root, e.path.clone(), &diff);
-                        }
-                    }
-                }
-                KeyCode::Char('q') => {
-                    if let Some(prev) = self.previous_buffer {
-                        self.switch_buffer(prev);
-                    }
-                }
-                KeyCode::Char('?') => self.show_fugitive_help_section("Diff"),
-                _ => {}
-            },
-
-            // ---------------- `g*` maps in Fugitive buffers ----------------
-            FugitivePrefix::G => {
-                let raw_count = self.count.take();
-                let count = raw_count.unwrap_or(1);
-                match key.code {
-                    KeyCode::Char('q') => {
-                        if !self.window_close() {
-                            if let Some(prev) = self.previous_buffer {
-                                self.switch_buffer(prev);
-                            }
-                        }
-                    }
-                    KeyCode::Char('h') => {
-                        self.window_focus(FocusDir::Left);
-                    }
-                    KeyCode::Char('j') => {
-                        self.window_focus(FocusDir::Down);
-                    }
-                    KeyCode::Char('k') => {
-                        self.window_focus(FocusDir::Up);
-                    }
-                    KeyCode::Char('l') => {
-                        self.window_focus(FocusDir::Right);
-                    }
-                    KeyCode::Char('?') => self.show_fugitive_help_overlay(),
-                    KeyCode::Char('O') => {
-                        self.fugitive_open_line_info(line_info).await;
-                    }
-                    KeyCode::Char('u') => {
-                        if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
-                            section_first_item_line(
-                                info,
-                                &[StatusSection::Untracked, StatusSection::Unstaged],
-                                count,
-                            )
-                        }) {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    KeyCode::Char('U') => {
-                        if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
-                            section_first_item_line(
-                                info,
-                                &[StatusSection::Unstaged, StatusSection::Untracked],
-                                count,
-                            )
-                        }) {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    KeyCode::Char('s') => {
-                        if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
-                            section_first_item_line(info, &[StatusSection::Staged], count)
-                        }) {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    KeyCode::Char('p') => {
-                        if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
-                            section_first_item_line(
-                                info,
-                                &[StatusSection::Unpushed, StatusSection::Recent],
-                                count,
-                            )
-                        }) {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    KeyCode::Char('P') => {
-                        if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
-                            section_first_item_line(info, &[StatusSection::Unpulled], count)
-                        }) {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    KeyCode::Char('r') => {
-                        if let Some(target) = self.git_status_views.get(&id).and_then(|(_, info)| {
-                            section_first_item_line(
-                                info,
-                                &[StatusSection::Rebasing, StatusSection::Sequencing],
-                                count,
-                            )
-                        }) {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    KeyCode::Char('i') => {
-                        if let Ok(root) = self.resolve_git_root() {
-                            let target = git_exclude_path(&root, raw_count.is_some());
-                            let _ = self.open_path(target).await;
-                        }
-                    }
-                    KeyCode::Char('I') => {
-                        if let (Ok(root), Some(ref li)) = (self.resolve_git_root(), line_info) {
-                            if let Some(e) = li.file_entry() {
-                                match append_to_exclude(&root, &e.path, raw_count.is_some()) {
-                                    Ok(p) => {
-                                        self.status_message =
-                                            format!("Added {} to {}", e.path, p.display());
-                                        self.refresh_fugitive_status_buffer(id);
-                                    }
-                                    Err(err) => self.status_message = format!("Exclude failed: {err}"),
-                                }
-                            }
-                        }
-                    }
-                    KeyCode::Char('g') => {
-                        self.move_cursor_to_line(id, count.saturating_sub(1));
-                    }
-                    _ => {}
-                }
-            }
-
-            // ---------------- `[` and `]` navigation maps ----------------
-            FugitivePrefix::BracketPrev => {
-                let count = self.take_count();
-                match key.code {
-                    KeyCode::Char('c') => self.fugitive_prev_hunk_auto_expand(id, line),
-                    KeyCode::Char('/') | KeyCode::Char('m') => {
-                        if let Some(target) = self
-                            .git_status_views
-                            .get(&id)
-                            .and_then(|(_, info)| prev_file_line(info, line, count))
-                        {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    KeyCode::Char('[') => {
-                        if let Some(target) = self
-                            .git_status_views
-                            .get(&id)
-                            .and_then(|(_, info)| prev_section_line(info, line, count))
-                        {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            FugitivePrefix::BracketNext => {
-                let count = self.take_count();
-                match key.code {
-                    KeyCode::Char('c') => self.fugitive_next_hunk_auto_expand(id, line),
-                    KeyCode::Char('/') | KeyCode::Char('m') => {
-                        if let Some(target) = self
-                            .git_status_views
-                            .get(&id)
-                            .and_then(|(_, info)| next_file_line(info, line, count))
-                        {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    KeyCode::Char(']') => {
-                        if let Some(target) = self
-                            .git_status_views
-                            .get(&id)
-                            .and_then(|(_, info)| next_section_line(info, line, count))
-                        {
-                            self.move_cursor_to_line(id, target);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // =========================================================================
-    // Other Fugitive buffer keymaps (GitBlame, GitLog, GitObject, GitDiff, GitGrep)
-    // =========================================================================
-
-    pub(crate) async fn handle_fugitive_aux_normal_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            return false;
-        }
-        let id = self.active_buffer;
-        let kind = self.active().kind.clone();
-        let line = self
-            .active()
-            .cursor_line_col(self.active().cursors.primary().head)
-            .0;
-
-        match kind {
-            BufferKind::GitBlame {
-                path,
-                repo_root,
-                rev: _,
-            } => {
-                let line_text = self.active().rope.line(line).to_string();
-                let hash = extract_blame_hash(&line_text);
-                match key.code {
-                    KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('O') => {
-                        if let Some(h) = hash {
-                            if let Ok(out) = git_show(&repo_root, &h) {
-                                self.open_git_object_buffer(repo_root, h, &out, true);
-                            }
-                        }
-                        true
-                    }
-                    KeyCode::Char('-') | KeyCode::Char('s') | KeyCode::Char('u') => {
-                        if let Some(h) = hash {
-                            self.open_git_blame_buffer(repo_root, path, Some(h), &[]);
-                        }
-                        true
-                    }
-                    KeyCode::Char('~') => {
-                        let count = self.take_count();
-                        if let Some(h) = hash {
-                            let target = format!("{h}~{count}");
-                            self.open_git_blame_buffer(repo_root, path, Some(target), &[]);
-                        }
-                        true
-                    }
-                    KeyCode::Char('P') => {
-                        let count = self.take_count();
-                        if let Some(h) = hash {
-                            let target = format!("{h}^{count}");
-                            self.open_git_blame_buffer(repo_root, path, Some(target), &[]);
-                        }
-                        true
-                    }
-                    KeyCode::Char('c') => {
-                        self.pending = Pending::FugitivePrefix(FugitivePrefix::C);
-                        true
-                    }
-                    KeyCode::Char('r') => {
-                        self.pending = Pending::FugitivePrefix(FugitivePrefix::R);
-                        true
-                    }
-                    KeyCode::Char('g') => {
-                        self.pending = Pending::FugitivePrefix(FugitivePrefix::G);
-                        true
-                    }
-                    KeyCode::Char('.') => {
-                        if let Some(h) = hash {
-                            self.populate_ex_cmdline(&format!("Git  {h}"));
-                        }
-                        true
-                    }
-                    KeyCode::Char('X') => {
-                        if let Some(h) = hash {
-                            self.populate_ex_cmdline(&format!("Git reset {h}^"));
-                        }
-                        true
-                    }
-                    KeyCode::Char('q') => {
-                        if let Some(prev) = self.previous_buffer {
-                            self.switch_buffer(prev);
-                        }
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            BufferKind::GitLog { repo_root } | BufferKind::GitObject { repo_root, .. } => {
-                match key.code {
-                    KeyCode::Enter | KeyCode::Char('o') => {
-                        if let Some(hash) = self.commit_hash_under_cursor(id, line) {
-                            if let Ok(out) = git_show(&repo_root, &hash) {
-                                self.open_git_object_buffer(repo_root, hash, &out, true);
-                            }
-                        }
-                        true
-                    }
-                    KeyCode::Char('c') => {
-                        self.pending = Pending::FugitivePrefix(FugitivePrefix::C);
-                        true
-                    }
-                    KeyCode::Char('r') => {
-                        self.pending = Pending::FugitivePrefix(FugitivePrefix::R);
-                        true
-                    }
-                    KeyCode::Char('g') => {
-                        self.pending = Pending::FugitivePrefix(FugitivePrefix::G);
-                        true
-                    }
-                    KeyCode::Char('X') => {
-                        if let Some(hash) = self.commit_hash_under_cursor(id, line) {
-                            self.populate_ex_cmdline(&format!("Git reset {hash}^"));
-                        }
-                        true
-                    }
-                    KeyCode::Char('q') => {
-                        if let Some(prev) = self.previous_buffer {
-                            self.switch_buffer(prev);
-                        }
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            BufferKind::GitDiff { .. } => match key.code {
-                KeyCode::Char('q') => {
-                    if let Some(prev) = self.previous_buffer {
-                        self.switch_buffer(prev);
-                    }
-                    true
-                }
-                KeyCode::Char('g') => {
-                    self.pending = Pending::FugitivePrefix(FugitivePrefix::G);
-                    true
-                }
-                _ => false,
-            },
-            BufferKind::GitGrep { repo_root, .. } => match key.code {
-                KeyCode::Enter | KeyCode::Char('o') => {
-                    let line_text = self.active().rope.line(line).to_string();
-                    if let Some((file_part, rest)) = line_text.split_once(':') {
-                        let line_num = rest
-                            .split_once(':')
-                            .and_then(|(n, _)| n.parse::<usize>().ok())
-                            .unwrap_or(1)
-                            .saturating_sub(1);
-                        let target_path = repo_root.join(file_part);
-                        if let Ok(opened) = self.open_path(target_path).await {
-                            self.move_cursor_to_line(opened, line_num);
-                        }
-                    }
-                    true
-                }
-                KeyCode::Char('q') => {
-                    if let Some(prev) = self.previous_buffer {
-                        self.switch_buffer(prev);
-                    }
-                    true
-                }
-                _ => false,
-            },
-            _ => false,
+            _ => {}
         }
     }
 
