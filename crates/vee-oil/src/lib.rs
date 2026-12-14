@@ -471,8 +471,15 @@ pub fn execute_operations(ops: &[FsOp]) -> Result<()> {
                     continue;
                 };
                 if meta.file_type().is_symlink() {
-                    fs::remove_file(path)
-                        .with_context(|| format!("deleting symlink {}", path.display()))?;
+                    #[cfg(windows)]
+                    let res = if meta.is_dir() {
+                        fs::remove_dir(path)
+                    } else {
+                        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+                    };
+                    #[cfg(not(windows))]
+                    let res = fs::remove_file(path);
+                    res.with_context(|| format!("deleting symlink {}", path.display()))?;
                 } else if *is_dir || meta.is_dir() {
                     fs::remove_dir_all(path)
                         .with_context(|| format!("deleting dir {}", path.display()))?;
@@ -517,7 +524,14 @@ fn create_symlink(target: &Path, path: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if target.is_dir() {
+        let resolved = if target.is_relative() {
+            path.parent()
+                .map(|p| p.join(target))
+                .unwrap_or_else(|| target.to_path_buf())
+        } else {
+            target.to_path_buf()
+        };
+        if resolved.is_dir() {
             std::os::windows::fs::symlink_dir(target, path)
         } else {
             std::os::windows::fs::symlink_file(target, path)

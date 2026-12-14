@@ -66,15 +66,30 @@ impl Default for SyntaxConfig {
     }
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
 pub fn default_parser_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(&local).join("vee").join("parsers"));
+    }
+    if let Some(home) = home_dir() {
         dirs.push(home.join(".local/share/vee/parsers"));
     }
     if let Some(repo_root) = workspace_runtime_root() {
         dirs.push(repo_root.join("parsers"));
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(local).join("nvim-data/site/parser"));
+    }
+    if let Some(home) = home_dir() {
         dirs.push(home.join(".local/share/nvim/site/parser"));
     }
     dirs
@@ -84,13 +99,25 @@ pub fn default_query_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(xdg).join("vee/queries"));
-    } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        dirs.push(home.join(".config/vee/queries"));
+    } else {
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(appdata).join("vee/queries"));
+        }
+        if let Some(home) = home_dir() {
+            dirs.push(home.join(".config/vee/queries"));
+        }
     }
     if let Some(repo_root) = workspace_runtime_root() {
         dirs.push(repo_root.join("nvim-treesitter/runtime/queries"));
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let local = PathBuf::from(local);
+        dirs.push(local.join("nvim-data/lazy/nvim-treesitter/runtime/queries"));
+        dirs.push(local.join("nvim-data/lazy/nvim-treesitter-textobjects/queries"));
+    }
+    if let Some(home) = home_dir() {
         dirs.push(home.join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries"));
         dirs.push(home.join(".local/share/nvim/lazy/nvim-treesitter-textobjects/queries"));
     }
@@ -244,6 +271,81 @@ fn dlopen_language(path: &Path, c_sym: &CString) -> Option<(Language, usize)> {
         }
         Some((language, handle as usize))
     }
+}
+
+#[cfg(windows)]
+fn load_compiled_language(lang: &str, parser_dirs: &[PathBuf]) -> Option<(Language, usize)> {
+    let sym_name = format!("tree_sitter_{}", lang.replace('-', "_"));
+    let c_sym = CString::new(sym_name).ok()?;
+
+    // Neovim on Windows compiles PE DLL parsers with a `.so` extension in `nvim-data/site/parser`,
+    // while standalone Windows builds use `.dll`. Try both.
+    for dir in parser_dirs {
+        for ext in ["dll", "so"] {
+            let path = dir.join(format!("{lang}.{ext}"));
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(loaded) = load_library_language(&path, &c_sym) {
+                return Some(loaded);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn load_library_language(path: &Path, c_sym: &CString) -> Option<(Language, usize)> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const i8) -> *const c_void;
+        fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+    }
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `c_sym` is NUL-terminated ASCII/UTF-8;
+    // we validate the returned `TSLanguage` pointer and ABI version before constructing `Language`.
+    unsafe {
+        let handle = LoadLibraryW(wide_path.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        let sym = GetProcAddress(handle, c_sym.as_ptr());
+        if sym.is_null() {
+            FreeLibrary(handle);
+            return None;
+        }
+        type LangFn = unsafe extern "C" fn() -> *const tree_sitter::ffi::TSLanguage;
+        let func: LangFn = std::mem::transmute(sym);
+        let raw = func();
+        if raw.is_null() {
+            FreeLibrary(handle);
+            return None;
+        }
+        let language = Language::from_raw(raw);
+        let abi = language.abi_version();
+        if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION)
+            .contains(&abi)
+        {
+            FreeLibrary(handle);
+            return None;
+        }
+        Some((language, handle as usize))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn load_compiled_language(_lang: &str, _parser_dirs: &[PathBuf]) -> Option<(Language, usize)> {
+    None
 }
 
 pub struct LanguageGrammar {
@@ -1685,7 +1787,24 @@ mod tests {
             ("zig", "pub fn main() void { const x: u32 = 1; _ = x; }\n"),
         ];
         let mut failures = Vec::new();
+        let mut tested = 0usize;
+        let parser_exts: &[&str] = if cfg!(target_os = "windows") {
+            &["dll", "so"]
+        } else if cfg!(target_os = "macos") {
+            &["dylib"]
+        } else {
+            &["so"]
+        };
         for (lang, src) in samples {
+            let has_parser_on_disk = reg.parser_dirs.iter().any(|dir| {
+                parser_exts
+                    .iter()
+                    .any(|ext| dir.join(format!("{lang}.{ext}")).is_file())
+            });
+            if !has_parser_on_disk {
+                continue;
+            }
+            tested += 1;
             let rope = Rope::from_str(src);
             let mut state = match SyntaxState::new(lang, &reg) {
                 Ok(s) => s,
@@ -1704,6 +1823,7 @@ mod tests {
                 ));
             }
         }
+        assert!(tested > 0, "expected at least one installed tree-sitter parser to be tested");
         assert!(failures.is_empty(), "failures: {failures:#?}");
         // Verify `; inherits:` resolved ecma/jsx for tsx
         let tsx_resolved = resolve_inherits("tsx", "highlights.scm", &reg.query_dirs, &mut Vec::new()).unwrap();

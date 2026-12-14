@@ -2613,12 +2613,21 @@ impl Editor {
                                 .set_yank(None, RegisterContent::charwise(url.clone()));
                             self.status_message = format!("Copied URL: {url}");
                         } else {
-                            let opener = if cfg!(target_os = "macos") {
-                                "open"
-                            } else {
-                                "xdg-open"
-                            };
-                            let _ = std::process::Command::new(opener).arg(&url).spawn();
+                            #[cfg(target_os = "windows")]
+                            {
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/C", "start", "", &url])
+                                    .spawn();
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                let opener = if cfg!(target_os = "macos") {
+                                    "open"
+                                } else {
+                                    "xdg-open"
+                                };
+                                let _ = std::process::Command::new(opener).arg(&url).spawn();
+                            }
                             self.status_message = format!("Git browse: {url}");
                         }
                     }
@@ -3575,18 +3584,21 @@ fn complete_fs_paths(
     dirs_only: bool,
     out: &mut Vec<(u8, CmdSuggestion)>,
 ) {
-    let (dir_prefix, file_prefix) = match partial.rfind('/') {
+    let (dir_prefix, file_prefix) = match partial.rfind(['/', '\\']) {
         Some(idx) => (&partial[..=idx], &partial[idx + 1..]),
         None => ("", partial),
     };
 
     let search_dir = if dir_prefix.is_empty() {
         workspace_root.to_path_buf()
-    } else if let Some(rest) = dir_prefix.strip_prefix("~/") {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(rest))
+    } else if let Some(rest) = dir_prefix
+        .strip_prefix("~/")
+        .or_else(|| dir_prefix.strip_prefix("~\\"))
+    {
+        crate::config::home_dir()
+            .map(|h| h.join(rest))
             .unwrap_or_else(|| PathBuf::from(dir_prefix))
-    } else if dir_prefix.starts_with('/') {
+    } else if Path::new(dir_prefix).is_absolute() {
         PathBuf::from(dir_prefix)
     } else {
         workspace_root.join(dir_prefix)

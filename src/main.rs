@@ -11,7 +11,9 @@ use crossterm::{
 };
 use vee_editor::config::{EditorConfig, LanguagesConfig, try_load_config};
 use vee_editor::editor::{Editor, resolve_restart_exe};
-use vee_editor::keyboard::{KeyInput, TerminalEvent, parse_next_terminal_event};
+use vee_editor::keyboard::KeyInput;
+#[cfg(unix)]
+use vee_editor::keyboard::{TerminalEvent, parse_next_terminal_event};
 use vee_ui::Surface;
 
 struct TerminalGuard {
@@ -56,8 +58,10 @@ fn probe_kitty_keyboard_support(out: &mut std::io::Stdout) -> bool {
     }
     #[cfg(not(unix))]
     {
+        // On Windows, crossterm reads native Win32 console KEY_EVENT_RECORDs via
+        // ReadConsoleInputW, so we must not push raw Kitty CSI >13u mode onto stdout.
         let _ = out;
-        terminal::supports_keyboard_enhancement().unwrap_or(false)
+        false
     }
 }
 
@@ -113,8 +117,12 @@ async fn main() -> Result<()> {
 
     let restart_plan: Option<(PathBuf, Vec<String>)> = {
         let guard = TerminalGuard::enter()?;
+        #[cfg(unix)]
         let kitty_keyboard = guard.kitty_keyboard;
+        #[cfg(unix)]
         let mut stdin_buf: Vec<u8> = Vec::with_capacity(256);
+        #[cfg(not(unix))]
+        let _guard = &guard;
         let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
         if let Some(err_msg) = config_err {
             editor.status_message = err_msg;
@@ -205,6 +213,11 @@ async fn main() -> Result<()> {
             if event::poll(Duration::from_millis(poll_ms))? {
                 match event::read()? {
                     Event::Key(key) => {
+                        // Windows ConPTY emits both Press and Release events for every keystroke;
+                        // ignore Release so keys are never processed twice.
+                        if key.kind == event::KeyEventKind::Release {
+                            continue;
+                        }
                         editor.handle_key_input(KeyInput::from(key)).await;
                         if editor.should_quit {
                             break;

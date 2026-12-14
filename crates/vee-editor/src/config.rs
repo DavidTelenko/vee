@@ -491,21 +491,67 @@ fn default_true() -> bool {
     true
 }
 
-/// Expands a leading `~` or `~/` to `$HOME`.
+/// Returns the user's home directory (`$HOME`, falling back to `%USERPROFILE%` on Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Expands a leading `~`, `~/`, or `~\` to the user's home directory.
 pub fn expand_tilde(path: &Path) -> PathBuf {
     let Some(s) = path.to_str() else {
         return path.to_path_buf();
     };
     if s == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home);
+        if let Some(home) = home_dir() {
+            return home;
         }
-    } else if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
+    } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
         }
     }
     path.to_path_buf()
+}
+
+fn default_mason_bin_dirs() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(local).join("nvim-data/mason/bin"));
+    }
+    dirs.push(PathBuf::from("~/.local/share/nvim/mason/bin"));
+    dirs
+}
+
+fn resolve_binary_in_dirs(command: &str, bin_dirs: &[PathBuf]) -> PathBuf {
+    let expanded = expand_tilde(Path::new(command));
+    // If user provided an explicit path (absolute or relative with separator), honor it directly.
+    if expanded.is_absolute() || command.contains('/') || command.contains('\\') {
+        return expanded;
+    }
+    // Search configured bin_dirs (e.g. Mason bin) in order.
+    for dir in bin_dirs {
+        let base_dir = expand_tilde(dir);
+        let candidate = base_dir.join(command);
+        if candidate.is_file() {
+            return candidate;
+        }
+        #[cfg(windows)]
+        if Path::new(command).extension().is_none() {
+            for ext in ["exe", "cmd", "bat"] {
+                let win_candidate = base_dir.join(format!("{command}.{ext}"));
+                if win_candidate.is_file() {
+                    return win_candidate;
+                }
+            }
+        }
+    }
+    // Fall back to PATH lookup by returning the bare command name.
+    PathBuf::from(command)
 }
 
 /// Single language server entry under `[lsp.servers.<lang>]` in `config.toml`.
@@ -608,7 +654,7 @@ impl Default for LspConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            bin_dirs: vec![PathBuf::from("~/.local/share/nvim/mason/bin")],
+            bin_dirs: default_mason_bin_dirs(),
             servers: HashMap::new(),
         }
     }
@@ -657,20 +703,7 @@ impl LspConfig {
 
     /// Resolves a binary name or explicit path against `bin_dirs` (with `~` expansion) and `PATH`.
     pub fn resolve_binary(&self, command: &str) -> PathBuf {
-        let expanded = expand_tilde(Path::new(command));
-        // If user provided an explicit path (absolute or relative with separator), honor it directly.
-        if expanded.is_absolute() || command.contains('/') || command.contains('\\') {
-            return expanded;
-        }
-        // Search configured bin_dirs (e.g. ~/.local/share/nvim/mason/bin) in order.
-        for dir in &self.bin_dirs {
-            let candidate = expand_tilde(dir).join(command);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        // Fall back to PATH lookup by returning the bare command name.
-        PathBuf::from(command)
+        resolve_binary_in_dirs(command, &self.bin_dirs)
     }
 
     /// Resolves the LSP server configuration and executable path for `lang`.
@@ -777,7 +810,7 @@ impl Default for FormatConfig {
             on_save: true,
             timeout_ms: 5_000,
             lsp_fallback: true,
-            bin_dirs: vec![PathBuf::from("~/.local/share/nvim/mason/bin")],
+            bin_dirs: default_mason_bin_dirs(),
             formatters: HashMap::new(),
         }
     }
@@ -827,17 +860,7 @@ impl FormatConfig {
 
     /// Resolves a binary name or explicit path against `bin_dirs` (with `~` expansion) and `PATH`.
     pub fn resolve_binary(&self, command: &str) -> PathBuf {
-        let expanded = expand_tilde(Path::new(command));
-        if expanded.is_absolute() || command.contains('/') || command.contains('\\') {
-            return expanded;
-        }
-        for dir in &self.bin_dirs {
-            let candidate = expand_tilde(dir).join(command);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        PathBuf::from(command)
+        resolve_binary_in_dirs(command, &self.bin_dirs)
     }
 
     /// Returns whether format-on-save should run for `lang`.
@@ -1491,10 +1514,18 @@ fn config_dir_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Opt
 }
 
 pub fn config_dir() -> Option<PathBuf> {
-    config_dir_from(
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("vee"));
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return Some(PathBuf::from(appdata).join("vee"));
+    }
+    config_dir_from(None, home_dir().as_deref().map(Path::as_os_str))
 }
 
 pub fn state_dir() -> Option<PathBuf> {
@@ -1503,9 +1534,13 @@ pub fn state_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(xdg).join("vee"));
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| h.join(".local/state/vee"))
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return Some(PathBuf::from(local).join("vee").join("state"));
+    }
+    home_dir().map(|h| h.join(".local/state/vee"))
 }
 
 pub fn data_dir() -> Option<PathBuf> {
@@ -1514,9 +1549,13 @@ pub fn data_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(xdg).join("vee"));
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| h.join(".local/share/vee"))
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return Some(PathBuf::from(local).join("vee"));
+    }
+    home_dir().map(|h| h.join(".local/share/vee"))
 }
 
 pub fn themes_dir() -> Option<PathBuf> {
@@ -1572,7 +1611,7 @@ mod tests {
         let toml_str = format!(
             r#"
 [lsp]
-bin_dirs = ["{}"]
+bin_dirs = ['{}']
 
 [lsp.servers.python]
 command = "/opt/custom/bin/pyright-langserver"
@@ -1720,7 +1759,7 @@ H = "no_op"
 on_save = true
 timeout_ms = 3000
 lsp_fallback = true
-bin_dirs = ["{}"]
+bin_dirs = ['{}']
 
 [format.formatters.python]
 command = "/opt/custom/bin/ruff"
@@ -1761,5 +1800,32 @@ on_save = false
         // Per-language on_save = false disables save formatting while keeping manual :Format working
         assert!(cfg.format.resolve_formatter("rust", &langs).is_some());
         assert!(!cfg.format.should_format_on_save("rust"));
+    }
+
+    #[test]
+    fn expand_tilde_handles_forward_and_backslash_separators() {
+        let Some(home) = home_dir() else {
+            return;
+        };
+        assert_eq!(expand_tilde(Path::new("~")), home);
+        assert_eq!(expand_tilde(Path::new("~/sub/file")), home.join("sub/file"));
+        assert_eq!(expand_tilde(Path::new("~\\sub\\file")), home.join("sub\\file"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_binary_finds_windows_extensions_in_bin_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_exe = dir.path().join("my-lsp.exe");
+        let fake_cmd = dir.path().join("my-fmt.cmd");
+        std::fs::write(&fake_exe, b"").unwrap();
+        std::fs::write(&fake_cmd, b"").unwrap();
+
+        let lsp = LspConfig {
+            bin_dirs: vec![dir.path().to_path_buf()],
+            ..LspConfig::default()
+        };
+        assert_eq!(lsp.resolve_binary("my-lsp"), fake_exe);
+        assert_eq!(lsp.resolve_binary("my-fmt"), fake_cmd);
     }
 }

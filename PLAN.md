@@ -102,3 +102,4 @@ Keep roadmap in this file. Edit underneath as needed. If necessary create smalle
   - [x] Reference `runtime/config.toml` & end-to-end TOML config tests
 
 - [x] Display hidden directories and hidden files in grey. (Similar to oil)
+- [x] Win32 platform support while preserving Linux support (Win32 `LoadLibraryW` Tree-sitter parser loading, native Win32 UTF-16 clipboard, ConPTY release-event filtering, `cmd.exe /C` + `raw_arg` shell execution, `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` config/state/data paths, Windows `.exe`/`.cmd`/`.bat` binary resolution, verbatim `\\?\` path normalization, Windows symlink handling).

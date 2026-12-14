@@ -1148,24 +1148,44 @@ impl Editor {
                 continue;
             };
             let from_canon = from.canonicalize().unwrap_or_else(|_| from.clone());
+            let from_norm = normalize_lexical_path(from);
+            let from_canon_norm = normalize_lexical_path(&from_canon);
             let to_canon = to.canonicalize().unwrap_or_else(|_| to.clone());
             for (bid, buf) in self.buffers.iter_mut() {
                 match &mut buf.kind {
                     BufferKind::File(path) => {
-                        if *path == *from || *path == from_canon {
+                        let path_norm = normalize_lexical_path(path);
+                        if *path == *from
+                            || *path == from_canon
+                            || path_norm == from_norm
+                            || path_norm == from_canon_norm
+                        {
                             *path = to_canon.clone();
                         } else if let Ok(rel) = path.strip_prefix(from) {
                             *path = to_canon.join(rel);
                         } else if let Ok(rel) = path.strip_prefix(&from_canon) {
                             *path = to_canon.join(rel);
+                        } else if let Ok(rel) = path_norm.strip_prefix(&from_norm) {
+                            *path = to_canon.join(rel);
+                        } else if let Ok(rel) = path_norm.strip_prefix(&from_canon_norm) {
+                            *path = to_canon.join(rel);
                         }
                     }
                     BufferKind::Oil(dir) if !self.archive_views.contains_key(bid) => {
-                        let new_dir = if *dir == *from || *dir == from_canon {
+                        let dir_norm = normalize_lexical_path(dir);
+                        let new_dir = if *dir == *from
+                            || *dir == from_canon
+                            || dir_norm == from_norm
+                            || dir_norm == from_canon_norm
+                        {
                             Some(to_canon.clone())
                         } else if let Ok(rel) = dir.strip_prefix(from) {
                             Some(to_canon.join(rel))
                         } else if let Ok(rel) = dir.strip_prefix(&from_canon) {
+                            Some(to_canon.join(rel))
+                        } else if let Ok(rel) = dir_norm.strip_prefix(&from_norm) {
+                            Some(to_canon.join(rel))
+                        } else if let Ok(rel) = dir_norm.strip_prefix(&from_canon_norm) {
                             Some(to_canon.join(rel))
                         } else {
                             None
@@ -8854,13 +8874,23 @@ impl Editor {
             cmd_str.clone()
         };
 
-        let output = match tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(&expanded)
-            .current_dir(&cwd)
-            .output()
-            .await
-        {
+        #[cfg(windows)]
+        let mut shell_cmd = {
+            let comspec = std::env::var_os("COMSPEC")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+            let mut c = tokio::process::Command::new(comspec);
+            c.arg("/C").raw_arg(&expanded);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut shell_cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(&expanded);
+            c
+        };
+
+        let output = match shell_cmd.current_dir(&cwd).output().await {
             Ok(out) => out,
             Err(e) => {
                 self.status_message = format!("!{cmd_str} failed to spawn: {e}");
@@ -8888,6 +8918,9 @@ impl Editor {
                 combined.push('\n');
             }
             combined.push_str(&stderr);
+        }
+        if combined.contains('\r') {
+            combined = combined.replace("\r\n", "\n");
         }
 
         let code = output.status.code().unwrap_or(-1);
@@ -12979,10 +13012,26 @@ fn delete_last_word_in_string(s: &mut String) {
 }
 
 /// Lexically normalizes `.` and `..` path components without requiring the path to exist on disk.
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(rest) = s.strip_prefix(r"\\?\")
+        {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
+    let stripped = strip_windows_verbatim_prefix(path);
     let mut out = PathBuf::new();
-    for comp in path.components() {
+    for comp in stripped.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -13277,7 +13326,14 @@ fn find_and_increment_number(
 
 fn shell_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
-    format!("'{}'", s.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 #[cfg(test)]
@@ -13914,9 +13970,15 @@ mod tests {
             }
             other => panic!("expected Finder overlay, got {other:?}"),
         }
-        // Even in debug builds on a 50k-line file, bounded streaming preview + 50-line parse is fast
+        // Even in debug builds on a 50k-line file, bounded streaming preview + 50-line parse is fast.
+        // Allow extra headroom on Windows debug builds where parallel test runs contend with DLL loading/AV.
+        let max_first_ms = if cfg!(all(windows, debug_assertions)) {
+            1000.0
+        } else {
+            250.0
+        };
         assert!(
-            first_ms < 250.0,
+            first_ms < max_first_ms,
             "preview load+highlight took {first_ms:.2}ms"
         );
         assert!(
@@ -18633,7 +18695,11 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(ed.status_message, "hi_vee");
 
         // 2. `%` expands to the current file path
-        ed.execute_ex_command("!cat %").await;
+        #[cfg(windows)]
+        let read_cmd = "!type %";
+        #[cfg(not(windows))]
+        let read_cmd = "!cat %";
+        ed.execute_ex_command(read_cmd).await;
         assert_eq!(ed.status_message, "world");
 
         // 3. `:!!` repeats the previous shell command
@@ -18642,7 +18708,11 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(ed.status_message, "world");
 
         // 4. Multi-line output opens a scratch buffer
-        ed.execute_ex_command("!printf 'one\\ntwo\\nthree\\n'").await;
+        #[cfg(windows)]
+        let multiline_cmd = "!(echo one&echo two&echo three)";
+        #[cfg(not(windows))]
+        let multiline_cmd = "!printf 'one\\ntwo\\nthree\\n'";
+        ed.execute_ex_command(multiline_cmd).await;
         assert!(matches!(ed.active().kind, BufferKind::Scratch(ref s) if s.starts_with('!')));
         assert_eq!(ed.active().text(), "one\ntwo\nthree\n");
 
@@ -18650,9 +18720,13 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.execute_ex_command("!exit 7").await;
         assert!(ed.status_message.contains("7"));
 
-        // 6. Running `:!touch` in Oil executes in Oil dir and refreshes Oil buffer
+        // 6. Running `:!` in Oil executes in Oil dir and refreshes Oil buffer
         ed.open_oil(root, true).unwrap();
-        ed.execute_ex_command("!touch from_bang.txt").await;
+        #[cfg(windows)]
+        let create_cmd = "!type nul > from_bang.txt";
+        #[cfg(not(windows))]
+        let create_cmd = "!touch from_bang.txt";
+        ed.execute_ex_command(create_cmd).await;
         assert!(root.join("from_bang.txt").is_file());
         assert!(ed.active().text().contains("from_bang.txt"));
     }

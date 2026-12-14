@@ -56,7 +56,8 @@ def parse_entry(lang):
         "location": loc.group(1) if loc else None,
     }
 
-ext = "dylib" if sys.platform == "darwin" else "so"
+ext = "dylib" if sys.platform == "darwin" else ("dll" if sys.platform in ("win32", "msys", "cygwin") else "so")
+pic_flag = [] if sys.platform in ("win32", "msys", "cygwin") else ["-fPIC"]
 
 for lang in langs:
     info = parse_entry(lang)
@@ -79,7 +80,7 @@ for lang in langs:
     out_so = os.path.join(out_dir, f"{lang}.{ext}")
     objs = []
     parser_obj = os.path.join(build_dir, f"{lang}_parser.o")
-    subprocess.check_call([cc_bin, "-O2", "-fPIC", "-I", src_dir, "-c", parser_c, "-o", parser_obj])
+    subprocess.check_call([cc_bin, "-O2", *pic_flag, "-I", src_dir, "-c", parser_c, "-o", parser_obj])
     objs.append(parser_obj)
 
     scanner_c = os.path.join(src_dir, "scanner.c")
@@ -87,11 +88,11 @@ for lang in langs:
     linker = cc_bin
     if os.path.isfile(scanner_c):
         sobj = os.path.join(build_dir, f"{lang}_scanner.o")
-        subprocess.check_call([cc_bin, "-O2", "-fPIC", "-I", src_dir, "-c", scanner_c, "-o", sobj])
+        subprocess.check_call([cc_bin, "-O2", *pic_flag, "-I", src_dir, "-c", scanner_c, "-o", sobj])
         objs.append(sobj)
     elif os.path.isfile(scanner_cc):
         sobj = os.path.join(build_dir, f"{lang}_scanner.o")
-        subprocess.check_call([cxx_bin, "-O2", "-fPIC", "-std=c++14", "-I", src_dir, "-c", scanner_cc, "-o", sobj])
+        subprocess.check_call([cxx_bin, "-O2", *pic_flag, "-std=c++14", "-I", src_dir, "-c", scanner_cc, "-o", sobj])
         objs.append(sobj)
         linker = cxx_bin
 

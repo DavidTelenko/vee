@@ -1256,6 +1256,10 @@ mod tests {
         let (c_read, c_write) = tokio::io::split(client_io);
         let (s_read, mut s_write) = tokio::io::split(server_io);
 
+        let root_dir = std::env::temp_dir();
+        let test_file = root_dir.join("vee_lsp_test.rs");
+        let server_uri = path_to_uri(&test_file).unwrap();
+
         // Mock LSP server task
         tokio::spawn(async move {
             let mut reader = BufReader::new(s_read);
@@ -1288,7 +1292,7 @@ mod tests {
                             "jsonrpc": "2.0",
                             "method": "textDocument/publishDiagnostics",
                             "params": {
-                                "uri": "file:///tmp/test.rs",
+                                "uri": server_uri,
                                 "diagnostics": [{
                                     "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } },
                                     "severity": 1,
@@ -1307,10 +1311,10 @@ mod tests {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = LspClient::from_streams("rust", c_write, c_read, tx);
-        client.initialize(Path::new("/tmp")).await.unwrap();
+        client.initialize(&root_dir).await.unwrap();
 
         let hover = client
-            .hover(Path::new("/tmp/test.rs"), 0, 0)
+            .hover(&test_file, 0, 0)
             .await
             .unwrap();
         assert_eq!(hover.as_deref(), Some("fn main()"));
