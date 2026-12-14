@@ -333,6 +333,7 @@ impl Editor {
                     vec![
                         item("w", "Word"),
                         item("W", "WORD"),
+                        item("s", "Subword"),
                         item("(", "Parentheses ()"),
                         item("[", "Brackets []"),
                         item("{", "Braces {}"),

@@ -780,7 +780,7 @@ pub fn word_range_at(rope: &Rope, pos: usize, big_word: bool) -> Option<(usize, 
     Some((start, end))
 }
 
-/// Neovim text objects: `iw`/`aw`, `iW`/`aW`, `i"`/`a"`, `i'`/`a'`, `i`/`a`, `i(`/`)`, `i[`/`]`, `i{`/`}`, `i<`/`>`, `ip`/`ap`.
+/// Neovim text objects: `iw`/`aw`, `iW`/`aW`, `is`/`as` (subword), `i"`/`a"`, `i'`/`a'`, `i`/`a`, `i(`/`)`, `i[`/`]`, `i{`/`}`, `i<`/`>`, `ip`/`ap`.
 pub fn text_object_range(
     rope: &Rope,
     pos: usize,
@@ -818,6 +818,7 @@ pub fn text_object_range(
             }
             Some((start, end))
         }
+        's' => subword_text_object(rope, pos, inner),
         '"' | '\'' | '`' => quote_text_object(rope, pos, obj, inner),
         'j' | 'q' => any_quote_text_object(rope, pos, inner),
         '(' | ')' | 'b' => pair_text_object(rope, pos, '(', ')', inner),
@@ -1225,6 +1226,87 @@ impl Default for SpiderOptions {
     }
 }
 
+/// Returns the exclusive end index of the alphanumeric subword starting at `start`.
+/// Shared between `nvim-spider` subword motions and `is`/`as` subword text objects.
+fn next_subword_end(chars: &[char], start: usize) -> usize {
+    let n = chars.len();
+    let ch = chars[start];
+    let mut i = start;
+    if ch.is_ascii_digit() {
+        while i < n && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else if ch.is_uppercase() {
+        let mut upper_end = i;
+        while upper_end < n && chars[upper_end].is_uppercase() {
+            upper_end += 1;
+        }
+        let upper_len = upper_end - i;
+        if upper_len == 1 {
+            i = upper_end;
+            while i < n && chars[i].is_lowercase() {
+                i += 1;
+            }
+        } else if upper_end < n && chars[upper_end].is_lowercase() {
+            i = upper_end - 1;
+        } else {
+            i = upper_end;
+        }
+    } else {
+        while i < n && chars[i].is_alphabetic() && !chars[i].is_uppercase() {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Subword text object (`is` / `as`), matching `nvim-various-textobjs` `subword`:
+/// selects camelCase / PascalCase / snake_case / kebab-case / ACRONYM / digit subwords.
+/// For `inner == false` (`as`), includes a trailing `_`/`-` if present, or a leading `_`/`-`
+/// when on the final segment of a snake_case or kebab-case identifier.
+fn subword_text_object(rope: &Rope, pos: usize, inner: bool) -> Option<(usize, usize)> {
+    let line_idx = rope.char_to_line(pos);
+    let line_start = rope.line_to_char(line_idx);
+    let col = pos.saturating_sub(line_start);
+
+    let slice = rope.line(line_idx);
+    let chars: Vec<char> = slice
+        .chars()
+        .take_while(|&c| c != '\n' && c != '\r')
+        .collect();
+    let n = chars.len();
+    if n == 0 {
+        return None;
+    }
+
+    let mut i = 0;
+    let mut chosen: Option<(usize, usize)> = None;
+    while i < n {
+        if chars[i].is_alphanumeric() {
+            let start = i;
+            let end = next_subword_end(&chars, start);
+            if col < end {
+                chosen = Some((start, end));
+                break;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+
+    let (mut start, mut end) = chosen?;
+    if !inner {
+        let is_sep = |c: char| c == '_' || c == '-';
+        if end < n && is_sep(chars[end]) {
+            end += 1;
+        } else if start > 0 && is_sep(chars[start - 1]) {
+            start -= 1;
+        }
+    }
+    Some((line_start + start, line_start + end))
+}
+
 /// Tokenizes a single line (without trailing newline) into `(start_col, end_col)` inclusive-exclusive
 /// char offsets according to `nvim-spider` rules, reusing `chars` and `tokens` buffers to avoid allocations.
 fn spider_line_tokens_into(
@@ -1248,31 +1330,7 @@ fn spider_line_tokens_into(
         if ch.is_alphanumeric() || (!opts.subword_movement && ch == '_') {
             let start = i;
             if opts.subword_movement {
-                if ch.is_ascii_digit() {
-                    while i < n && chars[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                } else if ch.is_uppercase() {
-                    let mut upper_end = i;
-                    while upper_end < n && chars[upper_end].is_uppercase() {
-                        upper_end += 1;
-                    }
-                    let upper_len = upper_end - i;
-                    if upper_len == 1 {
-                        i = upper_end;
-                        while i < n && chars[i].is_lowercase() {
-                            i += 1;
-                        }
-                    } else if upper_end < n && chars[upper_end].is_lowercase() {
-                        i = upper_end - 1;
-                    } else {
-                        i = upper_end;
-                    }
-                } else {
-                    while i < n && chars[i].is_alphabetic() && !chars[i].is_uppercase() {
-                        i += 1;
-                    }
-                }
+                i = next_subword_end(chars, start);
             } else {
                 while i < n && (chars[i].is_alphanumeric() || chars[i] == '_') {
                     i += 1;
@@ -1744,5 +1802,53 @@ mod tests {
         assert_eq!(word_backward_in_line(&rope4, 7), 4);
         assert_eq!(word_backward_in_line(&rope4, 4), 3);
         assert_eq!(word_backward_in_line(&rope4, 3), 0);
+    }
+
+    #[test]
+    fn subword_text_object_inner_and_around() {
+        let slice = |s: &str, pos: usize, inner: bool| -> Option<String> {
+            let r = Rope::from_str(s);
+            let (a, b) = text_object_range(&r, pos, inner, 's')?;
+            Some(r.slice(a..b).to_string())
+        };
+
+        // camelCase & PascalCase
+        assert_eq!(slice("camelCaseWord", 1, true).as_deref(), Some("camel"));
+        assert_eq!(slice("camelCaseWord", 5, true).as_deref(), Some("Case"));
+        assert_eq!(slice("camelCaseWord", 10, true).as_deref(), Some("Word"));
+        assert_eq!(slice("camelCaseWord", 5, false).as_deref(), Some("Case"));
+
+        // Acronyms
+        assert_eq!(slice("XMLHttpRequest", 0, true).as_deref(), Some("XML"));
+        assert_eq!(slice("XMLHttpRequest", 3, true).as_deref(), Some("Http"));
+        assert_eq!(slice("XMLHttpRequest", 8, true).as_deref(), Some("Request"));
+
+        // snake_case: `as` takes trailing `_`, or leading `_` on final segment
+        assert_eq!(slice("snake_case_name", 2, true).as_deref(), Some("snake"));
+        assert_eq!(slice("snake_case_name", 2, false).as_deref(), Some("snake_"));
+        assert_eq!(slice("snake_case_name", 7, true).as_deref(), Some("case"));
+        assert_eq!(slice("snake_case_name", 7, false).as_deref(), Some("case_"));
+        assert_eq!(slice("snake_case_name", 12, true).as_deref(), Some("name"));
+        assert_eq!(slice("snake_case_name", 12, false).as_deref(), Some("_name"));
+
+        // kebab-case: `as` takes trailing `-`, or leading `-` on final segment
+        assert_eq!(slice("kebab-case-id", 1, true).as_deref(), Some("kebab"));
+        assert_eq!(slice("kebab-case-id", 1, false).as_deref(), Some("kebab-"));
+        assert_eq!(slice("kebab-case-id", 11, true).as_deref(), Some("id"));
+        assert_eq!(slice("kebab-case-id", 11, false).as_deref(), Some("-id"));
+
+        // Digits & single-char subwords
+        assert_eq!(slice("foo123_bar", 4, true).as_deref(), Some("123"));
+        assert_eq!(slice("foo123_bar", 4, false).as_deref(), Some("123_"));
+        assert_eq!(slice("xSide", 0, true).as_deref(), Some("x"));
+
+        // Cursor on separator or leading whitespace jumps to upcoming subword
+        assert_eq!(slice("snake_case", 5, true).as_deref(), Some("case"));
+        assert_eq!(slice("snake_case", 5, false).as_deref(), Some("_case"));
+        assert_eq!(slice("   my_var", 0, true).as_deref(), Some("my"));
+        assert_eq!(slice("   my_var", 0, false).as_deref(), Some("my_"));
+
+        // Empty / no subwords on line
+        assert_eq!(slice("   ---  ", 1, true), None);
     }
 }

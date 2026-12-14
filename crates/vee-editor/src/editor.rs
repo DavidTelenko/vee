@@ -19571,4 +19571,43 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn e2e_subword_visual_motions_vis_and_vas() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("subword.rs");
+        std::fs::write(&file, "let camelCaseName = snake_case_end;\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Move onto `Case` in `camelCaseName` (col 9) and run `visd` -> deletes only `Case`
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(9));
+        send_keys(&mut ed, &[key('v'), key('i'), key('s')]).await;
+        assert_eq!(ed.mode, Mode::Visual);
+        let c = ed.active().cursors.primary();
+        assert_eq!((c.anchor, c.head), (9, 12)); // "Case" inclusive
+        send_keys(&mut ed, &[key('d')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "let camelName = snake_case_end;\n");
+
+        // Move onto `snake` and run `vasd` -> deletes `snake_`
+        let snake_col = ed.active().text().find("snake").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(snake_col + 2));
+        send_keys(&mut ed, &[key('v'), key('a'), key('s'), key('d')]).await;
+        assert_eq!(ed.active().text(), "let camelName = case_end;\n");
+
+        // Move onto `end` (last segment) and run `vasd` -> deletes `_end`
+        let end_col = ed.active().text().find("end").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(end_col + 1));
+        send_keys(&mut ed, &[key('v'), key('a'), key('s'), key('d')]).await;
+        assert_eq!(ed.active().text(), "let camelName = case;\n");
+    }
 }
