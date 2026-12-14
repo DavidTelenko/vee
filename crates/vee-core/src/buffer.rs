@@ -239,6 +239,22 @@ impl Buffer {
         self.dirty = false;
     }
 
+    pub fn begin_undo_group(&mut self) {
+        self.undo_tree.begin_group();
+    }
+
+    pub fn break_undo_group(&mut self) {
+        self.undo_tree.break_group();
+    }
+
+    pub fn end_undo_group(&mut self) {
+        self.undo_tree.end_group();
+    }
+
+    pub fn set_current_undo_cursors_before(&mut self, cursors: CursorSet) {
+        self.undo_tree.set_current_cursors_before(cursors);
+    }
+
     pub fn line_count(&self) -> usize {
         crate::motion::effective_line_count(&self.rope)
     }

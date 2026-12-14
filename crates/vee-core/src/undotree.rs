@@ -25,9 +25,27 @@ pub struct UndoNode {
     pub timestamp_secs: u64,
     pub forward: Transaction,
     pub inverse: Transaction,
+    #[serde(default)]
+    pub extra_steps: Vec<(Transaction, Transaction)>,
     pub cursors_before: CursorSet,
     pub cursors_after: CursorSet,
     pub label: String,
+}
+
+impl UndoNode {
+    fn apply_forward(&self, rope: &mut Rope) {
+        self.forward.apply(rope);
+        for (fwd, _) in &self.extra_steps {
+            fwd.apply(rope);
+        }
+    }
+
+    fn apply_inverse(&self, rope: &mut Rope) {
+        for (_, inv) in self.extra_steps.iter().rev() {
+            inv.apply(rope);
+        }
+        self.inverse.apply(rope);
+    }
 }
 
 /// Non-linear branching buffer history (undotree).
@@ -37,6 +55,10 @@ pub struct UndoTree {
     nodes: Vec<UndoNode>,
     current: UndoNodeId,
     saved_node: UndoNodeId,
+    #[serde(skip)]
+    in_group: bool,
+    #[serde(skip)]
+    active_group: Option<UndoNodeId>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,6 +84,7 @@ impl UndoTree {
             timestamp_secs: now_secs(),
             forward: Transaction::empty(),
             inverse: Transaction::empty(),
+            extra_steps: Vec::new(),
             cursors_before: CursorSet::default(),
             cursors_after: CursorSet::default(),
             label: "initial".to_string(),
@@ -70,6 +93,35 @@ impl UndoTree {
             nodes: vec![root],
             current: UndoNodeId(0),
             saved_node: UndoNodeId(0),
+            in_group: false,
+            active_group: None,
+        }
+    }
+
+    /// Starts an undo block (e.g. entering Insert mode). All subsequent edits
+    /// until `end_group()` or `break_group()` coalesce into a single `UndoNode`.
+    pub fn begin_group(&mut self) {
+        self.in_group = true;
+        self.active_group = None;
+    }
+
+    /// Breaks the current undo block (e.g. `<C-g>u` or insert-mode cursor move)
+    /// while remaining in group mode so the next edit starts a fresh `UndoNode`.
+    pub fn break_group(&mut self) {
+        self.active_group = None;
+    }
+
+    /// Ends the current undo block (e.g. leaving Insert mode).
+    pub fn end_group(&mut self) {
+        self.in_group = false;
+        self.active_group = None;
+    }
+
+    /// Overrides `cursors_before` on the current node (e.g. for `o` which temporarily
+    /// repositions the cursor to EOL before inserting the newline).
+    pub fn set_current_cursors_before(&mut self, cursors: CursorSet) {
+        if let Some(node) = self.nodes.get_mut(self.current.0) {
+            node.cursors_before = cursors;
         }
     }
 
@@ -98,6 +150,8 @@ impl UndoTree {
     }
 
     /// Records a new edit as a child of `self.current`, preserving any existing sibling branches.
+    /// When an undo group is active (`begin_group()`), edits after the first coalesce into the
+    /// active group node until `break_group()` or `end_group()` is called.
     pub fn record(
         &mut self,
         forward: Transaction,
@@ -106,6 +160,17 @@ impl UndoTree {
         cursors_after: CursorSet,
         label: impl Into<String>,
     ) -> UndoNodeId {
+        if self.in_group
+            && let Some(group_id) = self.active_group
+            && group_id == self.current
+        {
+            let node = &mut self.nodes[group_id.0];
+            node.extra_steps.push((forward, inverse));
+            node.cursors_after = cursors_after;
+            node.timestamp_secs = now_secs();
+            return group_id;
+        }
+
         let new_id = UndoNodeId(self.nodes.len());
         let parent_id = self.current;
 
@@ -117,6 +182,7 @@ impl UndoTree {
             timestamp_secs: now_secs(),
             forward,
             inverse,
+            extra_steps: Vec::new(),
             cursors_before,
             cursors_after,
             label: label.into(),
@@ -127,27 +193,30 @@ impl UndoTree {
         parent.children.push(new_id);
         parent.active_child = Some(new_id);
         self.current = new_id;
+        if self.in_group {
+            self.active_group = Some(new_id);
+        }
         new_id
     }
 
     /// Standard Neovim `u`: steps up to parent node.
     pub fn undo(&mut self, rope: &mut Rope) -> Option<CursorSet> {
+        self.active_group = None;
         let cur = &self.nodes[self.current.0];
         let parent = cur.parent?;
-        let inv = cur.inverse.clone();
         let cursors = cur.cursors_before.clone();
-        inv.apply(rope);
+        cur.apply_inverse(rope);
         self.current = parent;
         Some(cursors)
     }
 
     /// Standard Neovim `<C-r>`: steps down to active child node.
     pub fn redo(&mut self, rope: &mut Rope) -> Option<CursorSet> {
+        self.active_group = None;
         let child_id = self.nodes[self.current.0].active_child?;
         let child = &self.nodes[child_id.0];
-        let fwd = child.forward.clone();
         let cursors = child.cursors_after.clone();
-        fwd.apply(rope);
+        child.apply_forward(rope);
         self.current = child_id;
         Some(cursors)
     }
@@ -173,6 +242,7 @@ impl UndoTree {
 
     /// Jumps from `self.current` to any `target` node in the tree via Lowest Common Ancestor.
     pub fn jump_to(&mut self, rope: &mut Rope, target: UndoNodeId) -> Option<CursorSet> {
+        self.active_group = None;
         if target.0 >= self.nodes.len() || target == self.current {
             return None;
         }
@@ -194,7 +264,7 @@ impl UndoTree {
         // Undo from current up to LCA
         for &node_id in path_cur[lca_pos + 1..].iter().rev() {
             let node = &self.nodes[node_id.0];
-            node.inverse.apply(rope);
+            node.apply_inverse(rope);
             final_cursors = Some(node.cursors_before.clone());
         }
 
@@ -204,7 +274,7 @@ impl UndoTree {
             let child_id = window[1];
             self.nodes[parent_id.0].active_child = Some(child_id);
             let child = &self.nodes[child_id.0];
-            child.forward.apply(rope);
+            child.apply_forward(rope);
             final_cursors = Some(child.cursors_after.clone());
         }
 
@@ -358,11 +428,15 @@ impl UndoTree {
 
     fn short_summary(&self, id: UndoNodeId) -> String {
         let node = &self.nodes[id.0];
-        if id.0 == 0 || node.forward.is_empty() {
+        if id.0 == 0 || (node.forward.is_empty() && node.extra_steps.is_empty()) {
             return String::new();
         }
-        let ins: usize = node.forward.changes().iter().map(|c| c.insert_char_len()).sum();
-        let del: usize = node.forward.changes().iter().map(|c| c.to - c.from).sum();
+        let mut ins: usize = node.forward.changes().iter().map(|c| c.insert_char_len()).sum();
+        let mut del: usize = node.forward.changes().iter().map(|c| c.to - c.from).sum();
+        for (fwd, _) in &node.extra_steps {
+            ins += fwd.changes().iter().map(|c| c.insert_char_len()).sum::<usize>();
+            del += fwd.changes().iter().map(|c| c.to - c.from).sum::<usize>();
+        }
         format!(" (+{ins}/-{del})")
     }
 }
@@ -567,6 +641,73 @@ mod tests {
         assert!(UndoTree::from_compressed_bytes(b"corrupt", &saved_text).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn undo_grouping_coalesces_edits_and_respects_breaks() {
+        let mut rope = Rope::from_str("hi");
+        let mut tree = UndoTree::new();
+
+        // Group 1: type " world" one char at a time
+        tree.begin_group();
+        for ch in " world".chars() {
+            let pos = rope.len_chars();
+            let tx = Transaction::from_changes(vec![Change::insert(pos, ch.to_string())]);
+            let (inv, _) = tx.apply(&mut rope);
+            tree.record(
+                tx,
+                inv,
+                CursorSet::single(Cursor::point(pos)),
+                CursorSet::single(Cursor::point(pos + 1)),
+                "type",
+            );
+        }
+        // Break group mid-session, then type "!"
+        tree.break_group();
+        let pos = rope.len_chars();
+        let tx = Transaction::from_changes(vec![Change::insert(pos, "!")]);
+        let (inv, _) = tx.apply(&mut rope);
+        tree.record(
+            tx,
+            inv,
+            CursorSet::single(Cursor::point(pos)),
+            CursorSet::single(Cursor::point(pos + 1)),
+            "type",
+        );
+        tree.end_group();
+
+        // Empty group creates no node
+        let nodes_before_empty = tree.nodes().len();
+        tree.begin_group();
+        tree.end_group();
+        assert_eq!(tree.nodes().len(), nodes_before_empty);
+
+        // Should have root + 2 grouped nodes (not 8!)
+        assert_eq!(tree.nodes().len(), 3);
+        assert_eq!(rope.to_string(), "hi world!");
+
+        // First undo removes only "!"
+        tree.undo(&mut rope).unwrap();
+        assert_eq!(rope.to_string(), "hi world");
+
+        // Second undo removes all of " world" in one step
+        tree.undo(&mut rope).unwrap();
+        assert_eq!(rope.to_string(), "hi");
+
+        // Redo restores " world" then "!"
+        tree.redo(&mut rope).unwrap();
+        assert_eq!(rope.to_string(), "hi world");
+        tree.redo(&mut rope).unwrap();
+        assert_eq!(rope.to_string(), "hi world!");
+
+        // Compressed undofile round-trip preserves grouped extra_steps
+        let bytes = tree.to_compressed_bytes(&rope.to_string()).unwrap();
+        let mut loaded = UndoTree::from_compressed_bytes(&bytes, &rope.to_string()).unwrap();
+        let mut rope2 = rope.clone();
+        loaded.undo(&mut rope2).unwrap();
+        assert_eq!(rope2.to_string(), "hi world");
+        loaded.undo(&mut rope2).unwrap();
+        assert_eq!(rope2.to_string(), "hi");
     }
 }
 

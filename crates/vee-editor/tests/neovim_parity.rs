@@ -87,6 +87,7 @@ for _, c in ipairs(cases) do
   vim.bo.cindent = false
   vim.fn.setreg('"', '')
   vim.api.nvim_buf_set_lines(0, 0, -1, false, c.lines)
+  vim.cmd("let &ul = &ul")
   vim.api.nvim_win_set_cursor(0, {1, 0})
 
   local termcodes = vim.api.nvim_replace_termcodes(c.keys, true, false, true)
@@ -272,6 +273,11 @@ async fn cross_test_baseline_motions_against_real_neovim() {
         Case { name: "op_x_X_tilde", text: "abcdef", keys: "2lxX~", check_reg: false },
         Case { name: "op_D_eol", text: "hello world", keys: "wD", check_reg: true },
         Case { name: "op_join_J", text: "hello\n   world", keys: "J", check_reg: false },
+
+        // Insert-mode undo grouping
+        Case { name: "undo_insert_session", text: "hello", keys: "A world<Esc>u", check_reg: false },
+        Case { name: "undo_open_line_session", text: "hello", keys: "osecond<Esc>u", check_reg: false },
+        Case { name: "undo_change_word_session", text: "one two", keys: "cwONE<Esc>u", check_reg: false },
     ];
 
     let Some(nvim_results) = run_nvim_oracle(&cases) else {

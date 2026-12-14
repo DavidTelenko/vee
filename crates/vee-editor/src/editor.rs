@@ -2402,6 +2402,7 @@ impl Editor {
                 }
                 KeyAction::NormalMode => {
                     if self.mode == Mode::Insert {
+                        self.active_mut().end_undo_group();
                         self.mode = Mode::Normal;
                         self.finish_edit_recording();
                         self.cmp = None;
@@ -4034,11 +4035,13 @@ impl Editor {
             // Insert mode entry (works simultaneously for all cursors!)
             KeyCode::Char('i') => {
                 self.start_edit_recording(key);
+                self.active_mut().begin_undo_group();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('a') => {
                 self.start_edit_recording(key);
                 self.move_all_cursors(|rope, c| motion::move_right(rope, c.head, 1, true));
+                self.active_mut().begin_undo_group();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('I') => {
@@ -4047,6 +4050,7 @@ impl Editor {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_first_non_blank(rope, l)
                 });
+                self.active_mut().begin_undo_group();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('A') => {
@@ -4055,20 +4059,25 @@ impl Editor {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_last_char(rope, l, true)
                 });
+                self.active_mut().begin_undo_group();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('o') => {
                 self.start_edit_recording(key);
+                let orig_cursors = self.active().cursors.clone();
+                self.active_mut().begin_undo_group();
                 // Move cursors to end of line first, then reuse Insert-mode smart `<CR>` rules
                 self.move_all_cursors(|rope, c| {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_last_char(rope, l, true)
                 });
                 self.insert_newline_at_cursors("open line below");
+                self.active_mut().set_current_undo_cursors_before(orig_cursors);
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('O') => {
                 self.start_edit_recording(key);
+                self.active_mut().begin_undo_group();
                 let changes: Vec<Change> = self
                     .active()
                     .cursors
@@ -4762,18 +4771,21 @@ impl Editor {
         match self.pending.clone() {
             Pending::InsertCtrlG => {
                 self.pending = Pending::None;
-                if self.config.surround.enabled {
-                    match key.code {
-                        KeyCode::Char('s') => {
-                            self.pending = Pending::SurroundInsert { linewise: false };
-                            return;
-                        }
-                        KeyCode::Char('S') => {
-                            self.pending = Pending::SurroundInsert { linewise: true };
-                            return;
-                        }
-                        _ => {}
+                match key.code {
+                    KeyCode::Char('u') => {
+                        // Neovim `<C-g>u`: break current undo sequence inside Insert mode
+                        self.active_mut().break_undo_group();
+                        return;
                     }
+                    KeyCode::Char('s') if self.config.surround.enabled => {
+                        self.pending = Pending::SurroundInsert { linewise: false };
+                        return;
+                    }
+                    KeyCode::Char('S') if self.config.surround.enabled => {
+                        self.pending = Pending::SurroundInsert { linewise: true };
+                        return;
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -4792,13 +4804,14 @@ impl Editor {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if self.config.surround.enabled && key.code == KeyCode::Char('g') {
+            if key.code == KeyCode::Char('g') {
                 self.pending = Pending::InsertCtrlG;
                 return;
             }
             if key.modifiers.contains(KeyModifiers::SHIFT)
                 && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
             {
+                self.active_mut().end_undo_group();
                 self.mode = Mode::Normal;
                 self.execute_ex_command("q").await;
                 return;
@@ -4806,6 +4819,7 @@ impl Editor {
             match key.code {
                 KeyCode::Char('k') | KeyCode::Char('j') => return,
                 KeyCode::Char('W') => {
+                    self.active_mut().end_undo_group();
                     self.mode = Mode::Normal;
                     self.execute_ex_command("q").await;
                     return;
@@ -4825,12 +4839,14 @@ impl Editor {
                     return;
                 }
                 KeyCode::Left => {
+                    self.active_mut().break_undo_group();
                     self.move_all_cursors(|rope, c| {
                         motion::move_word_backward(rope, c.head, 1, false)
                     });
                     return;
                 }
                 KeyCode::Right => {
+                    self.active_mut().break_undo_group();
                     self.move_all_cursors(|rope, c| {
                         motion::move_word_forward(rope, c.head, 1, false)
                     });
@@ -4841,16 +4857,19 @@ impl Editor {
         }
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
-                // Insert-mode navigation (keymaps.lua)
+                // Insert-mode navigation (keymaps.lua) — breaks undo sequence per `:help ins-undo`
                 KeyCode::Char('h') => {
+                    self.active_mut().break_undo_group();
                     self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
                     return;
                 }
                 KeyCode::Char('l') => {
+                    self.active_mut().break_undo_group();
                     self.move_all_cursors(|rope, c| motion::move_right(rope, c.head, 1, true));
                     return;
                 }
                 KeyCode::Char('k') => {
+                    self.active_mut().break_undo_group();
                     let wrap_w = self.active_wrap_width();
                     self.move_all_cursors_keep_sticky(|rope, c| {
                         if let Some(w) = wrap_w {
@@ -4862,6 +4881,7 @@ impl Editor {
                     return;
                 }
                 KeyCode::Char('j') => {
+                    self.active_mut().break_undo_group();
                     let wrap_w = self.active_wrap_width();
                     self.move_all_cursors_keep_sticky(|rope, c| {
                         if let Some(w) = wrap_w {
@@ -4873,12 +4893,14 @@ impl Editor {
                     return;
                 }
                 KeyCode::Char('b') => {
+                    self.active_mut().break_undo_group();
                     self.move_all_cursors(|rope, c| {
                         motion::move_word_backward(rope, c.head, 1, false)
                     });
                     return;
                 }
                 KeyCode::Char('w') => {
+                    self.active_mut().break_undo_group();
                     self.move_all_cursors(|rope, c| {
                         motion::move_word_forward(rope, c.head, 1, false)
                     });
@@ -4907,6 +4929,7 @@ impl Editor {
 
         match (key.modifiers, key.code) {
             (_, KeyCode::Esc) => {
+                self.active_mut().end_undo_group();
                 self.mode = Mode::Normal;
                 self.finish_edit_recording();
                 self.cmp = None;
@@ -4916,12 +4939,15 @@ impl Editor {
                 self.clamp_normal_cursors();
             }
             (_, KeyCode::Left) => {
+                self.active_mut().break_undo_group();
                 self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
             }
             (_, KeyCode::Right) => {
+                self.active_mut().break_undo_group();
                 self.move_all_cursors(|rope, c| motion::move_right(rope, c.head, 1, true));
             }
             (_, KeyCode::Up) => {
+                self.active_mut().break_undo_group();
                 let wrap_w = self.active_wrap_width();
                 self.move_all_cursors_keep_sticky(|rope, c| {
                     if let Some(w) = wrap_w {
@@ -4932,6 +4958,7 @@ impl Editor {
                 });
             }
             (_, KeyCode::Down) => {
+                self.active_mut().break_undo_group();
                 let wrap_w = self.active_wrap_width();
                 self.move_all_cursors_keep_sticky(|rope, c| {
                     if let Some(w) = wrap_w {
@@ -4942,12 +4969,14 @@ impl Editor {
                 });
             }
             (_, KeyCode::Home) => {
+                self.active_mut().break_undo_group();
                 self.move_all_cursors(|rope, c| {
                     let line = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_start_char(rope, line)
                 });
             }
             (_, KeyCode::End) => {
+                self.active_mut().break_undo_group();
                 self.move_all_cursors(|rope, c| {
                     let line = rope.char_to_line(c.head.min(rope.len_chars()));
                     motion::line_last_char(rope, line, true)
@@ -5587,10 +5616,12 @@ impl Editor {
             // Visual-Block simultaneous multi-cursor `I` / `A`!
             KeyCode::Char('I') if self.mode == Mode::VisualBlock => {
                 self.spawn_visual_block_cursors(false);
+                self.active_mut().begin_undo_group();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('A') if self.mode == Mode::VisualBlock => {
                 self.spawn_visual_block_cursors(true);
+                self.active_mut().begin_undo_group();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('J') => {
@@ -5692,6 +5723,9 @@ impl Editor {
             }
             Operator::Delete | Operator::Change => {
                 self.register_write_delete(reg, content);
+                if op == Operator::Change {
+                    self.active_mut().begin_undo_group();
+                }
                 let changes = ranges
                     .into_iter()
                     .map(|(s, e)| Change::delete(s, e))
@@ -6736,6 +6770,7 @@ impl Editor {
             }
             Operator::Change => {
                 self.register_write_delete(reg, content);
+                self.active_mut().begin_undo_group();
                 let changes: Vec<Change> = delete_ranges
                     .into_iter()
                     .filter(|(s, e)| s < e)
@@ -6910,6 +6945,7 @@ impl Editor {
             }
             Operator::Change => {
                 self.register_write_delete(reg, content);
+                self.active_mut().begin_undo_group();
                 let changes = ranges
                     .into_iter()
                     .map(|(s, e)| Change::delete(s, e))
@@ -7536,6 +7572,7 @@ impl Editor {
         };
         if !cursors.is_empty() {
             self.active_mut().cursors = CursorSet::from_cursors(cursors, 0);
+            self.active_mut().begin_undo_group();
             self.mode = Mode::Insert;
             self.start_edit_recording(KeyEvent::new(
                 KeyCode::Char(if append { 'A' } else { 'I' }),
@@ -11416,7 +11453,7 @@ mod tests {
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         assert_eq!(ed.active().cursors.len(), 1);
 
-        // Undo back to before "t" and create a divergent branch ("rusx")
+        // Undo the entire grouped "rust" insert back to "foo bar foo baz foo" and create a divergent branch
         send_keys(
             &mut ed,
             &[
@@ -11427,7 +11464,7 @@ mod tests {
             ],
         )
         .await;
-        assert!(ed.active().text().contains("rusX"));
+        assert!(ed.active().text().contains("fXoo"));
 
         // Non-linear time-travel with `g-` jumps back to the "rust" branch!
         send_keys(&mut ed, &[key('g'), key('-')]).await;
@@ -17211,5 +17248,100 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.render(&mut surface);
         assert_ne!(surface.cell_at(0, 4).unwrap().ch, '│');
         assert_ne!(surface.cell_at(6, 4).unwrap().ch, '│');
+    }
+
+    #[tokio::test]
+    async fn e2e_insert_mode_undo_grouping_and_breaks() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("undo.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Insert session (" world") undone in a single `u`, redone in a single `<C-r>`
+        send_keys(
+            &mut ed,
+            &[
+                key('A'),
+                key(' '),
+                key('w'),
+                key('o'),
+                key('r'),
+                key('l'),
+                key('d'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "hello world");
+
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "hello");
+
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)]).await;
+        assert_eq!(ed.active().text(), "hello world");
+
+        // 2. `o` + typed text undone in a single `u`
+        send_keys(
+            &mut ed,
+            &[
+                key('o'),
+                key('l'),
+                key('i'),
+                key('n'),
+                key('e'),
+                key('2'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "hello world\nline2");
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "hello world");
+
+        // 3. `<C-g>u` splits an insert session into two undo blocks
+        send_keys(
+            &mut ed,
+            &[
+                key('A'),
+                key('!'),
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                key('u'),
+                key('?'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "hello world!?");
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "hello world!");
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "hello world");
+
+        // 4. Arrow-key movement inside Insert mode breaks undo block
+        send_keys(
+            &mut ed,
+            &[
+                key('A'),
+                key('a'),
+                key('b'),
+                KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                key('X'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "hello worldaXb");
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "hello worldab");
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "hello world");
     }
 }
