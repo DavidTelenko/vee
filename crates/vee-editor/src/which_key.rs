@@ -245,6 +245,7 @@ impl Editor {
                     item("h", "Next Grapple tag"),
                     item("s", "Multicursor add next"),
                     item("n", "Multicursor skip next"),
+                    item("<Space>", "Blank line below"),
                 ],
             ),
             Pending::BracketPrev => (
@@ -257,6 +258,7 @@ impl Editor {
                     item("h", "Prev Grapple tag"),
                     item("s", "Multicursor add prev"),
                     item("n", "Multicursor skip prev"),
+                    item("<Space>", "Blank line above"),
                 ],
             ),
             Pending::HopPrefix => (

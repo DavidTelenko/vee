@@ -172,6 +172,8 @@ pub enum KeyAction {
     GitBlameFile,
     NextGitHunk,
     PrevGitHunk,
+    InsertBlankLineBelow,
+    InsertBlankLineAbove,
 
     // LSP / Diagnostics / Format / Refactor
     LspGotoDefinition,
@@ -332,6 +334,8 @@ impl KeyAction {
             "git_blame_file" => Self::GitBlameFile,
             "next_git_hunk" | "goto_next_change" => Self::NextGitHunk,
             "prev_git_hunk" | "goto_prev_change" => Self::PrevGitHunk,
+            "insert_blank_line_below" => Self::InsertBlankLineBelow,
+            "insert_blank_line_above" => Self::InsertBlankLineAbove,
 
             "lsp_goto_definition" | "goto_definition" => Self::LspGotoDefinition,
             "lsp_references" | "goto_reference" => Self::LspReferences,
@@ -510,6 +514,8 @@ impl KeyAction {
             Self::GitBlameFile => "Blame file".into(),
             Self::NextGitHunk => "Next git hunk".into(),
             Self::PrevGitHunk => "Prev git hunk".into(),
+            Self::InsertBlankLineBelow => "Insert blank line below".into(),
+            Self::InsertBlankLineAbove => "Insert blank line above".into(),
             Self::LspGotoDefinition => "Goto definition".into(),
             Self::LspReferences => "References".into(),
             Self::LspHover => "Hover docs".into(),

@@ -70,6 +70,8 @@ cS = "surround_change_line"
 "[e" = "prev_error"
 "]w" = "next_warning"
 "[w" = "prev_warning"
+"]<Space>" = "insert_blank_line_below"
+"[<Space>" = "insert_blank_line_above"
 
 [keys.normal.g]
 m = "match_brackets"

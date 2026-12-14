@@ -2743,6 +2743,8 @@ impl Editor {
                 KeyAction::GitBlameFile => self.execute_ex_command("Git blame").await,
                 KeyAction::NextGitHunk => self.jump_git_hunk(true),
                 KeyAction::PrevGitHunk => self.jump_git_hunk(false),
+                KeyAction::InsertBlankLineBelow => self.insert_blank_lines(true),
+                KeyAction::InsertBlankLineAbove => self.insert_blank_lines(false),
                 KeyAction::LspGotoDefinition => self.lsp_goto_definition().await,
                 KeyAction::LspReferences => self.lsp_references().await,
                 KeyAction::LspHover => self.lsp_hover().await,
@@ -3546,6 +3548,7 @@ impl Editor {
                     KeyCode::Char('h') => self.grapple_cycle(true).await,
                     KeyCode::Char('s') => self.multicursor_add_occurrence(true),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
+                    KeyCode::Char(' ') => self.insert_blank_lines(true),
                     _ => {}
                 }
                 return;
@@ -3564,6 +3567,7 @@ impl Editor {
                     KeyCode::Char('h') => self.grapple_cycle(false).await,
                     KeyCode::Char('s') => self.multicursor_add_occurrence(false),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
+                    KeyCode::Char(' ') => self.insert_blank_lines(false),
                     _ => {}
                 }
                 return;
@@ -4764,6 +4768,46 @@ impl Editor {
             }
             Err(e) => self.status_message = format!("oil: archive failed: {e}"),
         }
+    }
+
+    fn insert_blank_lines(&mut self, below: bool) {
+        if self.active().readonly {
+            self.status_message = "Buffer is readonly".into();
+            return;
+        }
+        let count = self.count.take().unwrap_or(1).max(1);
+        let newlines = "\n".repeat(count);
+        let rope = &self.active().rope;
+        let len = rope.len_chars();
+        let mut lines: Vec<usize> = self
+            .active()
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| rope.char_to_line(c.head.min(len)))
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+
+        let changes: Vec<Change> = lines
+            .into_iter()
+            .map(|line| {
+                let pos = if below {
+                    motion::line_last_char(rope, line, true)
+                } else {
+                    motion::line_start_char(rope, line)
+                };
+                Change::insert(pos, newlines.clone())
+            })
+            .collect();
+
+        let assoc = if below { Assoc::Before } else { Assoc::After };
+        let label = if below {
+            "blank line below"
+        } else {
+            "blank line above"
+        };
+        self.apply_tx(Transaction::from_changes(changes), label, assoc);
     }
 
     /// Computes how many characters `<Backspace>` in Insert mode should delete:
@@ -17442,5 +17486,47 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.mode = Mode::Insert;
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)]).await;
         assert_eq!(ed.active().rope.line(2).to_string(), "  \n");
+    }
+
+    #[tokio::test]
+    async fn e2e_bracket_space_inserts_blank_lines_below_and_above() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("lines.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Move to "beta" col 2 ('t')
+        send_keys(&mut ed, &[key('j'), key('l'), key('l')]).await;
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 2));
+
+        // `]<Space>` inserts 1 blank line below and keeps cursor at (1, 2) in Normal mode
+        send_keys(&mut ed, &[key(']'), key(' ')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "alpha\nbeta\n\ngamma\n");
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (1, 2));
+
+        // `[<Space>` inserts 1 blank line above and keeps cursor on "beta" col 2 (now line 2)
+        send_keys(&mut ed, &[key('['), key(' ')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "alpha\n\nbeta\n\ngamma\n");
+        assert_eq!(ed.active().cursor_line_col(ed.active().cursors.primary().head), (2, 2));
+
+        // `2]<Space>` inserts 2 blank lines below in a single undoable transaction
+        send_keys(&mut ed, &[key('2'), key(']'), key(' ')]).await;
+        assert_eq!(ed.active().text(), "alpha\n\nbeta\n\n\n\ngamma\n");
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "alpha\n\nbeta\n\ngamma\n");
+
+        // `]o` no longer inserts blank lines
+        send_keys(&mut ed, &[key(']'), key('o')]).await;
+        assert_eq!(ed.active().text(), "alpha\n\nbeta\n\ngamma\n");
     }
 }
