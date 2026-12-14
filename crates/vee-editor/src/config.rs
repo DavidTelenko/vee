@@ -993,6 +993,68 @@ pub struct EditorConfig {
     /// `nvim-autopairs` auto-closing brackets/quotes and smart `<CR>` indentation (`[autopairs]`).
     #[serde(default)]
     pub autopairs: AutopairsConfig,
+    /// Automatic buffer saving configuration (`[auto_save]`).
+    #[serde(default)]
+    pub auto_save: AutoSaveConfig,
+}
+
+/// Trigger policy for automatic file saving (`[auto_save].mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSaveMode {
+    #[default]
+    Off,
+    OnFocusLost,
+    OnInsertLeave,
+    OnModeChange,
+    OnBufferSwitch,
+    AfterDelay,
+}
+
+impl AutoSaveMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Some(Self::Off),
+            "on_focus_lost" | "focus_lost" => Some(Self::OnFocusLost),
+            "on_insert_leave" | "insert_leave" => Some(Self::OnInsertLeave),
+            "on_mode_change" | "mode_change" => Some(Self::OnModeChange),
+            "on_buffer_switch" | "buffer_switch" => Some(Self::OnBufferSwitch),
+            "after_delay" | "delay" => Some(Self::AfterDelay),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::OnFocusLost => "on_focus_lost",
+            Self::OnInsertLeave => "on_insert_leave",
+            Self::OnModeChange => "on_mode_change",
+            Self::OnBufferSwitch => "on_buffer_switch",
+            Self::AfterDelay => "after_delay",
+        }
+    }
+}
+
+/// Configuration for automatic file saving (`[auto_save]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutoSaveConfig {
+    pub mode: AutoSaveMode,
+    /// Debounce delay in milliseconds used when `mode = "after_delay"`.
+    pub delay_ms: u64,
+    /// Run configured formatter on auto-save (skipped while in Insert mode).
+    pub format_on_auto_save: bool,
+}
+
+impl Default for AutoSaveConfig {
+    fn default() -> Self {
+        Self {
+            mode: AutoSaveMode::Off,
+            delay_ms: 1000,
+            format_on_auto_save: false,
+        }
+    }
 }
 
 /// Configuration for built-in `nvim-autopairs` (`[autopairs]`).
@@ -1147,6 +1209,7 @@ impl Default for EditorConfig {
             grapple: GrappleConfig::default(),
             cmp: CmpConfig::default(),
             autopairs: AutopairsConfig::default(),
+            auto_save: AutoSaveConfig::default(),
         }
     }
 }

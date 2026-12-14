@@ -344,6 +344,8 @@ pub struct Editor {
     pub buffer_history_idx: usize,
     pub buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>,
     pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
+    /// Tracks last edit timestamp per buffer for `AutoSaveMode::AfterDelay`.
+    last_edit_at: HashMap<BufferId, std::time::Instant>,
     /// Last disk mtime for which a `W12` prompt was already shown for a buffer, kept separate
     /// from `buffer_mtimes` (read/written mtime) so `:w` still warns after choosing `[O]K`.
     buffer_w12_mtimes: HashMap<BufferId, std::time::SystemTime>,
@@ -518,6 +520,7 @@ impl Editor {
             buffer_history_idx: 0,
             buffer_jumplists: HashMap::new(),
             buffer_mtimes: HashMap::new(),
+            last_edit_at: HashMap::new(),
             buffer_w12_mtimes: HashMap::new(),
             last_mtime_check: std::time::Instant::now(),
             git_index_stamp: git_root.as_deref().map(read_git_index_stamp),
@@ -604,6 +607,10 @@ impl Editor {
     pub fn switch_buffer(&mut self, id: BufferId) {
         if self.buffers.contains_key(&id) {
             let switched = self.active_buffer != id;
+            let prev_id = self.active_buffer;
+            if switched && self.config.auto_save.mode == crate::config::AutoSaveMode::OnBufferSwitch {
+                self.auto_save_buffer(prev_id);
+            }
             if switched {
                 self.record_buffer_switch(id);
             }
@@ -1900,6 +1907,7 @@ impl Editor {
     /// Drains any pending async LSP and background Tree-sitter / Git events.
     pub fn poll_lsp_events(&mut self) {
         self.check_external_modifications(false);
+        self.poll_autosave();
         while let Ok(res) = self.git_push_rx.try_recv() {
             self.handle_git_push_result(res);
         }
@@ -2051,6 +2059,7 @@ impl Editor {
         if edits.is_empty() {
             return;
         }
+        self.last_edit_at.insert(id, std::time::Instant::now());
         // Incremental Tree-sitter parse only (viewport highlights run lazily in render!)
         if let Some(state) = self.syntax_states.get_mut(&id) {
             let buf = self.buffers.get(&id).unwrap();
@@ -2304,6 +2313,7 @@ impl Editor {
     }
 
     async fn dispatch_builtin_key(&mut self, key: KeyEvent) {
+        let prev_mode = self.mode;
         match self.mode {
             Mode::Normal => self.handle_normal_key(key).await,
             Mode::Insert => self.handle_insert_key(key).await,
@@ -2311,7 +2321,103 @@ impl Editor {
             Mode::Replace => self.handle_replace_key(key),
             Mode::Command(kind) => self.handle_command_key(key, kind).await,
         }
+        if self.mode != prev_mode {
+            self.on_mode_changed(prev_mode, self.mode);
+        }
         self.update_pending_timestamp();
+    }
+
+    fn on_mode_changed(&mut self, prev_mode: Mode, new_mode: Mode) {
+        use crate::config::AutoSaveMode;
+        match self.config.auto_save.mode {
+            AutoSaveMode::OnInsertLeave
+                if prev_mode == Mode::Insert && new_mode != Mode::Insert =>
+            {
+                self.auto_save_buffer(self.active_buffer);
+            }
+            AutoSaveMode::OnModeChange if prev_mode != new_mode => {
+                self.auto_save_buffer(self.active_buffer);
+            }
+            _ => {}
+        }
+    }
+
+    /// Safely auto-saves a single `BufferKind::File` buffer if dirty, writable, not externally
+    /// modified on disk, and no blocking prompt is active. Returns `true` if written.
+    pub fn auto_save_buffer(&mut self, id: BufferId) -> bool {
+        if self.pending_prompt.is_some() {
+            return false;
+        }
+        let path = match self.buffers.get(&id) {
+            Some(b) if b.dirty && !b.readonly => match &b.kind {
+                BufferKind::File(p) => p.clone(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if self.changed_on_disk_since_read(id) {
+            return false;
+        }
+        let text = self.buffers[&id].text();
+        if std::fs::write(&path, &text).is_err() {
+            return false;
+        }
+        if let Some(buf) = self.buffers.get_mut(&id) {
+            buf.mark_saved();
+        }
+        self.last_edit_at.remove(&id);
+        if self.config.undofile
+            && let Some(buf) = self.buffers.get(&id)
+            && buf.undo_tree.nodes().len() > 1
+            && let Some(undo_dir) = self.config.resolved_undo_dir()
+        {
+            let undo_path = vee_core::undo_file_path_for(&undo_dir, &path);
+            let _ = buf.undo_tree.save_compressed(&undo_path, &text);
+        }
+        if let Ok(meta) = std::fs::metadata(&path)
+            && let Ok(mtime) = meta.modified()
+        {
+            self.buffer_mtimes.insert(id, mtime);
+        }
+        self.buffer_w12_mtimes.remove(&id);
+        self.reload_git_base_and_signs(id);
+        if let Some(buf) = self.buffers.get(&id) {
+            if let Some(lang) = &buf.language {
+                if let Some(client) = self.lsp_clients.get(lang) {
+                    let _ = client.did_save(&path, Some(&text));
+                    let _ = client.did_change_watched_files(&path, 2);
+                }
+            }
+        }
+        if self.config.auto_save.format_on_auto_save && self.mode != Mode::Insert {
+            self.dispatch_format_buffer(id, true, Some(path));
+        }
+        true
+    }
+
+    fn auto_save_all_eligible(&mut self) {
+        let ids: Vec<BufferId> = self.buffers.keys().copied().collect();
+        for id in ids {
+            self.auto_save_buffer(id);
+        }
+    }
+
+    fn poll_autosave(&mut self) {
+        if self.config.auto_save.mode != crate::config::AutoSaveMode::AfterDelay {
+            return;
+        }
+        let delay = std::time::Duration::from_millis(self.config.auto_save.delay_ms);
+        let now = std::time::Instant::now();
+        let ready: Vec<BufferId> = self
+            .last_edit_at
+            .iter()
+            .filter_map(|(&id, &at)| (now.duration_since(at) >= delay).then_some(id))
+            .collect();
+        for id in ready {
+            if !self.auto_save_buffer(id) {
+                self.last_edit_at.remove(&id);
+            }
+        }
     }
 
     fn update_pending_timestamp(&mut self) {
@@ -8830,6 +8936,25 @@ impl Editor {
                 "scs" | "smartcase" => self.config.smartcase = true,
                 "noscs" | "nosmartcase" => self.config.smartcase = false,
                 "scs!" | "smartcase!" => self.config.smartcase = !self.config.smartcase,
+                "autosave" => {
+                    self.config.auto_save.mode = crate::config::AutoSaveMode::OnModeChange;
+                    self.status_message = "auto_save = on_mode_change".into();
+                }
+                "noautosave" => {
+                    self.config.auto_save.mode = crate::config::AutoSaveMode::Off;
+                    self.status_message = "auto_save = off".into();
+                }
+                s if s.starts_with("autosave=") => {
+                    let val = &s["autosave=".len()..];
+                    if let Some(mode) = crate::config::AutoSaveMode::parse(val) {
+                        self.config.auto_save.mode = mode;
+                        self.status_message = format!("auto_save = {}", mode.as_str());
+                    } else {
+                        self.status_message = format!(
+                            "Invalid auto_save mode '{val}' (off|on_focus_lost|on_insert_leave|on_mode_change|on_buffer_switch|after_delay)"
+                        );
+                    }
+                }
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
             "trim" | "TrimWhitespace" => {
@@ -11091,7 +11216,11 @@ impl Editor {
     /// Updates whether the host terminal window currently has OS focus.
     pub fn set_terminal_focused(&mut self, focused: bool) {
         let regained = focused && !self.terminal_focused;
+        let lost = !focused && self.terminal_focused;
         self.terminal_focused = focused;
+        if lost && self.config.auto_save.mode == crate::config::AutoSaveMode::OnFocusLost {
+            self.auto_save_all_eligible();
+        }
         if regained {
             self.check_external_modifications(true);
         }
@@ -18596,5 +18725,96 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         send_keys(&mut ed, &[key('j'), key(' '), key('e')]).await;
         assert!(ed.cursor_popup.is_none());
         assert!(ed.status_message.contains("No diagnostics"));
+    }
+
+    #[tokio::test]
+    async fn e2e_auto_save_modes_and_safety_guards() {
+        use crate::config::AutoSaveMode;
+
+        // 1. Config TOML parsing of enum values
+        let parsed = EditorConfig::from_toml_str(
+            "[auto_save]\nmode = \"on_mode_change\"\ndelay_ms = 250\nformat_on_auto_save = true\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.auto_save.mode, AutoSaveMode::OnModeChange);
+        assert_eq!(parsed.auto_save.delay_ms, 250);
+        assert!(parsed.auto_save.format_on_auto_save);
+
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        std::fs::write(&f1, "hello").unwrap();
+        std::fs::write(&f2, "other").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.auto_save.mode = AutoSaveMode::OnModeChange;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let id1 = ed.open_path(&f1).await.unwrap();
+        let id2 = ed.open_path(&f2).await.unwrap();
+        ed.switch_buffer(id1);
+
+        // 2. OnModeChange: entering Insert + typing + leaving to Normal saves immediately
+        send_keys(
+            &mut ed,
+            &[key('A'), key('!'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(!ed.active().dirty);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "hello!");
+
+        // 3. OnFocusLost: stays dirty after InsertLeave, saves when focus is lost
+        ed.execute_ex_command("set autosave=on_focus_lost").await;
+        assert_eq!(ed.config.auto_save.mode, AutoSaveMode::OnFocusLost);
+        send_keys(
+            &mut ed,
+            &[key('A'), key('?'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(ed.active().dirty);
+        ed.set_terminal_focused(false);
+        assert!(!ed.active().dirty);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "hello!?");
+
+        // 4. OnBufferSwitch: switching away saves dirty previous buffer
+        ed.config.auto_save.mode = AutoSaveMode::OnBufferSwitch;
+        send_keys(
+            &mut ed,
+            &[key('A'), key('2'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(ed.active().dirty);
+        ed.switch_buffer(id2);
+        assert!(!ed.buffers[&id1].dirty);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "hello!?2");
+
+        // 5. AfterDelay: saves once delay_ms elapses on poll_lsp_events()
+        ed.switch_buffer(id1);
+        ed.config.auto_save.mode = AutoSaveMode::AfterDelay;
+        ed.config.auto_save.delay_ms = 0;
+        send_keys(
+            &mut ed,
+            &[key('A'), key('3'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(ed.active().dirty);
+        ed.poll_lsp_events();
+        assert!(!ed.active().dirty);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "hello!?23");
+
+        // 6. Safety guard: Scratch buffers are never auto-saved
+        let scratch = ed.create_buffer(BufferKind::Scratch("tmp".into()), "x");
+        ed.switch_buffer(scratch);
+        send_keys(
+            &mut ed,
+            &[key('A'), key('y'), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(!ed.auto_save_buffer(scratch));
     }
 }

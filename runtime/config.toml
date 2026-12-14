@@ -55,3 +55,9 @@ start_enabled = true
 show_line_numbers = false
 show_signcolumn = true    # keeps left git status & diagnostic signs visible in zen mode
 show_listchars = false    # hide invisible whitespace symbols in zen mode; show only when off
+
+# Automatic buffer saving (`off` | `on_focus_lost` | `on_insert_leave` | `on_mode_change` | `on_buffer_switch` | `after_delay`)
+[auto_save]
+mode = "off"
+delay_ms = 1000
+format_on_auto_save = false
