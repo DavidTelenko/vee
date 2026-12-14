@@ -7961,8 +7961,8 @@ impl Editor {
                     self.dismiss_cursor_popup();
                 } else if self.windows.window_count() > 1 {
                     self.window_close();
-                } else if self.active().dirty {
-                    self.status_message = "No write since last change (add ! to override)".into();
+                } else if let Some(dirty_id) = self.first_dirty_buffer() {
+                    self.refuse_quit_for_dirty(dirty_id);
                 } else {
                     self.should_quit = true;
                 }
@@ -7972,13 +7972,15 @@ impl Editor {
                     self.dismiss_cursor_popup();
                 } else if self.windows.window_count() > 1 {
                     self.window_close();
+                } else if let Some(dirty_id) = self.first_other_dirty_buffer() {
+                    self.refuse_quit_for_dirty(dirty_id);
                 } else {
                     self.should_quit = true;
                 }
             }
             "qa" | "qall" => {
-                if self.buffers.values().any(|b| b.dirty) {
-                    self.status_message = "No write since last change (add ! to override)".into();
+                if let Some(dirty_id) = self.first_dirty_buffer() {
+                    self.refuse_quit_for_dirty(dirty_id);
                 } else {
                     self.should_quit = true;
                 }
@@ -7993,6 +7995,8 @@ impl Editor {
                 if !self.active().dirty {
                     if self.windows.window_count() > 1 {
                         self.window_close();
+                    } else if let Some(dirty_id) = self.first_dirty_buffer() {
+                        self.refuse_quit_for_dirty(dirty_id);
                     } else {
                         self.should_quit = true;
                     }
@@ -8280,6 +8284,47 @@ impl Editor {
             Err(e) => {
                 self.status_message = format!("Config reload error: {e}");
             }
+        }
+    }
+
+    /// Returns the first modified buffer blocking editor exit (preferring the active buffer).
+    fn first_dirty_buffer(&self) -> Option<BufferId> {
+        if self.active().dirty {
+            return Some(self.active_buffer);
+        }
+        self.first_other_dirty_buffer()
+    }
+
+    /// Returns the first modified buffer other than the currently active buffer.
+    fn first_other_dirty_buffer(&self) -> Option<BufferId> {
+        self.buffer_order
+            .iter()
+            .copied()
+            .find(|&id| id != self.active_buffer && self.buffers.get(&id).is_some_and(|b| b.dirty))
+            .or_else(|| {
+                self.buffers
+                    .iter()
+                    .find_map(|(&id, b)| (id != self.active_buffer && b.dirty).then_some(id))
+            })
+    }
+
+    fn refuse_quit_for_dirty(&mut self, dirty_id: BufferId) {
+        self.status_message = self.dirty_quit_error(dirty_id);
+        if dirty_id != self.active_buffer {
+            self.switch_buffer(dirty_id);
+        }
+    }
+
+    fn dirty_quit_error(&self, id: BufferId) -> String {
+        if id == self.active_buffer {
+            "E37: No write since last change (add ! to override)".into()
+        } else {
+            let name = self
+                .buffers
+                .get(&id)
+                .map(|b| b.kind.display_name())
+                .unwrap_or_else(|| format!("#{id:?}"));
+            format!("E162: No write since last change for buffer \"{name}\" (use :qa! to override)")
         }
     }
 
@@ -12579,6 +12624,66 @@ mod tests {
         ed.execute_ex_command("w!").await;
         assert!(ed.pending_prompt.is_none());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_quit_blocks_when_active_or_hidden_buffer_is_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        std::fs::write(&file_a, "alpha\n").unwrap();
+        std::fs::write(&file_b, "beta\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(dir.path().to_path_buf(), cfg, LanguagesConfig::default(), false);
+        let id_a = ed.open_path(&file_a).await.unwrap();
+        send_keys(&mut ed, &[key('A'), key('!'), KeyEvent::from(KeyCode::Esc)]).await;
+        assert!(ed.buffers[&id_a].dirty);
+
+        // `:q` on dirty active buffer is blocked with E37
+        ed.execute_ex_command("q").await;
+        assert!(!ed.should_quit);
+        assert!(ed.status_message.contains("E37"));
+
+        // Switch to clean buffer B: `:q`, `:wq`, `:q!`, and `:qa` must all refuse to quit
+        // because hidden buffer A has unsaved changes, and jump back to A with E162.
+        let id_b = ed.open_path(&file_b).await.unwrap();
+        assert!(!ed.buffers[&id_b].dirty);
+
+        ed.execute_ex_command("q").await;
+        assert!(!ed.should_quit);
+        assert_eq!(ed.active_buffer, id_a);
+        assert!(ed.status_message.contains("E162"));
+
+        ed.switch_buffer(id_b);
+        ed.execute_ex_command("wq").await;
+        assert!(!ed.should_quit);
+        assert_eq!(ed.active_buffer, id_a);
+        assert!(ed.status_message.contains("E162"));
+
+        ed.switch_buffer(id_b);
+        ed.execute_ex_command("q!").await;
+        assert!(!ed.should_quit);
+        assert_eq!(ed.active_buffer, id_a);
+        assert!(ed.status_message.contains("E162"));
+
+        ed.switch_buffer(id_b);
+        ed.execute_ex_command("qa").await;
+        assert!(!ed.should_quit);
+        assert_eq!(ed.active_buffer, id_a);
+
+        // `:q!` when only the active buffer is dirty quits immediately
+        ed.execute_ex_command("q!").await;
+        assert!(ed.should_quit);
+
+        // Saving buffer A allows `:q` from buffer B to quit cleanly
+        ed.should_quit = false;
+        ed.execute_ex_command("w").await;
+        assert!(!ed.buffers[&id_a].dirty);
+        ed.switch_buffer(id_b);
+        ed.execute_ex_command("q").await;
+        assert!(ed.should_quit);
     }
 
     #[tokio::test]
