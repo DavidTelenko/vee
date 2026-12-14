@@ -3,8 +3,41 @@ use std::path::{Path, PathBuf};
 
 use ropey::Rope;
 use vee_core::BufferKind;
+use vee_lsp::{LspCompletionItem, LspCompletionKind};
+use vee_ui::{CompletionKind, CompletionOverlayItem};
 
 use crate::config::{CmpConfig, CmpSourceConfig, expand_tilde};
+
+/// Maps an LSP 3.17 `CompletionItemKind` to `vee_ui::CompletionKind`.
+pub fn map_lsp_kind(kind: Option<LspCompletionKind>) -> CompletionKind {
+    match kind {
+        Some(LspCompletionKind::Text) | None => CompletionKind::Text,
+        Some(LspCompletionKind::Method) => CompletionKind::Method,
+        Some(LspCompletionKind::Function) => CompletionKind::Function,
+        Some(LspCompletionKind::Constructor) => CompletionKind::Constructor,
+        Some(LspCompletionKind::Field) => CompletionKind::Field,
+        Some(LspCompletionKind::Variable) => CompletionKind::Variable,
+        Some(LspCompletionKind::Class) => CompletionKind::Class,
+        Some(LspCompletionKind::Interface) => CompletionKind::Interface,
+        Some(LspCompletionKind::Module) => CompletionKind::Module,
+        Some(LspCompletionKind::Property) => CompletionKind::Property,
+        Some(LspCompletionKind::Unit) => CompletionKind::Unit,
+        Some(LspCompletionKind::Value) => CompletionKind::Value,
+        Some(LspCompletionKind::Enum) => CompletionKind::Enum,
+        Some(LspCompletionKind::Keyword) => CompletionKind::Keyword,
+        Some(LspCompletionKind::Snippet) => CompletionKind::Snippet,
+        Some(LspCompletionKind::Color) => CompletionKind::Color,
+        Some(LspCompletionKind::File) => CompletionKind::File,
+        Some(LspCompletionKind::Reference) => CompletionKind::Reference,
+        Some(LspCompletionKind::Folder) => CompletionKind::Folder,
+        Some(LspCompletionKind::EnumMember) => CompletionKind::EnumMember,
+        Some(LspCompletionKind::Constant) => CompletionKind::Constant,
+        Some(LspCompletionKind::Struct) => CompletionKind::Struct,
+        Some(LspCompletionKind::Event) => CompletionKind::Event,
+        Some(LspCompletionKind::Operator) => CompletionKind::Operator,
+        Some(LspCompletionKind::TypeParameter) => CompletionKind::TypeParameter,
+    }
+}
 
 /// A single inline completion candidate from a configured `cmp` source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,8 +46,10 @@ pub struct CompletionItem {
     pub label: String,
     /// Actual text inserted to replace the `replace_len` characters before the cursor.
     pub insert_text: String,
-    /// Detail / kind / source badge displayed on the right side of the menu.
+    /// Optional detail (e.g. LSP signature/type) displayed after the suggestion.
     pub detail: String,
+    /// Semantic kind (LSP entity kind or non-LSP source kind) for icon + colorization.
+    pub kind: CompletionKind,
     /// Source name (`"lsp"`, `"path"`, `"buffer"`).
     pub source: &'static str,
     /// Number of characters immediately before the cursor to replace on confirm.
@@ -28,27 +63,37 @@ pub struct CompletionItem {
 pub struct CmpState {
     pub items: Vec<CompletionItem>,
     pub selected: usize,
+    pub prefix: String,
 }
 
 impl CmpState {
-    pub fn to_overlay_items(&self) -> Vec<(String, String)> {
+    pub fn to_overlay_items(&self) -> Vec<CompletionOverlayItem> {
         self.items
             .iter()
-            .map(|it| {
-                let badge = match it.source {
-                    "lsp" => "[LSP]",
-                    "path" => "[Path]",
-                    "buffer" => "[Buf]",
-                    other => other,
-                };
-                let detail = if it.detail.is_empty() {
-                    badge.to_string()
-                } else {
-                    format!("{} {badge}", it.detail)
-                };
-                (it.label.clone(), detail)
+            .map(|it| CompletionOverlayItem {
+                label: it.label.clone(),
+                detail: it.detail.clone(),
+                kind: it.kind,
             })
             .collect()
+    }
+}
+
+/// Extracts the active completion query prefix (path file prefix or word prefix) at `(cursor_line, cursor_col)`.
+pub fn active_completion_prefix(rope: &Rope, cursor_line: usize, cursor_col: usize) -> String {
+    if cursor_line >= rope.len_lines() {
+        return String::new();
+    }
+    let line_str = rope.line(cursor_line).to_string();
+    let before_cursor: String = line_str
+        .chars()
+        .take_while(|&c| c != '\n' && c != '\r')
+        .take(cursor_col)
+        .collect();
+    if let Some((_, file_prefix)) = extract_path_prefix(&before_cursor) {
+        file_prefix.to_string()
+    } else {
+        extract_word_prefix(&before_cursor).to_string()
     }
 }
 
@@ -61,7 +106,7 @@ pub struct CompletionContext<'a> {
     pub cursor_col: usize,
     pub has_lsp: bool,
     pub manual: bool,
-    pub lsp_items: &'a [(String, String)],
+    pub lsp_items: &'a [LspCompletionItem],
 }
 
 /// Extracts the identifier prefix immediately before `cursor_col` on `line_text`.
@@ -268,20 +313,24 @@ pub fn collect_completions(cfg: &CmpConfig, ctx: &CompletionContext<'_>) -> Vec<
 }
 
 fn collect_lsp_source(
-    lsp_items: &[(String, String)],
+    lsp_items: &[LspCompletionItem],
     word_prefix: &str,
     src_rank: i64,
 ) -> Vec<CompletionItem> {
     let replace_len = word_prefix.chars().count();
     let mut out = Vec::new();
-    for (label, detail) in lsp_items {
-        let Some(ms) = match_score(word_prefix, label) else {
+    for item in lsp_items {
+        let Some(ms) = match_score(word_prefix, &item.label) else {
             continue;
         };
         out.push(CompletionItem {
-            label: label.clone(),
-            insert_text: label.clone(),
-            detail: detail.clone(),
+            label: item.label.clone(),
+            insert_text: item
+                .insert_text
+                .clone()
+                .unwrap_or_else(|| item.label.clone()),
+            detail: item.detail.clone(),
+            kind: map_lsp_kind(item.kind),
             source: "lsp",
             replace_len,
             score: src_rank + ms,
@@ -335,7 +384,12 @@ fn collect_path_source(
         out.push(CompletionItem {
             insert_text: label.clone(),
             label,
-            detail: if is_dir { "dir".into() } else { "file".into() },
+            detail: String::new(),
+            kind: if is_dir {
+                CompletionKind::PathDir
+            } else {
+                CompletionKind::PathFile
+            },
             source: "path",
             replace_len,
             score: src_rank + ms + dir_bonus,
@@ -408,6 +462,7 @@ fn collect_buffer_source(
             insert_text: word.clone(),
             label: word,
             detail: String::new(),
+            kind: CompletionKind::Buffer,
             source: "buffer",
             replace_len,
             score: src_rank + ms + prox_bonus,
@@ -435,7 +490,12 @@ mod tests {
         // 1. Code context with LSP attached: LSP item ranks above buffer word
         let rope = Rope::from_str("let alpha_buf = 1;\nalph");
         let kind = BufferKind::File(file.clone());
-        let lsp = vec![("alpha_lsp".to_string(), "fn()".to_string())];
+        let lsp = vec![LspCompletionItem {
+            label: "alpha_lsp".to_string(),
+            detail: "fn()".to_string(),
+            kind: Some(LspCompletionKind::Function),
+            insert_text: None,
+        }];
         let ctx = CompletionContext {
             rope: &rope,
             buffer_kind: &kind,
@@ -450,13 +510,20 @@ mod tests {
         assert!(items.len() >= 2);
         assert_eq!(items[0].label, "alpha_lsp");
         assert_eq!(items[0].source, "lsp");
+        assert_eq!(items[0].kind, CompletionKind::Function);
         assert_eq!(items[0].replace_len, 4);
         assert_eq!(items[1].label, "alpha_buf");
         assert_eq!(items[1].source, "buffer");
+        assert_eq!(items[1].kind, CompletionKind::Buffer);
 
         // 2. Path context (`./src/m`): real filesystem path completions rank above LSP & buffer!
         let rope_path = Rope::from_str("let p = \"./src/m");
-        let lsp_noise = vec![("main_fn".to_string(), "fn".to_string())];
+        let lsp_noise = vec![LspCompletionItem {
+            label: "main_fn".to_string(),
+            detail: "fn".to_string(),
+            kind: Some(LspCompletionKind::Function),
+            insert_text: None,
+        }];
         let ctx_path = CompletionContext {
             rope: &rope_path,
             buffer_kind: &kind,

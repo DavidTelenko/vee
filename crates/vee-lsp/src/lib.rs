@@ -71,6 +71,115 @@ pub struct PrepareRenameResult {
     pub placeholder: Option<String>,
 }
 
+/// LSP 3.17 `CompletionItemKind` (values 1..=25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspCompletionKind {
+    Text,
+    Method,
+    Function,
+    Constructor,
+    Field,
+    Variable,
+    Class,
+    Interface,
+    Module,
+    Property,
+    Unit,
+    Value,
+    Enum,
+    Keyword,
+    Snippet,
+    Color,
+    File,
+    Reference,
+    Folder,
+    EnumMember,
+    Constant,
+    Struct,
+    Event,
+    Operator,
+    TypeParameter,
+}
+
+impl LspCompletionKind {
+    pub fn from_lsp_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Text),
+            2 => Some(Self::Method),
+            3 => Some(Self::Function),
+            4 => Some(Self::Constructor),
+            5 => Some(Self::Field),
+            6 => Some(Self::Variable),
+            7 => Some(Self::Class),
+            8 => Some(Self::Interface),
+            9 => Some(Self::Module),
+            10 => Some(Self::Property),
+            11 => Some(Self::Unit),
+            12 => Some(Self::Value),
+            13 => Some(Self::Enum),
+            14 => Some(Self::Keyword),
+            15 => Some(Self::Snippet),
+            16 => Some(Self::Color),
+            17 => Some(Self::File),
+            18 => Some(Self::Reference),
+            19 => Some(Self::Folder),
+            20 => Some(Self::EnumMember),
+            21 => Some(Self::Constant),
+            22 => Some(Self::Struct),
+            23 => Some(Self::Event),
+            24 => Some(Self::Operator),
+            25 => Some(Self::TypeParameter),
+            _ => None,
+        }
+    }
+}
+
+/// A single item returned by `textDocument/completion`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCompletionItem {
+    pub label: String,
+    pub detail: String,
+    pub kind: Option<LspCompletionKind>,
+    pub insert_text: Option<String>,
+}
+
+/// Parses an LSP `textDocument/completion` response (`CompletionItem[] | CompletionList | null`).
+pub fn parse_completion_items(res: &Value) -> Vec<LspCompletionItem> {
+    let items = if let Some(arr) = res.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = res.get("items").and_then(|v| v.as_array()) {
+        arr.as_slice()
+    } else {
+        &[]
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let label = item.get("label")?.as_str()?.to_string();
+            let detail = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let kind = item
+                .get("kind")
+                .and_then(|v| v.as_u64())
+                .and_then(LspCompletionKind::from_lsp_code);
+            let insert_text = item
+                .get("insertText")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(LspCompletionItem {
+                label,
+                detail,
+                kind,
+                insert_text,
+            })
+        })
+        .collect()
+}
+
 /// A single item returned by `textDocument/codeAction`.
 #[derive(Debug, Clone)]
 pub struct CodeActionItem {
@@ -625,7 +734,7 @@ impl LspClient {
         path: &Path,
         line: usize,
         col: usize,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<LspCompletionItem>> {
         let uri = path_to_uri(path)?;
         let res = self
             .request(
@@ -636,25 +745,7 @@ impl LspClient {
                 }),
             )
             .await?;
-        let items = if let Some(arr) = res.as_array() {
-            arr.as_slice()
-        } else if let Some(arr) = res.get("items").and_then(|v| v.as_array()) {
-            arr.as_slice()
-        } else {
-            &[]
-        };
-        Ok(items
-            .iter()
-            .filter_map(|item| {
-                let label = item.get("label")?.as_str()?.to_string();
-                let detail = item
-                    .get("detail")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                Some((label, detail))
-            })
-            .collect())
+        Ok(parse_completion_items(&res))
     }
 
     pub async fn document_symbols(&self, path: &Path) -> Result<Vec<(String, usize)>> {
@@ -1447,5 +1538,33 @@ mod tests {
         assert!(actions[0].edit.is_some());
         assert_eq!(actions[1].kind.as_deref(), Some("refactor.inline"));
         assert_eq!(actions[1].command.as_ref().unwrap().0, "ra.inline");
+    }
+
+    #[test]
+    fn parse_completion_items_extracts_all_kinds_and_insert_text() {
+        for code in 1..=25u64 {
+            assert!(
+                LspCompletionKind::from_lsp_code(code).is_some(),
+                "LSP CompletionItemKind {code} must map to a variant"
+            );
+        }
+        assert!(LspCompletionKind::from_lsp_code(0).is_none());
+        assert!(LspCompletionKind::from_lsp_code(26).is_none());
+
+        let list = json!({
+            "isIncomplete": false,
+            "items": [
+                { "label": "println", "kind": 3, "detail": "fn()", "insertText": "println!" },
+                { "label": "MyStruct", "kind": 22, "detail": "struct MyStruct" },
+                { "label": "plain" }
+            ]
+        });
+        let parsed = parse_completion_items(&list);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].kind, Some(LspCompletionKind::Function));
+        assert_eq!(parsed[0].insert_text.as_deref(), Some("println!"));
+        assert_eq!(parsed[1].kind, Some(LspCompletionKind::Struct));
+        assert_eq!(parsed[1].insert_text, None);
+        assert_eq!(parsed[2].kind, None);
     }
 }

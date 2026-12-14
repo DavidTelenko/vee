@@ -1379,6 +1379,160 @@ pub struct GrappleItem {
     pub icon: Option<(String, Option<crossterm::style::Color>)>,
 }
 
+/// Semantic kind of a completion item, covering all 25 LSP 3.17 `CompletionItemKind`
+/// variants plus non-LSP sources (`Buffer`, `PathFile`, `PathDir`, `Cmdline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    // LSP 3.17 CompletionItemKind (1..=25)
+    Text,
+    Method,
+    Function,
+    Constructor,
+    Field,
+    Variable,
+    Class,
+    Interface,
+    Module,
+    Property,
+    Unit,
+    Value,
+    Enum,
+    Keyword,
+    Snippet,
+    Color,
+    File,
+    Reference,
+    Folder,
+    EnumMember,
+    Constant,
+    Struct,
+    Event,
+    Operator,
+    TypeParameter,
+    // Non-LSP sources
+    Buffer,
+    PathFile,
+    PathDir,
+    Cmdline,
+}
+
+impl CompletionKind {
+    /// Returns the Nerd Font icon for this completion kind (matching `lspkind.nvim` default preset,
+    /// with per-file devicons for `PathFile`).
+    pub fn icon(self, label: &str) -> char {
+        match self {
+            Self::Text => '󰉿',
+            Self::Method => '󰆧',
+            Self::Function => '󰊕',
+            Self::Constructor => '',
+            Self::Field => '󰜢',
+            Self::Variable => '󰀫',
+            Self::Class => '󰠱',
+            Self::Interface => '',
+            Self::Module => '',
+            Self::Property => '󰜢',
+            Self::Unit => '󰑭',
+            Self::Value => '󰎠',
+            Self::Enum => '',
+            Self::Keyword => '󰌋',
+            Self::Snippet => '',
+            Self::Color => '󰏘',
+            Self::File => '󰈙',
+            Self::Reference => '󰈇',
+            Self::Folder => '󰉋',
+            Self::EnumMember => '',
+            Self::Constant => '󰏿',
+            Self::Struct => '󰙅',
+            Self::Event => '',
+            Self::Operator => '󰆕',
+            Self::TypeParameter => '',
+            Self::Buffer => '󰦪',
+            Self::PathFile => icons::file_icon(label.trim_end_matches('/')).glyph,
+            Self::PathDir => '󰉋',
+            Self::Cmdline => '',
+        }
+    }
+
+    /// Short type label displayed before the suggestion (`<icon> <type> <suggestion>`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Method => "Method",
+            Self::Function => "Fn",
+            Self::Constructor => "Ctor",
+            Self::Field => "Field",
+            Self::Variable => "Var",
+            Self::Class => "Class",
+            Self::Interface => "Iface",
+            Self::Module => "Mod",
+            Self::Property => "Prop",
+            Self::Unit => "Unit",
+            Self::Value => "Val",
+            Self::Enum => "Enum",
+            Self::Keyword => "Key",
+            Self::Snippet => "Snip",
+            Self::Color => "Color",
+            Self::File => "File",
+            Self::Reference => "Ref",
+            Self::Folder => "Dir",
+            Self::EnumMember => "Item",
+            Self::Constant => "Const",
+            Self::Struct => "Struct",
+            Self::Event => "Event",
+            Self::Operator => "Op",
+            Self::TypeParameter => "TypeP",
+            Self::Buffer => "Buf",
+            Self::PathFile => "Path",
+            Self::PathDir => "Dir",
+            Self::Cmdline => "Cmd",
+        }
+    }
+
+    /// Theme-adaptive foreground style matching `gruvbox.nvim`'s `CmpItemKind*` highlight groups.
+    pub fn style(self, theme: &Theme, label: &str) -> Style {
+        let fg = match self {
+            Self::Method
+            | Self::Function
+            | Self::Unit
+            | Self::Field
+            | Self::Module
+            | Self::Property
+            | Self::File
+            | Self::Folder
+            | Self::PathDir => theme.diag_info.fg,
+            Self::PathFile => icons::file_icon(label.trim_end_matches('/')).color,
+            Self::Constructor
+            | Self::Class
+            | Self::Interface
+            | Self::Enum
+            | Self::Struct
+            | Self::TypeParameter => theme.style_for_capture("type").fg,
+            Self::Text | Self::Variable | Self::Value | Self::Constant | Self::Operator => {
+                theme.style_for_capture("operator").fg
+            }
+            Self::Keyword | Self::Event | Self::Reference | Self::Color => {
+                theme.style_for_capture("constant").fg
+            }
+            Self::Snippet => theme.style_for_capture("string").fg,
+            Self::EnumMember | Self::Buffer => theme.diag_hint.fg,
+            Self::Cmdline => theme.style_for_capture("keyword").fg,
+        };
+        Style {
+            fg,
+            bg: theme.float_bg.bg,
+            ..Style::default()
+        }
+    }
+}
+
+/// A single styled item rendered in `Overlay::Completion`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionOverlayItem {
+    pub label: String,
+    pub detail: String,
+    pub kind: CompletionKind,
+}
+
 /// Floating buffer-backed overlays (Telescope finder, LSP hover, completion, oil confirm, grapple).
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -1402,10 +1556,11 @@ pub enum Overlay {
         title: String,
         lines: Vec<String>,
     },
-    /// Completion menu anchored near cursor.
+    /// Completion menu anchored near cursor (`<icon> <type> <suggestion> [detail]`).
     Completion {
-        items: Vec<(String, String)>, // (label, detail)
+        items: Vec<CompletionOverlayItem>,
         selected: usize,
+        prefix: String,
         anchor_x: u16,
         anchor_y: u16,
     },
@@ -2171,48 +2326,144 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
         Overlay::Completion {
             items,
             selected,
+            prefix,
             anchor_x,
             anchor_y,
         } => {
-            if items.is_empty() {
+            if items.is_empty() || w < 10 || h < 4 {
                 return;
             }
-            let box_w = 42.min(w.saturating_sub(2));
-            let box_h = (items.len() as u16 + 2).min(10).min(h.saturating_sub(3));
+            let box_h = (items.len() as u16 + 2).min(12).min(h.saturating_sub(3));
+            let vis = (box_h.saturating_sub(2)) as usize;
+            let scroll = if *selected >= vis && vis > 0 {
+                *selected - vis + 1
+            } else {
+                0
+            };
+
+            let visible_items = &items[scroll..(scroll + vis).min(items.len())];
+            let max_kind_w = visible_items
+                .iter()
+                .map(|it| it.kind.label().len())
+                .max()
+                .unwrap_or(3);
+            let max_content_w = visible_items
+                .iter()
+                .map(|it| {
+                    // ` <icon> <type_padded> <label>[  <detail>] `
+                    let base = 1 + 2 + max_kind_w + 1 + it.label.width() + 1;
+                    if it.detail.is_empty() {
+                        base
+                    } else {
+                        base + 2 + it.detail.width().min(28)
+                    }
+                })
+                .max()
+                .unwrap_or(28);
+            let max_allowed_w = w.saturating_sub(2).min(68).max(20);
+            let box_w = ((max_content_w + 2) as u16).clamp(24.min(max_allowed_w), max_allowed_w);
             let x0 = (*anchor_x).min(w.saturating_sub(box_w));
             let y0 = if anchor_y + 1 + box_h < h {
                 anchor_y + 1
             } else {
                 anchor_y.saturating_sub(box_h)
             };
-            surface.draw_box(
+
+            surface.draw_box_styled(
                 x0,
                 y0,
                 box_w,
                 box_h,
-                "Completion",
+                "",
                 theme.float_bg,
                 theme.float_border,
+                theme.float_border,
+                BorderStyle::Rounded,
             );
-            let vis = (box_h - 2) as usize;
-            let scroll = if *selected >= vis {
-                *selected - vis + 1
-            } else {
-                0
-            };
-            for (i, (label, detail)) in items.iter().skip(scroll).take(vis).enumerate() {
+
+            let right_limit = x0 + box_w - 1;
+            let prefix_lower: Vec<char> = prefix.to_lowercase().chars().collect();
+            let detail_fg = theme.style_for_capture("comment").fg;
+
+            for (i, item) in visible_items.iter().enumerate() {
                 let row_y = y0 + 1 + i as u16;
-                let st = if scroll + i == *selected {
-                    theme.float_selected
+                let is_sel = scroll + i == *selected;
+                let row_bg = if is_sel {
+                    theme.float_selected.bg
                 } else {
-                    theme.float_bg
+                    theme.float_bg.bg
                 };
-                let text = if detail.is_empty() {
-                    label.clone()
-                } else {
-                    format!("{label}  {detail}")
+                let fill_style = Style {
+                    fg: if is_sel {
+                        theme.float_selected.fg
+                    } else {
+                        theme.float_bg.fg
+                    },
+                    bg: row_bg,
+                    bold: is_sel,
+                    ..Style::default()
                 };
-                surface.put_str(x0 + 1, row_y, &text, st, x0 + box_w - 1);
+                for col in (x0 + 1)..right_limit {
+                    surface.set(col, row_y, ' ', fill_style);
+                }
+
+                // 1. `<icon> <type>` BEFORE suggestion (colorized per LSP kind / source)
+                let mut kind_st = item.kind.style(theme, &item.label);
+                kind_st.bg = row_bg;
+                let mut icon_buf = [0u8; 4];
+                let icon_str = item.kind.icon(&item.label).encode_utf8(&mut icon_buf);
+                let kind_lbl = item.kind.label();
+                let mut cx = x0 + 2;
+                cx = surface.put_str(cx, row_y, icon_str, kind_st, right_limit);
+                cx = surface.put_str(cx, row_y, " ", kind_st, right_limit);
+                cx = surface.put_str(cx, row_y, kind_lbl, kind_st, right_limit);
+                let pad = max_kind_w.saturating_sub(kind_lbl.len()) + 1;
+                for _ in 0..pad {
+                    if cx < right_limit {
+                        surface.set(cx, row_y, ' ', fill_style);
+                        cx += 1;
+                    }
+                }
+
+                // 2. `<suggestion>` with `CmpItemAbbrMatch`-style matched character highlight
+                let match_st = Style {
+                    fg: theme.diag_info.fg,
+                    bg: row_bg,
+                    bold: true,
+                    ..Style::default()
+                };
+                let mut q_idx = 0usize;
+                for ch in item.label.chars() {
+                    if cx >= right_limit {
+                        break;
+                    }
+                    let cw = ch.width().unwrap_or(1) as u16;
+                    if cw == 0 || cx + cw > right_limit {
+                        break;
+                    }
+                    let matched = if q_idx < prefix_lower.len()
+                        && ch.to_lowercase().next() == Some(prefix_lower[q_idx])
+                    {
+                        q_idx += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let st = if matched { match_st } else { fill_style };
+                    surface.set(cx, row_y, ch, st);
+                    cx += cw;
+                }
+
+                // 3. Optional dimmed detail (e.g. LSP signature) after suggestion
+                if !item.detail.is_empty() && cx + 2 < right_limit {
+                    let detail_st = Style {
+                        fg: detail_fg,
+                        bg: row_bg,
+                        ..Style::default()
+                    };
+                    cx = surface.put_str(cx, row_y, "  ", detail_st, right_limit);
+                    surface.put_str(cx, row_y, &item.detail, detail_st, right_limit);
+                }
             }
         }
         Overlay::Grapple {
@@ -3662,5 +3913,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cmp_overlay_renders_colored_icon_and_type_before_suggestion() {
+        let theme = Theme::gruvbox();
+        let mut surface = Surface::new(80, 16);
+        surface.clear(theme.normal);
+
+        let overlay = Overlay::Completion {
+            items: vec![
+                CompletionOverlayItem {
+                    label: "my_func".into(),
+                    detail: "fn() -> usize".into(),
+                    kind: CompletionKind::Function,
+                },
+                CompletionOverlayItem {
+                    label: "MyStruct".into(),
+                    detail: String::new(),
+                    kind: CompletionKind::Struct,
+                },
+                CompletionOverlayItem {
+                    label: "my_buf_word".into(),
+                    detail: String::new(),
+                    kind: CompletionKind::Buffer,
+                },
+                CompletionOverlayItem {
+                    label: "main.rs".into(),
+                    detail: String::new(),
+                    kind: CompletionKind::PathFile,
+                },
+            ],
+            selected: 1,
+            prefix: "my".into(),
+            anchor_x: 2,
+            anchor_y: 1,
+        };
+        render_overlay(&mut surface, &overlay, &theme);
+
+        // Box top at y=2 (rounded border), rows at y=3..=6
+        assert_eq!(surface.cell_at(2, 2).unwrap().ch, '╭');
+
+        let row_text = |y: u16| -> String {
+            (0..80).map(|x| surface.cell_at(x, y).unwrap().ch).collect()
+        };
+        let row0 = row_text(3);
+        let row1 = row_text(4);
+        let row2 = row_text(5);
+        let row3 = row_text(6);
+
+        // Type & icon MUST appear BEFORE the suggestion label
+        let fn_pos = row0.find("Fn").expect("row0 should contain Fn kind");
+        let label0_pos = row0.find("my_func").expect("row0 should contain my_func");
+        assert!(fn_pos < label0_pos, "type must precede suggestion: {row0:?}");
+        assert!(row0.contains("󰊕"), "Function icon missing: {row0:?}");
+
+        let struct_pos = row1.find("Struct").expect("row1 should contain Struct kind");
+        let label1_pos = row1.find("MyStruct").expect("row1 should contain MyStruct");
+        assert!(struct_pos < label1_pos, "type must precede suggestion: {row1:?}");
+        assert!(row1.contains("󰙅"), "Struct icon missing: {row1:?}");
+
+        let buf_pos = row2.find("Buf").expect("row2 should contain Buf kind");
+        let label2_pos = row2.find("my_buf_word").expect("row2 should contain my_buf_word");
+        assert!(buf_pos < label2_pos, "type must precede suggestion: {row2:?}");
+        assert!(row2.contains("󰦪"), "Buffer icon missing: {row2:?}");
+
+        let path_pos = row3.find("Path").expect("row3 should contain Path kind");
+        let label3_pos = row3.find("main.rs").expect("row3 should contain main.rs");
+        assert!(path_pos < label3_pos, "type must precede suggestion: {row3:?}");
+
+        // Distinct foreground colorization per kind (Function=blue, Struct=yellow, Buffer=aqua)
+        let fn_cell = surface.cell_at(4, 3).unwrap();
+        let struct_cell = surface.cell_at(4, 4).unwrap();
+        let buf_cell = surface.cell_at(4, 5).unwrap();
+        assert_eq!(fn_cell.style.fg, theme.diag_info.fg);
+        assert_eq!(struct_cell.style.fg, theme.style_for_capture("type").fg);
+        assert_eq!(buf_cell.style.fg, theme.diag_hint.fg);
+        assert_ne!(fn_cell.style.fg, struct_cell.style.fg);
+        assert_ne!(struct_cell.style.fg, buf_cell.style.fg);
+
+        // Selected row (row 1, y=4) uses float_selected.bg while preserving kind fg
+        assert_eq!(struct_cell.style.bg, theme.float_selected.bg);
+        assert_eq!(fn_cell.style.bg, theme.float_bg.bg);
+
+        // Matched prefix characters in suggestion are bold + highlighted
+        let match_x = (0..80u16)
+            .find(|&x| {
+                surface.cell_at(x, 3).unwrap().ch == 'm'
+                    && surface.cell_at(x + 1, 3).unwrap().ch == 'y'
+            })
+            .expect("should find matched 'my' prefix");
+        assert!(surface.cell_at(match_x, 3).unwrap().style.bold);
+        assert_eq!(
+            surface.cell_at(match_x, 3).unwrap().style.fg,
+            theme.diag_info.fg
+        );
     }
 }

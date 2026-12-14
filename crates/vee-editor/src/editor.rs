@@ -429,7 +429,7 @@ pub struct Editor {
         usize,
         usize,
         bool,
-        tokio::sync::oneshot::Receiver<Vec<(String, String)>>,
+        tokio::sync::oneshot::Receiver<Vec<vee_lsp::LspCompletionItem>>,
     )>,
     hover_cache: Vec<HoverCacheEntry>,
     hover_request_seq: u64,
@@ -1945,7 +1945,13 @@ impl Editor {
                         };
                         let items = crate::cmp::collect_completions(&self.config.cmp, &ctx);
                         if !items.is_empty() {
-                            self.cmp = Some(crate::cmp::CmpState { items, selected: 0 });
+                            let prefix =
+                                crate::cmp::active_completion_prefix(&buf.rope, line, col);
+                            self.cmp = Some(crate::cmp::CmpState {
+                                items,
+                                selected: 0,
+                                prefix,
+                            });
                         }
                     }
                 }
@@ -10580,7 +10586,7 @@ impl Editor {
             .cursor_line_col(self.active().cursors.primary().head);
 
         // Immediately evaluate fast local sources (`path`, `buffer`)
-        let items = {
+        let (items, prefix) = {
             let buf = self.active();
             let ctx = crate::cmp::CompletionContext {
                 rope: &buf.rope,
@@ -10592,13 +10598,20 @@ impl Editor {
                 manual,
                 lsp_items: &[],
             };
-            crate::cmp::collect_completions(&self.config.cmp, &ctx)
+            (
+                crate::cmp::collect_completions(&self.config.cmp, &ctx),
+                crate::cmp::active_completion_prefix(&buf.rope, line, col),
+            )
         };
 
         if items.is_empty() {
             self.cmp = None;
         } else {
-            self.cmp = Some(crate::cmp::CmpState { items, selected: 0 });
+            self.cmp = Some(crate::cmp::CmpState {
+                items,
+                selected: 0,
+                prefix,
+            });
         }
 
         // Dispatch non-blocking LSP completion request if an LSP client is attached
@@ -10696,7 +10709,12 @@ impl Editor {
         );
         // `nvim-autopairs` cmp integration: append `()` after callable LSP completions
         let is_callable = item.source == "lsp"
-            && (item.label.ends_with("()")
+            && (matches!(
+                item.kind,
+                vee_ui::CompletionKind::Function
+                    | vee_ui::CompletionKind::Method
+                    | vee_ui::CompletionKind::Constructor
+            ) || item.label.ends_with("()")
                 || item.detail.starts_with("fn(")
                 || item.detail.starts_with("func(")
                 || item.detail.starts_with("def ")
@@ -12098,6 +12116,7 @@ impl Editor {
             let cmp_overlay = Overlay::Completion {
                 items: cmp.to_overlay_items(),
                 selected: cmp.selected,
+                prefix: cmp.prefix.clone(),
                 anchor_x: ax,
                 anchor_y: ay,
             };
