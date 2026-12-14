@@ -726,8 +726,8 @@ pub fn render_buffer_in_rect(
                 surface.set(ox, y, ch, st);
             } else if let Some(sign) = buf.git_signs.get(&line_idx) {
                 let (ch, st) = match sign {
-                    GitSignKind::Added => ('│', theme.git_add),
-                    GitSignKind::Modified => ('│', theme.git_change),
+                    GitSignKind::Added => ('+', theme.git_add),
+                    GitSignKind::Modified => ('~', theme.git_change),
                     GitSignKind::Deleted => ('_', theme.git_delete),
                     GitSignKind::TopDeleted => ('‾', theme.git_delete),
                     GitSignKind::ChangeDelete => ('~', theme.git_change),
@@ -3417,8 +3417,8 @@ mod tests {
         assert_eq!(surface.cell_at(1, 0).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(2, 0).unwrap().ch, 'l');
 
-        // Line 1: git sign '│' at col 0, empty padding at col 1, code 'l' at col 2
-        assert_eq!(surface.cell_at(0, 1).unwrap().ch, '│');
+        // Line 1: git sign '~' at col 0, empty padding at col 1, code 'l' at col 2
+        assert_eq!(surface.cell_at(0, 1).unwrap().ch, '~');
         assert_eq!(surface.cell_at(0, 1).unwrap().style.fg, theme.git_change.fg);
         assert_eq!(surface.cell_at(1, 1).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(2, 1).unwrap().ch, 'l');
@@ -3427,6 +3427,44 @@ mod tests {
         assert_eq!(surface.cell_at(0, 2).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(1, 2).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(2, 2).unwrap().ch, 'l');
+    }
+
+    #[test]
+    fn signcolumn_renders_nvim_git_sign_symbols() {
+        use vee_core::{Buffer, BufferId, BufferKind, GitSignKind};
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::File("test.rs".into()),
+            "l0\nl1\nl2\nl3\nl4\n",
+        );
+        buf.git_signs.insert(0, GitSignKind::TopDeleted);
+        buf.git_signs.insert(1, GitSignKind::Added);
+        buf.git_signs.insert(2, GitSignKind::Modified);
+        buf.git_signs.insert(3, GitSignKind::Deleted);
+        buf.git_signs.insert(4, GitSignKind::ChangeDelete);
+
+        let mut surface = Surface::new(24, 9);
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = true;
+
+        render_buffer(&mut surface, &buf, &theme, &opts);
+
+        // Matches ~/.configs/configs/nvim/lua/plugins/core/git.lua gitsigns symbols
+        assert_eq!(surface.cell_at(0, 0).unwrap().ch, '‾');
+        assert_eq!(surface.cell_at(0, 0).unwrap().style.fg, theme.git_delete.fg);
+        assert_eq!(surface.cell_at(0, 1).unwrap().ch, '+');
+        assert_eq!(surface.cell_at(0, 1).unwrap().style.fg, theme.git_add.fg);
+        assert_eq!(surface.cell_at(0, 2).unwrap().ch, '~');
+        assert_eq!(surface.cell_at(0, 2).unwrap().style.fg, theme.git_change.fg);
+        assert_eq!(surface.cell_at(0, 3).unwrap().ch, '_');
+        assert_eq!(surface.cell_at(0, 3).unwrap().style.fg, theme.git_delete.fg);
+        assert_eq!(surface.cell_at(0, 4).unwrap().ch, '~');
+        assert_eq!(surface.cell_at(0, 4).unwrap().style.fg, theme.git_change.fg);
+        // Row past EOF shows '~' in non-git line_nr style
+        assert_eq!(surface.cell_at(0, 5).unwrap().ch, '~');
+        assert_eq!(surface.cell_at(0, 5).unwrap().style.fg, theme.line_nr.fg);
     }
 
     #[test]

@@ -12447,7 +12447,7 @@ mod tests {
         assert!(!ed.config.show_line_numbers);
         let mut zen_surface = Surface::new(80, 10);
         ed.render(&mut zen_surface);
-        assert_eq!(zen_surface.cell_at(0, 0).unwrap().ch, '│');
+        assert_eq!(zen_surface.cell_at(0, 0).unwrap().ch, '+');
         ed.toggle_zen_mode();
         assert!(!ed.zen_mode);
         ed.toggle_zen_mode();
