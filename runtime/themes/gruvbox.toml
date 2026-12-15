@@ -10,15 +10,25 @@
 "ui.virtual.indent-guide.scope" = { fg = "bright_orange", bg = "bg" }
 "ui.cursor" = { fg = "bg", bg = "light1", modifiers = ["bold"] }
 "ui.cursor.primary" = { fg = "bg", bg = "light1", modifiers = ["bold"] }
-"ui.cursor.secondary" = { fg = "bg", bg = "bright_orange", modifiers = ["bold"] }
+"ui.cursor.secondary" = { fg = "bg", bg = "bright_orange", modifiers = [
+  "bold",
+] }
 "ui.selection" = { bg = "dark2" }
 
 "ui.statusline" = { fg = "light3", bg = "bg" }
 "ui.statusline.normal" = { fg = "dark0", bg = "light2", modifiers = ["bold"] }
-"ui.statusline.insert" = { fg = "dark0", bg = "bright_blue", modifiers = ["bold"] }
-"ui.statusline.select" = { fg = "dark0", bg = "bright_yellow", modifiers = ["bold"] }
-"ui.statusline.command" = { fg = "dark0", bg = "bright_green", modifiers = ["bold"] }
-"ui.statusline.replace" = { fg = "dark0", bg = "bright_red", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "dark0", bg = "bright_blue", modifiers = [
+  "bold",
+] }
+"ui.statusline.select" = { fg = "dark0", bg = "bright_yellow", modifiers = [
+  "bold",
+] }
+"ui.statusline.command" = { fg = "dark0", bg = "bright_green", modifiers = [
+  "bold",
+] }
+"ui.statusline.replace" = { fg = "dark0", bg = "bright_red", modifiers = [
+  "bold",
+] }
 
 "ui.cmdline" = { fg = "light1", bg = "bg" }
 "ui.popup" = { fg = "light1", bg = "bg" }

@@ -105,7 +105,13 @@ impl Editor {
                 self.close_prompt();
                 self.reload_buffer(*buffer, true);
             }
-            (PromptKind::WriteConflict { buffer, path_override }, 'y') => {
+            (
+                PromptKind::WriteConflict {
+                    buffer,
+                    path_override,
+                },
+                'y',
+            ) => {
                 self.close_prompt();
                 if self.active_buffer == *buffer {
                     self.save_active_buffer_with(path_override.as_deref(), true)

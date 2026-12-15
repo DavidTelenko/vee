@@ -369,9 +369,18 @@ mod tests {
         assert_eq!(store.tags.len(), 2);
 
         // Cycle wraps around
-        assert_eq!(store.cycle(true, Some(&a)).unwrap().path, std::fs::canonicalize(&b).unwrap());
-        assert_eq!(store.cycle(true, Some(&b)).unwrap().path, std::fs::canonicalize(&a).unwrap());
-        assert_eq!(store.cycle(false, Some(&a)).unwrap().path, std::fs::canonicalize(&b).unwrap());
+        assert_eq!(
+            store.cycle(true, Some(&a)).unwrap().path,
+            std::fs::canonicalize(&b).unwrap()
+        );
+        assert_eq!(
+            store.cycle(true, Some(&b)).unwrap().path,
+            std::fs::canonicalize(&a).unwrap()
+        );
+        assert_eq!(
+            store.cycle(false, Some(&a)).unwrap().path,
+            std::fs::canonicalize(&b).unwrap()
+        );
 
         // Reorder b above a
         assert_eq!(store.move_tag(1, -1), Some(0));
@@ -390,12 +399,16 @@ mod tests {
 
         // Switch back to `main` -> original reordered list [b, a] is restored from disk!
         git(&["checkout", "main"]);
-        let reloaded_main = GrappleStore::load(
-            resolve_scope("git_branch", &repo),
-            Some(save_dir.clone()),
-        );
+        let reloaded_main =
+            GrappleStore::load(resolve_scope("git_branch", &repo), Some(save_dir.clone()));
         assert_eq!(reloaded_main.tags.len(), 2);
-        assert_eq!(reloaded_main.tags[0].path, std::fs::canonicalize(&b).unwrap());
-        assert_eq!(reloaded_main.tags[1].path, std::fs::canonicalize(&a).unwrap());
+        assert_eq!(
+            reloaded_main.tags[0].path,
+            std::fs::canonicalize(&b).unwrap()
+        );
+        assert_eq!(
+            reloaded_main.tags[1].path,
+            std::fs::canonicalize(&a).unwrap()
+        );
     }
 }

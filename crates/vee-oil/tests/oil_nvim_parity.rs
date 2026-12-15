@@ -276,13 +276,8 @@ fn parser_detects_trailing_slash_type_change_and_link_target_slash_equivalence()
     let mut cache = OilCache::new();
     let dir = PathBuf::from("/virtual/foo");
     let file = cache.create_and_store_entry(&dir, "foo", EntryKind::File, None, false);
-    let link = cache.create_and_store_entry(
-        &dir,
-        "mydir",
-        EntryKind::Symlink,
-        Some("dir/".into()),
-        true,
-    );
+    let link =
+        cache.create_and_store_entry(&dir, "mydir", EntryKind::Symlink, Some("dir/".into()), true);
     let view = synthetic_view(&cache, dir);
 
     // Adding trailing slash to file -> delete + create dir; link target trailing slash unchanged -> no diff
@@ -398,7 +393,9 @@ fn mutator_resolves_move_loops_via_temp_path() {
     )
     .unwrap();
     assert_eq!(ops.len(), 3);
-    assert!(matches!(&ops[0], FsOp::Rename { from, to } if *from == dir.join("a.txt") && to.to_string_lossy().contains("__oil_tmp_")));
+    assert!(
+        matches!(&ops[0], FsOp::Rename { from, to } if *from == dir.join("a.txt") && to.to_string_lossy().contains("__oil_tmp_"))
+    );
     assert_eq!(
         ops[1],
         FsOp::Rename {
@@ -406,7 +403,9 @@ fn mutator_resolves_move_loops_via_temp_path() {
             to: dir.join("a.txt"),
         }
     );
-    assert!(matches!(&ops[2], FsOp::Rename { from, to } if from.to_string_lossy().contains("__oil_tmp_") && *to == dir.join("b.txt")));
+    assert!(
+        matches!(&ops[2], FsOp::Rename { from, to } if from.to_string_lossy().contains("__oil_tmp_") && *to == dir.join("b.txt"))
+    );
 }
 
 #[test]
@@ -591,23 +590,47 @@ fn files_cross_dir_move_copy_multi_copy_and_hidden_safety_on_disk() {
     // 1. `move_me.txt`: moved from a -> b (NOT a copy of `top_dir/`)
     assert!(!dir_a.join("move_me.txt").exists());
     assert!(dir_b.join("move_me.txt").is_file());
-    assert_eq!(fs::read_to_string(dir_b.join("move_me.txt")).unwrap(), "move payload");
+    assert_eq!(
+        fs::read_to_string(dir_b.join("move_me.txt")).unwrap(),
+        "move payload"
+    );
 
     // 2. `copy_me.txt`: still in a, copied twice into b
-    assert_eq!(fs::read_to_string(dir_a.join("copy_me.txt")).unwrap(), "copy payload");
-    assert_eq!(fs::read_to_string(dir_b.join("copy_me.txt")).unwrap(), "copy payload");
-    assert_eq!(fs::read_to_string(dir_b.join("copy_me_2.txt")).unwrap(), "copy payload");
+    assert_eq!(
+        fs::read_to_string(dir_a.join("copy_me.txt")).unwrap(),
+        "copy payload"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_b.join("copy_me.txt")).unwrap(),
+        "copy payload"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_b.join("copy_me_2.txt")).unwrap(),
+        "copy payload"
+    );
 
     // 3. `split_me.txt`: cut from a, pasted in both b and c -> removed from a, present in both b and c
     assert!(!dir_a.join("split_me.txt").exists());
-    assert_eq!(fs::read_to_string(dir_b.join("split_me.txt")).unwrap(), "split payload");
-    assert_eq!(fs::read_to_string(dir_c.join("split_me.txt")).unwrap(), "split payload");
+    assert_eq!(
+        fs::read_to_string(dir_b.join("split_me.txt")).unwrap(),
+        "split payload"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_c.join("split_me.txt")).unwrap(),
+        "split payload"
+    );
 
     // 4. Hidden `.secret` in dir_a was NOT displayed and MUST remain untouched!
-    assert_eq!(fs::read_to_string(dir_a.join(".secret")).unwrap(), "do not delete");
+    assert_eq!(
+        fs::read_to_string(dir_a.join(".secret")).unwrap(),
+        "do not delete"
+    );
 
     // 5. `top_dir/keep.txt` in dir_b untouched!
-    assert_eq!(fs::read_to_string(dir_b.join("top_dir/keep.txt")).unwrap(), "keep");
+    assert_eq!(
+        fs::read_to_string(dir_b.join("top_dir/keep.txt")).unwrap(),
+        "keep"
+    );
 }
 
 #[test]
@@ -621,7 +644,12 @@ fn files_rename_move_into_new_nested_dir_and_recursive_dir_copy_on_disk() {
     let mut cache = OilCache::new();
     let view = cache.open_view(root, true).unwrap();
     let pkg_id = view.entries.iter().find(|e| e.name == "pkg").unwrap().id;
-    let note_id = view.entries.iter().find(|e| e.name == "note.md").unwrap().id;
+    let note_id = view
+        .entries
+        .iter()
+        .find(|e| e.name == "note.md")
+        .unwrap()
+        .id;
 
     // Move `note.md` into `docs/archive/note.md` (creating `docs/archive/`) AND copy `pkg/` -> `pkg_backup/`
     let edited = format!(

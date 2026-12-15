@@ -19,7 +19,10 @@ fn is_hex_hash(s: &str) -> bool {
 
 fn is_status_modifier(line: &str) -> Option<usize> {
     let b = line.as_bytes();
-    if b.len() >= 2 && b[1] == b' ' && matches!(b[0], b'M' | b'A' | b'D' | b'R' | b'C' | b'U' | b'?' | b'T') {
+    if b.len() >= 2
+        && b[1] == b' '
+        && matches!(b[0], b'M' | b'A' | b'D' | b'R' | b'C' | b'U' | b'?' | b'T')
+    {
         return Some(1);
     }
     if b.len() >= 3
@@ -83,8 +86,15 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
         if section == ActiveSection::None {
             if let Some(colon) = line.find(':') {
                 let key = &line[..colon];
-                let first_upper = key.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase());
-                let valid_key = first_upper && key.bytes().skip(1).all(|b| b.is_ascii_alphabetic() || b == b' ');
+                let first_upper = key
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_uppercase());
+                let valid_key = first_upper
+                    && key
+                        .bytes()
+                        .skip(1)
+                        .all(|b| b.is_ascii_alphabetic() || b == b' ');
                 if valid_key {
                     let hdr_cap = if key == "Help" {
                         "fugitive.help_header"
@@ -130,7 +140,14 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
 
             // Highlight preposition + symbolic ref inside heading (e.g. `Unpushed to origin/main`)
             let mut highlighted_title = false;
-            for prep in [" into ", " onto ", " from ", " to ", "Rebasing detached ", "Rebasing "] {
+            for prep in [
+                " into ",
+                " onto ",
+                " from ",
+                " to ",
+                "Rebasing detached ",
+                "Rebasing ",
+            ] {
                 if let Some(pos) = title.find(prep) {
                     let ref_start = pos + prep.len();
                     push_span(&mut spans, line_start, line_start + ref_start, heading_cap);
@@ -140,7 +157,12 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
                     } else {
                         "fugitive.symbolic_ref"
                     };
-                    push_span(&mut spans, line_start + ref_start, line_start + title_end, ref_cap);
+                    push_span(
+                        &mut spans,
+                        line_start + ref_start,
+                        line_start + title_end,
+                        ref_cap,
+                    );
                     highlighted_title = true;
                     break;
                 }
@@ -164,15 +186,29 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
                 let hunk_end = 2 + end_markers + 3;
                 push_span(&mut spans, line_start, line_start + hunk_end, "diff.hunk");
                 if hunk_end < line.len() {
-                    push_span(&mut spans, line_start + hunk_end, line_start + line.len(), "comment");
+                    push_span(
+                        &mut spans,
+                        line_start + hunk_end,
+                        line_start + line.len(),
+                        "comment",
+                    );
                 }
             } else {
                 push_span(&mut spans, line_start, line_start + line.len(), "diff.hunk");
             }
             continue;
         }
-        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git ") || line.starts_with("index ") {
-            push_span(&mut spans, line_start, line_start + line.len(), "diff.header");
+        if line.starts_with("+++ ")
+            || line.starts_with("--- ")
+            || line.starts_with("diff --git ")
+            || line.starts_with("index ")
+        {
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + line.len(),
+                "diff.header",
+            );
             continue;
         }
         if line.starts_with('+') {
@@ -180,7 +216,12 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
             continue;
         }
         if line.starts_with('-') {
-            push_span(&mut spans, line_start, line_start + line.len(), "diff.minus");
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + line.len(),
+                "diff.minus",
+            );
             continue;
         }
         if line.starts_with("\\ No newline") {
@@ -203,7 +244,12 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
         // 5. Stash entries (`stash@{0} WIP on main: ...`)
         if line.starts_with("stash@{") {
             if let Some(end) = line.find('}') {
-                push_span(&mut spans, line_start, line_start + end + 1, "fugitive.symbolic_ref");
+                push_span(
+                    &mut spans,
+                    line_start,
+                    line_start + end + 1,
+                    "fugitive.symbolic_ref",
+                );
                 continue;
             }
         }
@@ -226,7 +272,12 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
                 let hash_tok = rest.split_whitespace().next().unwrap_or("");
                 if is_hex_hash(hash_tok) {
                     let h_start = line_start + sp1 + 1 + (rest.len() - rest.trim_start().len());
-                    push_span(&mut spans, h_start, h_start + hash_tok.len(), "fugitive.hash");
+                    push_span(
+                        &mut spans,
+                        h_start,
+                        h_start + hash_tok.len(),
+                        "fugitive.hash",
+                    );
                 }
                 continue;
             }
@@ -254,7 +305,12 @@ pub fn highlight_git_diff(text: &str) -> Vec<HighlightSpan> {
             push_span(&mut spans, line_start, line_start + 6, "fugitive.header");
             let rest = &line[7..];
             let hash_end = rest.find(' ').unwrap_or(rest.len());
-            push_span(&mut spans, line_start + 7, line_start + 7 + hash_end, "fugitive.hash");
+            push_span(
+                &mut spans,
+                line_start + 7,
+                line_start + 7 + hash_end,
+                "fugitive.hash",
+            );
             if hash_end < rest.len() {
                 push_span(
                     &mut spans,
@@ -275,15 +331,38 @@ pub fn highlight_git_diff(text: &str) -> Vec<HighlightSpan> {
             || line.starts_with("parent ")
         {
             if let Some(colon) = line.find(':') {
-                push_span(&mut spans, line_start, line_start + colon + 1, "fugitive.header");
-                if line.starts_with("Date:") || line.starts_with("AuthorDate:") || line.starts_with("CommitDate:") {
-                    push_span(&mut spans, line_start + colon + 1, line_start + line.len(), "attribute");
+                push_span(
+                    &mut spans,
+                    line_start,
+                    line_start + colon + 1,
+                    "fugitive.header",
+                );
+                if line.starts_with("Date:")
+                    || line.starts_with("AuthorDate:")
+                    || line.starts_with("CommitDate:")
+                {
+                    push_span(
+                        &mut spans,
+                        line_start + colon + 1,
+                        line_start + line.len(),
+                        "attribute",
+                    );
                 } else {
-                    push_span(&mut spans, line_start + colon + 1, line_start + line.len(), "string");
+                    push_span(
+                        &mut spans,
+                        line_start + colon + 1,
+                        line_start + line.len(),
+                        "string",
+                    );
                 }
             } else if let Some(sp) = line.find(' ') {
                 push_span(&mut spans, line_start, line_start + sp, "fugitive.header");
-                push_span(&mut spans, line_start + sp + 1, line_start + line.len(), "fugitive.hash");
+                push_span(
+                    &mut spans,
+                    line_start + sp + 1,
+                    line_start + line.len(),
+                    "fugitive.hash",
+                );
             }
         } else if line.starts_with("diff --git ")
             || line.starts_with("index ")
@@ -298,13 +377,23 @@ pub fn highlight_git_diff(text: &str) -> Vec<HighlightSpan> {
             || line.starts_with("similarity index ")
             || line.starts_with("Binary files ")
         {
-            push_span(&mut spans, line_start, line_start + line.len(), "diff.header");
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + line.len(),
+                "diff.header",
+            );
         } else if line.starts_with("@@ ") || line.starts_with("@@@ ") {
             if let Some(end_markers) = line[2..].find(" @@") {
                 let hunk_end = 2 + end_markers + 3;
                 push_span(&mut spans, line_start, line_start + hunk_end, "diff.hunk");
                 if hunk_end < line.len() {
-                    push_span(&mut spans, line_start + hunk_end, line_start + line.len(), "comment");
+                    push_span(
+                        &mut spans,
+                        line_start + hunk_end,
+                        line_start + line.len(),
+                        "comment",
+                    );
                 }
             } else {
                 push_span(&mut spans, line_start, line_start + line.len(), "diff.hunk");
@@ -312,7 +401,12 @@ pub fn highlight_git_diff(text: &str) -> Vec<HighlightSpan> {
         } else if line.starts_with('+') {
             push_span(&mut spans, line_start, line_start + line.len(), "diff.plus");
         } else if line.starts_with('-') {
-            push_span(&mut spans, line_start, line_start + line.len(), "diff.minus");
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + line.len(),
+                "diff.minus",
+            );
         } else if line.starts_with("\\ No newline") {
             push_span(&mut spans, line_start, line_start + line.len(), "comment");
         }
@@ -349,13 +443,23 @@ pub fn highlight_git_commit(text: &str) -> Vec<HighlightSpan> {
                 || line.starts_with("--- ")
                 || line.starts_with("+++ ")
             {
-                push_span(&mut spans, line_start, line_start + line.len(), "diff.header");
+                push_span(
+                    &mut spans,
+                    line_start,
+                    line_start + line.len(),
+                    "diff.header",
+                );
             } else if line.starts_with("@@ ") {
                 push_span(&mut spans, line_start, line_start + line.len(), "diff.hunk");
             } else if line.starts_with('+') {
                 push_span(&mut spans, line_start, line_start + line.len(), "diff.plus");
             } else if line.starts_with('-') {
-                push_span(&mut spans, line_start, line_start + line.len(), "diff.minus");
+                push_span(
+                    &mut spans,
+                    line_start,
+                    line_start + line.len(),
+                    "diff.minus",
+                );
             }
             continue;
         }
@@ -365,9 +469,19 @@ pub fn highlight_git_commit(text: &str) -> Vec<HighlightSpan> {
         } else if line_no == 1 && !line.is_empty() {
             // Summary line: highlight over-50-char overflow softly or highlight summary cleanly
             let summary_len = line.len().min(72);
-            push_span(&mut spans, line_start, line_start + summary_len, "fugitive.heading");
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + summary_len,
+                "fugitive.heading",
+            );
             if line.len() > 72 {
-                push_span(&mut spans, line_start + 72, line_start + line.len(), "diagnostic.warning");
+                push_span(
+                    &mut spans,
+                    line_start + 72,
+                    line_start + line.len(),
+                    "diagnostic.warning",
+                );
             }
         }
     }
@@ -393,7 +507,12 @@ pub fn highlight_git_log(text: &str) -> Vec<HighlightSpan> {
             push_span(&mut spans, line_start, line_start + 6, "fugitive.header");
             let rest = &line[7..];
             let hash_end = rest.find(' ').unwrap_or(rest.len());
-            push_span(&mut spans, line_start + 7, line_start + 7 + hash_end, "fugitive.hash");
+            push_span(
+                &mut spans,
+                line_start + 7,
+                line_start + 7 + hash_end,
+                "fugitive.hash",
+            );
             if hash_end < rest.len() {
                 push_span(
                     &mut spans,
@@ -402,28 +521,51 @@ pub fn highlight_git_log(text: &str) -> Vec<HighlightSpan> {
                     "fugitive.symbolic_ref",
                 );
             }
-        } else if line.starts_with("Author:") || line.starts_with("Date:") || line.starts_with("Merge:") {
+        } else if line.starts_with("Author:")
+            || line.starts_with("Date:")
+            || line.starts_with("Merge:")
+        {
             if let Some(colon) = line.find(':') {
-                push_span(&mut spans, line_start, line_start + colon + 1, "fugitive.header");
+                push_span(
+                    &mut spans,
+                    line_start,
+                    line_start + colon + 1,
+                    "fugitive.header",
+                );
                 let cap = if line.starts_with("Date:") {
                     "attribute"
                 } else {
                     "string"
                 };
-                push_span(&mut spans, line_start + colon + 1, line_start + line.len(), cap);
+                push_span(
+                    &mut spans,
+                    line_start + colon + 1,
+                    line_start + line.len(),
+                    cap,
+                );
             }
         } else if line.starts_with("diff --git ")
             || line.starts_with("index ")
             || line.starts_with("--- ")
             || line.starts_with("+++ ")
         {
-            push_span(&mut spans, line_start, line_start + line.len(), "diff.header");
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + line.len(),
+                "diff.header",
+            );
         } else if line.starts_with("@@ ") {
             push_span(&mut spans, line_start, line_start + line.len(), "diff.hunk");
         } else if line.starts_with('+') && !line.starts_with("+++") {
             push_span(&mut spans, line_start, line_start + line.len(), "diff.plus");
         } else if line.starts_with('-') && !line.starts_with("---") {
-            push_span(&mut spans, line_start, line_start + line.len(), "diff.minus");
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + line.len(),
+                "diff.minus",
+            );
         } else if let Some(sp) = line.find(' ') {
             // `--oneline` format: `<hash> <subject>`
             let tok = &line[..sp];
@@ -515,11 +657,21 @@ pub fn highlight_git_blame(text: &str) -> Vec<HighlightSpan> {
             let open = cursor + hash_end + open_rel;
             if let Some(close_rel) = line[open..].find(')') {
                 let close = open + close_rel;
-                push_span(&mut spans, line_start + open, line_start + open + 1, "punctuation");
+                push_span(
+                    &mut spans,
+                    line_start + open,
+                    line_start + open + 1,
+                    "punctuation",
+                );
 
                 let inner = &line[open + 1..close];
                 if inner.starts_with("Not Committed Yet") {
-                    push_span(&mut spans, line_start + open + 1, line_start + close, "comment");
+                    push_span(
+                        &mut spans,
+                        line_start + open + 1,
+                        line_start + close,
+                        "comment",
+                    );
                 } else {
                     // Find date pattern like YYYY-MM-DD
                     let mut date_pos = None;
@@ -578,7 +730,12 @@ pub fn highlight_git_blame(text: &str) -> Vec<HighlightSpan> {
                     }
                 }
 
-                push_span(&mut spans, line_start + close, line_start + close + 1, "punctuation");
+                push_span(
+                    &mut spans,
+                    line_start + close,
+                    line_start + close + 1,
+                    "punctuation",
+                );
             }
         }
     }
@@ -597,7 +754,12 @@ pub fn highlight_git_grep(text: &str) -> Vec<HighlightSpan> {
         offset += raw_line.len();
 
         if let Some(c1) = line.find(':') {
-            push_span(&mut spans, line_start, line_start + c1, "fugitive.symbolic_ref");
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + c1,
+                "fugitive.symbolic_ref",
+            );
             let after1 = &line[c1 + 1..];
             if let Some(c2) = after1.find(':') {
                 let lnum = &after1[..c2];
@@ -634,9 +796,30 @@ pub fn highlight_git_rebase_todo(text: &str) -> Vec<HighlightSpan> {
             let cmd = &line[..sp];
             if matches!(
                 cmd,
-                "pick" | "p" | "reword" | "r" | "edit" | "e" | "squash" | "s" | "fixup" | "f"
-                    | "exec" | "x" | "break" | "b" | "drop" | "d" | "label" | "l" | "reset"
-                    | "t" | "merge" | "m" | "update-ref" | "u"
+                "pick"
+                    | "p"
+                    | "reword"
+                    | "r"
+                    | "edit"
+                    | "e"
+                    | "squash"
+                    | "s"
+                    | "fixup"
+                    | "f"
+                    | "exec"
+                    | "x"
+                    | "break"
+                    | "b"
+                    | "drop"
+                    | "d"
+                    | "label"
+                    | "l"
+                    | "reset"
+                    | "t"
+                    | "merge"
+                    | "m"
+                    | "update-ref"
+                    | "u"
             ) {
                 let cap = if matches!(cmd, "drop" | "d") {
                     "diff.minus"

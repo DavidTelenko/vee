@@ -185,99 +185,447 @@ async fn run_vee_case(case: &Case) -> (Vec<String>, usize, usize, String) {
 
 #[tokio::test]
 async fn cross_test_baseline_motions_against_real_neovim() {
-    let sample = "  fn alpha(x: i32) -> i32 {\n    let beta_gamma = x + 1;\n\n    beta_gamma * 2\n}";
+    let sample =
+        "  fn alpha(x: i32) -> i32 {\n    let beta_gamma = x + 1;\n\n    beta_gamma * 2\n}";
     let words = "foo bar.baz  qux\n\nhello_world 123";
     let three_lines = "first line\nsecond line\nthird line";
 
     let cases = vec![
         // Basic h/j/k/l, 0, ^, $, g_
-        Case { name: "basic_hjkl", text: sample, keys: "3lj2k", check_reg: false },
-        Case { name: "line_start_0", text: sample, keys: "5l0", check_reg: false },
-        Case { name: "first_non_blank_caret", text: sample, keys: "$^", check_reg: false },
-        Case { name: "line_end_dollar", text: sample, keys: "$", check_reg: false },
-        Case { name: "last_non_blank_g_", text: "  hello world   \nnext", keys: "g_", check_reg: false },
-
+        Case {
+            name: "basic_hjkl",
+            text: sample,
+            keys: "3lj2k",
+            check_reg: false,
+        },
+        Case {
+            name: "line_start_0",
+            text: sample,
+            keys: "5l0",
+            check_reg: false,
+        },
+        Case {
+            name: "first_non_blank_caret",
+            text: sample,
+            keys: "$^",
+            check_reg: false,
+        },
+        Case {
+            name: "line_end_dollar",
+            text: sample,
+            keys: "$",
+            check_reg: false,
+        },
+        Case {
+            name: "last_non_blank_g_",
+            text: "  hello world   \nnext",
+            keys: "g_",
+            check_reg: false,
+        },
         // Word motions: w, W, b, B, e, E, ge, gE (including empty lines!)
-        Case { name: "word_w_1", text: words, keys: "w", check_reg: false },
-        Case { name: "word_w_2", text: words, keys: "2w", check_reg: false },
-        Case { name: "word_w_3_punct", text: words, keys: "3w", check_reg: false },
-        Case { name: "word_w_empty_line", text: words, keys: "5w", check_reg: false },
-        Case { name: "word_w_past_empty_line", text: words, keys: "6w", check_reg: false },
-        Case { name: "word_W", text: words, keys: "2W", check_reg: false },
-        Case { name: "word_e", text: words, keys: "e", check_reg: false },
-        Case { name: "word_2e", text: words, keys: "2e", check_reg: false },
-        Case { name: "word_E", text: words, keys: "2E", check_reg: false },
-        Case { name: "word_b_from_end", text: words, keys: "$b", check_reg: false },
-        Case { name: "word_2b", text: words, keys: "$2b", check_reg: false },
-        Case { name: "word_B", text: words, keys: "$B", check_reg: false },
-        Case { name: "word_b_across_empty", text: words, keys: "Gb", check_reg: false },
-        Case { name: "word_ge", text: words, keys: "$ge", check_reg: false },
-        Case { name: "word_gE", text: words, keys: "$gE", check_reg: false },
-
+        Case {
+            name: "word_w_1",
+            text: words,
+            keys: "w",
+            check_reg: false,
+        },
+        Case {
+            name: "word_w_2",
+            text: words,
+            keys: "2w",
+            check_reg: false,
+        },
+        Case {
+            name: "word_w_3_punct",
+            text: words,
+            keys: "3w",
+            check_reg: false,
+        },
+        Case {
+            name: "word_w_empty_line",
+            text: words,
+            keys: "5w",
+            check_reg: false,
+        },
+        Case {
+            name: "word_w_past_empty_line",
+            text: words,
+            keys: "6w",
+            check_reg: false,
+        },
+        Case {
+            name: "word_W",
+            text: words,
+            keys: "2W",
+            check_reg: false,
+        },
+        Case {
+            name: "word_e",
+            text: words,
+            keys: "e",
+            check_reg: false,
+        },
+        Case {
+            name: "word_2e",
+            text: words,
+            keys: "2e",
+            check_reg: false,
+        },
+        Case {
+            name: "word_E",
+            text: words,
+            keys: "2E",
+            check_reg: false,
+        },
+        Case {
+            name: "word_b_from_end",
+            text: words,
+            keys: "$b",
+            check_reg: false,
+        },
+        Case {
+            name: "word_2b",
+            text: words,
+            keys: "$2b",
+            check_reg: false,
+        },
+        Case {
+            name: "word_B",
+            text: words,
+            keys: "$B",
+            check_reg: false,
+        },
+        Case {
+            name: "word_b_across_empty",
+            text: words,
+            keys: "Gb",
+            check_reg: false,
+        },
+        Case {
+            name: "word_ge",
+            text: words,
+            keys: "$ge",
+            check_reg: false,
+        },
+        Case {
+            name: "word_gE",
+            text: words,
+            keys: "$gE",
+            check_reg: false,
+        },
         // File / paragraph / bracket motions
-        Case { name: "goto_G", text: sample, keys: "G", check_reg: false },
-        Case { name: "goto_1G", text: sample, keys: "G1G", check_reg: false },
-        Case { name: "goto_2G", text: sample, keys: "2G", check_reg: false },
-        Case { name: "goto_gg", text: sample, keys: "Ggg", check_reg: false },
-        Case { name: "goto_4gg", text: sample, keys: "4gg", check_reg: false },
-        Case { name: "paragraph_down", text: sample, keys: "}", check_reg: false },
-        Case { name: "paragraph_up", text: sample, keys: "G{", check_reg: false },
-        Case { name: "match_bracket_pct", text: sample, keys: "f(%", check_reg: false },
-
+        Case {
+            name: "goto_G",
+            text: sample,
+            keys: "G",
+            check_reg: false,
+        },
+        Case {
+            name: "goto_1G",
+            text: sample,
+            keys: "G1G",
+            check_reg: false,
+        },
+        Case {
+            name: "goto_2G",
+            text: sample,
+            keys: "2G",
+            check_reg: false,
+        },
+        Case {
+            name: "goto_gg",
+            text: sample,
+            keys: "Ggg",
+            check_reg: false,
+        },
+        Case {
+            name: "goto_4gg",
+            text: sample,
+            keys: "4gg",
+            check_reg: false,
+        },
+        Case {
+            name: "paragraph_down",
+            text: sample,
+            keys: "}",
+            check_reg: false,
+        },
+        Case {
+            name: "paragraph_up",
+            text: sample,
+            keys: "G{",
+            check_reg: false,
+        },
+        Case {
+            name: "match_bracket_pct",
+            text: sample,
+            keys: "f(%",
+            check_reg: false,
+        },
         // Find char: f, F, t, T, ;, ,
-        Case { name: "find_f_and_semi", text: "ab_cd_ef_gh", keys: "f_;", check_reg: false },
-        Case { name: "find_t_and_semi", text: "ab_cd_ef_gh", keys: "t_;", check_reg: false },
-        Case { name: "find_F_and_comma", text: "ab_cd_ef_gh", keys: "$F_,", check_reg: false },
-        Case { name: "find_T", text: "ab_cd_ef_gh", keys: "$T_", check_reg: false },
-
+        Case {
+            name: "find_f_and_semi",
+            text: "ab_cd_ef_gh",
+            keys: "f_;",
+            check_reg: false,
+        },
+        Case {
+            name: "find_t_and_semi",
+            text: "ab_cd_ef_gh",
+            keys: "t_;",
+            check_reg: false,
+        },
+        Case {
+            name: "find_F_and_comma",
+            text: "ab_cd_ef_gh",
+            keys: "$F_,",
+            check_reg: false,
+        },
+        Case {
+            name: "find_T",
+            text: "ab_cd_ef_gh",
+            keys: "$T_",
+            check_reg: false,
+        },
         // Linewise yy / dd / cc / p / P (including last line!)
-        Case { name: "yy_first_line_p", text: three_lines, keys: "yyp", check_reg: true },
-        Case { name: "yy_last_line_p", text: three_lines, keys: "Gyyp", check_reg: true },
-        Case { name: "yy_last_line_P", text: three_lines, keys: "GyyP", check_reg: true },
-        Case { name: "2yy_p", text: three_lines, keys: "2yyp", check_reg: true },
-        Case { name: "dd_first_line", text: three_lines, keys: "dd", check_reg: true },
-        Case { name: "dd_middle_line", text: three_lines, keys: "jdd", check_reg: true },
-        Case { name: "dd_last_line", text: three_lines, keys: "Gdd", check_reg: true },
-        Case { name: "2dd", text: three_lines, keys: "2dd", check_reg: true },
-        Case { name: "cc_line", text: three_lines, keys: "jccreplaced<Esc>", check_reg: true },
-        Case { name: "Y_yank_to_eol", text: "hello world", keys: "wY", check_reg: true },
-
+        Case {
+            name: "yy_first_line_p",
+            text: three_lines,
+            keys: "yyp",
+            check_reg: true,
+        },
+        Case {
+            name: "yy_last_line_p",
+            text: three_lines,
+            keys: "Gyyp",
+            check_reg: true,
+        },
+        Case {
+            name: "yy_last_line_P",
+            text: three_lines,
+            keys: "GyyP",
+            check_reg: true,
+        },
+        Case {
+            name: "2yy_p",
+            text: three_lines,
+            keys: "2yyp",
+            check_reg: true,
+        },
+        Case {
+            name: "dd_first_line",
+            text: three_lines,
+            keys: "dd",
+            check_reg: true,
+        },
+        Case {
+            name: "dd_middle_line",
+            text: three_lines,
+            keys: "jdd",
+            check_reg: true,
+        },
+        Case {
+            name: "dd_last_line",
+            text: three_lines,
+            keys: "Gdd",
+            check_reg: true,
+        },
+        Case {
+            name: "2dd",
+            text: three_lines,
+            keys: "2dd",
+            check_reg: true,
+        },
+        Case {
+            name: "cc_line",
+            text: three_lines,
+            keys: "jccreplaced<Esc>",
+            check_reg: true,
+        },
+        Case {
+            name: "Y_yank_to_eol",
+            text: "hello world",
+            keys: "wY",
+            check_reg: true,
+        },
         // Open line o / O
-        Case { name: "open_o_first", text: three_lines, keys: "onew<Esc>", check_reg: false },
-        Case { name: "open_o_last", text: three_lines, keys: "Gonew<Esc>", check_reg: false },
-        Case { name: "open_O_first", text: three_lines, keys: "Otop<Esc>", check_reg: false },
-        Case { name: "open_O_middle", text: three_lines, keys: "jOmid<Esc>", check_reg: false },
-
+        Case {
+            name: "open_o_first",
+            text: three_lines,
+            keys: "onew<Esc>",
+            check_reg: false,
+        },
+        Case {
+            name: "open_o_last",
+            text: three_lines,
+            keys: "Gonew<Esc>",
+            check_reg: false,
+        },
+        Case {
+            name: "open_O_first",
+            text: three_lines,
+            keys: "Otop<Esc>",
+            check_reg: false,
+        },
+        Case {
+            name: "open_O_middle",
+            text: three_lines,
+            keys: "jOmid<Esc>",
+            check_reg: false,
+        },
         // Visual mode + `o` swap!
-        Case { name: "visual_o_swap_and_delete", text: "abcdef", keys: "2lveohd", check_reg: true },
-        Case { name: "visual_line_y_p", text: three_lines, keys: "Vjyp", check_reg: true },
-        Case { name: "visual_find_f_d", text: "hello (world)!", keys: "f(vf)d", check_reg: true },
-
+        Case {
+            name: "visual_o_swap_and_delete",
+            text: "abcdef",
+            keys: "2lveohd",
+            check_reg: true,
+        },
+        Case {
+            name: "visual_line_y_p",
+            text: three_lines,
+            keys: "Vjyp",
+            check_reg: true,
+        },
+        Case {
+            name: "visual_find_f_d",
+            text: "hello (world)!",
+            keys: "f(vf)d",
+            check_reg: true,
+        },
         // Operators + motions
-        Case { name: "op_dw", text: "one two three", keys: "dw", check_reg: true },
-        Case { name: "op_d2w", text: "one two three", keys: "d2w", check_reg: true },
-        Case { name: "op_2dw", text: "one two three", keys: "2dw", check_reg: true },
-        Case { name: "op_cw", text: "one two three", keys: "cwONE<Esc>", check_reg: true },
-        Case { name: "op_de", text: "one two three", keys: "de", check_reg: true },
-        Case { name: "op_db", text: "one two three", keys: "wdb", check_reg: true },
-        Case { name: "op_d_dollar", text: "one two three", keys: "wd$", check_reg: true },
-        Case { name: "op_d0", text: "one two three", keys: "wd0", check_reg: true },
-        Case { name: "op_dj", text: three_lines, keys: "dj", check_reg: true },
-        Case { name: "op_dk", text: three_lines, keys: "Gdk", check_reg: true },
-        Case { name: "op_df", text: "hello, world!", keys: "df,", check_reg: true },
-        Case { name: "op_dt", text: "hello, world!", keys: "dt,", check_reg: true },
-        Case { name: "op_diw", text: "foo bar baz", keys: "wdiw", check_reg: true },
-        Case { name: "op_daw", text: "foo bar baz", keys: "wdaw", check_reg: true },
-        Case { name: "op_di_quote", text: "say \"hello world\" now", keys: "f\"ldi\"", check_reg: true },
-        Case { name: "op_da_paren", text: "call(a, b) + 1", keys: "f(lda(", check_reg: true },
-        Case { name: "op_x_X_tilde", text: "abcdef", keys: "2lxX~", check_reg: false },
-        Case { name: "op_D_eol", text: "hello world", keys: "wD", check_reg: true },
-        Case { name: "op_join_J", text: "hello\n   world", keys: "J", check_reg: false },
-
+        Case {
+            name: "op_dw",
+            text: "one two three",
+            keys: "dw",
+            check_reg: true,
+        },
+        Case {
+            name: "op_d2w",
+            text: "one two three",
+            keys: "d2w",
+            check_reg: true,
+        },
+        Case {
+            name: "op_2dw",
+            text: "one two three",
+            keys: "2dw",
+            check_reg: true,
+        },
+        Case {
+            name: "op_cw",
+            text: "one two three",
+            keys: "cwONE<Esc>",
+            check_reg: true,
+        },
+        Case {
+            name: "op_de",
+            text: "one two three",
+            keys: "de",
+            check_reg: true,
+        },
+        Case {
+            name: "op_db",
+            text: "one two three",
+            keys: "wdb",
+            check_reg: true,
+        },
+        Case {
+            name: "op_d_dollar",
+            text: "one two three",
+            keys: "wd$",
+            check_reg: true,
+        },
+        Case {
+            name: "op_d0",
+            text: "one two three",
+            keys: "wd0",
+            check_reg: true,
+        },
+        Case {
+            name: "op_dj",
+            text: three_lines,
+            keys: "dj",
+            check_reg: true,
+        },
+        Case {
+            name: "op_dk",
+            text: three_lines,
+            keys: "Gdk",
+            check_reg: true,
+        },
+        Case {
+            name: "op_df",
+            text: "hello, world!",
+            keys: "df,",
+            check_reg: true,
+        },
+        Case {
+            name: "op_dt",
+            text: "hello, world!",
+            keys: "dt,",
+            check_reg: true,
+        },
+        Case {
+            name: "op_diw",
+            text: "foo bar baz",
+            keys: "wdiw",
+            check_reg: true,
+        },
+        Case {
+            name: "op_daw",
+            text: "foo bar baz",
+            keys: "wdaw",
+            check_reg: true,
+        },
+        Case {
+            name: "op_di_quote",
+            text: "say \"hello world\" now",
+            keys: "f\"ldi\"",
+            check_reg: true,
+        },
+        Case {
+            name: "op_da_paren",
+            text: "call(a, b) + 1",
+            keys: "f(lda(",
+            check_reg: true,
+        },
+        Case {
+            name: "op_x_X_tilde",
+            text: "abcdef",
+            keys: "2lxX~",
+            check_reg: false,
+        },
+        Case {
+            name: "op_D_eol",
+            text: "hello world",
+            keys: "wD",
+            check_reg: true,
+        },
+        Case {
+            name: "op_join_J",
+            text: "hello\n   world",
+            keys: "J",
+            check_reg: false,
+        },
         // Insert-mode undo grouping
-        Case { name: "undo_insert_session", text: "hello", keys: "A world<Esc>u", check_reg: false },
-        Case { name: "undo_open_line_session", text: "hello", keys: "osecond<Esc>u", check_reg: false },
-        Case { name: "undo_change_word_session", text: "one two", keys: "cwONE<Esc>u", check_reg: false },
+        Case {
+            name: "undo_insert_session",
+            text: "hello",
+            keys: "A world<Esc>u",
+            check_reg: false,
+        },
+        Case {
+            name: "undo_open_line_session",
+            text: "hello",
+            keys: "osecond<Esc>u",
+            check_reg: false,
+        },
+        Case {
+            name: "undo_change_word_session",
+            text: "one two",
+            keys: "cwONE<Esc>u",
+            check_reg: false,
+        },
     ];
 
     let Some(nvim_results) = run_nvim_oracle(&cases) else {
@@ -304,7 +652,12 @@ async fn cross_test_baseline_motions_against_real_neovim() {
             diffs.push(format!("reg: vee={reg:?} != nvim={:?}", expected.reg));
         }
         if !diffs.is_empty() {
-            failures.push(format!("[{}] ({}): {}", case.name, case.keys, diffs.join("; ")));
+            failures.push(format!(
+                "[{}] ({}): {}",
+                case.name,
+                case.keys,
+                diffs.join("; ")
+            ));
         }
     }
 

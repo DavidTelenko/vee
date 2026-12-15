@@ -2,27 +2,27 @@
 resolver = "2"
 exclude = ["vendor/tree-sitter"]
 members = [
-    "crates/vee-core",
-    "crates/vee-syntax",
-    "crates/vee-oil",
-    "crates/vee-git",
-    "crates/vee-finder",
-    "crates/vee-lsp",
-    "crates/vee-format",
-    "crates/vee-ui",
-    "crates/vee-editor",
+  "crates/vee-core",
+  "crates/vee-syntax",
+  "crates/vee-oil",
+  "crates/vee-git",
+  "crates/vee-finder",
+  "crates/vee-lsp",
+  "crates/vee-format",
+  "crates/vee-ui",
+  "crates/vee-editor",
 ]
 default-members = [
-    ".",
-    "crates/vee-core",
-    "crates/vee-syntax",
-    "crates/vee-oil",
-    "crates/vee-git",
-    "crates/vee-finder",
-    "crates/vee-lsp",
-    "crates/vee-format",
-    "crates/vee-ui",
-    "crates/vee-editor",
+  ".",
+  "crates/vee-core",
+  "crates/vee-syntax",
+  "crates/vee-oil",
+  "crates/vee-git",
+  "crates/vee-finder",
+  "crates/vee-lsp",
+  "crates/vee-format",
+  "crates/vee-ui",
+  "crates/vee-editor",
 ]
 
 [package]
@@ -63,7 +63,9 @@ anyhow = "1.0"
 criterion = { version = "0.8", default-features = false }
 crossterm = "0.29"
 fff-search = "0.11.1-nightly.f9760ac"
-flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1", default-features = false, features = [
+  "rust_backend",
+] }
 lsp-types = "0.97"
 regex = "1"
 ropey = "1.6"
@@ -86,7 +88,10 @@ libc = "0.2"
 tar = "0.4"
 tree-sitter = { path = "vendor/tree-sitter/lib" }
 tree-sitter-generate = { path = "vendor/tree-sitter/cli/generate" }
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3", default-features = false, features = [
+  "rustls",
+  "gzip",
+] }
 
 # Internal crates
 vee-core = { path = "crates/vee-core" }

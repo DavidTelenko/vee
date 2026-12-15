@@ -52,9 +52,19 @@ pub struct LspTextEdit {
 /// File-level resource operations inside an LSP `WorkspaceEdit.documentChanges`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceOp {
-    Create { path: PathBuf, overwrite: bool },
-    Rename { old_path: PathBuf, new_path: PathBuf, overwrite: bool },
-    Delete { path: PathBuf, recursive: bool },
+    Create {
+        path: PathBuf,
+        overwrite: bool,
+    },
+    Rename {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        overwrite: bool,
+    },
+    Delete {
+        path: PathBuf,
+        recursive: bool,
+    },
 }
 
 /// Parsed LSP `WorkspaceEdit` supporting both `changes` and `documentChanges`.
@@ -347,9 +357,7 @@ impl LspClient {
                                         .and_then(|p| p.get("label"))
                                         .and_then(|v| v.as_str())
                                         .map(String::from);
-                                    events_tx
-                                        .send(LspEvent::ApplyEdit { label, edit })
-                                        .is_ok()
+                                    events_tx.send(LspEvent::ApplyEdit { label, edit }).is_ok()
                                 });
                             json!({ "applied": applied })
                         }
@@ -501,7 +509,8 @@ impl LspClient {
             .and_then(|save| save.get("includeText"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        self.save_include_text.store(include_text, Ordering::Relaxed);
+        self.save_include_text
+            .store(include_text, Ordering::Relaxed);
         let fmt_provider = caps
             .and_then(|c| c.get("documentFormattingProvider"))
             .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
@@ -998,7 +1007,8 @@ pub fn parse_workspace_edit(val: &Value) -> Option<WorkspaceEdit> {
                                 .and_then(|o| o.get("overwrite"))
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
-                            out.resource_ops.push(ResourceOp::Create { path, overwrite });
+                            out.resource_ops
+                                .push(ResourceOp::Create { path, overwrite });
                         }
                     }
                     "rename" => {
@@ -1029,7 +1039,8 @@ pub fn parse_workspace_edit(val: &Value) -> Option<WorkspaceEdit> {
                                 .and_then(|o| o.get("recursive"))
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
-                            out.resource_ops.push(ResourceOp::Delete { path, recursive });
+                            out.resource_ops
+                                .push(ResourceOp::Delete { path, recursive });
                         }
                     }
                     _ => {}
@@ -1204,7 +1215,10 @@ fn handle_notification(
             });
         }
     } else if method == "window/logMessage" || method == "window/showMessage" {
-        if let Some(msg) = params.and_then(|p| p.get("message")).and_then(|v| v.as_str()) {
+        if let Some(msg) = params
+            .and_then(|p| p.get("message"))
+            .and_then(|v| v.as_str())
+        {
             let _ = events_tx.send(LspEvent::LogMessage(msg.to_string()));
         }
     }
@@ -1313,10 +1327,7 @@ mod tests {
         let client = LspClient::from_streams("rust", c_write, c_read, tx);
         client.initialize(&root_dir).await.unwrap();
 
-        let hover = client
-            .hover(&test_file, 0, 0)
-            .await
-            .unwrap();
+        let hover = client.hover(&test_file, 0, 0).await.unwrap();
         assert_eq!(hover.as_deref(), Some("fn main()"));
 
         let ev = rx.recv().await.unwrap();

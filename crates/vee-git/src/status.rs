@@ -273,14 +273,21 @@ impl GitStatusView {
             let h_push = s.spawn(move || {
                 run_git(
                     root,
-                    &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}"],
+                    &[
+                        "rev-parse",
+                        "--abbrev-ref",
+                        "--symbolic-full-name",
+                        "@{push}",
+                    ],
                 )
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
             });
             (
-                h_status.join().unwrap_or_else(|_| Err(anyhow::anyhow!("git status panicked"))),
+                h_status
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("git status panicked"))),
                 h_gdir.join().unwrap_or(None),
                 h_cfg.join().unwrap_or(None),
                 h_push.join().unwrap_or(None),
@@ -373,10 +380,7 @@ impl GitStatusView {
                     is_conflict: false,
                 });
             } else {
-                let is_conflict = matches!(
-                    (x, y),
-                    ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
-                );
+                let is_conflict = matches!((x, y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D'));
                 if is_conflict {
                     unstaged.push(StatusEntry {
                         path,
@@ -757,13 +761,13 @@ impl GitStatusView {
                 parse_file_diff_hunks(&raw)
             }
             StatusSection::Unstaged => {
-                let raw = run_git(&self.repo_root, &["diff", "--", &entry.path])
-                    .unwrap_or_default();
+                let raw =
+                    run_git(&self.repo_root, &["diff", "--", &entry.path]).unwrap_or_default();
                 parse_file_diff_hunks(&raw)
             }
             StatusSection::Untracked => {
-                let content = std::fs::read_to_string(self.repo_root.join(&entry.path))
-                    .unwrap_or_default();
+                let content =
+                    std::fs::read_to_string(self.repo_root.join(&entry.path)).unwrap_or_default();
                 let added: Vec<String> = content.lines().map(|l| format!("+{l}")).collect();
                 if added.is_empty() {
                     return Vec::new();
@@ -905,7 +909,11 @@ impl GitStatusView {
     }
 
     /// Discard change on a file (`X`). During merge conflict: `count == 2` -> `--ours`, `count == 3` -> `--theirs`.
-    pub fn discard_entry_with_count(&mut self, entry: &StatusEntry, count: Option<usize>) -> Result<()> {
+    pub fn discard_entry_with_count(
+        &mut self,
+        entry: &StatusEntry,
+        count: Option<usize>,
+    ) -> Result<()> {
         if entry.is_conflict {
             match count {
                 Some(2) => {
@@ -913,7 +921,10 @@ impl GitStatusView {
                     return self.refresh();
                 }
                 Some(3) => {
-                    run_git(&self.repo_root, &["checkout", "--theirs", "--", &entry.path])?;
+                    run_git(
+                        &self.repo_root,
+                        &["checkout", "--theirs", "--", &entry.path],
+                    )?;
                     return self.refresh();
                 }
                 _ => {}

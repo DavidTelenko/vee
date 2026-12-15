@@ -87,9 +87,8 @@ impl Editor {
                     .iter()
                     .map(|c| c.display_label(self.config.leader))
                     .collect();
-                children.sort_by_key(|(c, act)| {
-                    (act.is_some(), c.display_label(self.config.leader))
-                });
+                children
+                    .sort_by_key(|(c, act)| (act.is_some(), c.display_label(self.config.leader)));
                 let items: Vec<WhichKeyItem> = children
                     .into_iter()
                     .map(|(combo, act)| {
@@ -254,10 +253,7 @@ impl Editor {
             ),
             Pending::LeaderArchive => (
                 " <leader>7 · +Archive ".into(),
-                vec![
-                    item("u", "Unpack archive"),
-                    item("a", "Archive entry (7z)"),
-                ],
+                vec![item("u", "Unpack archive"), item("a", "Archive entry (7z)")],
             ),
             Pending::BracketNext => (
                 " ] · +Next ".into(),
@@ -363,7 +359,8 @@ impl Editor {
                     item("_", "Last non-blank"),
                 ],
             ),
-            Pending::FindChar { forward, till } | Pending::OperatorFindChar { forward, till, .. } => {
+            Pending::FindChar { forward, till }
+            | Pending::OperatorFindChar { forward, till, .. } => {
                 let key = match (forward, till) {
                     (true, false) => "f",
                     (false, false) => "F",

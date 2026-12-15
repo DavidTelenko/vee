@@ -1,21 +1,20 @@
-﻿use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use vee_core::{Assoc, BufferId, BufferKind, Cursor, CursorSet, RegisterContent};
 use vee_git::{
     CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
-    StatusLineInfo, StatusSection, append_to_exclude, build_browse_url,
-    extract_blame_hash, git_blame_at, git_checkout, git_commit_amend_no_edit, git_commit_fixup,
-    git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged,
-    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_read,
-    git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
-    git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
-    git_stash_show, git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
+    StatusLineInfo, StatusSection, append_to_exclude, build_browse_url, extract_blame_hash,
+    git_blame_at, git_checkout, git_commit_amend_no_edit, git_commit_fixup,
+    git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged, git_dir,
+    git_exclude_path, git_grep, git_log_args, git_move_force, git_read, git_rebase_abort,
+    git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit, git_rebase_skip,
+    git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push, git_stash_show,
+    git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
     highlight_git_commit, highlight_git_diff, highlight_git_grep, highlight_git_log,
     highlight_git_rebase_todo, list_git_aliases, list_git_files, list_git_refs, next_file_line,
     next_item_line, next_section_line, prev_file_line, prev_item_line, prev_section_line,
-    rebase_upstream_for_commit, resolve_fugitive_object, run_git,
-    section_first_item_line,
+    rebase_upstream_for_commit, resolve_fugitive_object, run_git, section_first_item_line,
 };
 use vee_ui::{CmdSuggestion, Overlay};
 
@@ -91,7 +90,9 @@ impl Editor {
             b.highlights = hl;
             // Position cursor on first actionable item (Untracked / Unstaged / Staged / Unpushed)
             if let Some(first_line) = line_info.iter().position(|i| i.is_navigable_item()) {
-                let ch = b.rope.line_to_char(first_line.min(b.rope.len_lines().saturating_sub(1)));
+                let ch = b
+                    .rope
+                    .line_to_char(first_line.min(b.rope.len_lines().saturating_sub(1)));
                 b.cursors = CursorSet::single(Cursor::point(ch));
             }
         }
@@ -359,7 +360,12 @@ impl Editor {
         self.spawn_git_command(repo_root, args, title, Some(true), true);
     }
 
-    pub(crate) fn open_git_diff_buffer(&mut self, repo_root: PathBuf, title: String, diff_text: &str) {
+    pub(crate) fn open_git_diff_buffer(
+        &mut self,
+        repo_root: PathBuf,
+        title: String,
+        diff_text: &str,
+    ) {
         let text = if diff_text.trim().is_empty() {
             "(no diff)\n".to_string()
         } else {
@@ -460,7 +466,13 @@ impl Editor {
                 } else {
                     Vec::new()
                 };
-                let id = self.create_buffer(BufferKind::GitObject { spec, repo_root: root }, &content);
+                let id = self.create_buffer(
+                    BufferKind::GitObject {
+                        spec,
+                        repo_root: root,
+                    },
+                    &content,
+                );
                 if let Some(b) = self.buffers.get_mut(&id) {
                     b.readonly = true;
                     b.highlights = hl;
@@ -588,7 +600,9 @@ impl Editor {
                 .as_ref()
                 .and_then(|li| li.file_entry())
                 .map(|e| e.path.clone()),
-            BufferKind::GitBlame { path, repo_root, .. } => Some(
+            BufferKind::GitBlame {
+                path, repo_root, ..
+            } => Some(
                 vee_git::repo_rel_path(repo_root, path)
                     .unwrap_or_else(|| path.to_string_lossy().into_owned()),
             ),
@@ -655,74 +669,67 @@ impl Editor {
                     let end = i + 1 + rel_end;
                     let var_raw = &template[i + 1..end];
                     let var = var_raw.to_ascii_lowercase();
-                    let resolved: Option<Result<String, String>> = match var.as_str() {
-                        "commit" | "hash" => Some(
-                            commit
-                                .clone()
-                                .ok_or_else(|| "Fugitive template: no <commit> under cursor".into()),
-                        ),
-                        "file" | "path" => Some(
-                            file.clone()
-                                .ok_or_else(|| "Fugitive template: no <file> under cursor".into()),
-                        ),
-                        "branch" => Some(
-                            branch
-                                .clone()
-                                .ok_or_else(|| "Fugitive template: no active <branch>".into()),
-                        ),
-                        "head" => {
-                            let val = head_cache.get_or_insert_with(|| {
-                                repo_root.as_deref().and_then(|r| {
-                                    run_git(r, &["rev-parse", "--short", "HEAD"])
-                                        .ok()
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                })
-                            });
-                            Some(
-                                val.clone()
-                                    .ok_or_else(|| "Fugitive template: cannot resolve <head>".into()),
-                            )
-                        }
-                        "upstream" => {
-                            let val = upstream_cache.get_or_insert_with(|| {
-                                repo_root.as_deref().and_then(|r| {
-                                    run_git(r, &["rev-parse", "--abbrev-ref", "@{upstream}"])
-                                        .ok()
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                })
-                            });
-                            Some(
-                                val.clone().ok_or_else(|| {
+                    let resolved: Option<Result<String, String>> =
+                        match var.as_str() {
+                            "commit" | "hash" => Some(commit.clone().ok_or_else(|| {
+                                "Fugitive template: no <commit> under cursor".into()
+                            })),
+                            "file" | "path" => {
+                                Some(file.clone().ok_or_else(|| {
+                                    "Fugitive template: no <file> under cursor".into()
+                                }))
+                            }
+                            "branch" => Some(
+                                branch
+                                    .clone()
+                                    .ok_or_else(|| "Fugitive template: no active <branch>".into()),
+                            ),
+                            "head" => {
+                                let val = head_cache.get_or_insert_with(|| {
+                                    repo_root.as_deref().and_then(|r| {
+                                        run_git(r, &["rev-parse", "--short", "HEAD"])
+                                            .ok()
+                                            .map(|s| s.trim().to_string())
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                });
+                                Some(val.clone().ok_or_else(|| {
+                                    "Fugitive template: cannot resolve <head>".into()
+                                }))
+                            }
+                            "upstream" => {
+                                let val = upstream_cache.get_or_insert_with(|| {
+                                    repo_root.as_deref().and_then(|r| {
+                                        run_git(r, &["rev-parse", "--abbrev-ref", "@{upstream}"])
+                                            .ok()
+                                            .map(|s| s.trim().to_string())
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                });
+                                Some(val.clone().ok_or_else(|| {
                                     "Fugitive template: no <upstream> configured".into()
-                                }),
-                            )
-                        }
-                        "stash" => Some(
-                            stash
-                                .clone()
-                                .ok_or_else(|| "Fugitive template: no <stash> under cursor".into()),
-                        ),
-                        "section" => Some(
-                            section
-                                .clone()
-                                .ok_or_else(|| "Fugitive template: no <section> under cursor".into()),
-                        ),
-                        "cword" => Some(
-                            cword
-                                .clone()
-                                .ok_or_else(|| "Fugitive template: no <cword> under cursor".into()),
-                        ),
-                        "root" => Some(
-                            repo_root
-                                .as_ref()
-                                .map(|r| r.to_string_lossy().into_owned())
-                                .ok_or_else(|| "Fugitive template: not in a git repository".into()),
-                        ),
-                        "line" => Some(Ok((line + 1).to_string())),
-                        _ => None,
-                    };
+                                }))
+                            }
+                            "stash" => Some(stash.clone().ok_or_else(|| {
+                                "Fugitive template: no <stash> under cursor".into()
+                            })),
+                            "section" => Some(section.clone().ok_or_else(|| {
+                                "Fugitive template: no <section> under cursor".into()
+                            })),
+                            "cword" => Some(cword.clone().ok_or_else(|| {
+                                "Fugitive template: no <cword> under cursor".into()
+                            })),
+                            "root" => Some(
+                                repo_root
+                                    .as_ref()
+                                    .map(|r| r.to_string_lossy().into_owned())
+                                    .ok_or_else(|| {
+                                        "Fugitive template: not in a git repository".into()
+                                    }),
+                            ),
+                            "line" => Some(Ok((line + 1).to_string())),
+                            _ => None,
+                        };
                     if let Some(res) = resolved {
                         out.push_str(&res?);
                         i = end + 1;
@@ -1231,7 +1238,9 @@ impl Editor {
                                         self.rerender_fugitive_status_buffer(id, None);
                                         self.status_message = format!("Intent-to-add {}", e.path);
                                     }
-                                    Err(err) => self.status_message = format!("add -N failed: {err}"),
+                                    Err(err) => {
+                                        self.status_message = format!("add -N failed: {err}")
+                                    }
                                 }
                             }
                         } else {
@@ -1407,8 +1416,7 @@ impl Editor {
                 {
                     match append_to_exclude(&root, &e.path, raw_count.is_some()) {
                         Ok(p) => {
-                            self.status_message =
-                                format!("Added {} to {}", e.path, p.display());
+                            self.status_message = format!("Added {} to {}", e.path, p.display());
                             self.refresh_fugitive_status_buffer(id);
                         }
                         Err(err) => self.status_message = format!("Exclude failed: {err}"),
@@ -1543,8 +1551,7 @@ impl Editor {
                             let up = rebase_upstream_for_commit(&root, &hash);
                             match git_rebase_autosquash(&root, &up) {
                                 Ok(_) => {
-                                    self.status_message =
-                                        format!("Squashed & rebased onto {up}");
+                                    self.status_message = format!("Squashed & rebased onto {up}");
                                     self.refresh_fugitive_status_buffer(id);
                                 }
                                 Err(e) => self.status_message = format!("Autosquash failed: {e}"),
@@ -1681,8 +1688,7 @@ impl Editor {
                     let all = raw_count.is_some_and(|c| c >= 2);
                     match git_stash_push(&root, false, false, untracked, all) {
                         Ok(out) => {
-                            self.status_message =
-                                out.lines().next().unwrap_or("Stashed").into();
+                            self.status_message = out.lines().next().unwrap_or("Stashed").into();
                             self.refresh_fugitive_status_buffer(id);
                         }
                         Err(e) => self.status_message = format!("Stash failed: {e}"),
@@ -1962,7 +1968,10 @@ impl Editor {
                 }
             }
             F::BlameReblame => {
-                if let BufferKind::GitBlame { path, repo_root, .. } = kind {
+                if let BufferKind::GitBlame {
+                    path, repo_root, ..
+                } = kind
+                {
                     let line_text = self.active().rope.line(line).to_string();
                     if let Some(h) = extract_blame_hash(&line_text) {
                         self.open_git_blame_buffer(repo_root, path, Some(h), &[]);
@@ -1971,19 +1980,35 @@ impl Editor {
             }
             F::BlameParentTilde => {
                 let count = self.take_count();
-                if let BufferKind::GitBlame { path, repo_root, .. } = kind {
+                if let BufferKind::GitBlame {
+                    path, repo_root, ..
+                } = kind
+                {
                     let line_text = self.active().rope.line(line).to_string();
                     if let Some(h) = extract_blame_hash(&line_text) {
-                        self.open_git_blame_buffer(repo_root, path, Some(format!("{h}~{count}")), &[]);
+                        self.open_git_blame_buffer(
+                            repo_root,
+                            path,
+                            Some(format!("{h}~{count}")),
+                            &[],
+                        );
                     }
                 }
             }
             F::BlameParentCaret => {
                 let count = self.take_count();
-                if let BufferKind::GitBlame { path, repo_root, .. } = kind {
+                if let BufferKind::GitBlame {
+                    path, repo_root, ..
+                } = kind
+                {
                     let line_text = self.active().rope.line(line).to_string();
                     if let Some(h) = extract_blame_hash(&line_text) {
-                        self.open_git_blame_buffer(repo_root, path, Some(format!("{h}^{count}")), &[]);
+                        self.open_git_blame_buffer(
+                            repo_root,
+                            path,
+                            Some(format!("{h}^{count}")),
+                            &[],
+                        );
                     }
                 }
             }
@@ -2238,15 +2263,15 @@ impl Editor {
                         None => Err(anyhow::anyhow!("No file in current buffer")),
                     }
                 } else {
-                    resolve_fugitive_object(&root, &rest_joined, current_file.as_deref()).map(
-                        |o| match o {
+                    resolve_fugitive_object(&root, &rest_joined, current_file.as_deref()).map(|o| {
+                        match o {
                             ResolvedFugitiveObject::GitObject { content, .. } => content,
                             ResolvedFugitiveObject::WorktreeFile(p) => {
                                 std::fs::read_to_string(p).unwrap_or_default()
                             }
                             ResolvedFugitiveObject::Status => String::new(),
-                        },
-                    )
+                        }
+                    })
                 };
                 match res {
                     Ok(orig) => {
@@ -2288,12 +2313,16 @@ impl Editor {
                 } else {
                     rest_joined.as_str()
                 };
-                self.open_fugitive_object_with_split(root, spec, Some((dir, SplitPlacement::Before)))
-                    .await;
+                self.open_fugitive_object_with_split(
+                    root,
+                    spec,
+                    Some((dir, SplitPlacement::Before)),
+                )
+                .await;
             }
             "mergetool" => {
-                let unmerged = run_git(&root, &["diff", "--name-only", "--diff-filter=U"])
-                    .unwrap_or_default();
+                let unmerged =
+                    run_git(&root, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
                 let first = unmerged.lines().map(str::trim).find(|l| !l.is_empty());
                 if let Some(rel) = first {
                     let target = root.join(rel);
@@ -2340,10 +2369,7 @@ impl Editor {
                 if !rest_joined.is_empty()
                     && let Some(path) = self.active().kind.file_path().map(PathBuf::from)
                 {
-                    let dst = path
-                        .parent()
-                        .unwrap_or(Path::new(&root))
-                        .join(&rest_joined);
+                    let dst = path.parent().unwrap_or(Path::new(&root)).join(&rest_joined);
                     match git_move_force(&root, &path, &dst, bang) {
                         Ok(_) => {
                             self.active_mut().kind = BufferKind::File(dst.clone());
@@ -2744,7 +2770,10 @@ impl Editor {
                     .get(&wid)
                     .and_then(|w| self.buffers.get(&w.buffer))
                     .is_some_and(|b| {
-                        !matches!(b.kind, BufferKind::GitStatus(_) | BufferKind::UndoTree { .. })
+                        !matches!(
+                            b.kind,
+                            BufferKind::GitStatus(_) | BufferKind::UndoTree { .. }
+                        )
                     })
         });
         if let Some(wid) = fallback {
@@ -2787,7 +2816,9 @@ impl Editor {
             info.iter()
                 .enumerate()
                 .skip(cur_line + 1)
-                .find_map(|(i, li)| matches!(li, StatusLineInfo::DiffHunkHeader { .. }).then_some(i))
+                .find_map(|(i, li)| {
+                    matches!(li, StatusLineInfo::DiffHunkHeader { .. }).then_some(i)
+                })
         });
         if let Some(h) = next_hunk {
             self.move_cursor_to_line(id, h);
@@ -2795,13 +2826,16 @@ impl Editor {
         }
         // Otherwise expand next file and jump to its first hunk (or the file line)
         let next_file = self.git_status_views.get(&id).and_then(|(_, info)| {
-            info.iter().enumerate().skip(cur_line + 1).find_map(|(i, li)| {
-                if let StatusLineInfo::File(e) = li {
-                    Some((i, e.clone()))
-                } else {
-                    None
-                }
-            })
+            info.iter()
+                .enumerate()
+                .skip(cur_line + 1)
+                .find_map(|(i, li)| {
+                    if let StatusLineInfo::File(e) = li {
+                        Some((i, e.clone()))
+                    } else {
+                        None
+                    }
+                })
         });
         if let Some((f_idx, entry)) = next_file {
             if let Some((view, _)) = self.git_status_views.get_mut(&id) {
@@ -3086,16 +3120,25 @@ fn truncate_one_line(s: &str, max_chars: usize) -> String {
 fn git_flags_for_subcommand(subcmd: &str) -> &'static [(&'static str, &'static str)] {
     match subcmd {
         "push" => &[
-            ("--force-with-lease", "Force push safely if remote matches expected"),
+            (
+                "--force-with-lease",
+                "Force push safely if remote matches expected",
+            ),
             ("--force", "Force update remote refs"),
             ("--set-upstream", "Set upstream tracking reference"),
             ("--tags", "Push all tags"),
             ("--delete", "Delete remote ref"),
-            ("--dry-run", "Do everything except actually send the updates"),
+            (
+                "--dry-run",
+                "Do everything except actually send the updates",
+            ),
         ],
         "pull" => &[
             ("--rebase", "Rebase the current branch on top of upstream"),
-            ("--ff-only", "Refuse to merge unless fast-forward is possible"),
+            (
+                "--ff-only",
+                "Refuse to merge unless fast-forward is possible",
+            ),
             ("--autostash", "Automatically stash/pop before and after"),
             ("--no-rebase", "Merge instead of rebase"),
         ],
@@ -3110,15 +3153,27 @@ fn git_flags_for_subcommand(subcmd: &str) -> &'static [(&'static str, &'static s
             ("--no-edit", "Use existing commit message without editing"),
             ("--all", "Automatically stage modified and deleted files"),
             ("--verbose", "Show unified diff in commit template"),
-            ("--fixup=", "Construct a commit message for rebase --autosquash"),
+            (
+                "--fixup=",
+                "Construct a commit message for rebase --autosquash",
+            ),
             ("--no-verify", "Bypass pre-commit and commit-msg hooks"),
         ],
         "rebase" => &[
             ("--interactive", "Make a list of commits to be rebased"),
-            ("--continue", "Restart the rebasing process after resolving conflicts"),
+            (
+                "--continue",
+                "Restart the rebasing process after resolving conflicts",
+            ),
             ("--abort", "Abort the rebase operation and reset HEAD"),
-            ("--skip", "Restart the rebasing process by skipping the current patch"),
-            ("--autosquash", "Automatically squash fixup!/squash! commits"),
+            (
+                "--skip",
+                "Restart the rebasing process by skipping the current patch",
+            ),
+            (
+                "--autosquash",
+                "Automatically squash fixup!/squash! commits",
+            ),
             ("--autostash", "Automatically stash/pop before and after"),
         ],
         "diff" | "show" => &[
@@ -3126,11 +3181,17 @@ fn git_flags_for_subcommand(subcmd: &str) -> &'static [(&'static str, &'static s
             ("--cached", "Show changes staged for the next commit"),
             ("--stat", "Generate a diffstat"),
             ("--name-only", "Show only names of changed files"),
-            ("--name-status", "Show only names and status of changed files"),
+            (
+                "--name-status",
+                "Show only names and status of changed files",
+            ),
         ],
         "log" => &[
             ("--oneline", "Condense each commit to a single line"),
-            ("--graph", "Draw a text-based graphical representation of history"),
+            (
+                "--graph",
+                "Draw a text-based graphical representation of history",
+            ),
             ("--all", "Show all refs in refs/"),
             ("--stat", "Show diffstat for each commit"),
             ("--patch", "Show patch for each commit"),
@@ -3153,7 +3214,10 @@ fn git_flags_for_subcommand(subcmd: &str) -> &'static [(&'static str, &'static s
             ("--all", "Apply to all items/refs"),
             ("--force", "Force operation"),
             ("--verbose", "Be verbose"),
-            ("--dry-run", "Show what would be done without making changes"),
+            (
+                "--dry-run",
+                "Show what would be done without making changes",
+            ),
             ("--stat", "Show diffstat"),
             ("--name-only", "Show file names only"),
             ("--help", "Show git help"),
@@ -3204,7 +3268,10 @@ const EX_COMMANDS: &[(&str, &str)] = &[
     ("config-reload", "Reload config.toml and keymaps"),
     ("Oil", "Open oil.nvim directory buffer"),
     ("OilUnpack", "Unpack archive under cursor in Oil"),
-    ("OilArchive", "Archive entry under cursor in Oil [7z|zip|tar.gz]"),
+    (
+        "OilArchive",
+        "Archive entry under cursor in Oil [7z|zip|tar.gz]",
+    ),
     ("oil", "Open oil.nvim directory buffer"),
     ("Undotree", "Open interactive non-linear undotree"),
     ("undotree", "Open interactive non-linear undotree"),
@@ -3215,7 +3282,10 @@ const EX_COMMANDS: &[(&str, &str)] = &[
     ("FindFiles", "Open file finder"),
     ("LiveGrep", "Open live grep finder"),
     ("Buffers", "Open buffer switcher"),
-    ("treesitter", "Fuzzy-search & install Tree-sitter parsers + queries"),
+    (
+        "treesitter",
+        "Fuzzy-search & install Tree-sitter parsers + queries",
+    ),
     ("TSInstall", "Install a Tree-sitter parser + queries"),
     ("TSUninstall", "Uninstall a Tree-sitter parser + queries"),
     ("TSUpdate", "Refresh Tree-sitter parser catalog"),
@@ -3235,7 +3305,10 @@ const SET_OPTIONS: &[(&str, &str)] = &[
     ("ic!", "Toggle ignorecase"),
     ("ignorecase!", "Toggle ignorecase"),
     ("scs", "Smart-case search (uppercase => case-sensitive)"),
-    ("smartcase", "Smart-case search (uppercase => case-sensitive)"),
+    (
+        "smartcase",
+        "Smart-case search (uppercase => case-sensitive)",
+    ),
     ("noscs", "Disable smartcase"),
     ("nosmartcase", "Disable smartcase"),
     ("scs!", "Toggle smartcase"),
@@ -3269,8 +3342,14 @@ const SET_OPTIONS: &[(&str, &str)] = &[
     ("nohide_cmdline", "Always show cmdline (cmdheight=1)"),
     ("cmdheight=0", "Hide cmdline when idle"),
     ("cmdheight=1", "Always show cmdline"),
-    ("clipboard=unnamedplus", "Sync default register with system clipboard"),
-    ("clipboard=unnamed", "Sync default register with primary clipboard"),
+    (
+        "clipboard=unnamedplus",
+        "Sync default register with system clipboard",
+    ),
+    (
+        "clipboard=unnamed",
+        "Sync default register with primary clipboard",
+    ),
     ("clipboard=none", "Disable automatic clipboard sync"),
 ];
 

@@ -903,7 +903,11 @@ impl FormatConfig {
         };
         add("rust", "rustfmt", &["--edition", "2024"]);
         add("lua", "stylua", &["--stdin-filepath", "{path}", "-"]);
-        add("python", "black", &["-q", "--stdin-filename", "{path}", "-"]);
+        add(
+            "python",
+            "black",
+            &["-q", "--stdin-filename", "{path}", "-"],
+        );
         add("javascript", "oxfmt", &["--stdin-filepath", "{path}"]);
         add("typescript", "oxfmt", &["--stdin-filepath", "{path}"]);
         add("tsx", "oxfmt", &["--stdin-filepath", "{path}"]);
@@ -1508,7 +1512,10 @@ impl LanguagesConfig {
     pub fn formatter_for(&self, lang: &str) -> Option<FormatterSpec> {
         let entry = self.languages.get(lang)?;
         let cmd = entry.formatter_command.as_ref()?;
-        Some(FormatterSpec::new(cmd.clone(), entry.formatter_args.clone()))
+        Some(FormatterSpec::new(
+            cmd.clone(),
+            entry.formatter_args.clone(),
+        ))
     }
 }
 
@@ -1703,7 +1710,10 @@ enabled = false
 
         // User-provided explicit path is honored directly
         let py = cfg.lsp.resolve_server("python", &langs).unwrap();
-        assert_eq!(py.command, PathBuf::from("/opt/custom/bin/pyright-langserver"));
+        assert_eq!(
+            py.command,
+            PathBuf::from("/opt/custom/bin/pyright-langserver")
+        );
         assert_eq!(py.display_name, "pyright-langserver");
         assert_eq!(py.args, vec!["--stdio"]);
 
@@ -1896,7 +1906,10 @@ on_save = false
         };
         assert_eq!(expand_tilde(Path::new("~")), home);
         assert_eq!(expand_tilde(Path::new("~/sub/file")), home.join("sub/file"));
-        assert_eq!(expand_tilde(Path::new("~\\sub\\file")), home.join("sub\\file"));
+        assert_eq!(
+            expand_tilde(Path::new("~\\sub\\file")),
+            home.join("sub\\file")
+        );
     }
 
     #[cfg(windows)]

@@ -101,7 +101,12 @@ pub fn default_cache_dir() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(local).join("vee").join("cache").join("treesitter"));
+        return Some(
+            PathBuf::from(local)
+                .join("vee")
+                .join("cache")
+                .join("treesitter"),
+        );
     }
     home_dir().map(|h| h.join(".cache/vee/treesitter"))
 }
@@ -137,7 +142,9 @@ pub fn fetch_and_cache_catalog(
         .with_context(|| format!("failed to fetch Tree-sitter parser catalog from {url}"))?;
     let specs = parse_parsers_lua(&raw);
     if specs.is_empty() {
-        return Err(anyhow!("fetched parser catalog from {url} contained no parsers"));
+        return Err(anyhow!(
+            "fetched parser catalog from {url} contained no parsers"
+        ));
     }
     if fs::create_dir_all(cache_dir).is_ok() {
         let _ = fs::write(cache_dir.join("parsers.lua"), &raw);
@@ -312,7 +319,11 @@ fn extract_lua_bool_field(block: &str, field: &str) -> Option<bool> {
 
 /// Computes candidate `.tar.gz` archive download URLs for a parser repository.
 pub fn archive_urls_for(spec: &ParserSpec) -> Result<Vec<String>> {
-    let base = spec.url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let base = spec
+        .url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
     let refs: Vec<String> = if let Some(rev) = &spec.revision {
         vec![rev.clone()]
     } else if let Some(branch) = &spec.branch {
@@ -404,9 +415,12 @@ fn download_and_extract_tarball(urls: &[String], dest_dir: &Path) -> Result<Path
         let mut entry = entry?;
         let rel = entry.path()?.into_owned();
         if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
         {
             continue;
         }
@@ -432,18 +446,13 @@ fn download_and_extract_tarball(urls: &[String], dest_dir: &Path) -> Result<Path
 /// Ensures `src/parser.c` exists (generating from `grammar.json` via bundled `tree-sitter-generate`
 /// if necessary) and compiles it (+ optional `scanner.c`/`scanner.cc`/`scanner.cpp`) into
 /// `output_path` using `cc::Build`.
-pub fn compile_parser_from_source(
-    lang: &str,
-    src_dir: &Path,
-    output_path: &Path,
-) -> Result<()> {
+pub fn compile_parser_from_source(lang: &str, src_dir: &Path, output_path: &Path) -> Result<()> {
     let parser_c = src_dir.join("parser.c");
     if !parser_c.is_file() {
         let grammar_json_path = src_dir.join("grammar.json");
         if grammar_json_path.is_file() {
-            let grammar_json = fs::read_to_string(&grammar_json_path).with_context(|| {
-                format!("failed to read {}", grammar_json_path.display())
-            })?;
+            let grammar_json = fs::read_to_string(&grammar_json_path)
+                .with_context(|| format!("failed to read {}", grammar_json_path.display()))?;
             let (_name, c_code) =
                 tree_sitter_generate::generate_parser_for_grammar(&grammar_json, None)
                     .map_err(|e| anyhow!("tree-sitter-generate failed for {lang}: {e}"))?;
@@ -711,13 +720,8 @@ fn download_queries_recursive(
     }
 
     for parent in inherited_langs {
-        count += download_queries_recursive(
-            &parent,
-            query_dir,
-            queries_repo,
-            queries_branch,
-            visited,
-        )?;
+        count +=
+            download_queries_recursive(&parent, query_dir, queries_repo, queries_branch, visited)?;
     }
 
     Ok(count)

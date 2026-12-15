@@ -201,13 +201,26 @@ mod tests {
 
         // Opening `(` trims inner spaces
         let p_open = find_surrounding_pair(&rope, pos, '(', &aliases).unwrap();
-        assert_eq!(rope.slice(p_open.open_start..p_open.open_end).to_string(), "( ");
-        assert_eq!(rope.slice(p_open.close_start..p_open.close_end).to_string(), " )");
+        assert_eq!(
+            rope.slice(p_open.open_start..p_open.open_end).to_string(),
+            "( "
+        );
+        assert_eq!(
+            rope.slice(p_open.close_start..p_open.close_end).to_string(),
+            " )"
+        );
 
         // Closing `)` / alias `b` keeps inner spaces
         let p_close = find_surrounding_pair(&rope, pos, 'b', &aliases).unwrap();
-        assert_eq!(rope.slice(p_close.open_start..p_close.open_end).to_string(), "(");
-        assert_eq!(rope.slice(p_close.close_start..p_close.close_end).to_string(), ")");
+        assert_eq!(
+            rope.slice(p_close.open_start..p_close.open_end).to_string(),
+            "("
+        );
+        assert_eq!(
+            rope.slice(p_close.close_start..p_close.close_end)
+                .to_string(),
+            ")"
+        );
     }
 
     #[test]
@@ -215,7 +228,10 @@ mod tests {
         let rope = Rope::from_str("<div class=\"a\">hello</div>");
         let pos = rope.to_string().find("hello").unwrap();
         let t = find_surrounding_pair(&rope, pos, 't', &HashMap::new()).unwrap();
-        assert_eq!(rope.slice(t.open_start..t.open_end).to_string(), "<div class=\"a\">");
+        assert_eq!(
+            rope.slice(t.open_start..t.open_end).to_string(),
+            "<div class=\"a\">"
+        );
         assert_eq!(rope.slice(t.close_start..t.close_end).to_string(), "</div>");
     }
 }

@@ -177,40 +177,92 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind("cs", leader, KeyAction::Fugitive(F::CommitSquash));
     normal.bind("cS", leader, KeyAction::Fugitive(F::CommitSquashRebase));
     normal.bind("cn", leader, KeyAction::Fugitive(F::CommitInstantFixup));
-    normal.bind("c<Space>", leader, KeyAction::CmdlinePrefill("Git commit ".into()));
+    normal.bind(
+        "c<Space>",
+        leader,
+        KeyAction::CmdlinePrefill("Git commit ".into()),
+    );
     normal.bind("c?", leader, KeyAction::Fugitive(F::HelpCommit));
 
     // Verbose commit (`cv*`)
     normal.bind("cvc", leader, KeyAction::Fugitive(F::CommitVerbose));
     normal.bind("cv<CR>", leader, KeyAction::Fugitive(F::CommitVerbose));
     normal.bind("cva", leader, KeyAction::Fugitive(F::CommitVerboseAmend));
-    normal.bind("cv<Space>", leader, KeyAction::CmdlinePrefill("Git commit -v ".into()));
+    normal.bind(
+        "cv<Space>",
+        leader,
+        KeyAction::CmdlinePrefill("Git commit -v ".into()),
+    );
 
     // Reset-author commit (`cR*`)
-    normal.bind("cRa", leader, KeyAction::Fugitive(F::CommitResetAuthorAmend));
-    normal.bind("cRe", leader, KeyAction::Fugitive(F::CommitResetAuthorNoEdit));
-    normal.bind("cRw", leader, KeyAction::Fugitive(F::CommitResetAuthorReword));
+    normal.bind(
+        "cRa",
+        leader,
+        KeyAction::Fugitive(F::CommitResetAuthorAmend),
+    );
+    normal.bind(
+        "cRe",
+        leader,
+        KeyAction::Fugitive(F::CommitResetAuthorNoEdit),
+    );
+    normal.bind(
+        "cRw",
+        leader,
+        KeyAction::Fugitive(F::CommitResetAuthorReword),
+    );
 
     // Revert (`cr*`)
     normal.bind("crc", leader, KeyAction::Fugitive(F::RevertCommit));
     normal.bind("crn", leader, KeyAction::Fugitive(F::RevertCommitNoCommit));
-    normal.bind("cr<Space>", leader, KeyAction::CmdlinePrefill("Git revert ".into()));
-    normal.bind("cr<CR>", leader, KeyAction::CmdlinePrefill("Git revert ".into()));
+    normal.bind(
+        "cr<Space>",
+        leader,
+        KeyAction::CmdlinePrefill("Git revert ".into()),
+    );
+    normal.bind(
+        "cr<CR>",
+        leader,
+        KeyAction::CmdlinePrefill("Git revert ".into()),
+    );
     normal.bind("cr?", leader, KeyAction::Fugitive(F::HelpRevert));
 
     // Merge / Branch / Checkout (`cm*`, `cb*`, `co*`)
-    normal.bind("cm<Space>", leader, KeyAction::CmdlinePrefill("Git merge ".into()));
-    normal.bind("cm<CR>", leader, KeyAction::CmdlinePrefill("Git merge ".into()));
+    normal.bind(
+        "cm<Space>",
+        leader,
+        KeyAction::CmdlinePrefill("Git merge ".into()),
+    );
+    normal.bind(
+        "cm<CR>",
+        leader,
+        KeyAction::CmdlinePrefill("Git merge ".into()),
+    );
     normal.bind("cmt", leader, KeyAction::ExCommand("Git mergetool".into()));
     normal.bind("cm?", leader, KeyAction::Fugitive(F::HelpMerge));
 
-    normal.bind("cb<Space>", leader, KeyAction::CmdlinePrefill("Git branch ".into()));
-    normal.bind("cb<CR>", leader, KeyAction::CmdlinePrefill("Git branch ".into()));
+    normal.bind(
+        "cb<Space>",
+        leader,
+        KeyAction::CmdlinePrefill("Git branch ".into()),
+    );
+    normal.bind(
+        "cb<CR>",
+        leader,
+        KeyAction::CmdlinePrefill("Git branch ".into()),
+    );
     normal.bind("cb?", leader, KeyAction::Fugitive(F::HelpBranch));
 
     normal.bind("coo", leader, KeyAction::Fugitive(F::CheckoutCommit));
-    normal.bind("co<Space>", leader, KeyAction::CmdlinePrefill("Git checkout ".into()));
-    normal.bind("co<CR>", leader, KeyAction::CmdlinePrefill("Git checkout ".into()));
+    normal.bind(
+        "co<Space>",
+        leader,
+        KeyAction::CmdlinePrefill("Git checkout ".into()),
+    );
+    normal.bind(
+        "co<CR>",
+        leader,
+        KeyAction::CmdlinePrefill("Git checkout ".into()),
+    );
     normal.bind("co?", leader, KeyAction::Fugitive(F::HelpBranch));
 
     // Stash (`cz*`)
@@ -221,7 +273,11 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind("cza", leader, KeyAction::Fugitive(F::StashApply));
     normal.bind("czs", leader, KeyAction::Fugitive(F::StashShow));
     normal.bind("czd", leader, KeyAction::Fugitive(F::StashDrop));
-    normal.bind("cz<Space>", leader, KeyAction::CmdlinePrefill("Git stash ".into()));
+    normal.bind(
+        "cz<Space>",
+        leader,
+        KeyAction::CmdlinePrefill("Git stash ".into()),
+    );
     normal.bind("cz?", leader, KeyAction::Fugitive(F::HelpStash));
 
     // Rebase (`r*`)
@@ -234,12 +290,36 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind("rk", leader, KeyAction::Fugitive(F::RebaseDrop));
     normal.bind("rx", leader, KeyAction::Fugitive(F::RebaseDrop));
     normal.bind("ri", leader, KeyAction::Fugitive(F::RebaseInteractive));
-    normal.bind("ru", leader, KeyAction::CmdlinePrefill("Git rebase -i @{upstream}".into()));
-    normal.bind("rp", leader, KeyAction::CmdlinePrefill("Git rebase -i @{push}".into()));
-    normal.bind("rw", leader, KeyAction::Fugitive(F::RebaseInteractiveReword));
-    normal.bind("rm", leader, KeyAction::Fugitive(F::RebaseInteractiveModify));
-    normal.bind("r<Space>", leader, KeyAction::CmdlinePrefill("Git rebase ".into()));
-    normal.bind("r<CR>", leader, KeyAction::CmdlinePrefill("Git rebase ".into()));
+    normal.bind(
+        "ru",
+        leader,
+        KeyAction::CmdlinePrefill("Git rebase -i @{upstream}".into()),
+    );
+    normal.bind(
+        "rp",
+        leader,
+        KeyAction::CmdlinePrefill("Git rebase -i @{push}".into()),
+    );
+    normal.bind(
+        "rw",
+        leader,
+        KeyAction::Fugitive(F::RebaseInteractiveReword),
+    );
+    normal.bind(
+        "rm",
+        leader,
+        KeyAction::Fugitive(F::RebaseInteractiveModify),
+    );
+    normal.bind(
+        "r<Space>",
+        leader,
+        KeyAction::CmdlinePrefill("Git rebase ".into()),
+    );
+    normal.bind(
+        "r<CR>",
+        leader,
+        KeyAction::CmdlinePrefill("Git rebase ".into()),
+    );
     normal.bind("r?", leader, KeyAction::Fugitive(F::HelpRebase));
 }
 
@@ -313,7 +393,11 @@ impl FugitiveStatusSpecialBuffer {
         normal.bind("pf", leader, KeyAction::Fugitive(F::PushForceWithLease));
         normal.bind("pF", leader, KeyAction::Fugitive(F::PushForce));
         normal.bind("pt", leader, KeyAction::Fugitive(F::PushTags));
-        normal.bind("p<Space>", leader, KeyAction::CmdlinePrefill("Git push ".into()));
+        normal.bind(
+            "p<Space>",
+            leader,
+            KeyAction::CmdlinePrefill("Git push ".into()),
+        );
         normal.bind("p?", leader, KeyAction::Fugitive(F::HelpPush));
 
         // Diff (`d*`)
@@ -335,7 +419,11 @@ impl FugitiveStatusSpecialBuffer {
         visual.bind("X", leader, KeyAction::Fugitive(F::VisualDiscard));
         visual.bind("=", leader, KeyAction::Fugitive(F::VisualInlineDiffToggle));
         visual.bind(">", leader, KeyAction::Fugitive(F::VisualInlineDiffExpand));
-        visual.bind("<", leader, KeyAction::Fugitive(F::VisualInlineDiffCollapse));
+        visual.bind(
+            "<",
+            leader,
+            KeyAction::Fugitive(F::VisualInlineDiffCollapse),
+        );
 
         Self { normal, visual }
     }
@@ -617,7 +705,11 @@ mod tests {
             LookupResult::Matched(KeyAction::OilToggleHidden)
         );
 
-        let mut buf = Buffer::new(BufferId(1), BufferKind::Oil("/tmp".into()), "a.txt\nb.txt\n");
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Oil("/tmp".into()),
+            "a.txt\nb.txt\n",
+        );
         let l = KeyCombo::new(KeyCode::Char('l'), KeyModifiers::NONE);
         assert!(!oil.should_bypass_key(&[l], &buf));
 
@@ -673,7 +765,10 @@ mod tests {
             LookupResult::Matched(KeyAction::NoOp)
         );
         // Shared prefix `g` is Pending and resolves across all three layers
-        assert_eq!(KeyTrie::lookup_layered(&layers, &[g]), LookupResult::Pending);
+        assert_eq!(
+            KeyTrie::lookup_layered(&layers, &[g]),
+            LookupResult::Pending
+        );
         assert_eq!(
             KeyTrie::lookup_layered(&layers, &[g, x]),
             LookupResult::Matched(KeyAction::Quit)
@@ -691,7 +786,10 @@ mod tests {
             KeyTrie::lookup_layered(&layers, &[g, g]),
             LookupResult::NoMatch
         );
-        assert_eq!(KeyTrie::lookup_layered(&layers, &[z]), LookupResult::NoMatch);
+        assert_eq!(
+            KeyTrie::lookup_layered(&layers, &[z]),
+            LookupResult::NoMatch
+        );
 
         // Layered children merge keys across all layers with higher priority winning
         let children = KeyTrie::children_layered(&layers, &[g]);
@@ -732,7 +830,9 @@ mod tests {
         // Built-in Oil multi-key `g.` toggles hidden files, and `g` triggers which-key
         ed.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
             .await;
-        let wk = ed.active_which_key().expect("which-key popup for Oil g prefix");
+        let wk = ed
+            .active_which_key()
+            .expect("which-key popup for Oil g prefix");
         assert!(wk.items.iter().any(|it| it.key == "."));
         ed.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE))
             .await;

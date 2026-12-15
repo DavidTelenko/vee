@@ -141,11 +141,7 @@ impl OilCache {
     ) -> OilEntry {
         let parent_dir = parent_dir.as_ref().to_path_buf();
         let name = name.into();
-        if let Some(existing) = self
-            .dir_entries
-            .get(&parent_dir)
-            .and_then(|m| m.get(&name))
-        {
+        if let Some(existing) = self.dir_entries.get(&parent_dir).and_then(|m| m.get(&name)) {
             return existing.clone();
         }
         let id = self.next_id;
@@ -498,8 +494,8 @@ fn copy_entry(from: &Path, to: &Path) -> Result<()> {
         .symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
     {
-        let target = fs::read_link(from)
-            .with_context(|| format!("reading symlink {}", from.display()))?;
+        let target =
+            fs::read_link(from).with_context(|| format!("reading symlink {}", from.display()))?;
         create_symlink(&target, to).with_context(|| {
             format!(
                 "copying symlink {} -> {} (target {})",
@@ -586,9 +582,18 @@ nested/fresh.rs
         let ops = view.plan_operations(edited);
         execute_operations(&ops).unwrap();
 
-        assert_eq!(fs::read_to_string(dir.path().join("beta.txt")).unwrap(), "A");
-        assert_eq!(fs::read_to_string(dir.path().join("alpha.txt")).unwrap(), "B");
-        assert_eq!(fs::read_to_string(dir.path().join("gamma.txt")).unwrap(), "A");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("beta.txt")).unwrap(),
+            "A"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("alpha.txt")).unwrap(),
+            "B"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("gamma.txt")).unwrap(),
+            "A"
+        );
         assert!(!dir.path().join("drop.txt").exists());
         assert!(dir.path().join("newdir").is_dir());
         assert!(dir.path().join("nested/fresh.rs").is_file());
@@ -737,34 +742,64 @@ brand_new_link -> target.rs
         // 1. Duplicate new file lines
         let dup_new = format!("{base}\nnew.txt\nnew.txt\n");
         let err = view.try_plan_operations(&dup_new).unwrap_err().to_string();
-        assert!(err.contains("duplicate"), "expected duplicate error, got: {err}");
+        assert!(
+            err.contains("duplicate"),
+            "expected duplicate error, got: {err}"
+        );
 
         // 2. New file with same name as existing file in buffer
         let dup_existing = format!("{base}\na.txt\n");
-        let err = view.try_plan_operations(&dup_existing).unwrap_err().to_string();
-        assert!(err.contains("duplicate"), "expected duplicate error, got: {err}");
+        let err = view
+            .try_plan_operations(&dup_existing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("duplicate"),
+            "expected duplicate error, got: {err}"
+        );
 
         // 3. New dir with same name as existing dir in buffer
         let dup_dir = format!("{base}\nsub/\n");
         let err = view.try_plan_operations(&dup_dir).unwrap_err().to_string();
-        assert!(err.contains("duplicate"), "expected duplicate error, got: {err}");
+        assert!(
+            err.contains("duplicate"),
+            "expected duplicate error, got: {err}"
+        );
 
         // 4. Creating a hidden file that already exists on disk (not shown in buffer)
         let hidden_file = format!("{base}\n.hidden\n");
-        let err = view.try_plan_operations(&hidden_file).unwrap_err().to_string();
-        assert!(err.contains("already exists"), "expected already exists error, got: {err}");
+        let err = view
+            .try_plan_operations(&hidden_file)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("already exists"),
+            "expected already exists error, got: {err}"
+        );
 
         // 5. Creating a hidden dir that collides with existing hidden file
         let hidden_dir = format!("{base}\n.hidden/\n");
-        let err = view.try_plan_operations(&hidden_dir).unwrap_err().to_string();
-        assert!(err.contains("already exists"), "expected already exists error, got: {err}");
+        let err = view
+            .try_plan_operations(&hidden_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("already exists"),
+            "expected already exists error, got: {err}"
+        );
 
         // 6. Creating a symlink that already exists on disk
         #[cfg(unix)]
         {
             let hidden_link = format!("{base}\n.hidden_link -> b.txt\n");
-            let err = view.try_plan_operations(&hidden_link).unwrap_err().to_string();
-            assert!(err.contains("already exists"), "expected already exists error, got: {err}");
+            let err = view
+                .try_plan_operations(&hidden_link)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("already exists"),
+                "expected already exists error, got: {err}"
+            );
         }
 
         // 7. Rename onto an existing file that was NOT removed
@@ -773,7 +808,10 @@ brand_new_link -> target.rs
             .try_plan_operations(&rename_collision)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("duplicate"), "expected duplicate error, got: {err}");
+        assert!(
+            err.contains("duplicate"),
+            "expected duplicate error, got: {err}"
+        );
 
         // 8. Swap cycle a.txt <-> b.txt IS allowed because both sources are vacated
         let swap = base

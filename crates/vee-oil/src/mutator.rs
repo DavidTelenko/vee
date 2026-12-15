@@ -284,7 +284,10 @@ pub fn parse_buffer(
 
             if original_entries.get(&parsed.name).copied() == Some(id) {
                 if entry.kind == EntryKind::Symlink
-                    && !same_link_target(entry.link_target.as_deref(), parsed.link_target.as_deref())
+                    && !same_link_target(
+                        entry.link_target.as_deref(),
+                        parsed.link_target.as_deref(),
+                    )
                 {
                     // Symlink target changed in-place: create new (delete emitted below).
                     diffs.push(OilDiff::New {

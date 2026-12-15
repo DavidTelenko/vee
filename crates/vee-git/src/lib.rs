@@ -22,10 +22,10 @@ pub use ops::{
     git_commit_amend_no_edit, git_commit_fixup, git_commit_squash_no_edit, git_commit_with_options,
     git_delete, git_delete_opts, git_diff, git_diff_against, git_diff_staged, git_dir,
     git_exclude_path, git_grep, git_log, git_log_args, git_move, git_move_force, git_push,
-    git_read, git_rebase_abort, git_rebase_autosquash, git_rebase_continue,
-    git_rebase_drop_commit, git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop,
-    git_stash_push, git_stash_show, git_unstage_all, git_write, list_git_aliases, list_git_files,
-    list_git_refs, rebase_upstream_for_commit, resolve_fugitive_object, run_git_with_env,
+    git_read, git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
+    git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
+    git_stash_show, git_unstage_all, git_write, list_git_aliases, list_git_files, list_git_refs,
+    rebase_upstream_for_commit, resolve_fugitive_object, run_git_with_env,
 };
 pub use status::{
     CommitEntry, GitStatusView, InlineDiffHunk, StashEntry, StatusEntry, StatusLineInfo,
@@ -87,7 +87,11 @@ pub fn index_path(repo_root: &Path) -> PathBuf {
         && let Some(dir) = s.trim().strip_prefix("gitdir:")
     {
         let dir = PathBuf::from(dir.trim());
-        let dir = if dir.is_absolute() { dir } else { repo_root.join(dir) };
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            repo_root.join(dir)
+        };
         return dir.join("index");
     }
     dot_git.join("index")
@@ -483,7 +487,11 @@ mod tests {
 
         let spans = highlight_fugitive_status(&rendered);
         assert!(spans.iter().any(|s| s.capture == "fugitive.header"));
-        assert!(spans.iter().any(|s| s.capture == "fugitive.heading.unstaged"));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.capture == "fugitive.heading.unstaged")
+        );
         assert!(spans.iter().any(|s| s.capture == "diff.plus"));
         assert!(spans.iter().any(|s| s.capture == "diff.minus"));
         assert!(spans.iter().any(|s| s.capture == "diff.hunk"));
@@ -497,7 +505,9 @@ mod tests {
             .iter()
             .find_map(|i| i.hunk_patch().map(|(e, p)| (e.clone(), p.to_string())))
             .expect("should have inline diff hunk patch");
-        status.stage_hunk_patch(&hunk_patch.0, &hunk_patch.1).unwrap();
+        status
+            .stage_hunk_patch(&hunk_patch.0, &hunk_patch.1)
+            .unwrap();
         assert_eq!(status.staged.len(), 1);
     }
 
@@ -583,7 +593,10 @@ mod tests {
             Some(clean)
         );
         let (signs, hunks) = compute_git_signs(&discovered_root, &canon_file, clean);
-        assert!(signs.is_empty(), "expected no signs for clean file, got {signs:?}");
+        assert!(
+            signs.is_empty(),
+            "expected no signs for clean file, got {signs:?}"
+        );
         assert!(hunks.is_empty());
 
         // Edited file produces accurate signs & hunk staging works with forward-slash patch paths
@@ -625,7 +638,11 @@ mod tests {
             Some("a/b/c.rs")
         );
         assert_eq!(
-            repo_rel_path(root, Path::new(r"\\?\C:\Users\dev\repo\does_not_exist\f.rs")).as_deref(),
+            repo_rel_path(
+                root,
+                Path::new(r"\\?\C:\Users\dev\repo\does_not_exist\f.rs")
+            )
+            .as_deref(),
             Some("does_not_exist/f.rs")
         );
         assert_eq!(
@@ -696,7 +713,8 @@ mod tests {
         std::os::unix::fs::symlink(&outside_file, &outside_link).unwrap();
         #[cfg(windows)]
         std::os::windows::fs::symlink_file(&outside_file, &outside_link).unwrap();
-        let (ext_signs, ext_hunks) = compute_git_signs(&discovered_root, &outside_link, "outside\n");
+        let (ext_signs, ext_hunks) =
+            compute_git_signs(&discovered_root, &outside_link, "outside\n");
         assert!(ext_signs.is_empty());
         assert!(ext_hunks.is_empty());
     }

@@ -20,7 +20,10 @@ pub struct Change {
 
 impl Change {
     pub fn new(from: usize, to: usize, insert: impl Into<String>) -> Self {
-        assert!(from <= to, "Change::new requires from ({from}) <= to ({to})");
+        assert!(
+            from <= to,
+            "Change::new requires from ({from}) <= to ({to})"
+        );
         Self {
             from,
             to,

@@ -318,7 +318,13 @@ pub fn collect_completions(cfg: &CmpConfig, ctx: &CompletionContext<'_>) -> Vec<
                 if word_prefix.is_empty() && !ctx.manual {
                     continue;
                 }
-                collect_buffer_source(ctx.rope, ctx.cursor_line, ctx.cursor_col, word_prefix, src_rank)
+                collect_buffer_source(
+                    ctx.rope,
+                    ctx.cursor_line,
+                    ctx.cursor_col,
+                    word_prefix,
+                    src_rank,
+                )
             }
             _ => continue,
         };

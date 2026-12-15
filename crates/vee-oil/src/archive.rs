@@ -31,7 +31,12 @@ impl ArchiveKind {
     }
 
     pub fn parse_format(s: &str) -> Option<Self> {
-        match s.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        match s
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "zip" => Some(Self::Zip),
             "tar" => Some(Self::Tar),
             "tar.gz" | "tgz" | "gz" => Some(Self::TarGz),
@@ -117,7 +122,11 @@ pub struct ArchiveView {
 impl ArchiveView {
     pub fn open(archive_path: &Path, inner_dir: &str) -> Result<Self> {
         let all_entries = list_archive_entries(archive_path)?;
-        Ok(Self::from_entries(archive_path.to_path_buf(), inner_dir, all_entries))
+        Ok(Self::from_entries(
+            archive_path.to_path_buf(),
+            inner_dir,
+            all_entries,
+        ))
     }
 
     pub fn navigate(&self, inner_dir: &str) -> Self {
@@ -128,7 +137,11 @@ impl ArchiveView {
         )
     }
 
-    fn from_entries(archive_path: PathBuf, inner_dir: &str, all_entries: Vec<ArchiveEntry>) -> Self {
+    fn from_entries(
+        archive_path: PathBuf,
+        inner_dir: &str,
+        all_entries: Vec<ArchiveEntry>,
+    ) -> Self {
         let norm_dir = normalize_inner_dir(inner_dir);
         let prefix = if norm_dir.is_empty() {
             String::new()
@@ -364,9 +377,12 @@ pub fn create_archive(source_path: &Path, format: ArchiveKind) -> Result<PathBuf
     if !source_path.exists() {
         bail!("source path does not exist: {}", source_path.display());
     }
-    let parent = source_path
-        .parent()
-        .ok_or_else(|| anyhow!("cannot determine parent directory of {}", source_path.display()))?;
+    let parent = source_path.parent().ok_or_else(|| {
+        anyhow!(
+            "cannot determine parent directory of {}",
+            source_path.display()
+        )
+    })?;
     let name = source_path
         .file_name()
         .and_then(|n| n.to_str())

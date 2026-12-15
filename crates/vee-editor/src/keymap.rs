@@ -25,16 +25,15 @@ impl KeyCombo {
             KeyCode::Char(c) => {
                 // For plain shifted characters (e.g. 'L', '$', 'G', '?'), terminals vary on
                 // whether KeyModifiers::SHIFT is set. Strip SHIFT when no Ctrl/Alt is held.
-                if !modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT)
+                if !modifiers.contains(KeyModifiers::CONTROL)
+                    && !modifiers.contains(KeyModifiers::ALT)
                 {
                     modifiers.remove(KeyModifiers::SHIFT);
                     Self {
                         code: KeyCode::Char(c),
                         modifiers,
                     }
-                } else if modifiers.contains(KeyModifiers::CONTROL)
-                    && c.is_ascii_uppercase()
-                {
+                } else if modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_uppercase() {
                     // Normalize Ctrl+'W' and Ctrl+Shift+'w' to the same KeyCombo
                     modifiers.insert(KeyModifiers::SHIFT);
                     Self {
@@ -660,8 +659,12 @@ impl KeyAction {
         if !has_cmd_key {
             return false;
         }
-        tbl.keys()
-            .all(|k| matches!(k.as_str(), "prompt" | "cmdline" | "run" | "command" | "execute" | "desc"))
+        tbl.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "prompt" | "cmdline" | "run" | "command" | "execute" | "desc"
+            )
+        })
     }
 
     fn from_action_table(tbl: &toml::Table) -> Result<Self> {
@@ -678,10 +681,7 @@ impl KeyAction {
             return Ok(Self::ExCommand(cmd.to_string()));
         }
         if let Some(s) = tbl.get("command").and_then(|v| v.as_str()) {
-            let execute = tbl
-                .get("execute")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let execute = tbl.get("execute").and_then(|v| v.as_bool()).unwrap_or(true);
             let cmd = s.trim_start().trim_start_matches(':');
             return if execute {
                 Ok(Self::ExCommand(cmd.trim().to_string()))

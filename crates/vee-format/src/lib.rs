@@ -111,7 +111,13 @@ pub async fn run_external_formatter_for_path(
     let timeout = Duration::from_millis(spec.timeout_ms.max(100));
     let out = tokio::time::timeout(timeout, run_fut)
         .await
-        .map_err(|_| anyhow!("formatter `{}` timed out after {}ms", spec.command, spec.timeout_ms))?
+        .map_err(|_| {
+            anyhow!(
+                "formatter `{}` timed out after {}ms",
+                spec.command,
+                spec.timeout_ms
+            )
+        })?
         .with_context(|| format!("waiting for formatter `{}`", spec.command))?;
 
     if !out.status.success() {
@@ -229,7 +235,11 @@ mod tests {
     #[tokio::test]
     async fn external_formatter_produces_undoable_transaction() {
         let spec = FormatterSpec::new("tr", vec!["a-z".to_string(), "A-Z".to_string()]);
-        let mut buf = Buffer::new(BufferId(1), BufferKind::Scratch("fmt".into()), "hello\nworld\n");
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Scratch("fmt".into()),
+            "hello\nworld\n",
+        );
         let formatted = run_external_formatter(&spec, &buf.text()).await.unwrap();
         let tx = diff_to_transaction(&buf.text(), &formatted);
         buf.apply_transaction(tx, "format", Assoc::Before);
@@ -243,10 +253,17 @@ mod tests {
     async fn formatter_expands_path_placeholders_and_enforces_timeout() {
         let spec = FormatterSpec::new(
             "stylua",
-            vec!["--stdin-filepath".into(), "{path}".into(), "$FILENAME".into()],
+            vec![
+                "--stdin-filepath".into(),
+                "{path}".into(),
+                "$FILENAME".into(),
+            ],
         );
         let args = spec.expanded_args(Some(Path::new("/tmp/foo.lua")));
-        assert_eq!(args, vec!["--stdin-filepath", "/tmp/foo.lua", "/tmp/foo.lua"]);
+        assert_eq!(
+            args,
+            vec!["--stdin-filepath", "/tmp/foo.lua", "/tmp/foo.lua"]
+        );
 
         let mut slow = FormatterSpec::new("sleep", vec!["2".into()]);
         slow.timeout_ms = 100;
@@ -283,23 +300,16 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let shim = tmp.join("fake-mason-fmt.cmd");
         // Mimic a Mason .cmd wrapper that forwards args and emits formatted stdout
-        std::fs::write(
-            &shim,
-            "@ECHO off\r\nECHO formatted:%~1\r\n",
-        )
-        .unwrap();
+        std::fs::write(&shim, "@ECHO off\r\nECHO formatted:%~1\r\n").unwrap();
 
         let spec = FormatterSpec::new(
             shim.to_string_lossy().into_owned(),
             vec!["{path}".to_string()],
         );
-        let out = run_external_formatter_for_path(
-            &spec,
-            "raw input\n",
-            Some(Path::new("demo.lua")),
-        )
-        .await
-        .unwrap();
+        let out =
+            run_external_formatter_for_path(&spec, "raw input\n", Some(Path::new("demo.lua")))
+                .await
+                .unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(out.trim(), "formatted:demo.lua");
     }

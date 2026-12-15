@@ -650,7 +650,12 @@ pub fn render_buffer_in_rect(
     let is_oil = matches!(buf.kind, BufferKind::Oil(_));
     let sign_w: u16 = if opts.show_signcolumn { 2 } else { 0 };
     let num_digits = render_lines.to_string().len().max(3) as u16;
-    let linenr_end: u16 = sign_w + if opts.show_line_numbers { num_digits + 1 } else { 0 };
+    let linenr_end: u16 = sign_w
+        + if opts.show_line_numbers {
+            num_digits + 1
+        } else {
+            0
+        };
     let icon_w: u16 = if is_oil && opts.nerd_font { 3 } else { 0 };
     let gutter_w: u16 = (linenr_end + icon_w).min(w);
 
@@ -945,36 +950,36 @@ pub fn render_buffer_in_rect(
                 while span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
                     span_idx += 1;
                 }
-                let mut style = if is_focused && !opts.hop_hints.is_empty() && opts.hop_dim_unmatched
-                {
-                    theme.hop_unmatched
-                } else if span_idx < highlights.len()
-                    && byte_offset >= highlights[span_idx].start_byte
-                {
-                    theme.style_for_capture(&highlights[span_idx].capture)
-                } else if let Some(info) = &oil_info {
-                    if let Some(arrow_byte) = info.link_arrow_byte
-                        && byte_offset >= line_start_byte + arrow_byte
+                let mut style =
+                    if is_focused && !opts.hop_hints.is_empty() && opts.hop_dim_unmatched {
+                        theme.hop_unmatched
+                    } else if span_idx < highlights.len()
+                        && byte_offset >= highlights[span_idx].start_byte
                     {
-                        theme.hidden
-                    } else if info.is_new {
-                        if info.is_dir {
-                            theme.git_add.bold().italic()
+                        theme.style_for_capture(&highlights[span_idx].capture)
+                    } else if let Some(info) = &oil_info {
+                        if let Some(arrow_byte) = info.link_arrow_byte
+                            && byte_offset >= line_start_byte + arrow_byte
+                        {
+                            theme.hidden
+                        } else if info.is_new {
+                            if info.is_dir {
+                                theme.git_add.bold().italic()
+                            } else {
+                                theme.git_add.italic()
+                            }
+                        } else if info.is_hidden {
+                            theme.hidden
+                        } else if info.is_dir {
+                            theme.directory
+                        } else if info.is_symlink {
+                            theme.diag_info
                         } else {
-                            theme.git_add.italic()
+                            theme.normal
                         }
-                    } else if info.is_hidden {
-                        theme.hidden
-                    } else if info.is_dir {
-                        theme.directory
-                    } else if info.is_symlink {
-                        theme.diag_info
                     } else {
                         theme.normal
-                    }
-                } else {
-                    theme.normal
-                };
+                    };
 
                 // Visual selection highlight
                 if line_visual_selected
@@ -1304,7 +1309,15 @@ pub fn render_statusline_and_cmdline(
             }
             surface.put_str(0, bottom_y, cmd, theme.cmdline, w);
         } else {
-            render_statusline(surface, buf, theme, opts, primary_line, primary_col, bottom_y);
+            render_statusline(
+                surface,
+                buf,
+                theme,
+                opts,
+                primary_line,
+                primary_col,
+                bottom_y,
+            );
         }
     } else {
         // 4. Statusline (row h - 2)
@@ -1571,10 +1584,7 @@ pub enum Overlay {
         layout: FinderLayout,
     },
     /// Floating text popup (LSP hover, git hunk preview, oil help).
-    Popup {
-        title: String,
-        lines: Vec<String>,
-    },
+    Popup { title: String, lines: Vec<String> },
     /// Completion menu anchored near cursor (`<icon> <type> <suggestion> [detail]`).
     Completion {
         items: Vec<CompletionOverlayItem>,
@@ -1584,10 +1594,7 @@ pub enum Overlay {
         anchor_y: u16,
     },
     /// Confirmation modal (e.g., `vee-oil` filesystem operations).
-    Confirm {
-        title: String,
-        lines: Vec<String>,
-    },
+    Confirm { title: String, lines: Vec<String> },
     /// `grapple.nvim` per-branch quick list menu.
     Grapple {
         title: String,
@@ -1810,7 +1817,9 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
 
                 let selected_row_idx = rows
                     .iter()
-                    .position(|r| matches!(r, GrepRow::Match { item_idx } if *item_idx == *selected))
+                    .position(
+                        |r| matches!(r, GrepRow::Match { item_idx } if *item_idx == *selected),
+                    )
                     .unwrap_or(0);
                 let mut scroll = if selected_row_idx >= visible_rows {
                     selected_row_idx - visible_rows + 1
@@ -2042,8 +2051,8 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                                 cx += 1;
                             }
                             let remaining_w = bar_end_x.saturating_sub(cx) as usize;
-                            let needs_ellipsis = total_w.saturating_sub(skip_cols) > remaining_w
-                                && remaining_w >= 4;
+                            let needs_ellipsis =
+                                total_w.saturating_sub(skip_cols) > remaining_w && remaining_w >= 4;
                             let content_limit_x = if needs_ellipsis {
                                 bar_end_x.saturating_sub(3)
                             } else {
@@ -2306,7 +2315,8 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                                 && preview_highlights[span_idx].start_byte <= abs_b
                                 && abs_b < preview_highlights[span_idx].end_byte
                             {
-                                let hl = theme.style_for_capture(&preview_highlights[span_idx].capture);
+                                let hl =
+                                    theme.style_for_capture(&preview_highlights[span_idx].capture);
                                 st.fg = hl.fg;
                                 st.bold = hl.bold;
                                 st.underline = hl.underline;
@@ -2331,7 +2341,15 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             let box_h = ((lines.len() + 2) as u16).min(h.saturating_sub(4)).max(4);
             let x0 = (w - box_w) / 2;
             let y0 = (h - box_h) / 2;
-            surface.draw_box(x0, y0, box_w, box_h, title, theme.float_bg, theme.float_border);
+            surface.draw_box(
+                x0,
+                y0,
+                box_w,
+                box_h,
+                title,
+                theme.float_bg,
+                theme.float_border,
+            );
             for (i, line) in lines.iter().take((box_h - 2) as usize).enumerate() {
                 surface.put_str(
                     x0 + 2,
@@ -2762,11 +2780,19 @@ pub fn render_which_key(
                         cx,
                         row_y,
                         &icon_str,
-                        if item.is_group { group_style } else { key_style },
+                        if item.is_group {
+                            group_style
+                        } else {
+                            key_style
+                        },
                         right_limit,
                     );
                 }
-                let st = if item.is_group { group_style } else { desc_style };
+                let st = if item.is_group {
+                    group_style
+                } else {
+                    desc_style
+                };
                 surface.put_str(cx, row_y, &item.desc, st, right_limit);
             }
         }
@@ -2802,7 +2828,11 @@ pub fn render_which_key(
                 let row_y = y0 + 1 + row as u16;
                 let mut cx = surface.put_str(cell_x, row_y, &item.key, key_style, cell_end);
                 cx = surface.put_str(cx, row_y, " ➜ ", sep_style, cell_end);
-                let st = if item.is_group { group_style } else { desc_style };
+                let st = if item.is_group {
+                    group_style
+                } else {
+                    desc_style
+                };
                 surface.put_str(cx, row_y, &item.desc, st, cell_end);
             }
         }
@@ -3540,8 +3570,14 @@ mod tests {
         let s_col = (0..72u16)
             .find(|&x| surface.cell_at(x, 19).unwrap().ch == 's')
             .expect("expected 's' of show_line_numbers on y=19");
-        assert_eq!(surface.cell_at(s_col, 19).unwrap().style.bg, theme.finder_match.bg);
-        assert_eq!(surface.cell_at(s_col, 19).unwrap().style.fg, theme.finder_match.fg);
+        assert_eq!(
+            surface.cell_at(s_col, 19).unwrap().style.bg,
+            theme.finder_match.bg
+        );
+        assert_eq!(
+            surface.cell_at(s_col, 19).unwrap().style.fg,
+            theme.finder_match.fg
+        );
 
         let f_col = (s_col + 17..72u16)
             .find(|&x| surface.cell_at(x, 19).unwrap().ch == 'f')
@@ -3557,7 +3593,10 @@ mod tests {
 
         // Prompt box at y=21..24, text on y=22 includes right-aligned `<S-Tab> plain`
         let prompt_row = row_text(22, 72);
-        assert!(prompt_row.contains("> show_line_numbers"), "prompt: {prompt_row}");
+        assert!(
+            prompt_row.contains("> show_line_numbers"),
+            "prompt: {prompt_row}"
+        );
         assert!(prompt_row.contains("<S-Tab> plain"), "prompt: {prompt_row}");
     }
 
@@ -3710,7 +3749,10 @@ mod tests {
 
         // Row 3: /003 .gitignore -> file icon keeps devicon color, name is grey (OilFileHidden)
         let gitignore_icon = icons::file_icon(".gitignore");
-        assert_eq!(surface.cell_at(6, 3).unwrap().style.fg, gitignore_icon.color);
+        assert_eq!(
+            surface.cell_at(6, 3).unwrap().style.fg,
+            gitignore_icon.color
+        );
         let hidden_file = surface.cell_at(9, 3).unwrap();
         assert_eq!(hidden_file.ch, '.');
         assert_eq!(hidden_file.style.fg, expected_grey);
@@ -3739,7 +3781,10 @@ mod tests {
 
         // Row 1: /001 dir_link/ -> ../src/
         // Folder icon in directory color, name in directory color, `-> ../src/` in hidden/comment color
-        assert_eq!(surface.cell_at(6, 1).unwrap().ch, icons::DIRECTORY_ICON.glyph);
+        assert_eq!(
+            surface.cell_at(6, 1).unwrap().ch,
+            icons::DIRECTORY_ICON.glyph
+        );
         assert_eq!(surface.cell_at(6, 1).unwrap().style.fg, theme.directory.fg);
         let dir_link_name = surface.cell_at(9, 1).unwrap();
         assert_eq!(dir_link_name.ch, 'd');
@@ -4034,7 +4079,10 @@ mod tests {
         // Blank line 4 bridges guides at cols 0 and 2 in regular color
         for col in [0u16, 2] {
             let cell = surface.cell_at(col, 4).unwrap();
-            assert_eq!(cell.ch, '│', "expected bridged guide on blank line 4 col {col}");
+            assert_eq!(
+                cell.ch, '│',
+                "expected bridged guide on blank line 4 col {col}"
+            );
             assert_eq!(cell.style.fg, theme.indent_guide.fg);
         }
 
@@ -4042,7 +4090,10 @@ mod tests {
         // across all child lines of `options` (lines 7..=11)
         for row in 7u16..=11 {
             let scope_cell = surface.cell_at(6, row).unwrap();
-            assert_eq!(scope_cell.ch, '│', "expected scope guide at row {row} col 6");
+            assert_eq!(
+                scope_cell.ch, '│',
+                "expected scope guide at row {row} col 6"
+            );
             assert_eq!(
                 scope_cell.style.fg, theme.indent_guide_scope.fg,
                 "row {row} col 6 should use focused scope color"
@@ -4057,7 +4108,10 @@ mod tests {
         }
         // Inner nested guide at col 8 on line 9 (`          stat = 1,`) stays regular color
         assert_eq!(surface.cell_at(8, 9).unwrap().ch, '│');
-        assert_eq!(surface.cell_at(8, 9).unwrap().style.fg, theme.indent_guide.fg);
+        assert_eq!(
+            surface.cell_at(8, 9).unwrap().style.fg,
+            theme.indent_guide.fg
+        );
 
         // Move cursor into `disabl` (`stat = 1,` at line 9, col 10):
         // focused scope shifts to col 8 (line 9 only), and col 6 reverts to regular guide color.
@@ -4065,8 +4119,14 @@ mod tests {
         buf.cursors = CursorSet::single(Cursor::point(stat_pos));
         surface.clear(theme.normal);
         render_buffer(&mut surface, &buf, &theme, &opts);
-        assert_eq!(surface.cell_at(8, 9).unwrap().style.fg, theme.indent_guide_scope.fg);
-        assert_eq!(surface.cell_at(6, 9).unwrap().style.fg, theme.indent_guide.fg);
+        assert_eq!(
+            surface.cell_at(8, 9).unwrap().style.fg,
+            theme.indent_guide_scope.fg
+        );
+        assert_eq!(
+            surface.cell_at(6, 9).unwrap().style.fg,
+            theme.indent_guide.fg
+        );
 
         // Unfocused pane with scope_only_current = true: no scope guide highlighted
         surface.clear(theme.normal);
@@ -4079,7 +4139,10 @@ mod tests {
             false,
         );
         assert_eq!(surface.cell_at(8, 9).unwrap().ch, '│');
-        assert_eq!(surface.cell_at(8, 9).unwrap().style.fg, theme.indent_guide.fg);
+        assert_eq!(
+            surface.cell_at(8, 9).unwrap().style.fg,
+            theme.indent_guide.fg
+        );
 
         // Oil buffer does NOT render indent guides
         let oil_buf = Buffer::new(
@@ -4166,9 +4229,8 @@ mod tests {
         // Box top at y=2 (rounded border), rows at y=3..=6
         assert_eq!(surface.cell_at(2, 2).unwrap().ch, '╭');
 
-        let row_text = |y: u16| -> String {
-            (0..80).map(|x| surface.cell_at(x, y).unwrap().ch).collect()
-        };
+        let row_text =
+            |y: u16| -> String { (0..80).map(|x| surface.cell_at(x, y).unwrap().ch).collect() };
         let row0 = row_text(3);
         let row1 = row_text(4);
         let row2 = row_text(5);
@@ -4177,22 +4239,38 @@ mod tests {
         // Type & icon MUST appear BEFORE the suggestion label
         let fn_pos = row0.find("Fn").expect("row0 should contain Fn kind");
         let label0_pos = row0.find("my_func").expect("row0 should contain my_func");
-        assert!(fn_pos < label0_pos, "type must precede suggestion: {row0:?}");
+        assert!(
+            fn_pos < label0_pos,
+            "type must precede suggestion: {row0:?}"
+        );
         assert!(row0.contains("󰊕"), "Function icon missing: {row0:?}");
 
-        let struct_pos = row1.find("Struct").expect("row1 should contain Struct kind");
+        let struct_pos = row1
+            .find("Struct")
+            .expect("row1 should contain Struct kind");
         let label1_pos = row1.find("MyStruct").expect("row1 should contain MyStruct");
-        assert!(struct_pos < label1_pos, "type must precede suggestion: {row1:?}");
+        assert!(
+            struct_pos < label1_pos,
+            "type must precede suggestion: {row1:?}"
+        );
         assert!(row1.contains("󰙅"), "Struct icon missing: {row1:?}");
 
         let buf_pos = row2.find("Buf").expect("row2 should contain Buf kind");
-        let label2_pos = row2.find("my_buf_word").expect("row2 should contain my_buf_word");
-        assert!(buf_pos < label2_pos, "type must precede suggestion: {row2:?}");
+        let label2_pos = row2
+            .find("my_buf_word")
+            .expect("row2 should contain my_buf_word");
+        assert!(
+            buf_pos < label2_pos,
+            "type must precede suggestion: {row2:?}"
+        );
         assert!(row2.contains("󰦪"), "Buffer icon missing: {row2:?}");
 
         let path_pos = row3.find("Path").expect("row3 should contain Path kind");
         let label3_pos = row3.find("main.rs").expect("row3 should contain main.rs");
-        assert!(path_pos < label3_pos, "type must precede suggestion: {row3:?}");
+        assert!(
+            path_pos < label3_pos,
+            "type must precede suggestion: {row3:?}"
+        );
 
         // Distinct foreground colorization per kind (Function=blue, Struct=yellow, Buffer=aqua)
         let fn_cell = surface.cell_at(4, 3).unwrap();

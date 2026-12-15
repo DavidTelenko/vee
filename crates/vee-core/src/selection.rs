@@ -240,7 +240,10 @@ impl CursorSet {
             }
         }
 
-        if !self.cursors.is_sorted_by_key(|c| (c.range().0, c.range().1)) {
+        if !self
+            .cursors
+            .is_sorted_by_key(|c| (c.range().0, c.range().1))
+        {
             self.cursors.sort_by_key(|c| (c.range().0, c.range().1));
         }
         let mut merged: Vec<Cursor> = Vec::with_capacity(self.cursors.len());

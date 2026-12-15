@@ -117,7 +117,10 @@ async fn interactive_commit_q_aborts_empty_and_cq_aborts_amend() {
     send_keys(&mut ed, &[key('c'), key('a')]).await;
     assert!(ed.wait_for_git_editor_request().await);
     ed.execute_ex_command("cq").await;
-    assert!(!ed.should_quit, ":cq on GIT_EDITOR buffer must not quit vee");
+    assert!(
+        !ed.should_quit,
+        ":cq on GIT_EDITOR buffer must not quit vee"
+    );
     ed.wait_for_git_jobs().await;
 
     let log = vee_git::run_git(root, &["log", "-1", "--pretty=%s"]).unwrap();
@@ -200,7 +203,10 @@ async fn interactive_rebase_opens_git_rebase_todo_via_shim_and_completes_on_x() 
             .get(&w.buffer)
             .is_some_and(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
     });
-    assert!(out_win.is_none(), "successful rebase should auto-close output split");
+    assert!(
+        out_win.is_none(),
+        "successful rebase should auto-close output split"
+    );
 }
 
 #[tokio::test]
@@ -218,7 +224,8 @@ async fn subdirectory_staging_and_detached_head_status_and_error_output() {
     // Stage nested file and commit via `-m`
     send_keys(&mut ed, &[key('s')]).await;
     assert!(ed.active().text().contains("Staged (1)"));
-    ed.execute_ex_command("Git commit -m \"nested update\"").await;
+    ed.execute_ex_command("Git commit -m \"nested update\"")
+        .await;
     ed.wait_for_git_jobs().await;
 
     // Detach HEAD and verify status renders cleanly
@@ -229,7 +236,8 @@ async fn subdirectory_staging_and_detached_head_status_and_error_output() {
 
     // Non-zero command keeps output split open (unfocused)
     let status_buf = ed.active_buffer;
-    ed.execute_ex_command("Git checkout nonexistent-ref-xyz").await;
+    ed.execute_ex_command("Git checkout nonexistent-ref-xyz")
+        .await;
     ed.wait_for_git_jobs().await;
     assert_eq!(ed.active_buffer, status_buf);
     let err_win = ed.windows.find_window(|w| {
@@ -237,7 +245,10 @@ async fn subdirectory_staging_and_detached_head_status_and_error_output() {
             .get(&w.buffer)
             .is_some_and(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
     });
-    assert!(err_win.is_some(), "failed command must keep output split open");
+    assert!(
+        err_win.is_some(),
+        "failed command must keep output split open"
+    );
 }
 
 fn init_repo_with_nested() -> tempfile::TempDir {

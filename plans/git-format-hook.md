@@ -8,4 +8,4 @@ Add a version-controlled, cross-platform git `pre-commit` hook that formats stag
 - [x] Create `.githooks/pre-commit` to format fully-staged `.rs`/`.toml` files, re-stage them, and warn/skip partially staged files.
 - [x] Configure `core.hooksPath = .githooks` and verify hook behavior in an isolated test repo (auto-format, partial-stage skip, missing tool failure + `--no-verify`, non-matching files).
 - [x] Commit hook and script with executable permissions (`+x`).
-- [ ] Run `scripts/format.sh --all`, verify `scripts/format.sh --check --all` and `cargo test --workspace`, and commit formatted files.
+- [x] Run `scripts/format.sh --all`, verify `scripts/format.sh --check --all` and `cargo test --workspace`, and commit formatted files.

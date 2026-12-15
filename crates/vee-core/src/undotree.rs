@@ -401,7 +401,11 @@ impl UndoTree {
             Some(false) => "├─● ",
         };
         let current_mark = if id == self.current { "▶ " } else { "  " };
-        let saved_mark = if id == self.saved_node { " [saved]" } else { "" };
+        let saved_mark = if id == self.saved_node {
+            " [saved]"
+        } else {
+            ""
+        };
         let summary = self.short_summary(id);
 
         lines.push(format!(
@@ -431,10 +435,19 @@ impl UndoTree {
         if id.0 == 0 || (node.forward.is_empty() && node.extra_steps.is_empty()) {
             return String::new();
         }
-        let mut ins: usize = node.forward.changes().iter().map(|c| c.insert_char_len()).sum();
+        let mut ins: usize = node
+            .forward
+            .changes()
+            .iter()
+            .map(|c| c.insert_char_len())
+            .sum();
         let mut del: usize = node.forward.changes().iter().map(|c| c.to - c.from).sum();
         for (fwd, _) in &node.extra_steps {
-            ins += fwd.changes().iter().map(|c| c.insert_char_len()).sum::<usize>();
+            ins += fwd
+                .changes()
+                .iter()
+                .map(|c| c.insert_char_len())
+                .sum::<usize>();
             del += fwd.changes().iter().map(|c| c.to - c.from).sum::<usize>();
         }
         format!(" (+{ins}/-{del})")
@@ -531,8 +544,14 @@ mod tests {
         }
 
         let (linear, _) = tree.render_tree();
-        assert!(!linear.contains("├─"), "linear history should not branch:\n{linear}");
-        assert!(!linear.contains("└─"), "linear history should not branch:\n{linear}");
+        assert!(
+            !linear.contains("├─"),
+            "linear history should not branch:\n{linear}"
+        );
+        assert!(
+            !linear.contains("└─"),
+            "linear history should not branch:\n{linear}"
+        );
         let node_lines: Vec<&str> = linear.lines().skip(2).collect();
         assert_eq!(node_lines.len(), 4);
         assert!(node_lines[0].starts_with("  ● #0 "));

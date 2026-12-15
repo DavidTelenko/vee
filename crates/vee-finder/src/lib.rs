@@ -501,7 +501,8 @@ mod tests {
         assert!(grep.iter().any(|m| m.display.contains("beta.rs")));
 
         // Plain mode treats `beta_\w+_needle` literally (0 matches), while Regex mode matches `beta.rs`!
-        let (plain_re, _) = engine.live_grep_with_mode(r"beta_\w+_needle", FinderGrepMode::Plain, 20);
+        let (plain_re, _) =
+            engine.live_grep_with_mode(r"beta_\w+_needle", FinderGrepMode::Plain, 20);
         assert!(plain_re.is_empty());
         let (regex_re, err) =
             engine.live_grep_with_mode(r"beta_\w+_needle", FinderGrepMode::Regex, 20);

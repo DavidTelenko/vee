@@ -57,19 +57,73 @@ pub fn shift_us_qwerty(ch: char) -> char {
 pub fn fallback_layout_to_qwerty(ch: char) -> Option<char> {
     Some(match ch {
         // Lowercase Ukrainian / Russian ЙЦУКЕН -> US QWERTY
-        'й' => 'q', 'ц' => 'w', 'у' => 'e', 'к' => 'r', 'е' => 't', 'н' => 'y',
-        'г' => 'u', 'ш' => 'i', 'щ' => 'o', 'з' => 'p', 'х' => '[', 'ї' | 'ъ' => ']',
-        'ф' => 'a', 'і' | 'ы' => 's', 'в' => 'd', 'а' => 'f', 'п' => 'g', 'р' => 'h',
-        'о' => 'j', 'л' => 'k', 'д' => 'l', 'ж' => ';', 'є' | 'э' => '\'',
-        'я' => 'z', 'ч' => 'x', 'с' => 'c', 'м' => 'v', 'и' => 'b', 'т' => 'n',
-        'ь' => 'm', 'б' => ',', 'ю' => '.', 'ґ' | 'ё' => '`',
+        'й' => 'q',
+        'ц' => 'w',
+        'у' => 'e',
+        'к' => 'r',
+        'е' => 't',
+        'н' => 'y',
+        'г' => 'u',
+        'ш' => 'i',
+        'щ' => 'o',
+        'з' => 'p',
+        'х' => '[',
+        'ї' | 'ъ' => ']',
+        'ф' => 'a',
+        'і' | 'ы' => 's',
+        'в' => 'd',
+        'а' => 'f',
+        'п' => 'g',
+        'р' => 'h',
+        'о' => 'j',
+        'л' => 'k',
+        'д' => 'l',
+        'ж' => ';',
+        'є' | 'э' => '\'',
+        'я' => 'z',
+        'ч' => 'x',
+        'с' => 'c',
+        'м' => 'v',
+        'и' => 'b',
+        'т' => 'n',
+        'ь' => 'm',
+        'б' => ',',
+        'ю' => '.',
+        'ґ' | 'ё' => '`',
         // Uppercase Ukrainian / Russian ЙЦУКЕН -> shifted US QWERTY
-        'Й' => 'Q', 'Ц' => 'W', 'У' => 'E', 'К' => 'R', 'Е' => 'T', 'Н' => 'Y',
-        'Г' => 'U', 'Ш' => 'I', 'Щ' => 'O', 'З' => 'P', 'Х' => '{', 'Ї' | 'Ъ' => '}',
-        'Ф' => 'A', 'І' | 'Ы' => 'S', 'В' => 'D', 'А' => 'F', 'П' => 'G', 'Р' => 'H',
-        'О' => 'J', 'Л' => 'K', 'Д' => 'L', 'Ж' => ':', 'Є' | 'Э' => '"',
-        'Я' => 'Z', 'Ч' => 'X', 'С' => 'C', 'М' => 'V', 'И' => 'B', 'Т' => 'N',
-        'Ь' => 'M', 'Б' => '<', 'Ю' => '>', 'Ґ' | 'Ё' => '~',
+        'Й' => 'Q',
+        'Ц' => 'W',
+        'У' => 'E',
+        'К' => 'R',
+        'Е' => 'T',
+        'Н' => 'Y',
+        'Г' => 'U',
+        'Ш' => 'I',
+        'Щ' => 'O',
+        'З' => 'P',
+        'Х' => '{',
+        'Ї' | 'Ъ' => '}',
+        'Ф' => 'A',
+        'І' | 'Ы' => 'S',
+        'В' => 'D',
+        'А' => 'F',
+        'П' => 'G',
+        'Р' => 'H',
+        'О' => 'J',
+        'Л' => 'K',
+        'Д' => 'L',
+        'Ж' => ':',
+        'Є' | 'Э' => '"',
+        'Я' => 'Z',
+        'Ч' => 'X',
+        'С' => 'C',
+        'М' => 'V',
+        'И' => 'B',
+        'Т' => 'N',
+        'Ь' => 'M',
+        'Б' => '<',
+        'Ю' => '>',
+        'Ґ' | 'Ё' => '~',
         _ => return None,
     })
 }
@@ -80,8 +134,8 @@ pub fn fallback_layout_to_qwerty(ch: char) -> Option<char> {
 pub fn resolve_command_key(input: KeyInput) -> KeyEvent {
     let mut ev = input.event;
     if let Some(KeyCode::Char(base)) = input.base_code {
-        let has_ctrl_or_alt =
-            ev.modifiers.contains(KeyModifiers::CONTROL) || ev.modifiers.contains(KeyModifiers::ALT);
+        let has_ctrl_or_alt = ev.modifiers.contains(KeyModifiers::CONTROL)
+            || ev.modifiers.contains(KeyModifiers::ALT);
         let mapped = if ev.modifiers.contains(KeyModifiers::SHIFT) {
             shift_us_qwerty(base)
         } else {
@@ -184,7 +238,9 @@ pub fn parse_kitty_csi_u(seq: &[u8]) -> Option<KeyInput> {
         57358..=57454 => translate_kitty_functional(cp)?,
         _ => {
             let ch = if modifiers.contains(KeyModifiers::SHIFT) {
-                shifted_cp.and_then(char::from_u32).or_else(|| char::from_u32(cp))?
+                shifted_cp
+                    .and_then(char::from_u32)
+                    .or_else(|| char::from_u32(cp))?
             } else {
                 char::from_u32(cp)?
             };
@@ -408,7 +464,9 @@ fn drain_utf8_char(buf: &mut Vec<u8>) -> Result<Option<char>, ()> {
         return Err(());
     }
     let bytes: Vec<u8> = buf.drain(..needed).collect();
-    Ok(std::str::from_utf8(&bytes).ok().and_then(|s| s.chars().next()))
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.chars().next()))
 }
 
 fn parse_csi_other(seq: &[u8]) -> Option<KeyInput> {
@@ -524,10 +582,16 @@ mod tests {
     #[test]
     fn fallback_cyrillic_maps_without_kitty_base_code() {
         let ev = KeyEvent::new(KeyCode::Char('о'), KeyModifiers::NONE);
-        assert_eq!(resolve_command_key(KeyInput::from(ev)).code, KeyCode::Char('j'));
+        assert_eq!(
+            resolve_command_key(KeyInput::from(ev)).code,
+            KeyCode::Char('j')
+        );
 
         let ev_colon = KeyEvent::new(KeyCode::Char('Ж'), KeyModifiers::SHIFT);
-        assert_eq!(resolve_command_key(KeyInput::from(ev_colon)).code, KeyCode::Char(':'));
+        assert_eq!(
+            resolve_command_key(KeyInput::from(ev_colon)).code,
+            KeyCode::Char(':')
+        );
     }
 
     #[test]

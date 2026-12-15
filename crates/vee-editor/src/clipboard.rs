@@ -305,8 +305,11 @@ impl ClipboardBackend for SystemClipboard {
             #[cfg(not(windows))]
             OsTool::Pbcopy => run_read("pbpaste", &[]),
             #[cfg(not(windows))]
-            OsTool::Wsl => run_read("powershell.exe", &["-NoProfile", "-Command", "Get-Clipboard"])
-                .map(|s| s.replace("\r\n", "\n")),
+            OsTool::Wsl => run_read(
+                "powershell.exe",
+                &["-NoProfile", "-Command", "Get-Clipboard"],
+            )
+            .map(|s| s.replace("\r\n", "\n")),
             #[cfg(not(windows))]
             OsTool::None => None,
         }

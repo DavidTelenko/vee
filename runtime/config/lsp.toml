@@ -4,8 +4,8 @@
 enabled = true
 # Optional extra binary directories searched before PATH (e.g. Neovim Mason):
 bin_dirs = [
-    "~/.local/share/nvim/mason/bin",
-    "%LOCALAPPDATA%/nvim-data/mason/bin",
+  "~/.local/share/nvim/mason/bin",
+  "%LOCALAPPDATA%/nvim-data/mason/bin",
 ]
 
 [lsp.servers.rust]

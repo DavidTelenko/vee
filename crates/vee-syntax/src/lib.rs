@@ -124,7 +124,8 @@ fn resolve_inherits(
             for parent in rest.split(',') {
                 let parent = parent.trim().trim_matches(|c| c == '(' || c == ')');
                 if !parent.is_empty() {
-                    if let Some(parent_src) = resolve_inherits(parent, filename, query_dirs, visited)
+                    if let Some(parent_src) =
+                        resolve_inherits(parent, filename, query_dirs, visited)
                     {
                         out.push_str(&parent_src);
                         out.push('\n');
@@ -299,7 +300,12 @@ impl LanguageGrammar {
     pub fn textobjects_query(&self) -> Option<&Query> {
         self.textobjects_query
             .get_or_init(|| {
-                compile_query_from_dirs(&self.name, "textobjects.scm", &self.language, &self.query_dirs)
+                compile_query_from_dirs(
+                    &self.name,
+                    "textobjects.scm",
+                    &self.language,
+                    &self.query_dirs,
+                )
             })
             .as_ref()
     }
@@ -354,7 +360,10 @@ fn intern_capture(name: &str) -> &'static str {
         "constant.macro" => return "constant.macro",
         "string.escape" => return "string.escape",
         "string.regexp" => return "string.regexp",
-        "string.special" | "string.special.symbol" | "string.special.url" | "string.special.path" => {
+        "string.special"
+        | "string.special.symbol"
+        | "string.special.url"
+        | "string.special.path" => {
             return "string.special";
         }
         "string.documentation" => return "string.documentation",
@@ -454,14 +463,22 @@ fn lua_pattern_match(text: &str, pat: &str) -> bool {
         "^[A-Z]" | "^%u" => return b.first().is_some_and(|c| c.is_ascii_uppercase()),
         "^[A-Z][A-Z%d_]*$" | "^[A-Z][A-Z_0-9]*$" => {
             return b.first().is_some_and(|c| c.is_ascii_uppercase())
-                && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_');
+                && b[1..]
+                    .iter()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_');
         }
         "^[A-Z][A-Z0-9_]+$" => {
             return b.len() >= 2
                 && b[0].is_ascii_uppercase()
-                && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_');
+                && b[1..]
+                    .iter()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_');
         }
-        "^[%l_].*$" => return b.first().is_some_and(|c| c.is_ascii_lowercase() || *c == b'_'),
+        "^[%l_].*$" => {
+            return b
+                .first()
+                .is_some_and(|c| c.is_ascii_lowercase() || *c == b'_');
+        }
         "^#!/" => return text.starts_with("#!/"),
         "^__builtin_" => return text.starts_with("__builtin_"),
         _ => {}
@@ -724,12 +741,18 @@ fn eval_general_predicates(query: &Query, mat: &QueryMatch<'_, '_>, rope: &Rope)
 /// Matches `nvim-treesitter` precedence:
 /// - For identical byte ranges, the later query pattern/capture wins (e.g. `@function.call` overrides `@variable`).
 /// - For nested ranges, the inner capture overrides the enclosing capture (e.g. `@string.escape` inside `@string`).
-fn resolve_overlapping_spans(mut raw: Vec<(usize, usize, usize, &'static str)>) -> Vec<HighlightSpan> {
+fn resolve_overlapping_spans(
+    mut raw: Vec<(usize, usize, usize, &'static str)>,
+) -> Vec<HighlightSpan> {
     if raw.is_empty() {
         return Vec::new();
     }
     // Sort by start ASC, end DESC (outer before inner), order ASC (later pattern last)
-    raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    raw.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     // Deduplicate identical (start, end), keeping the LAST (highest precedence) capture
     let mut dedup: Vec<(usize, usize, &'static str)> = Vec::with_capacity(raw.len());
@@ -1189,8 +1212,8 @@ fn apply_node_offset(
         }
         let s_row = (start_point.row as isize + sr).clamp(0, total_lines.saturating_sub(1) as isize)
             as usize;
-        let e_row = (end_point.row as isize + er).clamp(0, total_lines.saturating_sub(1) as isize)
-            as usize;
+        let e_row =
+            (end_point.row as isize + er).clamp(0, total_lines.saturating_sub(1) as isize) as usize;
         let s_line_start = rope.line_to_byte(s_row);
         let s_line_len = rope.line(s_row).len_bytes();
         let s_col = (start_point.column as isize + sc).clamp(0, s_line_len as isize) as usize;
@@ -1688,7 +1711,9 @@ impl SyntaxState {
         let capture_names = query.capture_names();
 
         let mut best: Option<(usize, usize)> = None;
-        let mut captures = self.query_cursor.captures(query, tree.root_node(), provider);
+        let mut captures = self
+            .query_cursor
+            .captures(query, tree.root_node(), provider);
         while let Some((mat, cap_idx)) = captures.next() {
             if !eval_general_predicates(query, mat, rope) {
                 continue;
@@ -1720,7 +1745,10 @@ mod tests {
     fn default_paths_have_no_hardcoded_neovim_dependencies() {
         let cfg = SyntaxConfig::default();
         assert!(cfg.languages.is_empty());
-        for dir in default_parser_dirs().into_iter().chain(default_query_dirs()) {
+        for dir in default_parser_dirs()
+            .into_iter()
+            .chain(default_query_dirs())
+        {
             let s = dir.to_string_lossy().to_ascii_lowercase();
             assert!(
                 !s.contains("nvim"),
@@ -1791,7 +1819,10 @@ mod tests {
             ("sql", "SELECT id, name FROM users WHERE active = 1;\n"),
             ("toml", "[section]\nkey = \"value\"\n"),
             ("tsx", "export const App = () => <div>hello</div>;\n"),
-            ("typescript", "interface Foo { x: number }\nconst f = (a: Foo) => a.x;\n"),
+            (
+                "typescript",
+                "interface Foo { x: number }\nconst f = (a: Foo) => a.x;\n",
+            ),
             ("typst", "= Heading\n*bold* and $x + 1$\n"),
             ("vim", "let g:foo = 1\necho g:foo\n"),
             ("vimdoc", "*my-tag*  Some |link| here.\n"),

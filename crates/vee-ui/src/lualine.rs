@@ -56,9 +56,9 @@ impl Default for LualineOptions {
                 "emmet_language_server".to_string(),
                 "tailwindcss".to_string(),
             ],
-            diff_added_symbol: "\u{ea71} ".to_string(),    // 
+            diff_added_symbol: "\u{ea71} ".to_string(), // 
             diff_modified_symbol: "\u{f042} ".to_string(), // 
-            diff_removed_symbol: "\u{ea7c} ".to_string(),  // 
+            diff_removed_symbol: "\u{ea7c} ".to_string(), // 
             section_a: vec!["mode".to_string()],
             section_b: vec!["diagnostics".to_string()],
             section_c: vec!["filename".to_string()],
@@ -199,16 +199,39 @@ fn build_component(
                 style: base,
             }];
             let entries = [
-                (errs, if use_icons { "\u{f057} " } else { "E:" }, theme.diag_error.fg),
-                (warns, if use_icons { "\u{f071} " } else { "W:" }, theme.diag_warn.fg),
-                (infos, if use_icons { "\u{f05a} " } else { "I:" }, theme.diag_info.fg),
-                (hints, if use_icons { "\u{f0eb} " } else { "H:" }, theme.diag_hint.fg),
+                (
+                    errs,
+                    if use_icons { "\u{f057} " } else { "E:" },
+                    theme.diag_error.fg,
+                ),
+                (
+                    warns,
+                    if use_icons { "\u{f071} " } else { "W:" },
+                    theme.diag_warn.fg,
+                ),
+                (
+                    infos,
+                    if use_icons { "\u{f05a} " } else { "I:" },
+                    theme.diag_info.fg,
+                ),
+                (
+                    hints,
+                    if use_icons { "\u{f0eb} " } else { "H:" },
+                    theme.diag_hint.fg,
+                ),
             ];
             for (count, sym, fg) in entries {
                 if count > 0 {
                     out.push(Span {
                         text: format!("{sym}{count} "),
-                        style: Style { fg, bg: base.bg, bold: base.bold, italic: false, underline: false, reverse: false },
+                        style: Style {
+                            fg,
+                            bg: base.bg,
+                            bold: base.bold,
+                            italic: false,
+                            underline: false,
+                            reverse: false,
+                        },
                     });
                 }
             }
@@ -338,17 +361,29 @@ fn build_component(
             let entries = [
                 (
                     added,
-                    if use_icons { ll.diff_added_symbol.as_str() } else { "+" },
+                    if use_icons {
+                        ll.diff_added_symbol.as_str()
+                    } else {
+                        "+"
+                    },
                     theme.git_add.fg,
                 ),
                 (
                     modified,
-                    if use_icons { ll.diff_modified_symbol.as_str() } else { "~" },
+                    if use_icons {
+                        ll.diff_modified_symbol.as_str()
+                    } else {
+                        "~"
+                    },
                     theme.git_change.fg,
                 ),
                 (
                     removed,
-                    if use_icons { ll.diff_removed_symbol.as_str() } else { "-" },
+                    if use_icons {
+                        ll.diff_removed_symbol.as_str()
+                    } else {
+                        "-"
+                    },
                     theme.git_delete.fg,
                 ),
             ];
@@ -449,8 +484,16 @@ pub fn render_lualine(
     let styles = gruvbox_mode_styles(&opts.mode_name);
     let ll = &opts.lualine;
     let use_icons = ll.icons_enabled && opts.nerd_font;
-    let sep_left = if use_icons { ll.section_sep_left.as_str() } else { "" };
-    let sep_right = if use_icons { ll.section_sep_right.as_str() } else { "" };
+    let sep_left = if use_icons {
+        ll.section_sep_left.as_str()
+    } else {
+        ""
+    };
+    let sep_right = if use_icons {
+        ll.section_sep_right.as_str()
+    } else {
+        ""
+    };
 
     // Fill background with section C style (pure black in gruvbox lualine theme).
     for x in 0..w {
@@ -458,14 +501,68 @@ pub fn render_lualine(
     }
 
     // Build left sections: a, b, c
-    let sec_a = build_section(&ll.section_a, &ll.component_sep_left, buf, theme, opts, styles.a, line, col);
-    let sec_b = build_section(&ll.section_b, &ll.component_sep_left, buf, theme, opts, styles.b, line, col);
-    let sec_c = build_section(&ll.section_c, &ll.component_sep_left, buf, theme, opts, styles.c, line, col);
+    let sec_a = build_section(
+        &ll.section_a,
+        &ll.component_sep_left,
+        buf,
+        theme,
+        opts,
+        styles.a,
+        line,
+        col,
+    );
+    let sec_b = build_section(
+        &ll.section_b,
+        &ll.component_sep_left,
+        buf,
+        theme,
+        opts,
+        styles.b,
+        line,
+        col,
+    );
+    let sec_c = build_section(
+        &ll.section_c,
+        &ll.component_sep_left,
+        buf,
+        theme,
+        opts,
+        styles.c,
+        line,
+        col,
+    );
 
     // Build right sections: x, y, z (z uses style a, y uses style b, x uses style c)
-    let sec_x = build_section(&ll.section_x, &ll.component_sep_right, buf, theme, opts, styles.c, line, col);
-    let sec_y = build_section(&ll.section_y, &ll.component_sep_right, buf, theme, opts, styles.b, line, col);
-    let sec_z = build_section(&ll.section_z, &ll.component_sep_right, buf, theme, opts, styles.a, line, col);
+    let sec_x = build_section(
+        &ll.section_x,
+        &ll.component_sep_right,
+        buf,
+        theme,
+        opts,
+        styles.c,
+        line,
+        col,
+    );
+    let sec_y = build_section(
+        &ll.section_y,
+        &ll.component_sep_right,
+        buf,
+        theme,
+        opts,
+        styles.b,
+        line,
+        col,
+    );
+    let sec_z = build_section(
+        &ll.section_z,
+        &ll.component_sep_right,
+        buf,
+        theme,
+        opts,
+        styles.a,
+        line,
+        col,
+    );
 
     // Collect active left sections with their background color for separator transitions.
     let mut left_active: Vec<(Vec<Span>, Color)> = Vec::with_capacity(3);
@@ -485,7 +582,10 @@ pub fn render_lualine(
         for span in spans {
             x = surface.put_str(x, y, &span.text, span.style, w);
         }
-        let next_bg = left_active.get(idx + 1).map(|(_, b)| *b).unwrap_or(styles.c.bg);
+        let next_bg = left_active
+            .get(idx + 1)
+            .map(|(_, b)| *b)
+            .unwrap_or(styles.c.bg);
         if !sep_left.is_empty() && *bg != next_bg {
             let sep_style = style(*bg, next_bg);
             x = surface.put_str(x, y, sep_left, sep_style, w);
@@ -575,12 +675,21 @@ mod tests {
         let rust_icon = icons::file_icon("src/main.rs").glyph;
         assert!(row.contains(rust_icon), "missing devicon in {row:?}");
         assert!(row.contains("src/main.rs"), "missing filename in {row:?}");
-        assert!(row.contains('\u{f457}'), "missing modified symbol in {row:?}");
+        assert!(
+            row.contains('\u{f457}'),
+            "missing modified symbol in {row:?}"
+        );
         // LSP status includes rust-analyzer and ignores tailwindcss
         assert!(row.contains("rust-analyzer"), "missing lsp in {row:?}");
-        assert!(!row.contains("tailwindcss"), "ignored lsp leaked in {row:?}");
+        assert!(
+            !row.contains("tailwindcss"),
+            "ignored lsp leaked in {row:?}"
+        );
         // Diff & location
-        assert!(row.contains("\u{ea71} 1"), "missing git added diff in {row:?}");
+        assert!(
+            row.contains("\u{ea71} 1"),
+            "missing git added diff in {row:?}"
+        );
         assert!(row.contains("1:5"), "missing location in {row:?}");
     }
 

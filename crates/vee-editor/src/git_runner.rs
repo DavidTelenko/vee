@@ -190,8 +190,16 @@ pub fn is_auto_close_subcommand(args: &[String]) -> bool {
             "branch" => rest.iter().any(|f| {
                 matches!(
                     f.as_str(),
-                    "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-u" | "--delete" | "--move"
-                        | "--unset-upstream" | "--set-upstream-to"
+                    "-d" | "-D"
+                        | "-m"
+                        | "-M"
+                        | "-c"
+                        | "-C"
+                        | "-u"
+                        | "--delete"
+                        | "--move"
+                        | "--unset-upstream"
+                        | "--set-upstream-to"
                 )
             }),
             "remote" => rest.first().is_some_and(|s| {
@@ -260,11 +268,7 @@ pub fn spawn_git_job(job_id: u64, spec: GitJobSpec, event_tx: UnboundedSender<Gi
             }
         });
 
-        let exit_code = child
-            .wait()
-            .ok()
-            .and_then(|s| s.code())
-            .unwrap_or(1);
+        let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
 
         let _ = out_handle.join();
         let _ = err_handle.join();
@@ -338,8 +342,9 @@ mod tests {
         let server = EditorShimServer::start(tx).unwrap();
         let addr = server.addr().to_string();
 
-        let client_handle =
-            std::thread::spawn(move || run_editor_shim_client(&addr, Path::new("/tmp/COMMIT_EDITMSG")));
+        let client_handle = std::thread::spawn(move || {
+            run_editor_shim_client(&addr, Path::new("/tmp/COMMIT_EDITMSG"))
+        });
 
         let req = rx.blocking_recv().expect("shim request received");
         assert!(req.path.ends_with("COMMIT_EDITMSG"));

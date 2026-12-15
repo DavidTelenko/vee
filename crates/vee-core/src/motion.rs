@@ -1825,11 +1825,17 @@ mod tests {
 
         // snake_case: `as` takes trailing `_`, or leading `_` on final segment
         assert_eq!(slice("snake_case_name", 2, true).as_deref(), Some("snake"));
-        assert_eq!(slice("snake_case_name", 2, false).as_deref(), Some("snake_"));
+        assert_eq!(
+            slice("snake_case_name", 2, false).as_deref(),
+            Some("snake_")
+        );
         assert_eq!(slice("snake_case_name", 7, true).as_deref(), Some("case"));
         assert_eq!(slice("snake_case_name", 7, false).as_deref(), Some("case_"));
         assert_eq!(slice("snake_case_name", 12, true).as_deref(), Some("name"));
-        assert_eq!(slice("snake_case_name", 12, false).as_deref(), Some("_name"));
+        assert_eq!(
+            slice("snake_case_name", 12, false).as_deref(),
+            Some("_name")
+        );
 
         // kebab-case: `as` takes trailing `-`, or leading `-` on final segment
         assert_eq!(slice("kebab-case-id", 1, true).as_deref(), Some("kebab"));

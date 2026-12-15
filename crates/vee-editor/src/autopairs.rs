@@ -223,8 +223,8 @@ pub fn plan_char_input(
         {
             let in_quote_blocked =
                 !cfg.enable_bracket_in_quote && cfg.check_ts && in_string_or_comment(pos);
-            let closer_on_line = cfg.enable_check_bracket_line
-                && has_unmatched_closer_on_line(rope, pos, ch, close);
+            let closer_on_line =
+                cfg.enable_check_bracket_line && has_unmatched_closer_on_line(rope, pos, ch, close);
             let next_is_word = next.is_some_and(|n| n.is_alphanumeric() || n == '_');
             if !in_quote_blocked && !closer_on_line && !next_is_word {
                 let pair = format!("{ch}{close}");
@@ -395,13 +395,18 @@ mod tests {
 
     #[test]
     fn detects_tabs_vs_2_space_vs_4_space_formatting() {
-        let tabs = Rope::from_str("func main() {\n\tfmt.Println(\"hi\")\n\tif true {\n\t\treturn\n\t}\n}\n");
+        let tabs = Rope::from_str(
+            "func main() {\n\tfmt.Println(\"hi\")\n\tif true {\n\t\treturn\n\t}\n}\n",
+        );
         assert_eq!(detect_indent_unit(&tabs, 4), "\t");
 
-        let two = Rope::from_str("function f() {\n  const x = 1;\n  if (x) {\n    return x;\n  }\n}\n");
+        let two =
+            Rope::from_str("function f() {\n  const x = 1;\n  if (x) {\n    return x;\n  }\n}\n");
         assert_eq!(detect_indent_unit(&two, 4), "  ");
 
-        let four = Rope::from_str("fn main() {\n    let x = 1;\n    if true {\n        println!(\"{x}\");\n    }\n}\n");
+        let four = Rope::from_str(
+            "fn main() {\n    let x = 1;\n    if true {\n        println!(\"{x}\");\n    }\n}\n",
+        );
         assert_eq!(detect_indent_unit(&four, 2), "    ");
 
         let empty = Rope::from_str("fn main() {}\n");
@@ -453,7 +458,13 @@ mod tests {
         // 2-space formatted file
         let rope_2 = Rope::from_str("function a() {\n  if (ok) {}\n}\n");
         let pos2 = rope_2.to_string().find("{}").unwrap() + 1;
-        let plan2 = plan_enter(&rope_2, &[Cursor::point(pos2)], 4, Some("javascript"), |_| None);
+        let plan2 = plan_enter(
+            &rope_2,
+            &[Cursor::point(pos2)],
+            4,
+            Some("javascript"),
+            |_| None,
+        );
         let mut out2 = rope_2.clone();
         plan2.tx.apply(&mut out2);
         assert_eq!(

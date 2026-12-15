@@ -100,7 +100,12 @@ impl WindowTree {
         self.windows.get_mut(&self.active).unwrap()
     }
 
-    fn alloc_window(&mut self, buffer: BufferId, scroll_line: usize, scroll_col: usize) -> WindowId {
+    fn alloc_window(
+        &mut self,
+        buffer: BufferId,
+        scroll_line: usize,
+        scroll_col: usize,
+    ) -> WindowId {
         let id = WindowId(self.next_id);
         self.next_id += 1;
         self.windows.insert(
@@ -131,7 +136,14 @@ impl WindowTree {
         let new_id = self.alloc_window(buffer, sl, sc);
         let target = self.active;
         let clamped_ratio = ratio.clamp(0.1, 0.9);
-        split_leaf(&mut self.root, target, new_id, direction, placement, clamped_ratio);
+        split_leaf(
+            &mut self.root,
+            target,
+            new_id,
+            direction,
+            placement,
+            clamped_ratio,
+        );
         self.active = new_id;
         new_id
     }
@@ -281,19 +293,35 @@ impl WindowTree {
             let (is_candidate, primary_dist, secondary_dist) = match dir {
                 FocusDir::Left => {
                     let ok = r.x + r.width <= cur.x;
-                    (ok, (cur.x as i32) - (r.x as i32 + r.width as i32), (r_cy - cur_cy).abs())
+                    (
+                        ok,
+                        (cur.x as i32) - (r.x as i32 + r.width as i32),
+                        (r_cy - cur_cy).abs(),
+                    )
                 }
                 FocusDir::Right => {
                     let ok = r.x >= cur.x + cur.width;
-                    (ok, (r.x as i32) - (cur.x as i32 + cur.width as i32), (r_cy - cur_cy).abs())
+                    (
+                        ok,
+                        (r.x as i32) - (cur.x as i32 + cur.width as i32),
+                        (r_cy - cur_cy).abs(),
+                    )
                 }
                 FocusDir::Up => {
                     let ok = r.y + r.height <= cur.y;
-                    (ok, (cur.y as i32) - (r.y as i32 + r.height as i32), (r_cx - cur_cx).abs())
+                    (
+                        ok,
+                        (cur.y as i32) - (r.y as i32 + r.height as i32),
+                        (r_cx - cur_cx).abs(),
+                    )
                 }
                 FocusDir::Down => {
                     let ok = r.y >= cur.y + cur.height;
-                    (ok, (r.y as i32) - (cur.y as i32 + cur.height as i32), (r_cx - cur_cx).abs())
+                    (
+                        ok,
+                        (r.y as i32) - (cur.y as i32 + cur.height as i32),
+                        (r_cx - cur_cx).abs(),
+                    )
                 }
             };
             if is_candidate {
@@ -515,7 +543,12 @@ fn layout_node(
                     len: area.height,
                     vertical: true,
                 });
-                layout_node(first, Rect::new(area.x, area.y, w1, area.height), rects, seps);
+                layout_node(
+                    first,
+                    Rect::new(area.x, area.y, w1, area.height),
+                    rects,
+                    seps,
+                );
                 layout_node(
                     second,
                     Rect::new(sep_x + 1, area.y, w2, area.height),
@@ -539,7 +572,12 @@ fn layout_node(
                     len: area.width,
                     vertical: false,
                 });
-                layout_node(first, Rect::new(area.x, area.y, area.width, h1), rects, seps);
+                layout_node(
+                    first,
+                    Rect::new(area.x, area.y, area.width, h1),
+                    rects,
+                    seps,
+                );
                 layout_node(
                     second,
                     Rect::new(area.x, sep_y + 1, area.width, h2),
@@ -562,7 +600,12 @@ mod tests {
         assert_eq!(tree.window_count(), 1);
 
         // Vertical split on the left (like Undotree)
-        let left = tree.split_root(SplitDirection::Vertical, SplitPlacement::Before, BufferId(2), 0.25);
+        let left = tree.split_root(
+            SplitDirection::Vertical,
+            SplitPlacement::Before,
+            BufferId(2),
+            0.25,
+        );
         assert_eq!(tree.active, left);
         assert_eq!(tree.window_count(), 2);
 
@@ -579,7 +622,12 @@ mod tests {
         assert_eq!(tree.active, WindowId(0));
 
         // Top horizontal split (like Fugitive)
-        let top = tree.split_root(SplitDirection::Horizontal, SplitPlacement::Before, BufferId(3), 0.35);
+        let top = tree.split_root(
+            SplitDirection::Horizontal,
+            SplitPlacement::Before,
+            BufferId(3),
+            0.35,
+        );
         assert_eq!(tree.active, top);
         assert_eq!(tree.window_count(), 3);
 

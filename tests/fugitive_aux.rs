@@ -75,7 +75,11 @@ async fn diffsplit_blame_log_grep_write_and_read_workflows() {
         &ed.active().kind,
         BufferKind::GitBlame { rev: Some(r), .. } if r.ends_with("~1")
     ));
-    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+    )
+    .await;
     assert!(matches!(ed.active().kind, BufferKind::GitObject { .. }));
     assert!(ed.active().text().contains("commit one"));
     send_keys(&mut ed, &[key('q')]).await;
@@ -83,13 +87,20 @@ async fn diffsplit_blame_log_grep_write_and_read_workflows() {
     // 4. `:Git grep two_updated` opens GitGrep and `<CR>` jumps to file:line
     ed.execute_ex_command("Git grep two_updated").await;
     assert!(matches!(ed.active().kind, BufferKind::GitGrep { .. }));
-    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+    )
+    .await;
     assert!(matches!(ed.active().kind, BufferKind::File(_)));
 
     // 5. Obsolete `:G*` commands remain rejected
     for obsolete in ["Gstatus", "Gdiffsplit", "Gblame", "Gwrite", "Gcommit"] {
         ed.execute_ex_command(obsolete).await;
-        assert_eq!(ed.status_message, format!("Not an editor command: {obsolete}"));
+        assert_eq!(
+            ed.status_message,
+            format!("Not an editor command: {obsolete}")
+        );
     }
 }
 
@@ -121,14 +132,14 @@ async fn git_mergetool_opens_three_way_conflict_splits() {
     ed.execute_ex_command("Git mergetool").await;
 
     assert_eq!(ed.windows.window_count(), 3, "expected 3-way merge split");
-    let has_ours = ed
-        .buffers
-        .values()
-        .any(|b| matches!(&b.kind, BufferKind::GitObject { spec, .. } if spec.contains(":2:")) && b.text().contains("ours_line"));
-    let has_theirs = ed
-        .buffers
-        .values()
-        .any(|b| matches!(&b.kind, BufferKind::GitObject { spec, .. } if spec.contains(":3:")) && b.text().contains("theirs_line"));
+    let has_ours = ed.buffers.values().any(|b| {
+        matches!(&b.kind, BufferKind::GitObject { spec, .. } if spec.contains(":2:"))
+            && b.text().contains("ours_line")
+    });
+    let has_theirs = ed.buffers.values().any(|b| {
+        matches!(&b.kind, BufferKind::GitObject { spec, .. } if spec.contains(":3:"))
+            && b.text().contains("theirs_line")
+    });
     assert!(has_ours, "expected :2: (ours) split buffer");
     assert!(has_theirs, "expected :3: (theirs) split buffer");
 }

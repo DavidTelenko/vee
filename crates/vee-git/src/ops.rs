@@ -7,11 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use crate::run_git;
 
 /// Runs git with extra environment variables (e.g. `GIT_SEQUENCE_EDITOR=true`).
-pub fn run_git_with_env(
-    repo_root: &Path,
-    args: &[&str],
-    envs: &[(&str, &str)],
-) -> Result<String> {
+pub fn run_git_with_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root).args(args);
     for (k, v) in envs {
@@ -225,7 +221,10 @@ pub fn git_commit_with_options(
 /// `ce` — Amend HEAD without editing commit message.
 pub fn git_commit_amend_no_edit(repo_root: &Path, reset_author: bool) -> Result<String> {
     if reset_author {
-        run_git(repo_root, &["commit", "--amend", "--no-edit", "--reset-author"])
+        run_git(
+            repo_root,
+            &["commit", "--amend", "--no-edit", "--reset-author"],
+        )
     } else {
         run_git(repo_root, &["commit", "--amend", "--no-edit"])
     }
@@ -289,7 +288,11 @@ pub fn git_push(repo_root: &Path, opts: &PushOptions) -> Result<String> {
         args.push("--set-upstream".into());
         let remote = opts.remote.clone().unwrap_or_else(|| {
             let remotes = run_git(repo_root, &["remote"]).unwrap_or_default();
-            let list: Vec<&str> = remotes.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let list: Vec<&str> = remotes
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
             if list.contains(&"origin") {
                 "origin".into()
             } else {
@@ -364,7 +367,11 @@ pub fn git_stash_show(repo_root: &Path, index: usize) -> Result<String> {
 
 /// Rebase operations (`rr`, `rs`, `ra`, `rf`, `cF`, `cS`, `rd`).
 pub fn git_rebase_continue(repo_root: &Path) -> Result<String> {
-    run_git_with_env(repo_root, &["rebase", "--continue"], &[("GIT_EDITOR", "true")])
+    run_git_with_env(
+        repo_root,
+        &["rebase", "--continue"],
+        &[("GIT_EDITOR", "true")],
+    )
 }
 
 pub fn git_rebase_skip(repo_root: &Path) -> Result<String> {
@@ -457,10 +464,9 @@ pub fn git_move(repo_root: &Path, from: &Path, to: &Path) -> Result<String> {
 }
 
 pub fn git_move_force(repo_root: &Path, from: &Path, to: &Path, force: bool) -> Result<String> {
-    let f = crate::repo_rel_path(repo_root, from)
-        .unwrap_or_else(|| crate::path_to_git_slashes(from));
-    let t = crate::repo_rel_path(repo_root, to)
-        .unwrap_or_else(|| crate::path_to_git_slashes(to));
+    let f =
+        crate::repo_rel_path(repo_root, from).unwrap_or_else(|| crate::path_to_git_slashes(from));
+    let t = crate::repo_rel_path(repo_root, to).unwrap_or_else(|| crate::path_to_git_slashes(to));
     if force {
         run_git(repo_root, &["mv", "-f", &f, &t])
     } else {
@@ -561,11 +567,7 @@ pub fn git_diff_staged(repo_root: &Path, file_path: Option<&Path>) -> Result<Str
     }
 }
 
-pub fn git_diff_against(
-    repo_root: &Path,
-    rev: &str,
-    file_path: Option<&Path>,
-) -> Result<String> {
+pub fn git_diff_against(repo_root: &Path, rev: &str, file_path: Option<&Path>) -> Result<String> {
     match file_path.and_then(|p| crate::repo_rel_path(repo_root, p)) {
         Some(rel) => run_git(repo_root, &["diff", rev, "--", &rel]),
         None => run_git(repo_root, &["diff", rev]),
@@ -724,20 +726,35 @@ pub const STANDARD_GIT_SUBCOMMANDS: &[(&str, &str)] = &[
     ("add", "Add file contents to the index"),
     ("am", "Apply a series of patches from a mailbox"),
     ("apply", "Apply a patch to files and/or to the index"),
-    ("bisect", "Use binary search to find the commit that introduced a bug"),
-    ("blame", "Show what revision and author last modified each line"),
+    (
+        "bisect",
+        "Use binary search to find the commit that introduced a bug",
+    ),
+    (
+        "blame",
+        "Show what revision and author last modified each line",
+    ),
     ("branch", "List, create, or delete branches"),
     ("browse", "Open current file/commit in upstream browser"),
     ("cd", "Change working directory to git root"),
     ("checkout", "Switch branches or restore working tree files"),
-    ("cherry-pick", "Apply the changes introduced by existing commits"),
+    (
+        "cherry-pick",
+        "Apply the changes introduced by existing commits",
+    ),
     ("clean", "Remove untracked files from the working tree"),
     ("clone", "Clone a repository into a new directory"),
     ("commit", "Record changes to the repository"),
     ("config", "Get and set repository or global options"),
     ("delete", "Remove current file from git and working tree"),
-    ("describe", "Give an object a human readable name based on a ref"),
-    ("diff", "Show changes between commits, commit and working tree"),
+    (
+        "describe",
+        "Give an object a human readable name based on a ref",
+    ),
+    (
+        "diff",
+        "Show changes between commits, commit and working tree",
+    ),
     ("difftool", "Show changes using common diff tools"),
     ("edit", "Open a git object or file"),
     ("fetch", "Download objects and refs from another repository"),
@@ -749,7 +766,10 @@ pub const STANDARD_GIT_SUBCOMMANDS: &[(&str, &str)] = &[
     ("move", "Move current file in git"),
     ("mv", "Move or rename a file, a directory, or a symlink"),
     ("notes", "Add or inspect object notes"),
-    ("pull", "Fetch from and integrate with another repository or branch"),
+    (
+        "pull",
+        "Fetch from and integrate with another repository or branch",
+    ),
     ("push", "Update remote refs along with associated objects"),
     ("read", "Restore current buffer from git index or object"),
     ("rebase", "Reapply commits on top of another base tip"),
@@ -759,10 +779,16 @@ pub const STANDARD_GIT_SUBCOMMANDS: &[(&str, &str)] = &[
     ("reset", "Reset current HEAD to the specified state"),
     ("restore", "Restore working tree files"),
     ("revert", "Revert some existing commits"),
-    ("rm", "Remove files from the working tree and from the index"),
+    (
+        "rm",
+        "Remove files from the working tree and from the index",
+    ),
     ("shortlog", "Summarize git log output"),
     ("show", "Show various types of objects"),
-    ("stash", "Stash the changes in a dirty working directory away"),
+    (
+        "stash",
+        "Stash the changes in a dirty working directory away",
+    ),
     ("status", "Show the working tree status"),
     ("submodule", "Initialize, update or inspect submodules"),
     ("switch", "Switch branches"),

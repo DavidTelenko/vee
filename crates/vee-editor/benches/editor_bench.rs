@@ -162,7 +162,10 @@ Vectors have `O(1)` indexing, amortized `O(1)` push (to the end) and `O(1)` pop 
 
 fn spawn_bench_mock_lsp(
     rt: &tokio::runtime::Runtime,
-) -> (Arc<LspClient>, tokio::sync::mpsc::UnboundedReceiver<LspEvent>) {
+) -> (
+    Arc<LspClient>,
+    tokio::sync::mpsc::UnboundedReceiver<LspEvent>,
+) {
     let (client_io, server_io) = tokio::io::duplex(65536);
     let (c_read, c_write) = tokio::io::split(client_io);
     let (s_read, mut s_write) = tokio::io::split(server_io);
@@ -221,7 +224,8 @@ fn spawn_bench_mock_lsp(
     });
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = rt.block_on(async { Arc::new(LspClient::from_streams("rust", c_write, c_read, tx)) });
+    let client =
+        rt.block_on(async { Arc::new(LspClient::from_streams("rust", c_write, c_read, tx)) });
     (client, rx)
 }
 
@@ -240,7 +244,13 @@ fn bench_lsp_hover(c: &mut Criterion) {
 
     // 1. Hover Markdown + Tree-sitter fenced code highlighting only
     group.bench_function("highlight_lsp_hover_rust_markdown", |b| {
-        b.iter(|| black_box(highlight_lsp_hover(SAMPLE_RUST_HOVER, Some("rust"), &registry)));
+        b.iter(|| {
+            black_box(highlight_lsp_hover(
+                SAMPLE_RUST_HOVER,
+                Some("rust"),
+                &registry,
+            ))
+        });
     });
 
     // 2. Raw LspClient::hover JSON-RPC roundtrip over duplex stream
@@ -303,7 +313,11 @@ fn bench_lsp_hover(c: &mut Criterion) {
 
 fn bench_format_diff(c: &mut Criterion) {
     let orig = generate_rust_source(5_000);
-    let formatted = orig.replacen("compute_2500(x: usize, y: usize)", "compute_2500(\n    x: usize,\n    y: usize,\n)", 1);
+    let formatted = orig.replacen(
+        "compute_2500(x: usize, y: usize)",
+        "compute_2500(\n    x: usize,\n    y: usize,\n)",
+        1,
+    );
     let mut group = c.benchmark_group("vee_editor/format_diff");
     group.sample_size(50);
     group.bench_function("diff_to_transaction_5k_lines_localized", |b| {

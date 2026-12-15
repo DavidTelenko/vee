@@ -18,13 +18,33 @@ pub enum BufferKind {
     File(PathBuf),
     Oil(PathBuf),
     GitStatus(PathBuf),
-    GitDiff { title: String, repo_root: PathBuf },
-    GitOutput { title: String, repo_root: PathBuf },
-    GitBlame { path: PathBuf, repo_root: PathBuf, rev: Option<String> },
-    GitLog { repo_root: PathBuf },
-    GitObject { spec: String, repo_root: PathBuf },
-    GitGrep { query: String, repo_root: PathBuf },
-    UndoTree { target: BufferId },
+    GitDiff {
+        title: String,
+        repo_root: PathBuf,
+    },
+    GitOutput {
+        title: String,
+        repo_root: PathBuf,
+    },
+    GitBlame {
+        path: PathBuf,
+        repo_root: PathBuf,
+        rev: Option<String>,
+    },
+    GitLog {
+        repo_root: PathBuf,
+    },
+    GitObject {
+        spec: String,
+        repo_root: PathBuf,
+    },
+    GitGrep {
+        query: String,
+        repo_root: PathBuf,
+    },
+    UndoTree {
+        target: BufferId,
+    },
     FinderPrompt,
     FinderResults,
     FinderPreview,
