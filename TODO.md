@@ -4,7 +4,7 @@
 - [x] oil: Ensure that new file (copy or move target) is always highlighted as a "new" entry. I would suggest editing the icon style and similar style to what you did when creating new directory, grill-me.
 - [x] feat: Add highlight to regex find and replace (%s/foo/bar).
 - [x] feat: Add ability to delete (close) buffer (`:bd`).
-- [ ] feat: Ensure that search by buffer aligns icons and numbers properly.
+- [x] feat: Ensure that search by buffer aligns icons and numbers properly.
 - [ ] feat: add ability to set filetype (vim's `set ft=`) to a file.
 
 - [ ] feat: Implement `:wa` (write all) command. If lsp or user changed a lot of files we need to be able to save all of them.

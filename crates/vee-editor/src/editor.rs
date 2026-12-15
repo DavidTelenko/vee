@@ -2240,8 +2240,16 @@ impl Editor {
                     ) {
                         return None;
                     }
+                    let display = match &b.kind {
+                        BufferKind::File(p) => p
+                            .strip_prefix(&self.workspace_root)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        _ => b.kind.display_name(),
+                    };
                     Some(PickerItem {
-                        display: format!("[{}] {}", id.0, b.kind.display_name()),
+                        display,
                         path: b.kind.file_path().map(PathBuf::from),
                         relative_path: None,
                         line: Some(b.cursor_line_col(b.cursors.primary().head).0),
@@ -2602,6 +2610,7 @@ impl Editor {
             Vec::new()
         };
         let show_finder_ln = self.config.finder.show_line_numbers;
+        let is_buffers = matches!(session.kind, PickerKind::Buffers);
         let results_display: Vec<vee_ui::FinderResultItem> = session
             .filtered
             .iter()
@@ -2635,6 +2644,11 @@ impl Editor {
                     git_status: i.git_status.clone(),
                     frecency: i.frecency,
                     grep,
+                    buffer_number: if is_buffers {
+                        i.buffer_id.map(|id| id.0)
+                    } else {
+                        None
+                    },
                 }
             })
             .collect();

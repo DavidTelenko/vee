@@ -134,6 +134,8 @@ pub struct FinderResultItem {
     /// Optional live-grep metadata; when present, results are grouped by file with
     /// `:line:col` prefixes, syntax highlighting, and inline match highlights.
     pub grep: Option<GrepResultInfo>,
+    /// Optional buffer ID for `:Buffers` picker rows (rendered right-aligned before the icon).
+    pub buffer_number: Option<usize>,
 }
 
 impl From<String> for FinderResultItem {
@@ -144,6 +146,7 @@ impl From<String> for FinderResultItem {
             git_status: None,
             frecency: None,
             grep: None,
+            buffer_number: None,
         }
     }
 }
@@ -156,6 +159,7 @@ impl From<&str> for FinderResultItem {
             git_status: None,
             frecency: None,
             grep: None,
+            buffer_number: None,
         }
     }
 }
@@ -2246,6 +2250,14 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     }
                 }
             } else {
+                let buf_num_w = results
+                    .iter()
+                    .filter_map(|it| it.buffer_number)
+                    .map(|n| n.to_string().len())
+                    .max()
+                    .map(|w| w.max(2));
+                let any_has_icon = layout.nerd_font
+                    && (buf_num_w.is_some() || results.iter().any(|it| it.path.is_some()));
                 let scroll = if *selected >= visible_rows {
                     *selected - visible_rows + 1
                 } else {
@@ -2307,33 +2319,67 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                         cx = surface.put_str(cx, row_y, prefix, st, bar_end_x);
                     }
 
-                    // 3. Nerd Font devicon (icon + trailing space share exact `icon_style` so bg is seamless)
-                    if layout.nerd_font
-                        && let Some(path) = &item.path
-                    {
-                        let is_dir_path = path.ends_with('/');
-                        let devicon = if is_dir_path {
-                            icons::directory_icon(path)
-                        } else {
-                            icons::file_icon(path)
+                    // 2b. Optional right-aligned buffer number column (e.g. `:Buffers`)
+                    if let Some(num_w) = buf_num_w {
+                        let num_style = Style {
+                            fg: theme.line_nr.fg,
+                            bg: st.bg,
+                            ..Style::default()
                         };
-                        let icon_style = Style {
-                            fg: if is_dir_path {
+                        let num_text = match item.buffer_number {
+                            Some(n) => format!("{n:>num_w$} "),
+                            None => " ".repeat(num_w + 1),
+                        };
+                        cx = surface.put_str(cx, row_y, &num_text, num_style, bar_end_x);
+                    }
+
+                    // 3. Nerd Font devicon (icon + trailing space share exact `icon_style` so bg is seamless)
+                    if any_has_icon {
+                        let resolved_icon = if let Some(path) = &item.path {
+                            let is_dir_path = path.ends_with('/');
+                            let devicon = if is_dir_path {
+                                icons::directory_icon(path)
+                            } else {
+                                icons::file_icon(path)
+                            };
+                            let fg = if is_dir_path {
                                 theme.directory.fg
                             } else {
                                 devicon.color
-                            },
-                            bg: st.bg,
-                            bold: false,
-                            ..Style::default()
+                            };
+                            Some((devicon.glyph, fg))
+                        } else if item.display.starts_with("oil://") {
+                            let devicon = icons::directory_icon(&item.display);
+                            Some((devicon.glyph, theme.directory.fg))
+                        } else if item.buffer_number.is_some() {
+                            let devicon = icons::file_icon(&item.display);
+                            Some((devicon.glyph, devicon.color))
+                        } else {
+                            None
                         };
-                        if cx < bar_end_x {
-                            surface.set(cx, row_y, devicon.glyph, icon_style);
-                            cx += 1;
-                        }
-                        if cx < bar_end_x {
-                            surface.set(cx, row_y, ' ', icon_style);
-                            cx += 1;
+
+                        if let Some((glyph, fg)) = resolved_icon {
+                            let icon_style = Style {
+                                fg,
+                                bg: st.bg,
+                                bold: false,
+                                ..Style::default()
+                            };
+                            if cx < bar_end_x {
+                                surface.set(cx, row_y, glyph, icon_style);
+                                cx += 1;
+                            }
+                            if cx < bar_end_x {
+                                surface.set(cx, row_y, ' ', icon_style);
+                                cx += 1;
+                            }
+                        } else {
+                            for _ in 0..2 {
+                                if cx < bar_end_x {
+                                    surface.set(cx, row_y, ' ', st);
+                                    cx += 1;
+                                }
+                            }
                         }
                     }
 
@@ -3493,6 +3539,7 @@ mod tests {
                     git_status: Some("modified".into()),
                     frecency: Some(('🔥', 25)),
                     grep: None,
+                    buffer_number: None,
                 },
                 FinderResultItem {
                     display: "Cargo.toml".into(),
@@ -3500,6 +3547,7 @@ mod tests {
                     git_status: Some("untracked".into()),
                     frecency: Some(('⭐', 16)),
                     grep: None,
+                    buffer_number: None,
                 },
             ],
             selected: 0,
@@ -3624,6 +3672,7 @@ mod tests {
                             capture: "boolean".into(),
                         }],
                     }),
+                    buffer_number: None,
                 },
                 FinderResultItem {
                     display: "runtime/config.toml:54: show_line_numbers = false".into(),
@@ -3638,6 +3687,7 @@ mod tests {
                         match_ranges: vec![(0, 17)],
                         highlights: vec![],
                     }),
+                    buffer_number: None,
                 },
                 FinderResultItem {
                     display: "src/editor.rs:11488: ed.config.show_line_numbers = false;".into(),
@@ -3652,6 +3702,7 @@ mod tests {
                         match_ranges: vec![(14, 31)],
                         highlights: vec![],
                     }),
+                    buffer_number: None,
                 },
             ],
             selected: 0,
@@ -3728,6 +3779,93 @@ mod tests {
             "prompt: {prompt_row}"
         );
         assert!(prompt_row.contains("<S-Tab> plain"), "prompt: {prompt_row}");
+    }
+
+    #[test]
+    fn finder_buffers_aligns_numbers_icons_and_filenames() {
+        let mut surface = Surface::new(100, 16);
+        let theme = Theme::gruvbox();
+        let mut layout = FinderLayout::default();
+        layout.results_order = ResultsOrder::TopToBottom;
+        layout.nerd_font = true;
+        let overlay = Overlay::Finder {
+            title: "Buffers".into(),
+            prompt: String::new(),
+            prompt_hint: None,
+            results: vec![
+                FinderResultItem {
+                    display: "src/main.rs".into(),
+                    path: Some("/repo/src/main.rs".into()),
+                    git_status: None,
+                    frecency: None,
+                    grep: None,
+                    buffer_number: Some(1),
+                },
+                FinderResultItem {
+                    display: "Cargo.toml".into(),
+                    path: Some("/repo/Cargo.toml".into()),
+                    git_status: None,
+                    frecency: None,
+                    grep: None,
+                    buffer_number: Some(12),
+                },
+                FinderResultItem {
+                    display: "oil:///repo/src".into(),
+                    path: None,
+                    git_status: None,
+                    frecency: None,
+                    grep: None,
+                    buffer_number: Some(105),
+                },
+                FinderResultItem {
+                    display: "[No Name]".into(),
+                    path: None,
+                    git_status: None,
+                    frecency: None,
+                    grep: None,
+                    buffer_number: Some(2),
+                },
+            ],
+            selected: 0,
+            preview_title: String::new(),
+            preview_lines: vec![],
+            preview_start_line: None,
+            preview_highlight_line: None,
+            preview_highlights: vec![],
+            layout,
+        };
+        render_overlay(&mut surface, &overlay, &theme);
+
+        // TopToBottom results start at y=1..=4 with `bar_start_x = 2`.
+        // Numbers have max width 3 (`105`), so:
+        // x=2..3: git sign + space
+        // x=4..6: right-aligned number (`  1`, ` 12`, `105`, `  2`)
+        // x=7: space
+        // x=8: devicon glyph, x=9: space
+        // x=10: first char of filename (`m`, `C`, `o`, `[`)
+        let row_num = |y: u16| -> String {
+            (4..7u16)
+                .filter_map(|x| surface.cell_at(x, y).map(|c| c.ch))
+                .collect()
+        };
+        assert_eq!(row_num(1), "  1");
+        assert_eq!(row_num(2), " 12");
+        assert_eq!(row_num(3), "105");
+        assert_eq!(row_num(4), "  2");
+
+        // All 4 rows have a non-space devicon at x=8 and their filename starts at x=10!
+        for y in 1..=4u16 {
+            assert_ne!(
+                surface.cell_at(8, y).unwrap().ch,
+                ' ',
+                "row {y} must render an aligned devicon at x=8"
+            );
+            assert_eq!(surface.cell_at(9, y).unwrap().ch, ' ');
+        }
+        assert_eq!(surface.cell_at(10, 1).unwrap().ch, 'm'); // main.rs (basename)
+        assert_eq!(surface.cell_at(10, 2).unwrap().ch, 'C'); // Cargo.toml
+        assert_eq!(surface.cell_at(10, 3).unwrap().ch, 'o'); // oil:///repo/src
+        assert_eq!(surface.cell_at(10, 4).unwrap().ch, '['); // [No Name]
     }
 
     #[test]
