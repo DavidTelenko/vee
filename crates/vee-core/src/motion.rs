@@ -1208,6 +1208,78 @@ pub fn search_rope(
     Ok(results)
 }
 
+/// Converts Vim-style `\1`..`\9` capture references in a replacement string into
+/// Rust `regex` `$1`..`$9` syntax while preserving `\\` and `$` references.
+fn normalize_substitute_replacement(rep: &str) -> String {
+    let mut out = String::with_capacity(rep.len());
+    let mut chars = rep.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(d @ '1'..='9') => {
+                    chars.next();
+                    out.push('$');
+                    out.push(d);
+                }
+                Some('n') => {
+                    chars.next();
+                    out.push('\n');
+                }
+                Some('t') => {
+                    chars.next();
+                    out.push('\t');
+                }
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                _ => out.push(ch),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Replaces all regex matches of `pattern` in `text` with `replacement`, returning
+/// `(new_text, match_count)` or a regex error string.
+pub fn substitute_regex(
+    text: &str,
+    pattern: &str,
+    replacement: &str,
+    opts: SearchOptions,
+) -> Result<(String, usize), String> {
+    if pattern.is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+
+    let (processed, case_insensitive) = preprocess_search_pattern(pattern, opts);
+    if processed.is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+
+    let effective = if opts.regex {
+        processed
+    } else {
+        regex::escape(&processed)
+    };
+
+    let re = regex::RegexBuilder::new(&effective)
+        .case_insensitive(case_insensitive)
+        .multi_line(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let count = re.find_iter(text).count();
+    if count == 0 {
+        return Ok((text.to_string(), 0));
+    }
+    let norm_rep = normalize_substitute_replacement(replacement);
+    let replaced = re.replace_all(text, norm_rep.as_str()).into_owned();
+    Ok((replaced, count))
+}
+
 /// Options for `nvim-spider` subword motions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpiderOptions {
@@ -1856,5 +1928,25 @@ mod tests {
 
         // Empty / no subwords on line
         assert_eq!(slice("   ---  ", 1, true), None);
+    }
+
+    #[test]
+    fn substitute_regex_handles_patterns_captures_and_case_options() {
+        let opts = SearchOptions::default();
+        let (out, count) =
+            substitute_regex("foo1 bar foo22", r"foo(\d+)", r"baz_\1", opts).unwrap();
+        assert_eq!(out, "baz_1 bar baz_22");
+        assert_eq!(count, 2);
+
+        let ci_opts = SearchOptions {
+            ignore_case: true,
+            smart_case: false,
+            regex: true,
+        };
+        let (out_ci, count_ci) = substitute_regex("Foo foo FOO", "foo", "x", ci_opts).unwrap();
+        assert_eq!(out_ci, "x x x");
+        assert_eq!(count_ci, 3);
+
+        assert!(substitute_regex("abc", "[unclosed", "x", opts).is_err());
     }
 }

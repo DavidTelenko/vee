@@ -2,7 +2,7 @@
 
 - [x] fugitive: After COMMIT_EDITMSG is closed and commit is successful delete this buffer.
 - [x] oil: Ensure that new file (copy or move target) is always highlighted as a "new" entry. I would suggest editing the icon style and similar style to what you did when creating new directory, grill-me.
-- [ ] feat: Add highlight to regex find and replace (%s/foo/bar).
+- [x] feat: Add highlight to regex find and replace (%s/foo/bar).
 - [ ] feat: Add ability to delete (close) buffer (`:bd`).
 - [ ] feat: Ensure that search by buffer aligns icons and numbers properly.
 - [ ] feat: add ability to set filetype (vim's `set ft=`) to a file.

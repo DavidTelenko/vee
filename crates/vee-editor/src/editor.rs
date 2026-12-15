@@ -4411,6 +4411,7 @@ impl Editor {
                     };
                     self.cmd_set_input(format!("%s/{word}/"));
                     self.mode = Mode::Command(CmdKind::Ex);
+                    self.update_substitute_preview();
                 }
                 KeyAction::ReplaceSelection => {
                     let sel = self.visual_primary_selection_text();
@@ -4418,6 +4419,7 @@ impl Editor {
                     self.active_mut().cursors.collapse_selections();
                     self.cmd_set_input(format!("%s/{sel}/"));
                     self.mode = Mode::Command(CmdKind::Ex);
+                    self.update_substitute_preview();
                 }
                 KeyAction::NextDiagnostic => self.jump_diagnostic(true, None),
                 KeyAction::PrevDiagnostic => self.jump_diagnostic(false, None),
@@ -5186,6 +5188,7 @@ impl Editor {
                         };
                         self.cmd_set_input(format!("%s/{word}/"));
                         self.mode = Mode::Command(CmdKind::Ex);
+                        self.update_substitute_preview();
                     }
                     KeyCode::Char('n') => {
                         self.lsp_rename_start().await;
@@ -7044,6 +7047,7 @@ impl Editor {
                     self.active_mut().cursors.collapse_selections();
                     self.cmd_set_input(format!("%s/{sel}/"));
                     self.mode = Mode::Command(CmdKind::Ex);
+                    self.update_substitute_preview();
                 }
                 return;
             }
@@ -9877,7 +9881,10 @@ impl Editor {
 
     fn notify_cmd_input_changed(&mut self, kind: CmdKind) {
         match kind {
-            CmdKind::Ex => self.update_cmdline_suggestions(),
+            CmdKind::Ex => {
+                self.update_cmdline_suggestions();
+                self.update_substitute_preview();
+            }
             CmdKind::SearchForward => self.update_incsearch(true),
             CmdKind::SearchBackward => self.update_incsearch(false),
             _ => {}
@@ -9966,6 +9973,7 @@ impl Editor {
                     self.cmd_cursor = 0;
                     self.cmd_history_idx = None;
                     self.clear_cmdline_suggestions();
+                    self.incsearch_matches.clear();
                     self.mode = Mode::Normal;
                     self.open_command_window(Some(&text));
                     return;
@@ -10004,11 +10012,13 @@ impl Editor {
                 KeyCode::Char('k') if kind == CmdKind::Ex => {
                     self.clear_cmdline_suggestions();
                     self.cmd_history_step(true);
+                    self.update_substitute_preview();
                     return;
                 }
                 KeyCode::Char('j') if kind == CmdKind::Ex => {
                     self.clear_cmdline_suggestions();
                     self.cmd_history_step(false);
+                    self.update_substitute_preview();
                     return;
                 }
                 KeyCode::Backspace => {
@@ -10042,10 +10052,12 @@ impl Editor {
             KeyCode::Up if kind == CmdKind::Ex => {
                 self.clear_cmdline_suggestions();
                 self.cmd_history_step(true);
+                self.update_substitute_preview();
             }
             KeyCode::Down if kind == CmdKind::Ex => {
                 self.clear_cmdline_suggestions();
                 self.cmd_history_step(false);
+                self.update_substitute_preview();
             }
             KeyCode::Backspace => {
                 if !self.cmd_backspace() {
@@ -10067,7 +10079,10 @@ impl Editor {
                 self.clear_cmdline_suggestions();
                 self.mode = Mode::Normal;
                 match kind {
-                    CmdKind::Ex => self.execute_ex_command(&input).await,
+                    CmdKind::Ex => {
+                        self.incsearch_matches.clear();
+                        self.execute_ex_command(&input).await;
+                    }
                     CmdKind::SearchForward => {
                         self.confirm_incsearch(input, true);
                     }
@@ -10216,9 +10231,9 @@ impl Editor {
             self.execute_shell_command(shell_raw).await;
             return;
         }
-        // Handle `:%s/pat/rep/g` global substitution (used by `<leader>rr`)
-        if let Some(rest) = trimmed.strip_prefix("%s/") {
-            self.execute_substitute(rest);
+        // Handle `:%s/pat/rep/g` and `:s/pat/rep/g` regex substitution (used by `<leader>rr`)
+        if let Some(spec) = parse_substitute_cmd(trimmed) {
+            self.execute_substitute(&spec);
             return;
         }
 
@@ -13145,27 +13160,107 @@ impl Editor {
         }
     }
 
-    fn execute_substitute(&mut self, rest: &str) {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() < 2 {
+    fn substitute_search_options(&self, flags: &str) -> motion::SearchOptions {
+        let mut opts = self.search_options();
+        for ch in flags.chars() {
+            match ch {
+                'i' => {
+                    opts.ignore_case = true;
+                    opts.smart_case = false;
+                }
+                'I' => {
+                    opts.ignore_case = false;
+                    opts.smart_case = false;
+                }
+                _ => {}
+            }
+        }
+        opts
+    }
+
+    fn update_substitute_preview(&mut self) {
+        let trimmed = self.cmd_input.trim_start();
+        let Some(spec) = parse_substitute_cmd(trimmed) else {
+            self.incsearch_matches.clear();
+            return;
+        };
+        if spec.pattern.is_empty() {
+            self.incsearch_matches.clear();
+            return;
+        }
+        let opts = self.substitute_search_options(&spec.flags);
+        let matches = match motion::search_rope(&self.active().rope, &spec.pattern, opts) {
+            Ok(m) => m,
+            Err(_) => {
+                self.incsearch_matches.clear();
+                return;
+            }
+        };
+        if spec.whole_buffer {
+            self.incsearch_matches = matches;
+        } else {
+            let buf = self.active();
+            let cur_line = buf
+                .rope
+                .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()));
+            let line_start = buf.rope.line_to_char(cur_line);
+            let line_end = line_start + buf.rope.line(cur_line).len_chars();
+            self.incsearch_matches = matches
+                .into_iter()
+                .filter(|&(s, e)| s >= line_start && e <= line_end)
+                .collect();
+        }
+    }
+
+    fn execute_substitute(&mut self, spec: &SubstituteSpec) {
+        let Some(rep) = spec.replacement.as_deref() else {
             self.status_message = "Usage: :%s/pattern/replacement/g".into();
             return;
-        }
-        let pat = parts[0];
-        let rep = parts[1];
-        if pat.is_empty() {
+        };
+        if spec.pattern.is_empty() {
             return;
         }
+        let opts = self.substitute_search_options(&spec.flags);
         let orig = self.active().text();
-        let replaced = orig.replace(pat, rep);
-        if replaced == orig {
-            self.status_message = format!("Pattern not found: {pat}");
+        let (replaced, count) = if spec.whole_buffer {
+            match motion::substitute_regex(&orig, &spec.pattern, rep, opts) {
+                Ok(res) => res,
+                Err(e) => {
+                    self.status_message = format!("Invalid regex: {e}");
+                    return;
+                }
+            }
+        } else {
+            let buf = self.active();
+            let cur_line = buf
+                .rope
+                .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()));
+            let line_start_byte = buf.rope.line_to_byte(cur_line);
+            let line_end_byte = line_start_byte + buf.rope.line(cur_line).len_bytes();
+            let line_str = &orig[line_start_byte..line_end_byte];
+            match motion::substitute_regex(line_str, &spec.pattern, rep, opts) {
+                Ok((new_line, cnt)) => {
+                    let mut out = String::with_capacity(orig.len());
+                    out.push_str(&orig[..line_start_byte]);
+                    out.push_str(&new_line);
+                    out.push_str(&orig[line_end_byte..]);
+                    (out, cnt)
+                }
+                Err(e) => {
+                    self.status_message = format!("Invalid regex: {e}");
+                    return;
+                }
+            }
+        };
+        if count == 0 || replaced == orig {
+            self.status_message = format!("Pattern not found: {}", spec.pattern);
             return;
         }
         let tx = diff_to_transaction(&orig, &replaced);
         self.apply_tx(tx, "substitute", Assoc::Before);
         self.clamp_normal_cursors();
-        self.status_message = format!("Replaced '{pat}' -> '{rep}'");
+        self.status_message =
+            format!("Replaced {count} occurrence(s): '{}' -> '{rep}'", spec.pattern);
     }
 
     pub(crate) fn take_count(&mut self) -> usize {
@@ -15190,6 +15285,65 @@ fn find_and_increment_number(
     };
 
     Some((line_start + full_start, line_start + dec_end, formatted))
+}
+
+struct SubstituteSpec {
+    whole_buffer: bool,
+    pattern: String,
+    replacement: Option<String>,
+    flags: String,
+}
+
+/// Parses `:s<delim>pat[<delim>rep[<delim>flags]]` or `:%s<delim>...` (including partial
+/// input while typing so live highlighting activates as soon as the pattern starts).
+fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
+    let (whole_buffer, rest) = if let Some(r) = input.strip_prefix("%s") {
+        (true, r)
+    } else if let Some(r) = input.strip_prefix('s') {
+        (false, r)
+    } else {
+        return None;
+    };
+    let mut chars = rest.chars();
+    let delim = chars.next()?;
+    if delim.is_alphanumeric() || delim.is_whitespace() || delim == '\\' || delim == '"' {
+        return None;
+    }
+
+    let mut segments: Vec<String> = Vec::with_capacity(3);
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            if ch == delim {
+                current.push(delim);
+            } else {
+                current.push('\\');
+                current.push(ch);
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == delim && segments.len() < 2 {
+            segments.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    segments.push(current);
+
+    let pattern = segments.first().cloned().unwrap_or_default();
+    let replacement = segments.get(1).cloned();
+    let flags = segments.get(2).cloned().unwrap_or_default();
+    Some(SubstituteSpec {
+        whole_buffer,
+        pattern,
+        replacement,
+        flags,
+    })
 }
 
 fn shell_quote_path(path: &Path) -> String {
@@ -17712,6 +17866,57 @@ mod tests {
         .await;
         assert_eq!(ed.incsearch_matches.len(), 3);
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    }
+
+    #[tokio::test]
+    async fn e2e_substitute_live_highlights_regex_matches_and_replaces() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.active_mut()
+            .set_virtual_content("foo1 bar foo2\nfoo3 baz\n");
+
+        // Typing `:%s/foo\d+` live-highlights all 3 regex matches across the buffer
+        send_keys(&mut ed, &[key(':')]).await;
+        for ch in r"%s/foo\d+".chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        assert_eq!(ed.incsearch_matches.len(), 3);
+
+        // Continuing with `/qux_\1` preserves highlights
+        for ch in r"/qux_\1".chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        assert_eq!(ed.incsearch_matches.len(), 3);
+
+        // Pressing Esc clears highlights without modifying the buffer
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.incsearch_matches.is_empty());
+        assert_eq!(ed.active().text(), "foo1 bar foo2\nfoo3 baz\n");
+
+        // `:s/foo\d+` (current line only) highlights only the 2 matches on line 0
+        send_keys(&mut ed, &[key(':')]).await;
+        for ch in r"s/foo\d+/X".chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        assert_eq!(ed.incsearch_matches.len(), 2);
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // Executing `:%s/foo(\d+)/qux_\1` replaces all 3 occurrences and clears highlights
+        send_keys(&mut ed, &[key(':')]).await;
+        for ch in r"%s/foo(\d+)/qux_\1".chars() {
+            send_keys(&mut ed, &[key(ch)]).await;
+        }
+        assert_eq!(ed.incsearch_matches.len(), 3);
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        assert!(ed.incsearch_matches.is_empty());
+        assert_eq!(ed.active().text(), "qux_1 bar qux_2\nqux_3 baz\n");
     }
 
     #[tokio::test]
