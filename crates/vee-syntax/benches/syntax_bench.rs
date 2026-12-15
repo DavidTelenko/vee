@@ -14,8 +14,19 @@ fn generate_rust_source(lines: usize) -> String {
     s
 }
 
+fn bench_registry() -> SyntaxRegistry {
+    let mut cfg = vee_syntax::SyntaxConfig::default();
+    if let Some(home) = std::env::var_os("HOME") {
+        let nvim_parsers = std::path::PathBuf::from(&home).join(".local/share/nvim/site/parser");
+        if nvim_parsers.is_dir() && !cfg.parser_dirs.contains(&nvim_parsers) {
+            cfg.parser_dirs.push(nvim_parsers);
+        }
+    }
+    SyntaxRegistry::with_config(cfg)
+}
+
 fn bench_treesitter_parse(c: &mut Criterion) {
-    let reg = SyntaxRegistry::new();
+    let reg = bench_registry();
     let mut group = c.benchmark_group("vee_syntax/treesitter_parse");
     group.sample_size(20);
 
@@ -82,5 +93,30 @@ fn bench_treesitter_parse(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_treesitter_parse);
+fn bench_match_bracket(c: &mut Criterion) {
+    let reg = bench_registry();
+    let Ok(mut st) = SyntaxState::new("rust", &reg) else {
+        return;
+    };
+
+    // Wrap 10,000 lines inside a single `mod big { ... }` block so matching the closing `}`
+    // spans the entire file (mirrors `mod tests { ... }` in `editor.rs`).
+    let mut src = String::from("mod big {\n");
+    src.push_str(&generate_rust_source(10_000));
+    src.push_str("}\n");
+    let rope = Rope::from_str(&src);
+    st.parse_full(&rope);
+    let close_brace = rope.byte_to_char(src.rfind('}').unwrap());
+
+    let mut group = c.benchmark_group("vee_syntax/match_bracket_10k_lines");
+    group.bench_function("treesitter_ast", |b| {
+        b.iter(|| black_box(st.match_bracket(&rope, close_brace)));
+    });
+    group.bench_function("plaintext_scan", |b| {
+        b.iter(|| black_box(vee_core::motion::match_bracket(&rope, close_brace)));
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_treesitter_parse, bench_match_bracket);
 criterion_main!(benches);

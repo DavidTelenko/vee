@@ -677,32 +677,34 @@ pub fn find_char_on_line_ex(
     None
 }
 
-/// Neovim `%` matching bracket motion.
-pub fn match_bracket(rope: &Rope, pos: usize) -> Option<usize> {
+/// Bracket pairs supported by `%` / `gm` matching bracket motions.
+pub const BRACKET_PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
+
+/// Match the bracket at `start` within `range`, skipping candidate positions where `skip(idx)` is true.
+pub fn match_bracket_at_in_range<F>(
+    rope: &Rope,
+    start: usize,
+    range: std::ops::Range<usize>,
+    mut skip: F,
+) -> Option<usize>
+where
+    F: FnMut(usize) -> bool,
+{
     let len = rope.len_chars();
-    if len == 0 || pos >= len {
+    let range_start = range.start.min(len);
+    let range_end = range.end.min(len);
+    if start < range_start || start >= range_end {
         return None;
     }
-    let pairs = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
-    // Find bracket at or after pos on current line
-    let line_idx = rope.char_to_line(pos);
-    let line_end = line_last_char(rope, line_idx, false);
-    let mut start = pos;
-    let mut found_ch = None;
-    for idx in pos..=line_end {
-        let ch = rope.char(idx);
-        if pairs.iter().any(|&(o, c)| ch == o || ch == c) {
-            start = idx;
-            found_ch = Some(ch);
-            break;
-        }
-    }
-    let ch = found_ch?;
-    for &(open, close) in &pairs {
+    let ch = rope.char(start);
+    for &(open, close) in &BRACKET_PAIRS {
         if ch == open {
-            let mut depth = 0usize;
-            for idx in start..len {
+            let mut depth = 1usize;
+            for idx in (start + 1)..range_end {
                 let c = rope.char(idx);
+                if (c == open || c == close) && skip(idx) {
+                    continue;
+                }
                 if c == open {
                     depth += 1;
                 } else if c == close {
@@ -714,9 +716,12 @@ pub fn match_bracket(rope: &Rope, pos: usize) -> Option<usize> {
             }
             return None;
         } else if ch == close {
-            let mut depth = 0usize;
-            for idx in (0..=start).rev() {
+            let mut depth = 1usize;
+            for idx in (range_start..start).rev() {
                 let c = rope.char(idx);
+                if (c == open || c == close) && skip(idx) {
+                    continue;
+                }
                 if c == close {
                     depth += 1;
                 } else if c == open {
@@ -730,6 +735,26 @@ pub fn match_bracket(rope: &Rope, pos: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Neovim `%` matching bracket motion.
+pub fn match_bracket(rope: &Rope, pos: usize) -> Option<usize> {
+    let len = rope.len_chars();
+    if len == 0 || pos >= len {
+        return None;
+    }
+    // Find bracket at or after pos on current line
+    let line_idx = rope.char_to_line(pos);
+    let line_end = line_last_char(rope, line_idx, false);
+    let mut start = None;
+    for idx in pos..=line_end {
+        let ch = rope.char(idx);
+        if BRACKET_PAIRS.iter().any(|&(o, c)| ch == o || ch == c) {
+            start = Some(idx);
+            break;
+        }
+    }
+    match_bracket_at_in_range(rope, start?, 0..len, |_| false)
 }
 
 /// Neovim `{` / `}` paragraph motions.

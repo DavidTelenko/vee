@@ -1324,6 +1324,11 @@ impl SyntaxState {
         self.tree = parse_rope(&mut self.parser, rope, self.tree.as_ref());
     }
 
+    /// Returns `true` if a Tree-sitter syntax tree is currently parsed.
+    pub fn has_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
     /// Returns `true` if `byte_pos` sits inside a Tree-sitter string or comment node.
     pub fn is_in_string_or_comment(&self, byte_pos: usize) -> bool {
         let Some(tree) = &self.tree else {
@@ -1343,6 +1348,54 @@ impl SyntaxState {
                 None => return false,
             }
         }
+    }
+
+    /// Tree-sitter-aware matching bracket lookup (`gm` / `%`).
+    ///
+    /// - When the bracket is in code, matches its syntactic sibling delimiter directly in the
+    ///   AST (O(log N) lookup), ignoring brackets inside strings, char literals, and comments,
+    ///   and avoiding false matches on operators like `->`, `=>`, or `a < b`.
+    /// - When the bracket is inside a string/comment/char/regex literal, restricts matching to
+    ///   that literal's byte range so brackets never leak out into surrounding code.
+    /// - Falls back to a syntax-filtered scan when inside an `ERROR` node or incomplete parse.
+    pub fn match_bracket(&self, rope: &Rope, char_pos: usize) -> Option<usize> {
+        let tree = self.tree.as_ref()?;
+        let len = rope.len_chars();
+        if len == 0 || char_pos >= len {
+            return None;
+        }
+
+        let ch0 = rope.char(char_pos);
+        if is_bracket_char(ch0) {
+            let b0 = rope.char_to_byte(char_pos);
+            let e0 = b0 + ch0.len_utf8();
+            if let Some(leaf) = tree.root_node().descendant_for_byte_range(b0, e0) {
+                let in_lit = enclosing_literal_or_comment(leaf).is_some();
+                let is_genuine_code_bracket = !in_lit
+                    && is_delimiter_token_for_char(leaf, ch0, b0, e0)
+                    && (!(ch0 == '<' || ch0 == '>')
+                        || leaf.parent().is_none_or(|p| {
+                            p.is_error()
+                                || p.has_error()
+                                || has_matching_sibling(leaf, ch0).is_some()
+                        }));
+                if in_lit || is_genuine_code_bracket {
+                    return match_bracket_at_node(tree, rope, char_pos, ch0);
+                }
+            }
+        }
+
+        let line_idx = rope.char_to_line(char_pos);
+        let line_end = vee_core::motion::line_last_char(rope, line_idx, false);
+        for idx in char_pos..=line_end {
+            let ch = rope.char(idx);
+            if is_bracket_char(ch) {
+                if let Some(matched) = match_bracket_at_node(tree, rope, idx, ch) {
+                    return Some(matched);
+                }
+            }
+        }
+        None
     }
 
     /// If `byte_pos` is inside a Tree-sitter block/container context (and not inside a string
@@ -1736,6 +1789,184 @@ impl SyntaxState {
     }
 }
 
+fn is_bracket_char(ch: char) -> bool {
+    vee_core::motion::BRACKET_PAIRS
+        .iter()
+        .any(|&(o, c)| ch == o || ch == c)
+}
+
+fn bracket_pair_for(ch: char) -> Option<(char, char)> {
+    vee_core::motion::BRACKET_PAIRS
+        .iter()
+        .copied()
+        .find(|&(o, c)| ch == o || ch == c)
+}
+
+fn is_interpolation_kind(k: &str) -> bool {
+    k.contains("interpolation") || k.contains("substitution") || k == "embedded_template"
+}
+
+fn is_literal_or_comment_kind(k: &str) -> bool {
+    k.contains("string")
+        || k.contains("comment")
+        || k.contains("char_literal")
+        || k == "character"
+        || k == "rune_literal"
+        || k.contains("regex")
+}
+
+/// Returns the outermost enclosing string/comment/char/regex node for `node` without crossing
+/// out of a template/string interpolation (code inside `${...}` returns `None`).
+fn enclosing_literal_or_comment(mut node: Node<'_>) -> Option<Node<'_>> {
+    let mut found = None;
+    loop {
+        let k = node.kind();
+        if is_interpolation_kind(k) {
+            return found;
+        }
+        if is_literal_or_comment_kind(k) {
+            found = Some(node);
+        }
+        match node.parent() {
+            Some(p) => node = p,
+            None => return found,
+        }
+    }
+}
+
+fn is_opening_sibling(sib: Node<'_>, open: char) -> bool {
+    let k = sib.kind();
+    if open == '<' {
+        k == "<"
+    } else {
+        k.len() <= 3 && k.ends_with(open)
+    }
+}
+
+fn is_closing_sibling(sib: Node<'_>, close: char) -> bool {
+    let k = sib.kind();
+    if close == '>' {
+        k == ">" || k == "/>"
+    } else {
+        k.len() <= 3 && k.starts_with(close)
+    }
+}
+
+fn is_delimiter_token_for_char(leaf: Node<'_>, ch: char, start_byte: usize, end_byte: usize) -> bool {
+    let Some((open, close)) = bracket_pair_for(ch) else {
+        return false;
+    };
+    if ch == open {
+        is_opening_sibling(leaf, open) && leaf.end_byte() == end_byte
+    } else {
+        is_closing_sibling(leaf, close)
+            && (leaf.start_byte() == start_byte
+                || (close == '>' && leaf.kind() == "/>" && leaf.end_byte() == end_byte))
+    }
+}
+
+/// Finds the matching sibling delimiter byte offset within `leaf`'s AST parent using a
+/// `TreeCursor` (linear O(children), avoiding O(n²) `prev_sibling` rescans).
+fn has_matching_sibling(leaf: Node<'_>, ch: char) -> Option<usize> {
+    let (open, close) = bracket_pair_for(ch)?;
+    let parent = leaf.parent()?;
+    if parent.is_error() || parent.kind() == "ERROR" {
+        return None;
+    }
+    let mut cursor = parent.walk();
+    if ch == open {
+        cursor.goto_first_child_for_byte(leaf.start_byte())?;
+        let mut depth = 1usize;
+        while cursor.goto_next_sibling() {
+            let sib = cursor.node();
+            if is_opening_sibling(sib, open) {
+                depth += 1;
+            } else if is_closing_sibling(sib, close) {
+                depth -= 1;
+                if depth == 0 {
+                    let byte = if close == '>' && sib.kind() == "/>" {
+                        sib.end_byte().saturating_sub(1)
+                    } else {
+                        sib.start_byte()
+                    };
+                    return Some(byte);
+                }
+            }
+        }
+    } else {
+        if !cursor.goto_first_child() {
+            return None;
+        }
+        let target_id = leaf.id();
+        let mut stack: Vec<usize> = Vec::with_capacity(4);
+        loop {
+            let sib = cursor.node();
+            if sib.id() == target_id {
+                return stack.pop();
+            }
+            if is_opening_sibling(sib, open) {
+                stack.push(sib.end_byte().saturating_sub(open.len_utf8()));
+            } else if is_closing_sibling(sib, close) {
+                stack.pop();
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn match_bracket_at_node(tree: &Tree, rope: &Rope, start_char: usize, ch: char) -> Option<usize> {
+    let start_byte = rope.char_to_byte(start_char);
+    let end_byte = start_byte + ch.len_utf8();
+    let leaf = tree
+        .root_node()
+        .descendant_for_byte_range(start_byte, end_byte)?;
+
+    if let Some(lit) = enclosing_literal_or_comment(leaf) {
+        let max_b = rope.len_bytes();
+        let char_start = rope.byte_to_char(lit.start_byte().min(max_b));
+        let char_end = rope.byte_to_char(lit.end_byte().min(max_b));
+        return vee_core::motion::match_bracket_at_in_range(
+            rope,
+            start_char,
+            char_start..char_end,
+            |_| false,
+        );
+    }
+
+    if !is_delimiter_token_for_char(leaf, ch, start_byte, end_byte) {
+        return None;
+    }
+
+    // Strategy A: O(log N) AST sibling match within the enclosing syntax node.
+    if let Some(target_byte) = has_matching_sibling(leaf, ch) {
+        if target_byte < rope.len_bytes() {
+            return Some(rope.byte_to_char(target_byte));
+        }
+    }
+
+    // For `<` / `>`, do not fall back to whole-file text scan on well-parsed operators (e.g. `a < b`).
+    if ch == '<' || ch == '>' {
+        if leaf.parent().is_some_and(|p| !p.is_error() && !p.has_error()) {
+            return None;
+        }
+    }
+
+    // Strategy B: syntax-filtered fallback scan (e.g. inside ERROR nodes or incomplete edits).
+    let root = tree.root_node();
+    vee_core::motion::match_bracket_at_in_range(rope, start_char, 0..rope.len_chars(), |idx| {
+        let b = rope.char_to_byte(idx);
+        let c = rope.char(idx);
+        let e = b + c.len_utf8();
+        let Some(n) = root.descendant_for_byte_range(b, e) else {
+            return false;
+        };
+        enclosing_literal_or_comment(n).is_some() || !is_delimiter_token_for_char(n, c, b, e)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2034,5 +2265,106 @@ mod tests {
             assert_eq!(py_state.indent_scope_at(&rope, 1, 4), Some((0, 2, 0)));
             assert_eq!(py_state.indent_scope_at(&rope, 5, 4), Some((4, 5, 0)));
         }
+    }
+
+    fn test_syntax_registry() -> SyntaxRegistry {
+        let mut cfg = SyntaxConfig::default();
+        if let Some(home) = std::env::var_os("HOME") {
+            let nvim_parsers = PathBuf::from(&home).join(".local/share/nvim/site/parser");
+            if nvim_parsers.is_dir() && !cfg.parser_dirs.contains(&nvim_parsers) {
+                cfg.parser_dirs.push(nvim_parsers);
+            }
+            let nvim_queries = PathBuf::from(&home)
+                .join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries");
+            if nvim_queries.is_dir() && !cfg.query_dirs.contains(&nvim_queries) {
+                cfg.query_dirs.push(nvim_queries);
+            }
+        }
+        SyntaxRegistry::with_config(cfg)
+    }
+
+    #[test]
+    fn match_bracket_ignores_strings_chars_and_comments_in_rust() {
+        let reg = test_syntax_registry();
+        let Ok(mut st) = SyntaxState::new("rust", &reg) else {
+            return;
+        };
+        let src = concat!(
+            "fn demo(v: Vec<Option<i32>>) -> bool {\n",
+            "    let a = \"}\";\n",
+            "    let b = \"{\";\n",
+            "    let c = '}';\n",
+            "    let d = r#\"}}}\"#;\n",
+            "    // } unmatched in comment\n",
+            "    /* { unmatched in block comment */\n",
+            "    let s = \"hello (world) }\";\n",
+            "    let t = \"{\"; if 1 < 2 {\n",
+            "        return v.len() > 0;\n",
+            "    }\n",
+            "    true\n",
+            "}\n",
+        );
+        let rope = Rope::from_str(src);
+        st.parse_full(&rope);
+
+        let fn_open = src.find("bool {").unwrap() + 5;
+        let fn_close = src.rfind('}').unwrap();
+        assert_eq!(st.match_bracket(&rope, fn_open), Some(fn_close));
+        assert_eq!(st.match_bracket(&rope, fn_close), Some(fn_open));
+
+        // Brackets inside a string match within the string and never leak out.
+        let inner_open = src.find("(world)").unwrap();
+        let inner_close = inner_open + 6;
+        assert_eq!(st.match_bracket(&rope, inner_open), Some(inner_close));
+        assert_eq!(st.match_bracket(&rope, inner_close), Some(inner_open));
+        let stray_in_str = src.find("(world) }").unwrap() + 8;
+        assert_eq!(st.match_bracket(&rope, stray_in_str), None);
+
+        // Angle brackets in generics match, while `->` and `<` in `1 < 2` do not match bogus `>`.
+        let vec_lt = src.find("Vec<").unwrap() + 3;
+        let vec_gt = src.find(">>)").unwrap() + 1;
+        assert_eq!(st.match_bracket(&rope, vec_lt), Some(vec_gt));
+        assert_eq!(st.match_bracket(&rope, vec_gt), Some(vec_lt));
+
+        // Cursor at start of `    let t = "{"; if 1 < 2 {` skips unmatched `"{` and `1 < 2`,
+        // matching the `if` block's `{` -> `}`!
+        let if_line_start = src.find("    let t =").unwrap();
+        let if_close = src.find("    }\n").unwrap() + 4;
+        assert_eq!(st.match_bracket(&rope, if_line_start), Some(if_close));
+
+        // Cursor on `>` of `->` skips operator and matches `{` of `fn demo`.
+        let arrow_gt = src.find("->").unwrap() + 1;
+        assert_eq!(st.match_bracket(&rope, arrow_gt), Some(fn_close));
+    }
+
+    #[test]
+    fn match_bracket_on_real_editor_rs_last_line() {
+        let reg = test_syntax_registry();
+        let Ok(mut st) = SyntaxState::new("rust", &reg) else {
+            return;
+        };
+        let editor_rs = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../vee-editor/src/editor.rs");
+        let Ok(src) = std::fs::read_to_string(&editor_rs) else {
+            return;
+        };
+        let rope = Rope::from_str(&src);
+        st.parse_full(&rope);
+
+        let last_brace_byte = src.rfind('}').expect("editor.rs ends with }");
+        let last_brace_char = rope.byte_to_char(last_brace_byte);
+        let matched_open = st
+            .match_bracket(&rope, last_brace_char)
+            .expect("last } in editor.rs must match opening {");
+        let open_line = rope.char_to_line(matched_open);
+        let open_line_text = rope.line(open_line).to_string();
+        assert!(
+            open_line_text.contains("mod tests"),
+            "expected last `}}` to jump to `mod tests {{`, got line {}: {:?}",
+            open_line + 1,
+            open_line_text
+        );
+        // Round-trip back from `mod tests {` lands on the last `}`.
+        assert_eq!(st.match_bracket(&rope, matched_open), Some(last_brace_char));
     }
 }

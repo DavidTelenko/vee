@@ -4321,14 +4321,7 @@ impl Editor {
                     }
                 }
                 KeyAction::MatchBracket => {
-                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
-                        motion::match_bracket(rope, c.head).unwrap_or(c.head)
-                    };
-                    if is_visual {
-                        self.move_visual_heads(f);
-                    } else {
-                        self.move_all_cursors(f);
-                    }
+                    self.move_cursors_to_matching_bracket(is_visual);
                 }
                 KeyAction::HalfPageUp => self.half_page_scroll(false, is_visual),
                 KeyAction::HalfPageDown => self.half_page_scroll(true, is_visual),
@@ -4968,9 +4961,7 @@ impl Editor {
                     }
                     // Neovim `gm` -> `%` (matching bracket)
                     KeyCode::Char('m') => {
-                        self.move_all_cursors(|rope, c| {
-                            motion::match_bracket(rope, c.head).unwrap_or(c.head)
-                        });
+                        self.move_cursors_to_matching_bracket(false);
                     }
                     // User Neovim window navigation: `gh`/`gj`/`gk`/`gl` -> `<C-w>h/j/k/l`
                     KeyCode::Char('h') => {
@@ -5758,9 +5749,7 @@ impl Editor {
             }
             KeyCode::Char('%') => {
                 self.record_current_point_jump();
-                self.move_all_cursors(|rope, c| {
-                    motion::match_bracket(rope, c.head).unwrap_or(c.head)
-                });
+                self.move_cursors_to_matching_bracket(false);
             }
             KeyCode::Char('{') => {
                 self.record_current_point_jump();
@@ -7039,9 +7028,7 @@ impl Editor {
                     KeyCode::Char('J') => self.visual_join_lines(false),
                     KeyCode::Char('c') => self.apply_visual_comment(),
                     KeyCode::Char('m') => {
-                        self.move_visual_heads(|rope, c| {
-                            motion::match_bracket(rope, c.head).unwrap_or(c.head)
-                        });
+                        self.move_cursors_to_matching_bracket(true);
                     }
                     KeyCode::Char('g') => {
                         let target_line = count.saturating_sub(1);
@@ -7412,9 +7399,7 @@ impl Editor {
                 });
             }
             KeyCode::Char('%') => {
-                self.move_visual_heads(|rope, c| {
-                    motion::match_bracket(rope, c.head).unwrap_or(c.head)
-                });
+                self.move_cursors_to_matching_bracket(true);
             }
             // Visual text objects `i` / `a`
             KeyCode::Char('i') => self.pending = Pending::VisualTextObj(true),
@@ -7884,7 +7869,7 @@ impl Editor {
                     let target = motion::move_paragraph(&buf.rope, start, true, count);
                     (start, target)
                 }
-                KeyCode::Char('%') => match motion::match_bracket(&buf.rope, start) {
+                KeyCode::Char('%') => match self.match_bracket_in_active_buffer(start) {
                     Some(p) if p >= start => (start, (p + 1).min(len)),
                     Some(p) => (p, (start + 1).min(len)),
                     None => (start, start),
@@ -7953,6 +7938,24 @@ impl Editor {
                         } else {
                             None
                         }
+                    })
+                    .collect();
+                self.apply_operator_ranges(op, ranges, false);
+            }
+            KeyCode::Char('m') => {
+                let ranges = buf
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .filter_map(|c| {
+                        let start = c.head.min(len);
+                        let target = self.match_bracket_in_active_buffer(start)?;
+                        let (rs, re) = if target >= start {
+                            (start, (target + 1).min(len))
+                        } else {
+                            (target, (start + 1).min(len))
+                        };
+                        (rs < re).then_some((rs, re))
                     })
                     .collect();
                 self.apply_operator_ranges(op, ranges, false);
@@ -8260,7 +8263,7 @@ impl Editor {
                                 (start.saturating_sub(count).max(sol), start)
                             }
                             KeyCode::Char('%') => {
-                                let m = motion::match_bracket(&buf.rope, start)?;
+                                let m = self.match_bracket_in_active_buffer(start)?;
                                 if m >= start {
                                     (start, (m + 1).min(len))
                                 } else {
@@ -13547,6 +13550,39 @@ impl Editor {
         let buf = self.active_mut();
         for c in buf.cursors.cursors_mut() {
             c.head = f(&buf.rope, c);
+        }
+    }
+
+    fn match_bracket_in_active_buffer(&self, pos: usize) -> Option<usize> {
+        let id = self.active_buffer;
+        let rope = &self.active().rope;
+        if let Some(st) = self.syntax_states.get(&id) {
+            if st.has_tree() {
+                return st.match_bracket(rope, pos);
+            }
+        }
+        motion::match_bracket(rope, pos)
+    }
+
+    fn move_cursors_to_matching_bracket(&mut self, visual: bool) {
+        let targets: Vec<usize> = self
+            .active()
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| self.match_bracket_in_active_buffer(c.head).unwrap_or(c.head))
+            .collect();
+        let buf = self.active_mut();
+        for (c, new_head) in buf.cursors.cursors_mut().iter_mut().zip(targets) {
+            c.head = new_head;
+            if !visual {
+                c.anchor = new_head;
+            }
+            c.sticky_col = None;
+        }
+        if !visual {
+            let p = *buf.cursors.primary();
+            buf.cursors.normalize(p);
         }
     }
 
@@ -23792,5 +23828,86 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         let toasts = ed.active_notification_toasts();
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].message, "Not an editor command: stillinvalid");
+    }
+
+    #[tokio::test]
+    async fn e2e_gm_ignores_brackets_inside_strings_and_comments() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.rs");
+        let src = concat!(
+            "fn demo() {\n",
+            "    let a = \"}\";\n",
+            "    let b = r#\"{\"#;\n",
+            "    let c = '}';\n",
+            "    // }\n",
+            "    let s = \"inner (ok) }\";\n",
+            "}\n",
+        );
+        std::fs::write(&file, src).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        if let Some(home) = std::env::var_os("HOME") {
+            let nvim_parsers = PathBuf::from(&home).join(".local/share/nvim/site/parser");
+            if nvim_parsers.is_dir() {
+                cfg.treesitter.parser_dirs.push(nvim_parsers);
+            }
+        }
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Only run Tree-sitter assertions if the rust parser is installed in this environment.
+        let active_id = ed.active_buffer;
+        if !ed
+            .syntax_states
+            .get(&active_id)
+            .is_some_and(|st| st.has_tree())
+        {
+            return;
+        }
+
+        // Move to `{` on line 0 (`fn demo() {`) and press `gm` -> must jump to `}` on line 6,
+        // NOT `}` inside `"}"` on line 1.
+        send_keys(&mut ed, &[key('f'), key('{'), key('g'), key('m')]).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (6, 0)
+        );
+
+        // From `}` on line 6, press `gm` -> must jump back to `{` on line 0,
+        // NOT `{` inside `r#"{"#` on line 2.
+        send_keys(&mut ed, &[key('g'), key('m')]).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 10)
+        );
+
+        // Inside string `"inner (ok) }"` on line 5, `gm` on `(` jumps to `)` within the string.
+        send_keys(
+            &mut ed,
+            &[key('5'), key('j'), key('0'), key('f'), key('('), key('g'), key('m')],
+        )
+        .await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (5, 22)
+        );
+
+        // Stray `}` inside the same string does NOT jump out to `{` on line 0.
+        send_keys(&mut ed, &[key('f'), key('}'), key('g'), key('m')]).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (5, 24)
+        );
     }
 }

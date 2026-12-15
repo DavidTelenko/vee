@@ -1,9 +1,6 @@
 # TODO
 
-- [x] fix: build takes a lot of time on 315/317 (fff-search)
-- [x] feat: Implement `:wa` (write all) command. If lsp or user changed a lot of files we need to be able to save all of them.
-- [x] fix: In oil buffer I cannot delete empty lines in insert mode with backspace.
-- [x] feat: when `:<command>` does not exist, notify user about it.
+- [x] fix: `gm` motion can match a matching character inside string, ensure that we can leverage treesitter for such use cases (e.g when I select `{` on the last line of the editor.rs, it jumps to string `}`)
 
 - [ ] feat: Add CLI arguments, version (with semver + latest commit hash on alpha) grill-me.
 - [ ] feat: implement meta schema for configurations, each configuration should be self documented via the schema and user should get lsp errors in case they type wrong key or value.
