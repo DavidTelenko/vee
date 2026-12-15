@@ -10671,7 +10671,15 @@ impl Editor {
             }
             _ => {
                 if !self.execute_fugitive_ex_command(cmd, arg).await {
-                    self.status_message = format!("Not an editor command: {cmd}");
+                    let msg = format!("Not an editor command: {cmd}");
+                    self.status_message = msg.clone();
+                    self.upsert_notification(
+                        Some("ex:unknown-command".into()),
+                        "Command",
+                        msg,
+                        NotificationLevel::Error,
+                        Some(std::time::Duration::from_secs(4)),
+                    );
                 }
             }
         }
@@ -23712,5 +23720,45 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert!(!ed.buffers[&id2].dirty);
         assert_eq!(std::fs::read_to_string(&f2).unwrap(), "final_edited_two\n");
         assert!(ed.should_quit);
+    }
+
+    #[tokio::test]
+    async fn e2e_unknown_ex_command_notifies_user() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        ed.execute_ex_command("doesnotexist").await;
+        assert_eq!(ed.status_message, "Not an editor command: doesnotexist");
+
+        let toasts = ed.active_notification_toasts();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title, "Command");
+        assert_eq!(toasts[0].message, "Not an editor command: doesnotexist");
+        assert_eq!(toasts[0].level, NotificationLevel::Error);
+
+        let mut surface = Surface::new(100, 30);
+        ed.render(&mut surface);
+        let rendered: String = (0..30)
+            .map(|y| {
+                (0..100)
+                    .map(|x| surface.cell_at(x, y).map(|c| c.ch).unwrap_or(' '))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Not an editor command: doesnotexist"));
+
+        // Second unknown command updates the toast in-place instead of stacking.
+        ed.execute_ex_command("stillinvalid").await;
+        let toasts = ed.active_notification_toasts();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].message, "Not an editor command: stillinvalid");
     }
 }
