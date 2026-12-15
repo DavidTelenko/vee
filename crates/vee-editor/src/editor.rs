@@ -6770,7 +6770,12 @@ impl Editor {
                     let cursors = self.active().cursors.cursors();
                     crate::autopairs::plan_backspace_pair(rope, cursors, |line| {
                         if is_oil {
-                            rope.line_to_char(line) + Self::oil_line_prefix_len(rope, line)
+                            let prefix = Self::oil_line_prefix_len(rope, line);
+                            if prefix > 0 {
+                                rope.line_to_char(line) + prefix
+                            } else {
+                                0
+                            }
                         } else {
                             0
                         }
@@ -6800,8 +6805,13 @@ impl Editor {
                             }
                             let line = rope.char_to_line(c.head.min(rope.len_chars()));
                             let line_start = rope.line_to_char(line);
-                            let min_pos = if is_oil {
-                                line_start + Self::oil_line_prefix_len(rope, line)
+                            let prefix_len = if is_oil {
+                                Self::oil_line_prefix_len(rope, line)
+                            } else {
+                                0
+                            };
+                            let min_pos = if prefix_len > 0 {
+                                line_start + prefix_len
                             } else {
                                 0
                             };
@@ -13086,12 +13096,14 @@ impl Editor {
                 let mut prev = motion::word_backward_in_line(&buf.rope, c.head);
                 if is_oil {
                     let line = buf.rope.char_to_line(c.head.min(buf.rope.len_chars()));
-                    let min_pos =
-                        buf.rope.line_to_char(line) + Self::oil_line_prefix_len(&buf.rope, line);
-                    if c.head <= min_pos {
-                        return None;
+                    let prefix_len = Self::oil_line_prefix_len(&buf.rope, line);
+                    if prefix_len > 0 {
+                        let min_pos = buf.rope.line_to_char(line) + prefix_len;
+                        if c.head <= min_pos {
+                            return None;
+                        }
+                        prev = prev.max(min_pos);
                     }
-                    prev = prev.max(min_pos);
                 }
                 if prev < c.head {
                     Some(Change::delete(prev, c.head))
@@ -16177,6 +16189,50 @@ mod tests {
         )
         .await;
         assert!(ed.active().text().contains("/001 my_alpha.rs"));
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_insert_backspace_deletes_empty_lines() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.rs"), "fn main() {}").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(dir.path()).await.unwrap();
+
+        let initial_text = ed.active().text();
+        let initial_lines = ed.active().rope.len_lines();
+
+        // Move to `/001 alpha.rs`, open two empty lines below in insert mode, then backspace them away.
+        send_keys(
+            &mut ed,
+            &[
+                key('j'),
+                key('o'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Insert);
+        assert_eq!(ed.active().rope.len_lines(), initial_lines + 2);
+
+        // Two backspaces remove both empty lines and return cursor to end of `/001 alpha.rs`.
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), initial_text);
     }
 
     #[tokio::test]
