@@ -2680,6 +2680,32 @@ impl Editor {
         });
     }
 
+    /// Overrides the active buffer's filetype/language (`:set ft=<lang>` / `:setf <lang>`),
+    /// reinitializing Tree-sitter syntax highlighting and attaching LSP if configured.
+    pub fn set_active_filetype(&mut self, raw: &str) {
+        let id = self.active_buffer;
+        self.syntax_states.remove(&id);
+        self.highlight_cache.remove(&id);
+        if let Some(buf) = self.buffers.get_mut(&id) {
+            buf.highlights.clear();
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if let Some(buf) = self.buffers.get_mut(&id) {
+                buf.language = None;
+            }
+            self.status_message = "filetype=".into();
+            return;
+        }
+        let lang = normalize_filetype(trimmed);
+        if let Some(buf) = self.buffers.get_mut(&id) {
+            buf.language = Some(lang.clone());
+        }
+        self.init_syntax_for_buffer(id);
+        self.ensure_lsp_for_buffer(id);
+        self.status_message = format!("filetype={lang}");
+    }
+
     pub fn init_syntax_for_buffer(&mut self, id: BufferId) {
         let Some(buf) = self.buffers.get_mut(&id) else {
             return;
@@ -10577,8 +10603,34 @@ impl Editor {
                         );
                     }
                 }
+                "ft?" | "filetype?" => {
+                    let cur = self.active().language.as_deref().unwrap_or("");
+                    self.status_message = format!("  filetype={cur}");
+                }
+                s if s.starts_with("ft=") => {
+                    self.set_active_filetype(&s["ft=".len()..]);
+                }
+                s if s.starts_with("filetype=") => {
+                    self.set_active_filetype(&s["filetype=".len()..]);
+                }
                 _ => self.status_message = format!("Unknown option: {arg}"),
             },
+            "setlocal" | "setl" => match arg {
+                "ft?" | "filetype?" => {
+                    let cur = self.active().language.as_deref().unwrap_or("");
+                    self.status_message = format!("  filetype={cur}");
+                }
+                s if s.starts_with("ft=") => {
+                    self.set_active_filetype(&s["ft=".len()..]);
+                }
+                s if s.starts_with("filetype=") => {
+                    self.set_active_filetype(&s["filetype=".len()..]);
+                }
+                _ => self.status_message = format!("Unknown local option: {arg}"),
+            },
+            "setf" | "setfiletype" => {
+                self.set_active_filetype(arg);
+            }
             "trim" | "TrimWhitespace" => {
                 let removed = self.trim_trailing_whitespace_in_active_buffer();
                 self.status_message = format!("Trimmed trailing whitespace on {removed} line(s)");
@@ -15479,6 +15531,24 @@ fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
     })
 }
 
+fn normalize_filetype(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "rs" => "rust".into(),
+        "py" | "pyi" => "python".into(),
+        "js" | "mjs" | "cjs" | "jsx" => "javascript".into(),
+        "ts" | "mts" | "cts" => "typescript".into(),
+        "sh" | "zsh" => "bash".into(),
+        "md" | "mdx" => "markdown".into(),
+        "yml" => "yaml".into(),
+        "cc" | "cxx" | "hpp" => "cpp".into(),
+        "ex" | "exs" => "elixir".into(),
+        "typ" => "typst".into(),
+        "jsonc" => "json".into(),
+        _ => lower,
+    }
+}
+
 fn shell_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     #[cfg(windows)]
@@ -18103,6 +18173,53 @@ mod tests {
         assert_eq!(ed.buffers.len(), 1);
         assert_eq!(ed.active().kind.display_name(), "[No Name]");
         assert!(!ed.should_quit);
+    }
+
+    #[tokio::test]
+    async fn e2e_set_filetype_updates_language_syntax_and_queries() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("Makefile_custom");
+        std::fs::write(&file, "fn main() {\n    let x = 42;\n}\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        assert_eq!(ed.active().language, None);
+
+        // `:set ft=rs` normalizes to `rust` and initializes syntax highlighting when installed
+        ed.execute_ex_command("set ft=rs").await;
+        assert_eq!(ed.active().language.as_deref(), Some("rust"));
+        assert_eq!(ed.status_message, "filetype=rust");
+        if ed.syntax_registry.is_parser_installed("rust") {
+            assert!(
+                !ed.active().highlights.is_empty(),
+                "expected Tree-sitter highlights after :set ft=rs"
+            );
+        }
+
+        // `:set ft?` queries current filetype
+        ed.execute_ex_command("set ft?").await;
+        assert_eq!(ed.status_message, "  filetype=rust");
+
+        // `:setf python` switches filetype
+        ed.execute_ex_command("setf python").await;
+        assert_eq!(ed.active().language.as_deref(), Some("python"));
+
+        // `:set ft=` clears filetype and syntax highlights
+        ed.execute_ex_command("set ft=").await;
+        assert_eq!(ed.active().language, None);
+        assert!(ed.active().highlights.is_empty());
+        assert_eq!(ed.status_message, "filetype=");
+
+        // `:setlocal filetype=toml` works too
+        ed.execute_ex_command("setlocal filetype=toml").await;
+        assert_eq!(ed.active().language.as_deref(), Some("toml"));
     }
 
     #[tokio::test]

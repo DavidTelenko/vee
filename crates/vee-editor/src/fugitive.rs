@@ -903,15 +903,67 @@ impl Editor {
             let partial_lower = partial.to_ascii_lowercase();
 
             match cmd {
-                "set" => {
-                    for &(opt, desc) in SET_OPTIONS {
-                        if let Some(rank) = match_rank(&opt.to_ascii_lowercase(), &partial_lower) {
+                "set" | "setlocal" | "setl" => {
+                    if let Some(ft_prefix) = partial_lower
+                        .strip_prefix("ft=")
+                        .or_else(|| partial_lower.strip_prefix("filetype="))
+                    {
+                        let key = if partial_lower.starts_with("ft=") {
+                            "ft="
+                        } else {
+                            "filetype="
+                        };
+                        let mut langs: Vec<String> = self.syntax_registry.supported_languages();
+                        for &builtin in BUILTIN_FILETYPES {
+                            if !langs.iter().any(|l| l == builtin) {
+                                langs.push(builtin.to_string());
+                            }
+                        }
+                        langs.sort();
+                        for lang in langs {
+                            if let Some(rank) = match_rank(&lang, ft_prefix) {
+                                suggestions.push((
+                                    rank,
+                                    CmdSuggestion {
+                                        label: format!("{key}{lang}"),
+                                        kind: "ft".into(),
+                                        detail: Some("filetype".into()),
+                                    },
+                                ));
+                            }
+                        }
+                    } else {
+                        for &(opt, desc) in SET_OPTIONS {
+                            if let Some(rank) = match_rank(&opt.to_ascii_lowercase(), &partial_lower)
+                            {
+                                suggestions.push((
+                                    rank,
+                                    CmdSuggestion {
+                                        label: opt.to_string(),
+                                        kind: "opt".into(),
+                                        detail: Some(desc.to_string()),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                "setf" | "setfiletype" => {
+                    let mut langs: Vec<String> = self.syntax_registry.supported_languages();
+                    for &builtin in BUILTIN_FILETYPES {
+                        if !langs.iter().any(|l| l == builtin) {
+                            langs.push(builtin.to_string());
+                        }
+                    }
+                    langs.sort();
+                    for lang in langs {
+                        if let Some(rank) = match_rank(&lang, &partial_lower) {
                             suggestions.push((
                                 rank,
                                 CmdSuggestion {
-                                    label: opt.to_string(),
-                                    kind: "opt".into(),
-                                    detail: Some(desc.to_string()),
+                                    label: lang,
+                                    kind: "ft".into(),
+                                    detail: Some("filetype".into()),
                                 },
                             ));
                         }
@@ -3265,6 +3317,9 @@ const EX_COMMANDS: &[(&str, &str)] = &[
     ("bdelete!", "Force delete buffer"),
     ("%bd", "Close all buffers"),
     ("set", "Set editor option"),
+    ("setlocal", "Set buffer-local option"),
+    ("setf", "Set buffer filetype"),
+    ("setfiletype", "Set buffer filetype"),
     ("theme", "Switch colorscheme"),
     ("colorscheme", "Switch colorscheme"),
     ("colo", "Switch colorscheme"),
@@ -3301,7 +3356,41 @@ const EX_COMMANDS: &[(&str, &str)] = &[
     ("Git", "Open Fugitive status or run git command"),
 ];
 
+const BUILTIN_FILETYPES: &[&str] = &[
+    "bash",
+    "c",
+    "c3",
+    "caddy",
+    "cpp",
+    "css",
+    "diff",
+    "elixir",
+    "gleam",
+    "go",
+    "html",
+    "javascript",
+    "json",
+    "lua",
+    "markdown",
+    "nu",
+    "odin",
+    "python",
+    "rust",
+    "sql",
+    "svelte",
+    "toml",
+    "tsx",
+    "typescript",
+    "typst",
+    "vim",
+    "yaml",
+    "zig",
+];
+
 const SET_OPTIONS: &[(&str, &str)] = &[
+    ("ft=", "Set buffer filetype (e.g. ft=rust)"),
+    ("filetype=", "Set buffer filetype"),
+    ("ft?", "Show current buffer filetype"),
     ("ic", "Case-insensitive search"),
     ("ignorecase", "Case-insensitive search"),
     ("noic", "Case-sensitive search"),
