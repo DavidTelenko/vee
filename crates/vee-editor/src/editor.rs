@@ -11222,6 +11222,26 @@ impl Editor {
         } else {
             parts.join("; ")
         };
+
+        if !written_ids.is_empty() {
+            let file_noun = if written_ids.len() == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            let toast_msg = if conflicts == 0 && errors.is_empty() {
+                format!("Saved {} {file_noun}", written_ids.len())
+            } else {
+                self.status_message.clone()
+            };
+            self.upsert_notification(
+                Some("ex:write-all".into()),
+                "Write All",
+                toast_msg,
+                NotificationLevel::Success,
+                Some(std::time::Duration::from_secs(3)),
+            );
+        }
         written_ids
     }
 
@@ -23649,6 +23669,11 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         let id2 = ed.open_path(&f2).await.unwrap();
         let id3 = ed.open_path(&f3).await.unwrap();
 
+        // `:wa` when nothing is dirty emits no notification.
+        ed.execute_ex_command("wa").await;
+        assert!(ed.status_message.contains("No modified buffers"));
+        assert!(ed.active_notification_toasts().is_empty());
+
         // Modify buffers 1 and 2 (simulating multi-file edits / LSP rename); leave buffer 3 clean.
         ed.apply_tx_to_buffer(
             id1,
@@ -23666,17 +23691,24 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert!(ed.buffers[&id2].dirty);
         assert!(!ed.buffers[&id3].dirty);
 
-        // `:wa` writes both dirty file buffers and marks them clean.
+        // `:wa` writes both dirty file buffers, marks them clean, and shows a notification.
         ed.execute_ex_command("wa").await;
         assert!(!ed.buffers[&id1].dirty);
         assert!(!ed.buffers[&id2].dirty);
         assert_eq!(std::fs::read_to_string(&f1).unwrap(), "edited_one\n");
         assert_eq!(std::fs::read_to_string(&f2).unwrap(), "edited_two\n");
         assert!(ed.status_message.contains("Wrote 2 buffers"));
+        let toasts = ed.active_notification_toasts();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title, "Write All");
+        assert_eq!(toasts[0].message, "Saved 2 files");
+        assert_eq!(toasts[0].level, NotificationLevel::Success);
 
-        // Running `:wa` again when nothing is dirty is a clean no-op.
+        // Running `:wa` again when nothing is dirty is a clean no-op and does not add a notification.
+        ed.notifications.clear();
         ed.execute_ex_command("wa").await;
         assert!(ed.status_message.contains("No modified buffers"));
+        assert!(ed.active_notification_toasts().is_empty());
 
         // External disk change on f1 + in-memory edits on f1 & f3:
         // `:wa` saves f3 and skips f1 with a conflict warning; `:wa!` force-writes f1.
