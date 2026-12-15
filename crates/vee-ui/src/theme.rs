@@ -176,6 +176,11 @@ pub struct Theme {
     pub hop_unmatched: Style,
     pub indent_guide: Style,
     pub indent_guide_scope: Style,
+    pub quickfix_filename: Style,
+    pub quickfix_filename_active: Style,
+    pub quickfix_border: Style,
+    pub quickfix_linenr: Style,
+    pub quickfix_invalid: Style,
     pub scopes: HashMap<String, Style>,
 }
 
@@ -660,6 +665,50 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         },
     );
 
+    // Quickfix styles (matching quicker.nvim + gruvbox.nvim screenshot:
+    // yellow bold filenames, purple/pink bold active line filename, orange ┃ borders, dim linenrs)
+    let quickfix_filename = resolve_on_normal(
+        &["ui.quickfix.filename"],
+        Style {
+            fg: Color::Rgb {
+                r: 0xfa,
+                g: 0xbd,
+                b: 0x2f,
+            },
+            bg: normal.bg,
+            bold: true,
+            ..Style::default()
+        },
+    );
+    let quickfix_filename_active = resolve_on_normal(
+        &["ui.quickfix.filename.active"],
+        Style {
+            fg: Color::Rgb {
+                r: 0xd3,
+                g: 0x86,
+                b: 0x9b,
+            },
+            bg: normal.bg,
+            bold: true,
+            ..Style::default()
+        },
+    );
+    let quickfix_border = resolve_on_normal(
+        &["ui.quickfix.border", "punctuation.delimiter"],
+        Style {
+            fg: Color::Rgb {
+                r: 0xfe,
+                g: 0x80,
+                b: 0x19,
+            },
+            bg: normal.bg,
+            ..Style::default()
+        },
+    );
+    let quickfix_linenr = resolve_on_normal(&["ui.quickfix.linenr", "ui.linenr"], line_nr);
+    let quickfix_invalid =
+        resolve_on_normal(&["ui.quickfix.invalid", "ui.hidden", "comment"], hidden);
+
     // Populate syntax scopes
     let mut scopes = HashMap::new();
     for (k, ps) in entries {
@@ -712,6 +761,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         hop_unmatched,
         indent_guide,
         indent_guide_scope,
+        quickfix_filename,
+        quickfix_filename_active,
+        quickfix_border,
+        quickfix_linenr,
+        quickfix_invalid,
         scopes,
     }
 }

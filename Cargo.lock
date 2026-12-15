@@ -2247,6 +2247,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
  "url",
  "vee-core",
  "vee-finder",

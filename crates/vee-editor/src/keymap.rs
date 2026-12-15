@@ -428,6 +428,15 @@ pub enum KeyAction {
     OpenUndotree,
     UndoTreeJump,
     UndoTreeClose,
+    QuickfixToggle,
+    QuickfixOpen,
+    QuickfixClose,
+    QuickfixNext,
+    QuickfixPrev,
+    QuickfixSelect,
+    QuickfixExport,
+    QuickfixImport,
+    FinderSendToQuickfix,
     ToggleZenMode,
     CloseAllBuffers,
     YankRelativePath,
@@ -595,6 +604,15 @@ impl KeyAction {
             "open_undotree" | "undotree" => Self::OpenUndotree,
             "undotree_jump" => Self::UndoTreeJump,
             "undotree_close" => Self::UndoTreeClose,
+            "quickfix_toggle" | "qtoggle" => Self::QuickfixToggle,
+            "quickfix_open" | "qopen" => Self::QuickfixOpen,
+            "quickfix_close" | "qclose" => Self::QuickfixClose,
+            "quickfix_next" | "qnext" => Self::QuickfixNext,
+            "quickfix_prev" | "qprev" => Self::QuickfixPrev,
+            "quickfix_select" => Self::QuickfixSelect,
+            "quickfix_export" | "qexport" => Self::QuickfixExport,
+            "quickfix_import" | "qimport" => Self::QuickfixImport,
+            "finder_send_to_quickfix" => Self::FinderSendToQuickfix,
             "toggle_zen_mode" | "zen_mode" => Self::ToggleZenMode,
             "close_all_buffers" => Self::CloseAllBuffers,
             "yank_relative_path" => Self::YankRelativePath,
@@ -766,6 +784,15 @@ impl KeyAction {
             Self::OpenUndotree => "Undotree".into(),
             Self::UndoTreeJump => "Jump to undo node".into(),
             Self::UndoTreeClose => "Close undotree".into(),
+            Self::QuickfixToggle => "Toggle quickfix".into(),
+            Self::QuickfixOpen => "Open quickfix".into(),
+            Self::QuickfixClose => "Close quickfix".into(),
+            Self::QuickfixNext => "Next quickfix item".into(),
+            Self::QuickfixPrev => "Prev quickfix item".into(),
+            Self::QuickfixSelect => "Jump to quickfix item".into(),
+            Self::QuickfixExport => "Export quickfix list".into(),
+            Self::QuickfixImport => "Import quickfix list".into(),
+            Self::FinderSendToQuickfix => "Send finder results to quickfix".into(),
             Self::ToggleZenMode => "Zen mode".into(),
             Self::CloseAllBuffers => "Close all buffers".into(),
             Self::YankRelativePath => "Yank relative path".into(),
@@ -1106,6 +1133,8 @@ pub struct KeysConfig {
     pub oil: toml::Table,
     pub undotree: toml::Table,
     pub fugitive: toml::Table,
+    pub quickfix: toml::Table,
+    pub finder: toml::Table,
 }
 
 /// Compiled user keybinding overrides per mode.
@@ -1117,17 +1146,33 @@ pub struct Keymaps {
     pub oil: KeyTrie,
     pub undotree: KeyTrie,
     pub fugitive: KeyTrie,
+    pub quickfix: KeyTrie,
+    pub finder: KeyTrie,
 }
 
 impl KeysConfig {
     pub fn compile(&self, leader: char) -> Keymaps {
         let mut km = Keymaps::default();
+        // Seed configurable defaults first so user `[keys.*]` tables always override them.
+        km.normal
+            .bind("<leader>q", leader, KeyAction::QuickfixToggle);
+        km.normal.bind("]q", leader, KeyAction::QuickfixNext);
+        km.normal.bind("[q", leader, KeyAction::QuickfixPrev);
+        km.normal
+            .bind("<leader>Qs", leader, KeyAction::QuickfixExport);
+        km.normal
+            .bind("<leader>Ql", leader, KeyAction::QuickfixImport);
+        km.finder
+            .bind("<C-q>", leader, KeyAction::FinderSendToQuickfix);
+
         km.normal.load_toml_table(&self.normal, leader);
         km.insert.load_toml_table(&self.insert, leader);
         km.visual.load_toml_table(&self.visual, leader);
         km.oil.load_toml_table(&self.oil, leader);
         km.undotree.load_toml_table(&self.undotree, leader);
         km.fugitive.load_toml_table(&self.fugitive, leader);
+        km.quickfix.load_toml_table(&self.quickfix, leader);
+        km.finder.load_toml_table(&self.finder, leader);
         km
     }
 }

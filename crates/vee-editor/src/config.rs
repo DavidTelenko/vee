@@ -11,6 +11,44 @@ use vee_ui::{
 
 use crate::keymap::KeysConfig;
 
+/// Quickfix list configuration (`[quickfix]` in `config.toml`),
+/// taking inspiration from `quicker.nvim`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickfixConfig {
+    /// Maximum width of the filename column (left-truncated with `..`).
+    pub max_filename_width: usize,
+    /// Height fraction of the bottom quickfix horizontal split (`0.1..=0.8`).
+    pub height_ratio: f32,
+    /// Vertical separator character between filename, line number, and code (`┃`).
+    pub vert_border: String,
+    /// How to trim leading whitespace from result lines (`"common"` | `"all"` | `"none"`).
+    pub trim_leading_whitespace: String,
+    /// Autosave strategy when applying magic quickfix edits (`"unmodified"` | `"always"` | `"never"`).
+    pub autosave: String,
+    /// Default file path used by `:qexport` / `:qimport` (and `<leader>Qs` / `<leader>Ql`) when no path is given.
+    pub export_path: String,
+}
+
+impl Default for QuickfixConfig {
+    fn default() -> Self {
+        Self {
+            max_filename_width: 30,
+            height_ratio: 0.30,
+            vert_border: "┃".to_string(),
+            trim_leading_whitespace: "common".to_string(),
+            autosave: "unmodified".to_string(),
+            export_path: ".vee-quickfix".to_string(),
+        }
+    }
+}
+
+impl QuickfixConfig {
+    pub fn vert_border_char(&self) -> char {
+        self.vert_border.chars().next().unwrap_or('┃')
+    }
+}
+
 /// Configurable layout & appearance for the floating Finder popup (`[finder]` in `config.toml`).
 /// Defaults replicate `~/.configs/configs/nvim` (`fff.lua` + `telescope.lua`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1044,6 +1082,9 @@ pub struct EditorConfig {
     /// Finder popup size, layout, and border settings (`[finder]`).
     #[serde(default)]
     pub finder: FinderConfig,
+    /// Quickfix list settings (`[quickfix]`).
+    #[serde(default)]
+    pub quickfix: QuickfixConfig,
     /// Zen mode settings (`[zen]`).
     #[serde(default)]
     pub zen: ZenConfig,
@@ -1290,6 +1331,7 @@ impl Default for EditorConfig {
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
+            quickfix: QuickfixConfig::default(),
             zen: ZenConfig::default(),
             spider: SpiderConfig::default(),
             hop: HopConfig::default(),

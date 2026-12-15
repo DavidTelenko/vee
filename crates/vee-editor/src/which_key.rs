@@ -37,6 +37,7 @@ fn group_name_for_prefix(prefix: &str) -> Option<&'static str> {
         "<leader>r" => Some("Refactor"),
         "<leader>f" => Some("File"),
         "<leader>c" => Some("Code"),
+        "<leader>Q" => Some("Quickfix"),
         "<leader>d" => Some("Debug"),
         "<leader>w" => Some("Workspace"),
         "<leader>t" => Some("Terminal"),
@@ -89,7 +90,7 @@ impl Editor {
                     .collect();
                 children
                     .sort_by_key(|(c, act)| (act.is_some(), c.display_label(self.config.leader)));
-                let items: Vec<WhichKeyItem> = children
+                let mut items: Vec<WhichKeyItem> = children
                     .into_iter()
                     .map(|(combo, act)| {
                         let key_lbl = combo.display_label(self.config.leader);
@@ -103,6 +104,23 @@ impl Editor {
                         }
                     })
                     .collect();
+                // Merge built-in prefix items when the custom trie shares a built-in prefix
+                // (e.g. `<leader>`, `[`, `]`), letting custom/overlay entries win on collisions.
+                let builtin_pending = match prefix_str.as_str() {
+                    "<leader>" => Some(Pending::Leader),
+                    "[" => Some(Pending::BracketPrev),
+                    "]" => Some(Pending::BracketNext),
+                    _ => None,
+                };
+                if let Some(bp) = builtin_pending
+                    && let Some((_, builtin_items)) = self.builtin_which_key(&bp, nerd)
+                {
+                    for bi in builtin_items {
+                        if !items.iter().any(|existing| existing.key == bi.key) {
+                            items.push(bi);
+                        }
+                    }
+                }
                 let title = match group_name_for_prefix(&prefix_str) {
                     Some(g) => format!(" {prefix_str} · +{g} "),
                     None => format!(" {prefix_str} "),
@@ -117,7 +135,22 @@ impl Editor {
         }
 
         // 2. Built-in `Pending` state guides (matches `which-key.lua` groups & icons)
-        let (title, items): (String, Vec<WhichKeyItem>) = match &self.pending {
+        let (title, items) = self.builtin_which_key(&self.pending, nerd)?;
+
+        Some(WhichKeyPopup {
+            title,
+            items,
+            preset,
+            border,
+        })
+    }
+
+    fn builtin_which_key(
+        &self,
+        pending: &Pending,
+        nerd: bool,
+    ) -> Option<(String, Vec<WhichKeyItem>)> {
+        let res: (String, Vec<WhichKeyItem>) = match pending {
             Pending::None => return None,
             Pending::Leader => {
                 let mut v = vec![
@@ -428,11 +461,6 @@ impl Editor {
             ),
         };
 
-        Some(WhichKeyPopup {
-            title,
-            items,
-            preset,
-            border,
-        })
+        Some(res)
     }
 }

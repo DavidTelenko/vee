@@ -76,6 +76,15 @@ preview_size = 0.4              # 0.0..=0.85 fraction for preview pane
 flex_size = 100                 # stack preview vertically when width < flex_size (0 to disable)
 border = "rounded"              # "rounded" | "plain" | "double" | "none"
 
+# Built-in quickfix list (inspired by quicker.nvim)
+[quickfix]
+max_filename_width = 30
+height_ratio = 0.30
+vert_border = "┃"
+trim_leading_whitespace = "common" # "common" | "all" | "none"
+autosave = "unmodified"            # "unmodified" | "always" | "never"
+export_path = ".vee-quickfix"
+
 # Inline code completions (replicates nvim-cmp source groups & priorities).
 [cmp]
 enabled = true

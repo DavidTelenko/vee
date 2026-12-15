@@ -123,6 +123,42 @@ impl SpecialBuffer for UndoTreeSpecialBuffer {
     }
 }
 
+/// Special buffer descriptor for `:qopen` / `<leader>q` quickfix list buffers (`BufferKind::Quickfix`).
+pub struct QuickfixSpecialBuffer {
+    normal: KeyTrie,
+    visual: KeyTrie,
+}
+
+impl QuickfixSpecialBuffer {
+    pub fn new(leader: char) -> Self {
+        let mut normal = KeyTrie::default();
+        normal.bind("<CR>", leader, KeyAction::QuickfixSelect);
+        normal.bind("q", leader, KeyAction::QuickfixClose);
+        Self {
+            normal,
+            visual: KeyTrie::default(),
+        }
+    }
+}
+
+impl SpecialBuffer for QuickfixSpecialBuffer {
+    fn buffer_type(&self) -> SpecialBufferType {
+        SpecialBufferType::Quickfix
+    }
+
+    fn traits(&self) -> BufferTraits {
+        BufferKind::Quickfix.traits()
+    }
+
+    fn normal_keymap(&self) -> &KeyTrie {
+        &self.normal
+    }
+
+    fn visual_keymap(&self) -> &KeyTrie {
+        &self.visual
+    }
+}
+
 /// Special buffer descriptor for `:Git` streaming output splits (`BufferKind::GitOutput`).
 pub struct GitOutputSpecialBuffer {
     normal: KeyTrie,
@@ -646,6 +682,7 @@ impl SpecialBufferRegistry {
         };
         reg.register(Box::new(OilSpecialBuffer::new(leader)));
         reg.register(Box::new(UndoTreeSpecialBuffer::new(leader)));
+        reg.register(Box::new(QuickfixSpecialBuffer::new(leader)));
         reg.register(Box::new(GitOutputSpecialBuffer::new(leader)));
         reg.register(Box::new(FugitiveStatusSpecialBuffer::new(leader)));
         reg.register(Box::new(FugitiveBlameSpecialBuffer::new(leader)));

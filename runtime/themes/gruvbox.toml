@@ -44,6 +44,11 @@
 "ui.finder.match" = { fg = "bg", bg = "bright_orange" }
 "ui.directory" = { fg = "bright_green", modifiers = ["bold"] }
 "ui.hidden" = { fg = "gray" }
+"ui.quickfix.filename" = { fg = "bright_yellow", modifiers = ["bold"] }
+"ui.quickfix.filename.active" = { fg = "bright_purple", modifiers = ["bold"] }
+"ui.quickfix.border" = { fg = "bright_orange" }
+"ui.quickfix.linenr" = { fg = "dark4" }
+"ui.quickfix.invalid" = { fg = "gray" }
 
 "diff.plus" = { fg = "bright_green" }
 "diff.delta" = { fg = "bright_aqua" }

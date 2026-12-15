@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind, HighlightSpan};
@@ -403,6 +404,52 @@ pub fn detect_indent_scope(
 }
 
 /// Render options for the main single-viewport buffer display.
+/// Per-item gutter metadata for a `BufferKind::Quickfix` buffer (quicker.nvim layout).
+#[derive(Debug, Clone)]
+pub struct QuickfixGutterRow {
+    pub id: usize,
+    /// Display filename, already left-truncated with `..` if wider than `filename_col_width`.
+    pub filename: String,
+    /// 1-based source line number (if known).
+    pub src_lnum: Option<usize>,
+    /// Whether the entry points to a valid location.
+    pub valid: bool,
+}
+
+/// Precomputed quickfix gutter layout passed to `render_buffer_in_rect`.
+#[derive(Debug, Clone)]
+pub struct QuickfixViewportData {
+    /// Map from concealed entry ID (`/<id> `) to its gutter metadata.
+    pub rows: HashMap<usize, QuickfixGutterRow>,
+    pub filename_col_width: usize,
+    pub lnum_col_width: usize,
+    pub vert_border: char,
+    pub current_entry_id: Option<usize>,
+}
+
+impl Default for QuickfixViewportData {
+    fn default() -> Self {
+        Self {
+            rows: HashMap::new(),
+            filename_col_width: 0,
+            lnum_col_width: 2,
+            vert_border: '┃',
+            current_entry_id: None,
+        }
+    }
+}
+
+/// Parses a concealed `/<digits> ` prefix at the start of a line, returning `(id, prefix_bytes)`.
+fn parse_concealed_id_prefix(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix('/')?;
+    let (id_str, _) = rest.split_once(' ')?;
+    if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = id_str.parse::<usize>().ok()?;
+    Some((id, 1 + id_str.len() + 1))
+}
+
 #[derive(Debug, Clone)]
 pub struct ViewportOptions {
     pub show_line_numbers: bool,
@@ -433,6 +480,8 @@ pub struct ViewportOptions {
     /// render lualine on row `h - 1`, replacing it with the command line when `:` / `/` / `?` is active.
     pub hide_cmdline: bool,
     pub lualine: LualineOptions,
+    /// Optional gutter metadata when rendering a `BufferKind::Quickfix` buffer.
+    pub quickfix: Option<QuickfixViewportData>,
 }
 
 impl Default for ViewportOptions {
@@ -460,6 +509,7 @@ impl Default for ViewportOptions {
             lsp_clients: Vec::new(),
             hide_cmdline: false,
             lualine: LualineOptions::default(),
+            quickfix: None,
         }
     }
 }
@@ -648,16 +698,28 @@ pub fn render_buffer_in_rect(
     };
 
     let is_oil = matches!(buf.kind, BufferKind::Oil(_));
-    let sign_w: u16 = if opts.show_signcolumn { 2 } else { 0 };
-    let num_digits = render_lines.to_string().len().max(3) as u16;
-    let linenr_end: u16 = sign_w
-        + if opts.show_line_numbers {
-            num_digits + 1
-        } else {
-            0
-        };
+    let is_qf = matches!(buf.kind, BufferKind::Quickfix);
+    let qf_data = if is_qf { opts.quickfix.as_ref() } else { None };
+    let show_signcolumn = opts.show_signcolumn && !is_qf;
+    let show_line_numbers = if is_qf { true } else { opts.show_line_numbers };
+    let sign_w: u16 = if show_signcolumn { 2 } else { 0 };
+    let num_digits = if is_qf {
+        render_lines.to_string().len().max(2) as u16
+    } else {
+        render_lines.to_string().len().max(3) as u16
+    };
+    let linenr_end: u16 = sign_w + if show_line_numbers { num_digits + 1 } else { 0 };
     let icon_w: u16 = if is_oil && opts.nerd_font { 3 } else { 0 };
-    let gutter_w: u16 = (linenr_end + icon_w).min(w);
+    let qf_gutter_w: u16 = if let Some(qf) = qf_data {
+        if qf.filename_col_width == 0 {
+            1
+        } else {
+            (qf.filename_col_width + 1 + 1 + qf.lnum_col_width + 1) as u16
+        }
+    } else {
+        0
+    };
+    let gutter_w: u16 = (linenr_end + icon_w + qf_gutter_w).min(w);
 
     let mut primary_screen_pos = None;
 
@@ -680,7 +742,7 @@ pub fn render_buffer_in_rect(
     let primary_idx = buf.cursors.primary_index();
     let mut cursor_idx = cursors.partition_point(|c| c.head < first_vis_char);
 
-    let wrap = opts.wrap && !is_oil && gutter_w < w;
+    let wrap = opts.wrap && !is_oil && !is_qf && gutter_w < w;
     let sorted_hops: Vec<&HopHint> = if is_focused && !opts.hop_hints.is_empty() {
         let mut v: Vec<&HopHint> = opts.hop_hints.iter().collect();
         v.sort_by_key(|h| (h.line, h.col));
@@ -722,7 +784,7 @@ pub fn render_buffer_in_rect(
         let line_start_byte = buf.rope.line_to_byte(line_idx);
         let line_slice = buf.rope.line(line_idx);
 
-        let oil_line_cow: Option<Cow<'_, str>> = if is_oil {
+        let oil_line_cow: Option<Cow<'_, str>> = if is_oil || is_qf {
             Some(match line_slice.as_str() {
                 Some(s) => Cow::Borrowed(s),
                 None => Cow::Owned(line_slice.to_string()),
@@ -730,12 +792,23 @@ pub fn render_buffer_in_rect(
         } else {
             None
         };
-        let oil_info = oil_line_cow
-            .as_deref()
-            .map(|s| parse_oil_display_line(s.trim_end_matches(['\n', '\r'])));
+        let oil_info = if is_oil {
+            oil_line_cow
+                .as_deref()
+                .map(|s| parse_oil_display_line(s.trim_end_matches(['\n', '\r'])))
+        } else {
+            None
+        };
+        let qf_line_prefix = if is_qf {
+            oil_line_cow
+                .as_deref()
+                .and_then(|s| parse_concealed_id_prefix(s.trim_end_matches(['\n', '\r'])))
+        } else {
+            None
+        };
 
         // 1. Signcolumn: col 0 = diagnostic (priority), oil unsaved-entry state, or git sign; col 1 = padding
-        if opts.show_signcolumn && w >= 2 {
+        if show_signcolumn && w >= 2 {
             let diag = if !buf.diagnostics.is_empty() {
                 buf.diagnostics
                     .iter()
@@ -769,19 +842,69 @@ pub fn render_buffer_in_rect(
         }
 
         // 2. Line numbers
-        if opts.show_line_numbers && sign_w < w {
-            let num = if opts.relative_line_numbers && line_idx != primary_line {
+        if show_line_numbers && sign_w < w {
+            let num = if !is_qf && opts.relative_line_numbers && line_idx != primary_line {
                 line_idx.abs_diff(primary_line)
             } else {
                 line_idx + 1
             };
-            let style = if is_focused && line_idx == primary_line {
+            let style = if !is_qf && is_focused && line_idx == primary_line {
                 theme.line_nr_active
             } else {
                 theme.line_nr
             };
             let label = format!("{:>width$} ", num, width = num_digits as usize);
             surface.put_str(ox + sign_w, y, &label, style, (ox + linenr_end).min(max_x));
+        }
+
+        // 2c. Quickfix gutter columns: `<filename padded> ┃<src_lnum>┃` (quicker.nvim layout)
+        if let Some(qf) = qf_data
+            && linenr_end < w
+        {
+            let mut gx = ox + linenr_end;
+            let row = qf_line_prefix.and_then(|(id, _)| qf.rows.get(&id));
+            let is_active_row = (is_focused && line_idx == primary_line)
+                || (!is_focused
+                    && qf_line_prefix.is_some_and(|(id, _)| qf.current_entry_id == Some(id)));
+            if qf.filename_col_width > 0 {
+                let fn_end = (gx + qf.filename_col_width as u16).min(max_x);
+                let (fname, fn_style) = match row {
+                    Some(r) => {
+                        let st = if is_active_row {
+                            theme.quickfix_filename_active
+                        } else if !r.valid {
+                            theme.quickfix_invalid
+                        } else {
+                            theme.quickfix_filename
+                        };
+                        (r.filename.as_str(), st)
+                    }
+                    None => ("", theme.quickfix_invalid),
+                };
+                surface.put_str(gx, y, fname, fn_style, fn_end);
+                gx = fn_end;
+                // 1 space separating filename from left border (matches quicker.nvim EM_QUAD)
+                if gx < max_x {
+                    surface.set(gx, y, ' ', theme.normal);
+                    gx += 1;
+                }
+                if gx < max_x {
+                    surface.set(gx, y, qf.vert_border, theme.quickfix_border);
+                    gx += 1;
+                }
+                let lnum_end = (gx + qf.lnum_col_width as u16).min(max_x);
+                let lnum_str = match row.and_then(|r| r.src_lnum) {
+                    Some(n) => format!("{:>width$}", n, width = qf.lnum_col_width),
+                    None => " ".repeat(qf.lnum_col_width),
+                };
+                surface.put_str(gx, y, &lnum_str, theme.quickfix_linenr, lnum_end);
+                gx = lnum_end;
+                if gx < max_x {
+                    surface.set(gx, y, qf.vert_border, theme.quickfix_border);
+                }
+            } else if gx < max_x {
+                surface.set(gx, y, qf.vert_border, theme.quickfix_border);
+            }
         }
 
         // 2b. Oil mode Nerd Font devicon column (mirrors oil.nvim + nvim-web-devicons)
@@ -818,6 +941,7 @@ pub fn render_buffer_in_rect(
         let conceal_chars = oil_info
             .as_ref()
             .map(|info| info.id_prefix_bytes)
+            .or_else(|| qf_line_prefix.map(|(_, bytes)| bytes))
             .unwrap_or(0);
         // Defensive fallback: if a cursor sits inside a concealed oil ID prefix,
         // snap its visual indicator onto the first visible cell of the line.
@@ -832,7 +956,7 @@ pub fn render_buffer_in_rect(
             });
 
         let mut line_clipped_bottom = false;
-        let show_invis = opts.list_chars.enabled && !is_oil;
+        let show_invis = opts.list_chars.enabled && !is_oil && !is_qf;
         let (line_raw_indent, line_is_blank, line_effective_indent) = if show_indent_guides {
             let (raw, is_blank) = line_leading_indent(buf, line_idx);
             let bridged = if is_blank {

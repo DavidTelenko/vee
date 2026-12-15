@@ -49,6 +49,7 @@ pub enum BufferKind {
     FinderResults,
     FinderPreview,
     CommandWindow,
+    Quickfix,
     Scratch(String),
 }
 
@@ -67,6 +68,7 @@ pub enum SpecialBufferType {
     GitGrep,
     Finder,
     CommandWindow,
+    Quickfix,
 }
 
 /// Behavioral traits describing how a buffer integrates with editing, saving,
@@ -100,6 +102,7 @@ impl BufferKind {
                 Some(SpecialBufferType::Finder)
             }
             BufferKind::CommandWindow => Some(SpecialBufferType::CommandWindow),
+            BufferKind::Quickfix => Some(SpecialBufferType::Quickfix),
         }
     }
 
@@ -164,6 +167,12 @@ impl BufferKind {
                 reloadable: false,
                 auto_save: false,
             },
+            BufferKind::Quickfix => BufferTraits {
+                modifiable: true,
+                listed: false,
+                reloadable: true,
+                auto_save: false,
+            },
         }
     }
 
@@ -189,6 +198,7 @@ impl BufferKind {
             BufferKind::FinderResults => "finder://results".to_string(),
             BufferKind::FinderPreview => "finder://preview".to_string(),
             BufferKind::CommandWindow => "[Command Line]".to_string(),
+            BufferKind::Quickfix => "[Quickfix]".to_string(),
             BufferKind::Scratch(name) => name.clone(),
         }
     }
