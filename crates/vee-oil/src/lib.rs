@@ -1,7 +1,7 @@
 pub mod archive;
 pub mod mutator;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -367,6 +367,56 @@ impl OilView {
     /// Convenience wrapper around `try_plan_operations` for callers that ignore validation errors.
     pub fn plan_operations(&self, buffer_text: &str) -> Vec<FsOp> {
         self.try_plan_operations(buffer_text).unwrap_or_default()
+    }
+
+    /// Returns the 0-based line indices of all unsaved/new/copied/moved/renamed entries
+    /// in `buffer_text` relative to this view's original directory snapshot.
+    pub fn unsaved_line_indices(&self, buffer_text: &str) -> HashSet<usize> {
+        let orig_by_id: HashMap<u32, &OilEntry> = self.entries.iter().map(|e| (e.id, e)).collect();
+        let mut seen_matching_ids: HashSet<u32> = HashSet::new();
+        let mut unsaved = HashSet::new();
+
+        for (line_idx, raw_line) in buffer_text.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (id, name, is_dir_syntax, link_target) = parse_oil_line(raw_line);
+            if name.is_empty() || matches!(name, ".." | "../" | "." | "./" | "/") {
+                continue;
+            }
+            let Some(entry_id) = id else {
+                // Brand-new entry without an `/NNN ` ID prefix
+                unsaved.insert(line_idx);
+                continue;
+            };
+            let Some(orig) = orig_by_id.get(&entry_id) else {
+                // ID from another oil directory (cross-dir move or copy target)
+                unsaved.insert(line_idx);
+                continue;
+            };
+
+            let clean_name = name.trim_end_matches('/');
+            let orig_is_dir =
+                orig.kind == EntryKind::Dir || (orig.kind == EntryKind::Symlink && orig.link_is_dir);
+            let orig_target = orig
+                .link_target
+                .as_deref()
+                .map(|t| t.trim_end_matches('/'));
+            let cur_target = link_target.map(|t| t.trim_end_matches('/'));
+            let matches_orig =
+                clean_name == orig.name && is_dir_syntax == orig_is_dir && cur_target == orig_target;
+
+            if !matches_orig {
+                // In-place rename or renamed copy target
+                unsaved.insert(line_idx);
+            } else if !seen_matching_ids.insert(entry_id) {
+                // Unrenamed duplicate ID in the same directory (e.g. immediately after `yy` + `p`)
+                unsaved.insert(line_idx);
+            }
+        }
+
+        unsaved
     }
 }
 
@@ -824,5 +874,54 @@ brand_new_link -> target.rs
         // 9. execute_operations itself also refuses to overwrite an existing file or dir
         assert!(execute_operations(&[FsOp::CreateFile(root.join("a.txt"))]).is_err());
         assert!(execute_operations(&[FsOp::CreateDir(root.join("sub"))]).is_err());
+    }
+
+    #[test]
+    fn unsaved_line_indices_detects_new_copy_move_and_rename() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        fs::write(root.join("b.txt"), "b").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+
+        let view = OilView::open(root, false).unwrap();
+        let base = view.render_buffer_text();
+        // Clean view has no unsaved entries
+        assert!(view.unsaved_line_indices(&base).is_empty());
+
+        let lines: Vec<&str> = base.lines().collect();
+        // lines[0] = "../", lines[1] = "/001 sub/", lines[2] = "/002 a.txt", lines[3] = "/003 b.txt"
+        let a_line = lines.iter().find(|l| l.ends_with("a.txt")).unwrap();
+        let b_line = lines.iter().find(|l| l.ends_with("b.txt")).unwrap();
+        let sub_line = lines.iter().find(|l| l.ends_with("sub/")).unwrap();
+
+        // 1. Brand-new file, cross-dir paste (/999), same-dir duplicate (unrenamed & renamed), in-place rename
+        let edited = format!(
+            "../\n{sub_line}\n{a_line}\n{a_line}\n{}\n/999 moved.rs\nfresh.rs\n",
+            b_line.replace("b.txt", "b_renamed.txt")
+        );
+        let unsaved = view.unsaved_line_indices(&edited);
+        assert!(!unsaved.contains(&0), "../ must not be unsaved");
+        assert!(!unsaved.contains(&1), "unchanged sub/ must not be unsaved");
+        assert!(
+            !unsaved.contains(&2),
+            "first unchanged a.txt must not be unsaved"
+        );
+        assert!(
+            unsaved.contains(&3),
+            "duplicated a.txt copy must be unsaved"
+        );
+        assert!(
+            unsaved.contains(&4),
+            "in-place renamed b_renamed.txt must be unsaved"
+        );
+        assert!(
+            unsaved.contains(&5),
+            "cross-dir pasted /999 moved.rs must be unsaved"
+        );
+        assert!(
+            unsaved.contains(&6),
+            "brand-new fresh.rs must be unsaved"
+        );
     }
 }

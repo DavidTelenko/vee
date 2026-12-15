@@ -13788,6 +13788,7 @@ impl Editor {
             hide_cmdline: self.config.hide_cmdline,
             lualine: self.config.lualine.to_options(),
             quickfix: None,
+            oil_new_lines: None,
         };
 
         let cmdline_cursor = opts.cmdline.as_ref().map(|_| {
@@ -13817,6 +13818,13 @@ impl Editor {
                     self.quickfix
                         .viewport_data(max_fn_w, self.config.quickfix.vert_border_char()),
                 )
+            } else {
+                None
+            };
+            opts.oil_new_lines = if matches!(buf.kind, BufferKind::Oil(_)) && buf.dirty {
+                self.oil_views
+                    .get(&buf_id)
+                    .map(|view| view.unsaved_line_indices(&buf.text()))
             } else {
                 None
             };
@@ -15531,6 +15539,102 @@ mod tests {
         let mut surface_after = Surface::new(60, 10);
         ed.render(&mut surface_after);
         for row in 0..4 {
+            assert_ne!(
+                surface_after.cell_at(0, row).unwrap().ch,
+                '+',
+                "row {row} must not show '+' after save"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_copy_move_and_rename_targets_highlight_as_new_entries() {
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("existing.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(sub.join("moved.rs"), "fn moved() {}\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.show_signcolumn = true;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_oil(dir.path(), true).unwrap();
+
+        // 1. Copy (`yy` + `p`) `existing.rs` on row 2 -> duplicated line on row 3 must immediately highlight as new
+        // Layout: row 0 = "../", row 1 = "/001 sub/", row 2 = "/002 existing.rs"
+        send_keys(
+            &mut ed,
+            &[key('j'), key('j'), key('y'), key('y'), key('p'), key('k')],
+        )
+        .await;
+        let mut surface = Surface::new(60, 10);
+        ed.render(&mut surface);
+        assert_ne!(
+            surface.cell_at(0, 2).unwrap().ch,
+            '+',
+            "original existing.rs must not show '+'"
+        );
+        assert_eq!(
+            surface.cell_at(0, 3).unwrap().ch,
+            '+',
+            "duplicated copy target must immediately show '+' in signcolumn"
+        );
+        let e_x = (1..20)
+            .find(|&x| surface.cell_at(x, 3).is_some_and(|c| c.ch == 'e'))
+            .expect("expected 'e' of copied existing.rs on row 3");
+        let copied_cell = surface.cell_at(e_x, 3).unwrap();
+        assert_eq!(copied_cell.style.fg, ed.theme.git_add.fg);
+        assert!(copied_cell.style.bold);
+        assert!(copied_cell.style.italic);
+
+        // 2. Rename the duplicated line to `copied.rs` -> still highlighted as new
+        let buf_text = ed.active().text().replacen("existing.rs", "existing.rs", 1);
+        let mut lines: Vec<String> = buf_text.lines().map(String::from).collect();
+        lines[3] = lines[3].replace("existing.rs", "copied.rs");
+        ed.active_mut().set_virtual_content(&lines.join("\n"));
+        ed.active_mut().dirty = true;
+        let mut surface2 = Surface::new(60, 10);
+        ed.render(&mut surface2);
+        assert_eq!(surface2.cell_at(0, 3).unwrap().ch, '+');
+
+        // 3. Cross-dir paste (cut `moved.rs` from `sub/` and paste into root) -> highlighted as new
+        ed.open_oil(&sub, true).unwrap();
+        // sub layout: row 0 = "../", row 1 = "/NNN moved.rs"
+        send_keys(&mut ed, &[key('j'), key('d'), key('d')]).await;
+        ed.open_oil(dir.path(), true).unwrap();
+        send_keys(&mut ed, &[key('G'), key('p'), key('k')]).await;
+        let mut surface3 = Surface::new(60, 10);
+        ed.render(&mut surface3);
+        let moved_row = (0..6)
+            .find(|&r| {
+                let row_str: String = (0..30)
+                    .filter_map(|x| surface3.cell_at(x, r).map(|c| c.ch))
+                    .collect();
+                row_str.contains("moved.rs")
+            })
+            .expect("expected moved.rs rendered in root oil buffer");
+        assert_eq!(
+            surface3.cell_at(0, moved_row).unwrap().ch,
+            '+',
+            "cross-dir moved.rs must show '+' in signcolumn"
+        );
+
+        // 4. Save with `:w` + `y` -> files are created/moved and all `+` highlights clear
+        ed.execute_ex_command("w").await;
+        ed.handle_key(key('y')).await;
+        assert!(dir.path().join("copied.rs").is_file());
+        assert!(dir.path().join("moved.rs").is_file());
+        assert!(!sub.join("moved.rs").exists());
+
+        let mut surface_after = Surface::new(60, 10);
+        ed.render(&mut surface_after);
+        for row in 0..6 {
             assert_ne!(
                 surface_after.cell_at(0, row).unwrap().ch,
                 '+',

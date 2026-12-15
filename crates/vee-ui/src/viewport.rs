@@ -482,6 +482,8 @@ pub struct ViewportOptions {
     pub lualine: LualineOptions,
     /// Optional gutter metadata when rendering a `BufferKind::Quickfix` buffer.
     pub quickfix: Option<QuickfixViewportData>,
+    /// Optional 0-based line indices of unsaved oil entries (brand-new, copied, moved, or renamed).
+    pub oil_new_lines: Option<std::collections::HashSet<usize>>,
 }
 
 impl Default for ViewportOptions {
@@ -510,6 +512,7 @@ impl Default for ViewportOptions {
             hide_cmdline: false,
             lualine: LualineOptions::default(),
             quickfix: None,
+            oil_new_lines: None,
         }
     }
 }
@@ -793,9 +796,15 @@ pub fn render_buffer_in_rect(
             None
         };
         let oil_info = if is_oil {
-            oil_line_cow
-                .as_deref()
-                .map(|s| parse_oil_display_line(s.trim_end_matches(['\n', '\r'])))
+            oil_line_cow.as_deref().map(|s| {
+                let mut info = parse_oil_display_line(s.trim_end_matches(['\n', '\r']));
+                if let Some(new_lines) = &opts.oil_new_lines
+                    && new_lines.contains(&line_idx)
+                {
+                    info.is_new = true;
+                }
+                info
+            })
         } else {
             None
         };
@@ -923,6 +932,7 @@ pub fn render_buffer_in_rect(
                     dev_icon.color
                 },
                 bg: theme.normal.bg,
+                bold: info.is_new,
                 ..Style::default()
             };
             surface.set(ox + linenr_end, y, dev_icon.glyph, icon_style);
@@ -1087,11 +1097,7 @@ pub fn render_buffer_in_rect(
                         {
                             theme.hidden
                         } else if info.is_new {
-                            if info.is_dir {
-                                theme.git_add.bold().italic()
-                            } else {
-                                theme.git_add.italic()
-                            }
+                            theme.git_add.bold().italic()
                         } else if info.is_hidden {
                             theme.hidden
                         } else if info.is_dir {
@@ -3954,15 +3960,18 @@ mod tests {
         assert_eq!(existing_cell.style.fg, theme.normal.fg);
         assert!(!existing_cell.style.italic);
 
-        // Row 2 (`fresh.rs`): signcolumn `+` in git_add, icon tinted git_add, text italic git_add
+        // Row 2 (`fresh.rs`): signcolumn `+` in git_add, bold green icon, bold italic git_add text
         let sign_file = surface.cell_at(0, 2).unwrap();
         assert_eq!(sign_file.ch, '+');
         assert_eq!(sign_file.style.fg, theme.git_add.fg);
         assert!(sign_file.style.bold);
-        assert_eq!(surface.cell_at(6, 2).unwrap().style.fg, theme.git_add.fg);
+        let icon_file = surface.cell_at(6, 2).unwrap();
+        assert_eq!(icon_file.style.fg, theme.git_add.fg);
+        assert!(icon_file.style.bold);
         let fresh_cell = surface.cell_at(9, 2).unwrap();
         assert_eq!(fresh_cell.ch, 'f');
         assert_eq!(fresh_cell.style.fg, theme.git_add.fg);
+        assert!(fresh_cell.style.bold);
         assert!(fresh_cell.style.italic);
 
         // Row 3 (`newdir/`): signcolumn `+` in git_add, text bold + italic git_add
@@ -3975,14 +3984,33 @@ mod tests {
         assert!(dir_cell.style.bold);
         assert!(dir_cell.style.italic);
 
-        // Row 4 (`newlink -> existing.rs`): signcolumn `+`, name in italic git_add, arrow in hidden
+        // Row 4 (`newlink -> existing.rs`): signcolumn `+`, name in bold italic git_add, arrow in hidden
         let sign_link = surface.cell_at(0, 4).unwrap();
         assert_eq!(sign_link.ch, '+');
         assert_eq!(sign_link.style.fg, theme.git_add.fg);
         let link_cell = surface.cell_at(9, 4).unwrap();
         assert_eq!(link_cell.ch, 'n');
         assert_eq!(link_cell.style.fg, theme.git_add.fg);
+        assert!(link_cell.style.bold);
         assert!(link_cell.style.italic);
+
+        // With `oil_new_lines` marking Row 1 (`/001 existing.rs` as a copy/move/rename target):
+        let mut opts_copy = ViewportOptions::default();
+        opts_copy.oil_new_lines = Some(std::collections::HashSet::from([1]));
+        surface.clear(theme.normal);
+        render_buffer(&mut surface, &buf, &theme, &opts_copy);
+        let sign_copy = surface.cell_at(0, 1).unwrap();
+        assert_eq!(sign_copy.ch, '+');
+        assert_eq!(sign_copy.style.fg, theme.git_add.fg);
+        assert!(sign_copy.style.bold);
+        let icon_copy = surface.cell_at(6, 1).unwrap();
+        assert_eq!(icon_copy.style.fg, theme.git_add.fg);
+        assert!(icon_copy.style.bold);
+        let copy_cell = surface.cell_at(9, 1).unwrap();
+        assert_eq!(copy_cell.ch, 'e');
+        assert_eq!(copy_cell.style.fg, theme.git_add.fg);
+        assert!(copy_cell.style.bold);
+        assert!(copy_cell.style.italic);
     }
 
     #[test]
