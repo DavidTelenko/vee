@@ -1,6 +1,8 @@
-# Tree-sitter languages & dynamic parser/query paths
+# Tree-sitter dynamic parser & query paths
 # Run `:treesitter` inside vee to fuzzy-search, install, and compile parsers + queries.
+# Any parser installed in vee's data dir (or configured `parser_dirs`) is loaded automatically.
 [treesitter]
+# Optional allowlist of enabled languages (leave empty to allow all installed parsers):
 languages = []
 
 # Optional: piggyback off Neovim or custom parser/query directories:

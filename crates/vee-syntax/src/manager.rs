@@ -689,20 +689,24 @@ fn download_queries_recursive(
         let url = format!(
             "https://raw.githubusercontent.com/{queries_repo}/{queries_branch}/runtime/queries/{lang}/{file}"
         );
-        match http_get_bytes(&url)? {
-            Some(bytes) => {
-                fs::create_dir_all(&lang_dir)?;
-                fs::write(lang_dir.join(file), &bytes)?;
-                count += 1;
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    for parent in parse_query_inherits(text) {
-                        if !inherited_langs.contains(&parent) {
-                            inherited_langs.push(parent);
-                        }
+        let mut fetched = http_get_bytes(&url)?;
+        if fetched.is_none() && *file == "textobjects.scm" {
+            let textobj_url = format!(
+                "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter-textobjects/master/queries/{lang}/textobjects.scm"
+            );
+            fetched = http_get_bytes(&textobj_url)?;
+        }
+        if let Some(bytes) = fetched {
+            fs::create_dir_all(&lang_dir)?;
+            fs::write(lang_dir.join(file), &bytes)?;
+            count += 1;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                for parent in parse_query_inherits(text) {
+                    if !inherited_langs.contains(&parent) {
+                        inherited_langs.push(parent);
                     }
                 }
             }
-            None => {}
         }
     }
 

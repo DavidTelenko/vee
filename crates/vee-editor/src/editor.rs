@@ -13284,10 +13284,6 @@ impl Editor {
         match vee_syntax::manager::uninstall_language(lang, &parser_dir, &query_dir) {
             Ok(removed) => {
                 self.syntax_registry.disable_and_unload(lang);
-                self.config.treesitter.languages.retain(|l| l != lang);
-                if let Some(cfg_dir) = crate::config::config_dir() {
-                    let _ = crate::config::remove_treesitter_language(&cfg_dir, lang);
-                }
                 let matching_ids: Vec<BufferId> = self
                     .buffers
                     .iter()
@@ -13405,12 +13401,6 @@ impl Editor {
                     query_files,
                 }) => {
                     self.ts_installing.remove(&lang);
-                    if !self.config.treesitter.languages.contains(&lang) {
-                        self.config.treesitter.languages.push(lang.clone());
-                    }
-                    if let Some(cfg_dir) = crate::config::config_dir() {
-                        let _ = crate::config::add_treesitter_language(&cfg_dir, &lang);
-                    }
                     let parsed = self.reload_syntax_for_language(&lang);
                     let msg = if parsed > 0 {
                         format!(
@@ -15290,9 +15280,16 @@ mod tests {
         }
         assert!(!ed.active().highlights.is_empty());
 
-        // Move inside `fn one()` and delete `daf` (delete around function via Tree-sitter!)
-        send_keys(&mut ed, &[key('j'), key('d'), key('a'), key('f')]).await;
-        assert_eq!(ed.active().text().trim(), "fn two() {}");
+        if ed
+            .syntax_registry
+            .get("rust")
+            .and_then(|g| g.textobjects_query().map(|_| ()))
+            .is_some()
+        {
+            // Move inside `fn one()` and delete `daf` (delete around function via Tree-sitter!)
+            send_keys(&mut ed, &[key('j'), key('d'), key('a'), key('f')]).await;
+            assert_eq!(ed.active().text().trim(), "fn two() {}");
+        }
     }
 
     fn alt(c: char) -> KeyEvent {

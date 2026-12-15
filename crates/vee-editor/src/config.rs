@@ -455,7 +455,7 @@ impl SurroundConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TreeSitterConfig {
-    /// Enabled Tree-sitter languages (defaults to empty; populated automatically via `:treesitter`).
+    /// Optional allowlist of enabled Tree-sitter languages (empty = allow any installed parser in `parser_dirs`).
     pub languages: Vec<String>,
     /// Extra directories searched for compiled `<lang>.{so,dylib,dll}` parsers (supports `~/...`).
     pub parser_dirs: Vec<PathBuf>,
@@ -1586,101 +1586,6 @@ pub fn load_config() -> (EditorConfig, LanguagesConfig) {
     try_load_config().unwrap_or_default()
 }
 
-/// Finds the TOML file that owns `[treesitter]` within `config_dir` (checking `imports` in
-/// `config.toml` first), falling back to `config_dir/config.toml`.
-fn resolve_treesitter_config_file(config_dir: &Path) -> PathBuf {
-    let main_path = config_dir.join("config.toml");
-    if let Ok(raw) = std::fs::read_to_string(&main_path)
-        && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
-        && let Some(imports) = doc.get("imports").and_then(|v| v.as_array())
-    {
-        for item in imports.iter() {
-            let Some(rel) = item.as_str() else {
-                continue;
-            };
-            let expanded = expand_tilde(Path::new(rel));
-            let target = if expanded.is_absolute() {
-                expanded
-            } else {
-                config_dir.join(expanded)
-            };
-            if target.is_file()
-                && let Ok(child_raw) = std::fs::read_to_string(&target)
-                && let Ok(child_doc) = child_raw.parse::<toml_edit::DocumentMut>()
-                && child_doc.get("treesitter").is_some()
-            {
-                return target;
-            }
-        }
-    }
-    main_path
-}
-
-/// Adds `lang` to `[treesitter].languages` in the active config file, preserving comments and formatting.
-/// Creates `config_dir/config.toml` if no config file exists yet.
-pub fn add_treesitter_language(config_dir: &Path, lang: &str) -> anyhow::Result<PathBuf> {
-    let target = resolve_treesitter_config_file(config_dir);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let raw = if target.is_file() {
-        std::fs::read_to_string(&target)?
-    } else {
-        String::new()
-    };
-    let mut doc: toml_edit::DocumentMut = raw.parse()?;
-
-    if !doc.contains_key("treesitter") {
-        doc["treesitter"] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-    let ts_table = doc["treesitter"]
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("[treesitter] in {} is not a table", target.display()))?;
-
-    if !ts_table.contains_key("languages") {
-        ts_table["languages"] = toml_edit::value(toml_edit::Array::new());
-    }
-    let arr = ts_table["languages"].as_array_mut().ok_or_else(|| {
-        anyhow::anyhow!(
-            "[treesitter].languages in {} is not an array",
-            target.display()
-        )
-    })?;
-
-    let already_present = arr.iter().any(|v| v.as_str() == Some(lang));
-    if !already_present {
-        arr.push(lang);
-        std::fs::write(&target, doc.to_string())?;
-    }
-    Ok(target)
-}
-
-/// Removes `lang` from `[treesitter].languages` in the active config file if present.
-pub fn remove_treesitter_language(config_dir: &Path, lang: &str) -> anyhow::Result<bool> {
-    let target = resolve_treesitter_config_file(config_dir);
-    if !target.is_file() {
-        return Ok(false);
-    }
-    let raw = std::fs::read_to_string(&target)?;
-    let mut doc: toml_edit::DocumentMut = raw.parse()?;
-    let Some(arr) = doc
-        .get_mut("treesitter")
-        .and_then(|t| t.as_table_mut())
-        .and_then(|t| t.get_mut("languages"))
-        .and_then(|l| l.as_array_mut())
-    else {
-        return Ok(false);
-    };
-    let before = arr.len();
-    arr.retain(|v| v.as_str() != Some(lang));
-    if arr.len() != before {
-        std::fs::write(&target, doc.to_string())?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1756,52 +1661,6 @@ enabled = false
         assert!(cfg.treesitter.languages.is_empty());
         assert!(cfg.treesitter.parser_dirs.is_empty());
         assert!(cfg.treesitter.query_dirs.is_empty());
-    }
-
-    #[test]
-    fn add_and_remove_treesitter_language_preserves_comments_and_follows_imports() {
-        // 1. Missing config.toml creates one cleanly
-        let dir1 = tempfile::tempdir().unwrap();
-        let written = add_treesitter_language(dir1.path(), "rust").unwrap();
-        assert_eq!(written, dir1.path().join("config.toml"));
-        let cfg1 = EditorConfig::from_dir(dir1.path()).unwrap();
-        assert_eq!(cfg1.treesitter.languages, vec!["rust"]);
-
-        // 2. Flat config.toml preserves comments and deduplicates
-        let dir2 = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir2.path().join("config.toml"),
-            "# My custom header\n[treesitter]\n# Languages comment\nlanguages = [\"lua\"]\n",
-        )
-        .unwrap();
-        add_treesitter_language(dir2.path(), "rust").unwrap();
-        add_treesitter_language(dir2.path(), "rust").unwrap();
-        let raw2 = std::fs::read_to_string(dir2.path().join("config.toml")).unwrap();
-        assert!(raw2.contains("# My custom header"));
-        assert!(raw2.contains("# Languages comment"));
-        let cfg2 = EditorConfig::from_dir(dir2.path()).unwrap();
-        assert_eq!(cfg2.treesitter.languages, vec!["lua", "rust"]);
-
-        // 3. Imported config/treesitter.toml is updated in-place
-        let dir3 = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir3.path().join("config")).unwrap();
-        std::fs::write(
-            dir3.path().join("config.toml"),
-            "imports = [\"config/treesitter.toml\"]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir3.path().join("config/treesitter.toml"),
-            "# TS config\n[treesitter]\nlanguages = []\n",
-        )
-        .unwrap();
-        let target3 = add_treesitter_language(dir3.path(), "zig").unwrap();
-        assert_eq!(target3, dir3.path().join("config/treesitter.toml"));
-        let cfg3 = EditorConfig::from_dir(dir3.path()).unwrap();
-        assert_eq!(cfg3.treesitter.languages, vec!["zig"]);
-        assert!(remove_treesitter_language(dir3.path(), "zig").unwrap());
-        let cfg3_after = EditorConfig::from_dir(dir3.path()).unwrap();
-        assert!(cfg3_after.treesitter.languages.is_empty());
     }
 
     #[test]

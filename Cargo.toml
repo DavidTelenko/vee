@@ -84,7 +84,6 @@ url = "2.5"
 cc = "1"
 libc = "0.2"
 tar = "0.4"
-toml_edit = "0.22"
 tree-sitter = { path = "vendor/tree-sitter/lib" }
 tree-sitter-generate = { path = "vendor/tree-sitter/cli/generate" }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
