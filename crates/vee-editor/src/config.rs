@@ -518,19 +518,96 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Expands `%VAR%`, `${VAR}`, and `$VAR` environment variables in `s` when set and non-empty.
+/// Unknown or unset variables are preserved verbatim.
+fn expand_env_vars(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = s[i + 1..].find('%') {
+                let name = &s[i + 1..i + 1 + rel_end];
+                if !name.is_empty()
+                    && !name.contains('/')
+                    && !name.contains('\\')
+                    && let Ok(val) = std::env::var(name)
+                    && !val.is_empty()
+                {
+                    out.push_str(&val);
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = s[i + 2..].find('}') {
+                    let name = &s[i + 2..i + 2 + rel_end];
+                    if !name.is_empty()
+                        && let Ok(val) = std::env::var(name)
+                        && !val.is_empty()
+                    {
+                        out.push_str(&val);
+                        i += rel_end + 3;
+                        continue;
+                    }
+                }
+            } else if i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+            {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let name = &s[start..end];
+                if let Ok(val) = std::env::var(name)
+                    && !val.is_empty()
+                {
+                    out.push_str(&val);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Expands leading `~` and environment variables (`%VAR%`, `$VAR`, `${VAR}`),
+/// normalizing `/` separators to `\` on Windows.
+pub fn expand_path_vars(path: &Path) -> PathBuf {
+    let tilde_expanded = expand_tilde(path);
+    let Some(s) = tilde_expanded.to_str() else {
+        return tilde_expanded;
+    };
+    let expanded = expand_env_vars(s);
+    #[cfg(windows)]
+    {
+        PathBuf::from(expanded.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(expanded)
+    }
+}
+
 fn resolve_binary_in_dirs(command: &str, bin_dirs: &[PathBuf]) -> PathBuf {
-    let expanded = expand_tilde(Path::new(command));
+    let expanded = expand_path_vars(Path::new(command));
     // If user provided an explicit path (absolute or relative with separator), honor it directly.
     if expanded.is_absolute() || command.contains('/') || command.contains('\\') {
         return expanded;
     }
     // Search configured bin_dirs (e.g. Mason bin) in order.
     for dir in bin_dirs {
-        let base_dir = expand_tilde(dir);
-        let candidate = base_dir.join(command);
-        if candidate.is_file() {
-            return candidate;
-        }
+        let base_dir = expand_path_vars(dir);
+        // On Windows, prefer executable extensions (.exe/.cmd/.bat) before an extensionless
+        // file (e.g. a POSIX shell shim sitting beside a .cmd wrapper).
         #[cfg(windows)]
         if Path::new(command).extension().is_none() {
             for ext in ["exe", "cmd", "bat"] {
@@ -539,6 +616,10 @@ fn resolve_binary_in_dirs(command: &str, bin_dirs: &[PathBuf]) -> PathBuf {
                     return win_candidate;
                 }
             }
+        }
+        let candidate = base_dir.join(command);
+        if candidate.is_file() {
+            return candidate;
         }
     }
     // Fall back to PATH lookup by returning the bare command name.
@@ -1640,12 +1721,22 @@ enabled = false
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml");
         let cfg = EditorConfig::from_file(&path).expect("runtime/config.toml must parse");
         assert!(cfg.lsp.enabled);
-        assert!(cfg.lsp.bin_dirs.is_empty());
+        assert!(
+            cfg.lsp
+                .bin_dirs
+                .iter()
+                .any(|p| p == Path::new("%LOCALAPPDATA%/nvim-data/mason/bin"))
+        );
         assert!(cfg.lsp.servers.contains_key("rust"));
         assert!(cfg.lsp.servers.contains_key("lua"));
         assert!(cfg.format.enabled);
         assert!(cfg.format.on_save);
-        assert!(cfg.format.bin_dirs.is_empty());
+        assert!(
+            cfg.format
+                .bin_dirs
+                .iter()
+                .any(|p| p == Path::new("%LOCALAPPDATA%/nvim-data/mason/bin"))
+        );
         assert!(cfg.format.formatters.contains_key("rust"));
         assert!(cfg.format.formatters.contains_key("lua"));
         assert!(cfg.treesitter.languages.is_empty());
@@ -1823,5 +1914,73 @@ on_save = false
         };
         assert_eq!(lsp.resolve_binary("my-lsp"), fake_exe);
         assert_eq!(lsp.resolve_binary("my-fmt"), fake_cmd);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_binary_prefers_windows_extensions_over_extensionless_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let posix_shim = dir.path().join("prettier");
+        let win_shim = dir.path().join("prettier.cmd");
+        std::fs::write(&posix_shim, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&win_shim, b"@echo off\r\n").unwrap();
+
+        let fmt = FormatConfig {
+            bin_dirs: vec![dir.path().to_path_buf()],
+            ..FormatConfig::default()
+        };
+        assert_eq!(fmt.resolve_binary("prettier"), win_shim);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_binary_handles_forward_slash_bin_dirs_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_cmd = dir.path().join("stylua.cmd");
+        std::fs::write(&fake_cmd, b"@echo off\r\n").unwrap();
+
+        let fwd_dir = PathBuf::from(dir.path().to_string_lossy().replace('\\', "/"));
+        let fmt = FormatConfig {
+            bin_dirs: vec![fwd_dir],
+            ..FormatConfig::default()
+        };
+        let resolved = fmt.resolve_binary("stylua");
+        assert_eq!(resolved, fake_cmd);
+        assert!(
+            !resolved.to_string_lossy().contains('/'),
+            "expected normalized Windows separators, got {}",
+            resolved.display()
+        );
+    }
+
+    #[test]
+    fn expand_path_vars_expands_env_vars_and_preserves_unknown() {
+        let (var_name, expected_val) = if let Ok(v) = std::env::var("LOCALAPPDATA") {
+            ("LOCALAPPDATA", v)
+        } else if let Ok(v) = std::env::var("HOME") {
+            ("HOME", v)
+        } else {
+            return;
+        };
+
+        let win_style = format!("%{var_name}%/nvim-data/mason/bin");
+        let posix_style = format!("${var_name}/nvim-data/mason/bin");
+        let braced_style = format!("${{{var_name}}}/nvim-data/mason/bin");
+        let expected = PathBuf::from(&expected_val)
+            .join("nvim-data")
+            .join("mason")
+            .join("bin");
+
+        assert_eq!(expand_path_vars(Path::new(&win_style)), expected);
+        assert_eq!(expand_path_vars(Path::new(&posix_style)), expected);
+        assert_eq!(expand_path_vars(Path::new(&braced_style)), expected);
+
+        // Unknown env vars are preserved verbatim
+        let unknown = expand_path_vars(Path::new("%VEE_NONEXISTENT_ENV_VAR_XYZ%/bin"));
+        assert!(
+            unknown
+                .to_string_lossy()
+                .contains("%VEE_NONEXISTENT_ENV_VAR_XYZ%")
+        );
     }
 }

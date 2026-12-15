@@ -449,6 +449,7 @@ pub struct Editor {
 
     pub lsp_clients: HashMap<String, Arc<LspClient>>,
     lsp_spawning: std::collections::HashSet<String>,
+    lsp_spawn_errors: HashMap<String, String>,
     lsp_opened_docs: std::collections::HashSet<(String, PathBuf)>,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
     pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,
@@ -622,6 +623,7 @@ impl Editor {
             grapple_store: None,
             lsp_clients: HashMap::new(),
             lsp_spawning: std::collections::HashSet::new(),
+            lsp_spawn_errors: HashMap::new(),
             lsp_opened_docs: std::collections::HashSet::new(),
             lsp_events_tx,
             lsp_events_rx,
@@ -2481,6 +2483,7 @@ impl Editor {
                 }
                 LspEvent::ClientReady { language, client } => {
                     self.lsp_spawning.remove(&language);
+                    self.lsp_spawn_errors.remove(&language);
                     // Send didOpen once for any open buffers of this language (with latest text & version).
                     for b in self.buffers.values() {
                         if b.language.as_deref() == Some(language.as_str()) {
@@ -2501,8 +2504,9 @@ impl Editor {
                     }
                     self.lsp_clients.insert(language, client);
                 }
-                LspEvent::SpawnFailed { language, .. } => {
+                LspEvent::SpawnFailed { language, error } => {
                     self.lsp_spawning.remove(&language);
+                    self.lsp_spawn_errors.insert(language, error);
                 }
                 LspEvent::LogMessage(msg) => {
                     self.status_message = msg;
@@ -9474,9 +9478,14 @@ impl Editor {
             "LspInfo" => {
                 let active_lsps: Vec<String> = self.lsp_clients.keys().cloned().collect();
                 let buf_info = self.active().language.as_deref().map(|lang| {
-                    match self.config.lsp.resolve_server(lang, &self.languages) {
+                    let resolved = match self.config.lsp.resolve_server(lang, &self.languages) {
                         Some(s) => format!("{lang} -> {}", s.command.display()),
                         None => format!("{lang} -> (none)"),
+                    };
+                    if let Some(err) = self.lsp_spawn_errors.get(lang) {
+                        format!("{resolved} [failed: {err}]")
+                    } else {
+                        resolved
                     }
                 });
                 self.status_message = match (active_lsps.is_empty(), buf_info) {
@@ -9492,6 +9501,7 @@ impl Editor {
                 if let Some(lang) = self.active().language.clone() {
                     self.lsp_clients.remove(&lang);
                     self.lsp_spawning.remove(&lang);
+                    self.lsp_spawn_errors.remove(&lang);
                     let id = self.active_buffer;
                     self.ensure_lsp_for_buffer(id);
                     self.status_message = format!("LSP restarting for {lang}");
@@ -9503,6 +9513,7 @@ impl Editor {
                 if let Some(lang) = self.active().language.clone() {
                     self.lsp_clients.remove(&lang);
                     self.lsp_spawning.remove(&lang);
+                    self.lsp_spawn_errors.remove(&lang);
                     let id = self.active_buffer;
                     self.ensure_lsp_for_buffer(id);
                     self.status_message = format!("LSP restarting for {lang}");
@@ -9625,6 +9636,7 @@ impl Editor {
         // Reset LSP clients/caches (old child processes terminate via kill_on_drop)
         self.lsp_clients.clear();
         self.lsp_spawning.clear();
+        self.lsp_spawn_errors.clear();
         self.lsp_opened_docs.clear();
         self.hover_cache.clear();
         self.hover_in_flight = None;

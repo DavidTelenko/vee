@@ -275,4 +275,32 @@ mod tests {
         buf.apply_transaction(tx, "format", Assoc::Before);
         assert_eq!(buf.text(), modified);
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_external_formatter_executes_cmd_shim() {
+        let tmp = std::env::temp_dir().join(format!("vee-fmt-cmd-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let shim = tmp.join("fake-mason-fmt.cmd");
+        // Mimic a Mason .cmd wrapper that forwards args and emits formatted stdout
+        std::fs::write(
+            &shim,
+            "@ECHO off\r\nECHO formatted:%~1\r\n",
+        )
+        .unwrap();
+
+        let spec = FormatterSpec::new(
+            shim.to_string_lossy().into_owned(),
+            vec!["{path}".to_string()],
+        );
+        let out = run_external_formatter_for_path(
+            &spec,
+            "raw input\n",
+            Some(Path::new("demo.lua")),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(out.trim(), "formatted:demo.lua");
+    }
 }
