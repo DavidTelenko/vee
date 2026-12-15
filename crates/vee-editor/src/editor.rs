@@ -238,6 +238,7 @@ pub struct GitJobState {
     pub started_at: std::time::Instant,
     pub label: String,
     pub output_buf: BufferId,
+    pub use_editor_shim: bool,
 }
 
 /// Cached LSP hover result keyed by `(buffer_id, buffer_version)` and `(range | (line, col))`.
@@ -426,6 +427,7 @@ pub struct Editor {
     git_shim_tx: mpsc::UnboundedSender<EditorShimRequest>,
     git_shim_rx: mpsc::UnboundedReceiver<EditorShimRequest>,
     pub(crate) git_editor_sessions: HashMap<BufferId, std::sync::mpsc::SyncSender<i32>>,
+    git_closed_commit_buffers: Vec<BufferId>,
     git_editor_exe_override: Option<PathBuf>,
     /// Active background streaming git jobs (`:Git ...`, commit, push, pull, fetch, rebase).
     pub(crate) git_active_jobs: HashMap<u64, GitJobState>,
@@ -610,6 +612,7 @@ impl Editor {
             git_shim_tx,
             git_shim_rx,
             git_editor_sessions: HashMap::new(),
+            git_closed_commit_buffers: Vec::new(),
             git_editor_exe_override: None,
             git_active_jobs: HashMap::new(),
             git_next_job_id: 1,
@@ -677,6 +680,101 @@ impl Editor {
         self.buffers.insert(id, buf);
         self.buffer_order.push(id);
         id
+    }
+
+    /// Removes `id` from `self.buffers` and purges all per-buffer metadata and caches.
+    /// Callers must ensure no window still displays `id` before invoking this.
+    pub(crate) fn purge_buffer_metadata(&mut self, id: BufferId) {
+        let removed = self.buffers.remove(&id);
+        self.buffer_order.retain(|&b| b != id);
+        if self.previous_buffer == Some(id) {
+            self.previous_buffer = None;
+        }
+        let mut new_jump_idx = self.jump_index;
+        let mut write = 0usize;
+        for read in 0..self.jumplist.len() {
+            if self.jumplist[read].0 == id {
+                if read < new_jump_idx {
+                    new_jump_idx = new_jump_idx.saturating_sub(1);
+                }
+            } else {
+                self.jumplist[write] = self.jumplist[read];
+                write += 1;
+            }
+        }
+        self.jumplist.truncate(write);
+        self.jump_index = new_jump_idx.min(self.jumplist.len());
+
+        let mut new_hist_idx = self.buffer_history_idx;
+        let mut hwrite = 0usize;
+        for read in 0..self.buffer_history.len() {
+            if self.buffer_history[read] == id {
+                if read < new_hist_idx {
+                    new_hist_idx = new_hist_idx.saturating_sub(1);
+                }
+            } else {
+                self.buffer_history[hwrite] = self.buffer_history[read];
+                hwrite += 1;
+            }
+        }
+        self.buffer_history.truncate(hwrite);
+        self.buffer_history_idx = if self.buffer_history.is_empty() {
+            0
+        } else {
+            new_hist_idx.min(self.buffer_history.len() - 1)
+        };
+
+        self.buffer_jumplists.remove(&id);
+        self.buffer_mtimes.remove(&id);
+        self.last_edit_at.remove(&id);
+        self.buffer_w12_mtimes.remove(&id);
+        if self.saved_multicursors.as_ref().is_some_and(|(b, _)| *b == id) {
+            self.saved_multicursors = None;
+        }
+        if self.yank_highlight.as_ref().is_some_and(|(b, _, _)| *b == id) {
+            self.yank_highlight = None;
+        }
+        if self.search_origin.as_ref().is_some_and(|(b, _, _, _)| *b == id) {
+            self.search_origin = None;
+        }
+        self.oil_views.remove(&id);
+        self.archive_views.remove(&id);
+        if self.pending_oil_ops.as_ref().is_some_and(|(b, _)| *b == id) {
+            self.pending_oil_ops = None;
+        }
+        if self.quickfix_buffer == Some(id) {
+            self.quickfix_buffer = None;
+        }
+        self.git_status_views.remove(&id);
+        self.git_hunks.remove(&id);
+        self.git_base_cache.remove(&id);
+        self.git_editor_sessions.remove(&id);
+        self.git_closed_commit_buffers.retain(|&b| b != id);
+        self.undotree_maps.remove(&id);
+        self.syntax_states.remove(&id);
+        self.highlight_cache.remove(&id);
+        self.format_in_flight.remove(&id);
+        if self.cmp_lsp_pending.as_ref().is_some_and(|p| p.0 == id) {
+            self.cmp_lsp_pending = None;
+        }
+        self.hover_cache.retain(|entry| entry.buffer_id != id);
+
+        if let Some(buf) = removed
+            && let BufferKind::File(path) = buf.kind
+        {
+            let matching_keys: Vec<(String, PathBuf)> = self
+                .lsp_opened_docs
+                .iter()
+                .filter(|(_, p)| p == &path)
+                .cloned()
+                .collect();
+            for (lang, p) in matching_keys {
+                self.lsp_opened_docs.remove(&(lang.clone(), p.clone()));
+                if let Some(client) = self.lsp_clients.get(&lang) {
+                    let _ = client.did_close(&p);
+                }
+            }
+        }
     }
 
     pub fn switch_buffer(&mut self, id: BufferId) {
@@ -2760,6 +2858,7 @@ impl Editor {
                 started_at: std::time::Instant::now(),
                 label: title.clone(),
                 output_buf: out_buf,
+                use_editor_shim,
             },
         );
         self.status_message = format!("{title}...");
@@ -2827,6 +2926,18 @@ impl Editor {
     /// Notifies a pending `GIT_EDITOR` shim session (if any) for `buf_id` with `exit_code`.
     pub(crate) fn notify_git_editor_session(&mut self, buf_id: BufferId, exit_code: i32) -> bool {
         if let Some(tx) = self.git_editor_sessions.remove(&buf_id) {
+            if exit_code == 0
+                && self.buffers.get(&buf_id).is_some_and(|b| {
+                    matches!(
+                        &b.kind,
+                        BufferKind::File(p)
+                            if p.file_name().and_then(|n| n.to_str()) == Some("COMMIT_EDITMSG")
+                    )
+                })
+                && !self.git_closed_commit_buffers.contains(&buf_id)
+            {
+                self.git_closed_commit_buffers.push(buf_id);
+            }
             let _ = tx.send(exit_code);
             true
         } else {
@@ -2907,7 +3018,22 @@ impl Editor {
                 exit_code,
                 auto_close_on_success,
             } => {
-                let out_buf = self.git_active_jobs.remove(&job_id).map(|s| s.output_buf);
+                let job_state = self.git_active_jobs.remove(&job_id);
+                let out_buf = job_state.as_ref().map(|s| s.output_buf);
+                let used_editor_shim = job_state.as_ref().is_some_and(|s| s.use_editor_shim);
+                if used_editor_shim {
+                    let pending_commit_bufs: Vec<BufferId> =
+                        self.git_closed_commit_buffers.drain(..).collect();
+                    if exit_code == 0 {
+                        for bid in pending_commit_bufs {
+                            if !self.windows.is_buffer_visible(bid)
+                                && !self.git_editor_sessions.contains_key(&bid)
+                            {
+                                self.purge_buffer_metadata(bid);
+                            }
+                        }
+                    }
+                }
                 let last_line = out_buf
                     .and_then(|bid| self.buffers.get(&bid))
                     .and_then(|b| {

@@ -51,6 +51,7 @@ async fn interactive_commit_opens_regular_file_buffer_and_commits_on_x() {
 
     // Wait for `git commit` to invoke `vee --editor-shim` and open COMMIT_EDITMSG
     assert!(ed.wait_for_git_editor_request().await);
+    let commit_buf_id = ed.active_buffer;
     assert!(
         matches!(&ed.active().kind, BufferKind::File(p) if p.file_name().and_then(|n| n.to_str()) == Some("COMMIT_EDITMSG")),
         "expected regular COMMIT_EDITMSG file buffer, got {:?}",
@@ -78,6 +79,15 @@ async fn interactive_commit_opens_regular_file_buffer_and_commits_on_x() {
         has_output_win.is_none(),
         "output split should auto-close on exit 0"
     );
+    assert!(
+        !ed.buffers.contains_key(&commit_buf_id),
+        "COMMIT_EDITMSG buffer should be deleted after successful commit"
+    );
+    assert!(
+        !ed.buffer_order.contains(&commit_buf_id),
+        "COMMIT_EDITMSG buffer should be removed from buffer_order after successful commit"
+    );
+    assert_ne!(ed.previous_buffer, Some(commit_buf_id));
 
     let log = vee_git::run_git(root, &["log", "-1", "--pretty=%s"]).unwrap();
     assert_eq!(log.trim(), "feat: interactive commit via shim");
@@ -100,9 +110,14 @@ async fn interactive_commit_q_aborts_empty_and_cq_aborts_amend() {
     std::fs::write(&file, "v2\n").unwrap();
     send_keys(&mut ed, &[key('R'), key('s'), key('c'), key('c')]).await;
     assert!(ed.wait_for_git_editor_request().await);
+    let aborted_commit_buf = ed.active_buffer;
     ed.execute_ex_command("q").await;
     assert!(!ed.should_quit);
     ed.wait_for_git_jobs().await;
+    assert!(
+        ed.buffers.contains_key(&aborted_commit_buf),
+        "COMMIT_EDITMSG buffer should be preserved when commit fails"
+    );
     let err_out = ed.windows.find_window(|w| {
         ed.buffers
             .get(&w.buffer)
