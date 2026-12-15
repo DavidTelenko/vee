@@ -5,12 +5,12 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+cc.workspace = true
 flate2.workspace = true
 ropey.workspace = true
 tar.workspace = true
 tree-sitter.workspace = true
 tree-sitter-generate.workspace = true
-tree-sitter-loader.workspace = true
 ureq.workspace = true
 vee-core.workspace = true
 

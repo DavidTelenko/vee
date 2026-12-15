@@ -2,11 +2,14 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
 use flate2::read::GzDecoder;
 use tar::Archive;
-use tree_sitter_loader::{CompileConfig, Loader};
+
+const BUILD_TARGET: &str = env!("VEE_BUILD_TARGET");
+const BUILD_HOST: &str = env!("VEE_BUILD_HOST");
 
 pub const DEFAULT_QUERIES_REPO: &str = "nvim-treesitter/nvim-treesitter";
 pub const DEFAULT_QUERIES_BRANCH: &str = "main";
@@ -427,7 +430,8 @@ fn download_and_extract_tarball(urls: &[String], dest_dir: &Path) -> Result<Path
 }
 
 /// Ensures `src/parser.c` exists (generating from `grammar.json` via bundled `tree-sitter-generate`
-/// if necessary) and compiles it into `output_path` using bundled `tree-sitter-loader`.
+/// if necessary) and compiles it (+ optional `scanner.c`/`scanner.cc`/`scanner.cpp`) into
+/// `output_path` using `cc::Build`.
 pub fn compile_parser_from_source(
     lang: &str,
     src_dir: &Path,
@@ -462,17 +466,180 @@ pub fn compile_parser_from_source(
         fs::create_dir_all(parent)?;
     }
 
-    let parser_dir = output_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let loader = Loader::with_parser_lib_path(parser_dir);
-    let mut config = CompileConfig::new(src_dir, None, Some(output_path.to_path_buf()));
-    config.name = lang.to_string();
-    loader
-        .load_language_at_path_with_name(config)
-        .map_err(|e| anyhow!("failed to compile {lang} parser: {e}"))?;
-    Ok(())
+    let scanner_c = src_dir.join("scanner.c");
+    let scanner_cc = ["scanner.cc", "scanner.cpp"]
+        .into_iter()
+        .map(|f| src_dir.join(f))
+        .find(|p| p.is_file());
+
+    if let Some(cpp_scanner) = scanner_cc {
+        compile_with_cpp_scanner(lang, src_dir, &parser_c, &cpp_scanner, output_path)
+    } else {
+        let scanner_opt = scanner_c.is_file().then_some(scanner_c.as_path());
+        compile_c_shared_lib(lang, src_dir, &parser_c, scanner_opt, output_path)
+    }
+}
+
+fn new_cc_build(src_dir: &Path, cpp: bool) -> cc::Build {
+    let mut cfg = cc::Build::new();
+    cfg.cargo_metadata(false)
+        .cargo_warnings(false)
+        .target(BUILD_TARGET)
+        .host(BUILD_HOST)
+        .cpp(cpp)
+        .opt_level(2)
+        .extra_warnings(false)
+        .include(src_dir);
+    if cpp {
+        cfg.std("c++14");
+    } else {
+        cfg.std("c11");
+    }
+    cfg
+}
+
+fn run_compiler(lang: &str, mut cmd: Command) -> Result<()> {
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed to execute C/C++ compiler for {lang}: {cmd:?}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "failed to compile {lang} parser.\nStdout: {}\nStderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+fn compile_c_shared_lib(
+    lang: &str,
+    src_dir: &Path,
+    parser_c: &Path,
+    scanner_c: Option<&Path>,
+    output_path: &Path,
+) -> Result<()> {
+    let mut cfg = new_cc_build(src_dir, false);
+    cfg.file(parser_c);
+    if let Some(sc) = scanner_c {
+        cfg.file(sc);
+    }
+    let compiler = cfg.get_compiler();
+    let mut cmd = Command::new(compiler.path());
+    cmd.args(compiler.args());
+    for (k, v) in compiler.get_envs() {
+        cmd.env(k, v);
+    }
+    if compiler.is_like_msvc() {
+        let out = format!("-out:{}", output_path.to_string_lossy());
+        cmd.arg("-LD")
+            .arg("-utf-8")
+            .args(cfg.get_files())
+            .arg("-link")
+            .arg(out);
+    } else {
+        cmd.arg("-Werror=implicit-function-declaration");
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            cmd.arg("-dynamiclib").arg("-UTREE_SITTER_REUSE_ALLOCATOR");
+        } else {
+            cmd.arg("-shared");
+            if !cfg!(windows) {
+                cmd.arg("-fPIC");
+            }
+        }
+        cmd.args(cfg.get_files()).arg("-o").arg(output_path);
+    }
+    run_compiler(lang, cmd)
+}
+
+fn compile_with_cpp_scanner(
+    lang: &str,
+    src_dir: &Path,
+    parser_c: &Path,
+    scanner_cpp: &Path,
+    output_path: &Path,
+) -> Result<()> {
+    let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+    let parser_obj = src_dir.join(format!("parser.{obj_ext}"));
+    let scanner_obj = src_dir.join(format!("scanner.{obj_ext}"));
+
+    // 1. Compile parser.c as C11
+    let c_cfg = new_cc_build(src_dir, false);
+    let c_compiler = c_cfg.get_compiler();
+    let mut c_cmd = Command::new(c_compiler.path());
+    c_cmd.args(c_compiler.args());
+    for (k, v) in c_compiler.get_envs() {
+        c_cmd.env(k, v);
+    }
+    if c_compiler.is_like_msvc() {
+        c_cmd
+            .arg("-utf-8")
+            .arg("-c")
+            .arg(parser_c)
+            .arg(format!("-Fo:{}", parser_obj.to_string_lossy()));
+    } else {
+        if !cfg!(windows) {
+            c_cmd.arg("-fPIC");
+        }
+        c_cmd.arg("-c").arg(parser_c).arg("-o").arg(&parser_obj);
+    }
+    run_compiler(lang, c_cmd)?;
+
+    // 2. Compile scanner.cc/.cpp as C++14 and link shared library
+    let cpp_cfg = new_cc_build(src_dir, true);
+    let cpp_compiler = cpp_cfg.get_compiler();
+    let mut cpp_cmd = Command::new(cpp_compiler.path());
+    cpp_cmd.args(cpp_compiler.args());
+    for (k, v) in cpp_compiler.get_envs() {
+        cpp_cmd.env(k, v);
+    }
+    if cpp_compiler.is_like_msvc() {
+        cpp_cmd
+            .arg("-utf-8")
+            .arg("-c")
+            .arg(scanner_cpp)
+            .arg(format!("-Fo:{}", scanner_obj.to_string_lossy()));
+        run_compiler(lang, cpp_cmd)?;
+
+        let mut link_cmd = Command::new(cpp_compiler.path());
+        for (k, v) in cpp_compiler.get_envs() {
+            link_cmd.env(k, v);
+        }
+        link_cmd
+            .arg("-LD")
+            .arg(&parser_obj)
+            .arg(&scanner_obj)
+            .arg("-link")
+            .arg(format!("-out:{}", output_path.to_string_lossy()));
+        run_compiler(lang, link_cmd)
+    } else {
+        if !cfg!(windows) {
+            cpp_cmd.arg("-fPIC");
+        }
+        cpp_cmd
+            .arg("-c")
+            .arg(scanner_cpp)
+            .arg("-o")
+            .arg(&scanner_obj);
+        run_compiler(lang, cpp_cmd)?;
+
+        let mut link_cmd = Command::new(cpp_compiler.path());
+        for (k, v) in cpp_compiler.get_envs() {
+            link_cmd.env(k, v);
+        }
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            link_cmd.arg("-dynamiclib");
+        } else {
+            link_cmd.arg("-shared");
+        }
+        link_cmd
+            .arg(&parser_obj)
+            .arg(&scanner_obj)
+            .arg("-o")
+            .arg(output_path);
+        run_compiler(lang, link_cmd)
+    }
 }
 
 /// Parses `; inherits: a,b,(c)` from the first line of a Tree-sitter query file.
