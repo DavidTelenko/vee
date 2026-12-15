@@ -103,3 +103,15 @@ vee-lsp = { path = "crates/vee-lsp" }
 vee-format = { path = "crates/vee-format" }
 vee-ui = { path = "crates/vee-ui" }
 vee-editor = { path = "crates/vee-editor" }
+
+# `fff-search` monomorphizes dozens of `#[inline(always)]` `neo_frizbee` SIMD
+# variants into a single ~24 MiB codegen unit, stalling single-threaded LLVM
+# optimization (>120s in release, ~23s + 656 MiB debuginfo in dev). Keeping
+# `fff-search` at `opt-level = 0` (release) and `debug = 0` (dev) avoids the
+# bottleneck while `fff-grep`, `regex`, `memchr`, `ignore`, `git2`, `blake3`,
+# `rayon`, and all workspace crates remain fully optimized.
+[profile.dev.package.fff-search]
+debug = 0
+
+[profile.release.package.fff-search]
+opt-level = 0
