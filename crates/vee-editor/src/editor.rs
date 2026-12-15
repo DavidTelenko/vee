@@ -10371,6 +10371,8 @@ impl Editor {
             }
             "bn" | "bnext" => self.cycle_buffer(1),
             "bp" | "bprev" => self.cycle_buffer(-1),
+            "bd" | "bdelete" => self.delete_buffer(arg, false),
+            "bd!" | "bdelete!" => self.delete_buffer(arg, true),
             "%bd" => self.close_all_buffers(),
             "only" | "on" => self.window_only(),
             "theme" | "colorscheme" | "colo" => {
@@ -13487,6 +13489,123 @@ impl Editor {
             self.last_search_forward = forward;
             self.search_next(forward);
         }
+    }
+
+    fn is_user_buffer(&self, id: BufferId) -> bool {
+        self.buffers.get(&id).is_some_and(|b| {
+            !matches!(
+                b.kind,
+                BufferKind::FinderPrompt
+                    | BufferKind::FinderResults
+                    | BufferKind::FinderPreview
+                    | BufferKind::CommandWindow
+            )
+        })
+    }
+
+    /// Deletes (closes) the active buffer or the buffer specified by `arg` (`:bd` / `:bdelete`).
+    pub fn delete_buffer(&mut self, arg: &str, force: bool) {
+        let trimmed = arg.trim();
+        let target_id = if trimmed.is_empty() {
+            self.active_buffer
+        } else if let Ok(num) = trimmed.parse::<usize>() {
+            let candidate = BufferId(num);
+            if self.buffers.contains_key(&candidate) {
+                candidate
+            } else {
+                self.status_message = format!("E94: No matching buffer for {trimmed}");
+                return;
+            }
+        } else {
+            let found = self.buffer_order.iter().copied().find(|&id| {
+                self.buffers.get(&id).is_some_and(|b| match &b.kind {
+                    BufferKind::File(p) => {
+                        let s = p.to_string_lossy();
+                        s == trimmed
+                            || p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n == trimmed)
+                            || s.ends_with(trimmed)
+                    }
+                    _ => b.kind.display_name() == trimmed,
+                })
+            });
+            match found {
+                Some(id) => id,
+                None => {
+                    self.status_message = format!("E94: No matching buffer for {trimmed}");
+                    return;
+                }
+            }
+        };
+
+        if !force && self.buffers.get(&target_id).is_some_and(|b| b.dirty) {
+            self.status_message = format!(
+                "E89: No write since last change for buffer {} (add ! to override)",
+                target_id.0
+            );
+            return;
+        }
+
+        if self.git_editor_sessions.contains_key(&target_id) {
+            self.notify_git_editor_session(target_id, 0);
+        }
+
+        // Pick a replacement user buffer before removing `target_id`
+        let replacement_id = self
+            .previous_buffer
+            .filter(|&id| id != target_id && self.is_user_buffer(id))
+            .or_else(|| {
+                self.buffer_history
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| id != target_id && self.is_user_buffer(id))
+            })
+            .or_else(|| {
+                let idx = self
+                    .buffer_order
+                    .iter()
+                    .position(|&id| id == target_id)
+                    .unwrap_or(0);
+                if idx > 0 {
+                    self.buffer_order[..idx]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&id| id != target_id && self.is_user_buffer(id))
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    self.buffer_order
+                        .iter()
+                        .copied()
+                        .find(|&id| id != target_id && self.is_user_buffer(id))
+                })
+            })
+            .unwrap_or_else(|| self.create_buffer(BufferKind::Scratch("[No Name]".into()), ""));
+
+        // Close split windows showing `target_id` while multiple windows exist
+        while self.windows.window_count() > 1 {
+            let Some(win_id) = self.windows.find_window(|w| w.buffer == target_id) else {
+                break;
+            };
+            if !self.windows.close_window(win_id) {
+                break;
+            }
+        }
+        // If any remaining window still displays `target_id`, switch it to `replacement_id`
+        for win in self.windows.windows.values_mut() {
+            if win.buffer == target_id {
+                win.buffer = replacement_id;
+            }
+        }
+
+        self.active_buffer = self.windows.active_window().buffer;
+        self.purge_buffer_metadata(target_id);
+        self.check_git_index_changed();
+        self.status_message = format!("Deleted buffer {}", target_id.0);
     }
 
     fn cycle_buffer(&mut self, delta: isize) {
@@ -17917,6 +18036,59 @@ mod tests {
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
         assert!(ed.incsearch_matches.is_empty());
         assert_eq!(ed.active().text(), "qux_1 bar qux_2\nqux_3 baz\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_bdelete_closes_buffers_guards_dirty_and_handles_splits_and_last_buffer() {
+        let dir = tempdir().unwrap();
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        std::fs::write(&file_a, "alpha\n").unwrap();
+        std::fs::write(&file_b, "beta\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let scratch_id = ed.active_buffer;
+        let a_id = ed.open_path(&file_a).await.unwrap();
+        let b_id = ed.open_path(&file_b).await.unwrap();
+
+        // 1. Delete background scratch buffer by numeric ID without changing active buffer
+        ed.execute_ex_command(&format!("bd {}", scratch_id.0)).await;
+        assert!(!ed.buffers.contains_key(&scratch_id));
+        assert_eq!(ed.active_buffer, b_id);
+
+        // 2. Dirty buffer refuses `:bd`, succeeds with `:bd!`
+        ed.active_mut().dirty = true;
+        ed.execute_ex_command("bd").await;
+        assert!(ed.buffers.contains_key(&b_id));
+        assert!(ed.status_message.contains("E89"));
+
+        ed.execute_ex_command("bd!").await;
+        assert!(!ed.buffers.contains_key(&b_id));
+        assert!(!ed.buffer_order.contains(&b_id));
+        assert_eq!(ed.active_buffer, a_id);
+
+        // 3. Open b again in a split, then `:bd` closes the split and deletes b
+        let b2_id = ed.open_path(&file_b).await.unwrap();
+        ed.window_split(SplitDirection::Vertical, SplitPlacement::After, Some(a_id));
+        assert_eq!(ed.windows.window_count(), 2);
+        ed.execute_ex_command(&format!("bd {}", b2_id.0)).await;
+        assert!(!ed.buffers.contains_key(&b2_id));
+        assert_eq!(ed.windows.window_count(), 1);
+        assert_eq!(ed.active_buffer, a_id);
+
+        // 4. Deleting the last remaining buffer creates a fresh empty `[No Name]` buffer
+        ed.execute_ex_command("bd").await;
+        assert!(!ed.buffers.contains_key(&a_id));
+        assert_eq!(ed.buffers.len(), 1);
+        assert_eq!(ed.active().kind.display_name(), "[No Name]");
+        assert!(!ed.should_quit);
     }
 
     #[tokio::test]
