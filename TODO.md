@@ -1,7 +1,7 @@
 # TODO
 
 - [x] fix: build takes a lot of time on 315/317 (fff-search)
-- [ ] feat: Implement `:wa` (write all) command. If lsp or user changed a lot of files we need to be able to save all of them.
+- [x] feat: Implement `:wa` (write all) command. If lsp or user changed a lot of files we need to be able to save all of them.
 - [x] fix: In oil buffer I cannot delete empty lines in insert mode with backspace.
 - [ ] feat: when `:<command>` does not exist, notify user about it.
 

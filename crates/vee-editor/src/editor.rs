@@ -328,6 +328,12 @@ enum TreeSitterAsyncEvent {
     Install(InstallEvent),
 }
 
+enum SaveFileOutcome {
+    Written { target: PathBuf, bytes: usize },
+    Conflict,
+    Error(String),
+}
+
 pub struct Editor {
     pub config: EditorConfig,
     pub languages: LanguagesConfig,
@@ -10297,6 +10303,24 @@ impl Editor {
                 self.save_active_buffer_with((!arg.is_empty()).then_some(arg), force)
                     .await
             }
+            "wa" | "wall" | "wa!" | "wall!" => {
+                let force = cmd.ends_with('!');
+                self.save_all_buffers(force).await;
+            }
+            "wqa" | "wqall" | "wqa!" | "wqall!" | "xa" | "xall" | "xa!" | "xall!" => {
+                let force = cmd.ends_with('!');
+                let written = self.save_all_buffers(force).await;
+                for bid in written {
+                    self.flush_pending_format(bid).await;
+                }
+                if force {
+                    self.should_quit = true;
+                } else if let Some(dirty_id) = self.first_dirty_buffer() {
+                    self.refuse_quit_for_dirty(dirty_id);
+                } else {
+                    self.should_quit = true;
+                }
+            }
             "update" => {
                 if self.active().dirty {
                     self.save_active_buffer(None).await;
@@ -10813,7 +10837,13 @@ impl Editor {
     /// Removes trailing spaces and tabs from every line in the active buffer as one undoable transaction.
     /// Returns the number of lines modified.
     pub fn trim_trailing_whitespace_in_active_buffer(&mut self) -> usize {
-        let buf = self.active();
+        self.trim_trailing_whitespace_in_buffer(self.active_buffer)
+    }
+
+    pub fn trim_trailing_whitespace_in_buffer(&mut self, id: BufferId) -> usize {
+        let Some(buf) = self.buffers.get(&id) else {
+            return 0;
+        };
         let total = buf.line_count();
         let mut changes = Vec::new();
         for l in 0..total {
@@ -10833,7 +10863,8 @@ impl Editor {
         }
         let count = changes.len();
         if !changes.is_empty() {
-            self.apply_tx(
+            self.apply_tx_to_buffer(
+                id,
                 Transaction::from_changes(changes),
                 "trim trailing whitespace",
                 Assoc::Before,
@@ -11028,54 +11059,19 @@ impl Editor {
                 });
             }
             BufferKind::File(existing_path) => {
-                if self.config.trim_trailing_whitespace {
-                    self.trim_trailing_whitespace_in_active_buffer();
-                }
-                let target = path_override
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| existing_path.clone());
-                if !force && target == existing_path && self.changed_on_disk_since_read(id) {
-                    self.open_prompt(PromptKind::WriteConflict {
-                        buffer: id,
-                        path_override: path_override.map(str::to_string),
-                    });
-                    return;
-                }
-                let text = self.active().text();
-                match std::fs::write(&target, &text) {
-                    Ok(()) => {
-                        self.active_mut().mark_saved();
-                        if self.config.undofile
-                            && self.active().undo_tree.nodes().len() > 1
-                            && let Some(undo_dir) = self.config.resolved_undo_dir()
-                        {
-                            let undo_path = vee_core::undo_file_path_for(&undo_dir, &target);
-                            let _ = self.active().undo_tree.save_compressed(&undo_path, &text);
-                        }
-                        if let Ok(meta) = std::fs::metadata(&target)
-                            && let Ok(mtime) = meta.modified()
-                        {
-                            self.buffer_mtimes.insert(id, mtime);
-                        }
-                        self.buffer_w12_mtimes.remove(&id);
-                        self.reload_git_base_and_signs(id);
-                        let lang_opt = self.active().language.clone();
-                        if let Some(lang) = &lang_opt {
-                            if let Some(client) = self.lsp_clients.get(lang) {
-                                let _ = client.did_save(&target, Some(&text));
-                                let _ = client.did_change_watched_files(&target, 2);
-                            }
-                        }
-                        self.status_message =
-                            format!("\"{}\" {}B written", target.display(), text.len());
-                        // Non-blocking format_after_save: buffer remains 100% responsive while formatting.
-                        if let Some(lang) = lang_opt
-                            && self.config.format.should_format_on_save(&lang)
-                        {
-                            self.dispatch_format_buffer(id, true, Some(target));
-                        }
+                match self.save_file_buffer(id, &existing_path, path_override, force) {
+                    SaveFileOutcome::Written { target, bytes } => {
+                        self.status_message = format!("\"{}\" {}B written", target.display(), bytes);
                     }
-                    Err(e) => self.status_message = format!("Write error: {e}"),
+                    SaveFileOutcome::Conflict => {
+                        self.open_prompt(PromptKind::WriteConflict {
+                            buffer: id,
+                            path_override: path_override.map(str::to_string),
+                        });
+                    }
+                    SaveFileOutcome::Error(e) => {
+                        self.status_message = format!("Write error: {e}");
+                    }
                 }
             }
             BufferKind::Scratch(_) => {
@@ -11098,6 +11094,127 @@ impl Editor {
                 self.status_message = "Buffer is read-only".into();
             }
         }
+    }
+
+    fn save_file_buffer(
+        &mut self,
+        id: BufferId,
+        existing_path: &Path,
+        path_override: Option<&str>,
+        force: bool,
+    ) -> SaveFileOutcome {
+        if self.config.trim_trailing_whitespace {
+            self.trim_trailing_whitespace_in_buffer(id);
+        }
+        let target = path_override
+            .map(PathBuf::from)
+            .unwrap_or_else(|| existing_path.to_path_buf());
+        if !force && target == existing_path && self.changed_on_disk_since_read(id) {
+            return SaveFileOutcome::Conflict;
+        }
+        let Some(text) = self.buffers.get(&id).map(Buffer::text) else {
+            return SaveFileOutcome::Error("Buffer not found".into());
+        };
+        let bytes = text.len();
+        match std::fs::write(&target, &text) {
+            Ok(()) => {
+                let lang_opt = if let Some(buf) = self.buffers.get_mut(&id) {
+                    buf.mark_saved();
+                    if self.config.undofile
+                        && buf.undo_tree.nodes().len() > 1
+                        && let Some(undo_dir) = self.config.resolved_undo_dir()
+                    {
+                        let undo_path = vee_core::undo_file_path_for(&undo_dir, &target);
+                        let _ = buf.undo_tree.save_compressed(&undo_path, &text);
+                    }
+                    buf.language.clone()
+                } else {
+                    None
+                };
+                if let Ok(meta) = std::fs::metadata(&target)
+                    && let Ok(mtime) = meta.modified()
+                {
+                    self.buffer_mtimes.insert(id, mtime);
+                }
+                self.buffer_w12_mtimes.remove(&id);
+                self.reload_git_base_and_signs(id);
+                if let Some(lang) = &lang_opt {
+                    if let Some(client) = self.lsp_clients.get(lang) {
+                        let _ = client.did_save(&target, Some(&text));
+                        let _ = client.did_change_watched_files(&target, 2);
+                    }
+                }
+                // Non-blocking format_after_save: buffer remains 100% responsive while formatting.
+                if let Some(lang) = lang_opt
+                    && self.config.format.should_format_on_save(&lang)
+                {
+                    self.dispatch_format_buffer(id, true, Some(target.clone()));
+                }
+                SaveFileOutcome::Written { target, bytes }
+            }
+            Err(e) => SaveFileOutcome::Error(e.to_string()),
+        }
+    }
+
+    /// `:wa` / `:wall` / `:wa!`: writes all modified file-backed buffers.
+    pub(crate) async fn save_all_buffers(&mut self, force: bool) -> Vec<BufferId> {
+        let mut dirty_files: Vec<(BufferId, PathBuf)> = Vec::new();
+        let mut unnamed_dirty = 0usize;
+        for &bid in &self.buffer_order {
+            let Some(buf) = self.buffers.get(&bid) else {
+                continue;
+            };
+            if !buf.dirty {
+                continue;
+            }
+            match &buf.kind {
+                BufferKind::File(path) => dirty_files.push((bid, path.clone())),
+                BufferKind::Scratch(_) => unnamed_dirty += 1,
+                _ => {}
+            }
+        }
+
+        let mut written_ids = Vec::new();
+        let mut conflicts = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+
+        for (bid, path) in dirty_files {
+            match self.save_file_buffer(bid, &path, None, force) {
+                SaveFileOutcome::Written { .. } => written_ids.push(bid),
+                SaveFileOutcome::Conflict => conflicts += 1,
+                SaveFileOutcome::Error(e) => {
+                    errors.push(format!("{}: {e}", path.display()));
+                }
+            }
+        }
+
+        let mut parts = Vec::new();
+        if !written_ids.is_empty() {
+            let noun = if written_ids.len() == 1 {
+                "buffer"
+            } else {
+                "buffers"
+            };
+            parts.push(format!("Wrote {} {noun}", written_ids.len()));
+        }
+        if conflicts > 0 {
+            parts.push(format!(
+                "{conflicts} skipped (modified on disk, use :wa!)"
+            ));
+        }
+        if !errors.is_empty() {
+            parts.push(format!("{} error(s): {}", errors.len(), errors[0]));
+        }
+        if unnamed_dirty > 0 {
+            parts.push(format!("{unnamed_dirty} unnamed buffer(s) skipped"));
+        }
+
+        self.status_message = if parts.is_empty() {
+            "No modified buffers to write".into()
+        } else {
+            parts.join("; ")
+        };
+        written_ids
     }
 
     async fn format_active_buffer(&mut self, on_save: bool) -> bool {
@@ -23500,5 +23617,100 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("rust installed & parsed"));
+    }
+
+    #[tokio::test]
+    async fn e2e_wa_writes_all_dirty_buffers_and_guards_disk_conflicts() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("one.txt");
+        let f2 = dir.path().join("two.txt");
+        let f3 = dir.path().join("three.txt");
+        std::fs::write(&f1, "one\n").unwrap();
+        std::fs::write(&f2, "two\n").unwrap();
+        std::fs::write(&f3, "three\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let id1 = ed.open_path(&f1).await.unwrap();
+        let id2 = ed.open_path(&f2).await.unwrap();
+        let id3 = ed.open_path(&f3).await.unwrap();
+
+        // Modify buffers 1 and 2 (simulating multi-file edits / LSP rename); leave buffer 3 clean.
+        ed.apply_tx_to_buffer(
+            id1,
+            Transaction::from_changes(vec![Change::insert(0, "edited_")]),
+            "edit1",
+            Assoc::After,
+        );
+        ed.apply_tx_to_buffer(
+            id2,
+            Transaction::from_changes(vec![Change::insert(0, "edited_")]),
+            "edit2",
+            Assoc::After,
+        );
+        assert!(ed.buffers[&id1].dirty);
+        assert!(ed.buffers[&id2].dirty);
+        assert!(!ed.buffers[&id3].dirty);
+
+        // `:wa` writes both dirty file buffers and marks them clean.
+        ed.execute_ex_command("wa").await;
+        assert!(!ed.buffers[&id1].dirty);
+        assert!(!ed.buffers[&id2].dirty);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "edited_one\n");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "edited_two\n");
+        assert!(ed.status_message.contains("Wrote 2 buffers"));
+
+        // Running `:wa` again when nothing is dirty is a clean no-op.
+        ed.execute_ex_command("wa").await;
+        assert!(ed.status_message.contains("No modified buffers"));
+
+        // External disk change on f1 + in-memory edits on f1 & f3:
+        // `:wa` saves f3 and skips f1 with a conflict warning; `:wa!` force-writes f1.
+        ed.apply_tx_to_buffer(
+            id1,
+            Transaction::from_changes(vec![Change::insert(0, "local_")]),
+            "edit1b",
+            Assoc::After,
+        );
+        ed.apply_tx_to_buffer(
+            id3,
+            Transaction::from_changes(vec![Change::insert(0, "edited_")]),
+            "edit3",
+            Assoc::After,
+        );
+        // Simulate external modification by backdating recorded mtime.
+        ed.buffer_mtimes.insert(
+            id1,
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+        );
+
+        ed.execute_ex_command("wa").await;
+        assert!(!ed.buffers[&id3].dirty);
+        assert_eq!(std::fs::read_to_string(&f3).unwrap(), "edited_three\n");
+        assert!(ed.buffers[&id1].dirty);
+        assert!(ed.status_message.contains("Wrote 1 buffer"));
+        assert!(ed.status_message.contains("1 skipped"));
+
+        ed.execute_ex_command("wa!").await;
+        assert!(!ed.buffers[&id1].dirty);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "local_edited_one\n");
+
+        // `:wqa` writes remaining dirty buffer and sets should_quit.
+        ed.apply_tx_to_buffer(
+            id2,
+            Transaction::from_changes(vec![Change::insert(0, "final_")]),
+            "edit2b",
+            Assoc::After,
+        );
+        ed.execute_ex_command("wqa").await;
+        assert!(!ed.buffers[&id2].dirty);
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "final_edited_two\n");
+        assert!(ed.should_quit);
     }
 }
