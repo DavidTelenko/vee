@@ -451,28 +451,30 @@ impl SurroundConfig {
     }
 }
 
-/// Tree-sitter configuration (`[treesitter]` in `config.toml`), matching
-/// `~/.configs/configs/nvim/lua/plugins/core/treesitter.lua`.
+/// Tree-sitter configuration (`[treesitter]` in `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TreeSitterConfig {
-    /// Enabled Tree-sitter languages (defaults to all languages in the user's Neovim config + `toml`).
+    /// Enabled Tree-sitter languages (defaults to empty; populated automatically via `:treesitter`).
     pub languages: Vec<String>,
-    /// Extra directories searched for compiled `<lang>.so` parsers (searched before built-in defaults).
+    /// Extra directories searched for compiled `<lang>.{so,dylib,dll}` parsers (supports `~/...`).
     pub parser_dirs: Vec<PathBuf>,
-    /// Extra directories searched for `nvim-treesitter` `<lang>/<query>.scm` files.
+    /// Extra directories searched for `<lang>/<query>.scm` files (supports `~/...`).
     pub query_dirs: Vec<PathBuf>,
+    /// GitHub `owner/repo` hosting Tree-sitter queries & `parsers.lua` catalog.
+    pub queries_repo: String,
+    /// Branch/ref in `queries_repo` (default `"main"`).
+    pub queries_branch: String,
 }
 
 impl Default for TreeSitterConfig {
     fn default() -> Self {
         Self {
-            languages: vee_syntax::DEFAULT_LANGUAGES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            languages: Vec::new(),
             parser_dirs: Vec::new(),
             query_dirs: Vec::new(),
+            queries_repo: vee_syntax::DEFAULT_QUERIES_REPO.to_string(),
+            queries_branch: vee_syntax::DEFAULT_QUERIES_BRANCH.to_string(),
         }
     }
 }
@@ -481,8 +483,8 @@ impl TreeSitterConfig {
     pub fn to_syntax_config(&self) -> vee_syntax::SyntaxConfig {
         vee_syntax::SyntaxConfig {
             languages: self.languages.clone(),
-            parser_dirs: self.parser_dirs.clone(),
-            query_dirs: self.query_dirs.clone(),
+            parser_dirs: self.parser_dirs.iter().map(|p| expand_tilde(p)).collect(),
+            query_dirs: self.query_dirs.iter().map(|p| expand_tilde(p)).collect(),
         }
     }
 }
@@ -514,17 +516,6 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
-}
-
-fn default_mason_bin_dirs() -> Vec<PathBuf> {
-    #[allow(unused_mut)]
-    let mut dirs = Vec::new();
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(local).join("nvim-data/mason/bin"));
-    }
-    dirs.push(PathBuf::from("~/.local/share/nvim/mason/bin"));
-    dirs
 }
 
 fn resolve_binary_in_dirs(command: &str, bin_dirs: &[PathBuf]) -> PathBuf {
@@ -636,15 +627,14 @@ impl Default for GrappleConfig {
     }
 }
 
-/// LSP configuration (`[lsp]` in `config.toml`), piggybacking off Neovim's Mason binaries by default
-/// (`~/.local/share/nvim/mason/bin`) while letting users override binary paths per language.
+/// LSP configuration (`[lsp]` in `config.toml`).
+/// Optional extra binary directories (e.g. Mason) can be configured via `bin_dirs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LspConfig {
     /// Master switch for LSP (combined with `editor.enable_lsp`).
     pub enabled: bool,
-    /// Directories searched for LSP binaries before falling back to `PATH` (supports `~/...`).
-    /// Defaults to `["~/.local/share/nvim/mason/bin"]`.
+    /// Extra directories searched for LSP binaries before falling back to `PATH` (supports `~/...`).
     pub bin_dirs: Vec<PathBuf>,
     /// Per-language overrides under `[lsp.servers.<lang>]`. Merged on top of built-in defaults.
     pub servers: HashMap<String, LspServerConfig>,
@@ -654,7 +644,7 @@ impl Default for LspConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            bin_dirs: default_mason_bin_dirs(),
+            bin_dirs: Vec::new(),
             servers: HashMap::new(),
         }
     }
@@ -783,8 +773,7 @@ pub struct ResolvedFormatter {
     pub on_save: Option<bool>,
 }
 
-/// Formatter configuration (`[format]` in `config.toml`), mirroring `[lsp]` and piggybacking off
-/// Neovim's Mason binaries (`~/.local/share/nvim/mason/bin`) by default.
+/// Formatter configuration (`[format]` in `config.toml`), mirroring `[lsp]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FormatConfig {
@@ -796,8 +785,7 @@ pub struct FormatConfig {
     pub timeout_ms: u64,
     /// Fall back to LSP `textDocument/formatting` if no external formatter is configured or it fails.
     pub lsp_fallback: bool,
-    /// Directories searched for formatter binaries before falling back to `PATH` (supports `~/...`).
-    /// Defaults to `["~/.local/share/nvim/mason/bin"]`.
+    /// Extra directories searched for formatter binaries before falling back to `PATH` (supports `~/...`).
     pub bin_dirs: Vec<PathBuf>,
     /// Per-language overrides under `[format.formatters.<lang>]`. Merged on top of built-in defaults.
     pub formatters: HashMap<String, FormatterEntryConfig>,
@@ -810,7 +798,7 @@ impl Default for FormatConfig {
             on_save: true,
             timeout_ms: 5_000,
             lsp_fallback: true,
-            bin_dirs: default_mason_bin_dirs(),
+            bin_dirs: Vec::new(),
             formatters: HashMap::new(),
         }
     }
@@ -1598,6 +1586,101 @@ pub fn load_config() -> (EditorConfig, LanguagesConfig) {
     try_load_config().unwrap_or_default()
 }
 
+/// Finds the TOML file that owns `[treesitter]` within `config_dir` (checking `imports` in
+/// `config.toml` first), falling back to `config_dir/config.toml`.
+fn resolve_treesitter_config_file(config_dir: &Path) -> PathBuf {
+    let main_path = config_dir.join("config.toml");
+    if let Ok(raw) = std::fs::read_to_string(&main_path)
+        && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
+        && let Some(imports) = doc.get("imports").and_then(|v| v.as_array())
+    {
+        for item in imports.iter() {
+            let Some(rel) = item.as_str() else {
+                continue;
+            };
+            let expanded = expand_tilde(Path::new(rel));
+            let target = if expanded.is_absolute() {
+                expanded
+            } else {
+                config_dir.join(expanded)
+            };
+            if target.is_file()
+                && let Ok(child_raw) = std::fs::read_to_string(&target)
+                && let Ok(child_doc) = child_raw.parse::<toml_edit::DocumentMut>()
+                && child_doc.get("treesitter").is_some()
+            {
+                return target;
+            }
+        }
+    }
+    main_path
+}
+
+/// Adds `lang` to `[treesitter].languages` in the active config file, preserving comments and formatting.
+/// Creates `config_dir/config.toml` if no config file exists yet.
+pub fn add_treesitter_language(config_dir: &Path, lang: &str) -> anyhow::Result<PathBuf> {
+    let target = resolve_treesitter_config_file(config_dir);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let raw = if target.is_file() {
+        std::fs::read_to_string(&target)?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = raw.parse()?;
+
+    if !doc.contains_key("treesitter") {
+        doc["treesitter"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let ts_table = doc["treesitter"]
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("[treesitter] in {} is not a table", target.display()))?;
+
+    if !ts_table.contains_key("languages") {
+        ts_table["languages"] = toml_edit::value(toml_edit::Array::new());
+    }
+    let arr = ts_table["languages"].as_array_mut().ok_or_else(|| {
+        anyhow::anyhow!(
+            "[treesitter].languages in {} is not an array",
+            target.display()
+        )
+    })?;
+
+    let already_present = arr.iter().any(|v| v.as_str() == Some(lang));
+    if !already_present {
+        arr.push(lang);
+        std::fs::write(&target, doc.to_string())?;
+    }
+    Ok(target)
+}
+
+/// Removes `lang` from `[treesitter].languages` in the active config file if present.
+pub fn remove_treesitter_language(config_dir: &Path, lang: &str) -> anyhow::Result<bool> {
+    let target = resolve_treesitter_config_file(config_dir);
+    if !target.is_file() {
+        return Ok(false);
+    }
+    let raw = std::fs::read_to_string(&target)?;
+    let mut doc: toml_edit::DocumentMut = raw.parse()?;
+    let Some(arr) = doc
+        .get_mut("treesitter")
+        .and_then(|t| t.as_table_mut())
+        .and_then(|t| t.get_mut("languages"))
+        .and_then(|l| l.as_array_mut())
+    else {
+        return Ok(false);
+    };
+    let before = arr.len();
+    arr.retain(|v| v.as_str() != Some(lang));
+    if arr.len() != before {
+        std::fs::write(&target, doc.to_string())?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1652,19 +1735,73 @@ enabled = false
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml");
         let cfg = EditorConfig::from_file(&path).expect("runtime/config.toml must parse");
         assert!(cfg.lsp.enabled);
-        assert_eq!(
-            cfg.lsp.bin_dirs,
-            vec![PathBuf::from("~/.local/share/nvim/mason/bin")]
-        );
+        assert!(cfg.lsp.bin_dirs.is_empty());
         assert!(cfg.lsp.servers.contains_key("rust"));
         assert!(cfg.lsp.servers.contains_key("lua"));
         assert!(cfg.format.enabled);
         assert!(cfg.format.on_save);
+        assert!(cfg.format.bin_dirs.is_empty());
         assert!(cfg.format.formatters.contains_key("rust"));
         assert!(cfg.format.formatters.contains_key("lua"));
-        assert!(cfg.treesitter.languages.contains(&"rust".to_string()));
+        assert!(cfg.treesitter.languages.is_empty());
         assert!(cfg.surround.char_aliases().contains_key(&'j'));
         assert!(cfg.keys.normal.contains_key("H"));
+    }
+
+    #[test]
+    fn default_configs_have_no_hardcoded_neovim_paths() {
+        let cfg = EditorConfig::default();
+        assert!(cfg.lsp.bin_dirs.is_empty());
+        assert!(cfg.format.bin_dirs.is_empty());
+        assert!(cfg.treesitter.languages.is_empty());
+        assert!(cfg.treesitter.parser_dirs.is_empty());
+        assert!(cfg.treesitter.query_dirs.is_empty());
+    }
+
+    #[test]
+    fn add_and_remove_treesitter_language_preserves_comments_and_follows_imports() {
+        // 1. Missing config.toml creates one cleanly
+        let dir1 = tempfile::tempdir().unwrap();
+        let written = add_treesitter_language(dir1.path(), "rust").unwrap();
+        assert_eq!(written, dir1.path().join("config.toml"));
+        let cfg1 = EditorConfig::from_dir(dir1.path()).unwrap();
+        assert_eq!(cfg1.treesitter.languages, vec!["rust"]);
+
+        // 2. Flat config.toml preserves comments and deduplicates
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("config.toml"),
+            "# My custom header\n[treesitter]\n# Languages comment\nlanguages = [\"lua\"]\n",
+        )
+        .unwrap();
+        add_treesitter_language(dir2.path(), "rust").unwrap();
+        add_treesitter_language(dir2.path(), "rust").unwrap();
+        let raw2 = std::fs::read_to_string(dir2.path().join("config.toml")).unwrap();
+        assert!(raw2.contains("# My custom header"));
+        assert!(raw2.contains("# Languages comment"));
+        let cfg2 = EditorConfig::from_dir(dir2.path()).unwrap();
+        assert_eq!(cfg2.treesitter.languages, vec!["lua", "rust"]);
+
+        // 3. Imported config/treesitter.toml is updated in-place
+        let dir3 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir3.path().join("config")).unwrap();
+        std::fs::write(
+            dir3.path().join("config.toml"),
+            "imports = [\"config/treesitter.toml\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir3.path().join("config/treesitter.toml"),
+            "# TS config\n[treesitter]\nlanguages = []\n",
+        )
+        .unwrap();
+        let target3 = add_treesitter_language(dir3.path(), "zig").unwrap();
+        assert_eq!(target3, dir3.path().join("config/treesitter.toml"));
+        let cfg3 = EditorConfig::from_dir(dir3.path()).unwrap();
+        assert_eq!(cfg3.treesitter.languages, vec!["zig"]);
+        assert!(remove_treesitter_language(dir3.path(), "zig").unwrap());
+        let cfg3_after = EditorConfig::from_dir(dir3.path()).unwrap();
+        assert!(cfg3_after.treesitter.languages.is_empty());
     }
 
     #[test]

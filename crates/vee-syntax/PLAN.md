@@ -1,15 +1,19 @@
-# Plan: Fix Missing Markdown Syntax Highlights (Injections + Markup Scopes)
+# Plan: Standalone Tree-sitter Integration
 
-1. In `crates/vee-syntax/src/lib.rs`:
-   - Add lazy `injections_query: OnceLock<Option<Query>>` to `LanguageGrammar`, compiled from `nvim-treesitter`'s `<lang>/injections.scm`.
-   - Add reusable `inj_parser: Parser` and `inj_cursor: QueryCursor` to `SyntaxState`.
-   - Run viewport-scoped Tree-sitter injections in `SyntaxState::highlights_in_range(...)`:
-     - Support `@injection.language` captures (with common fenced-code aliases such as `rs`/`py`/`js`/`ts`/`sh`/`yml`/`md`) and `(#set! injection.language "...")` directives.
-     - Support `(#offset! @injection.content sr sc er ec)` (for YAML/TOML frontmatter).
-     - Parse injected ranges zero-copy directly from `&Rope` via `Parser::set_included_ranges` so `markdown_inline` (bold, italic, strikethrough, inline code, links) and fenced code blocks (`rust`, `bash`, `lua`, etc.) are highlighted with exact document byte offsets and merged into `resolve_overlapping_spans`.
-   - Preserve distinct `markup.*` sub-captures in `intern_capture` (`markup.heading.1`..`6`, `markup.strikethrough`, `markup.quote`, `markup.link.label`, `markup.link.url`, `markup.raw.block`, `markup.list.checked`, `markup.list.unchecked`).
-2. In `crates/vee-core/src/buffer.rs`:
-   - Detect `.mdx` as `"markdown"` alongside `.md` and `.markdown`.
-3. In `runtime/themes/gruvbox.toml` and `runtime/themes/default.toml`:
-   - Add theme styles for all `markup.*` scopes (`markup.italic`, `markup.strikethrough`, `markup.quote`, `markup.link.label`, `markup.link.url`, `markup.raw.block`, `markup.list.checked`, `markup.list.unchecked`).
-4. Add unit tests verifying full Markdown highlighting (headings, bold, italic, strikethrough, inline code, links, blockquotes, task lists, YAML frontmatter, and fenced code blocks) and Gruvbox theme style resolution.
+1. Submodules & Workspace Dependencies:
+   - Remove `runtime/nvim-treesitter` submodule and delete `scripts/build-parsers.sh`.
+   - Add `vendor/tree-sitter` submodule (`v0.25.10`) and wire `tree-sitter`, `tree-sitter-loader`, and `tree-sitter-generate` from it.
+   - Add pure-Rust `ureq` (`rustls`), `tar`, and `toml_edit` workspace dependencies.
+2. Remove Hardcoded Neovim Paths (`crates/vee-syntax` & `crates/vee-editor/src/config.rs`):
+   - `default_parser_dirs()` and `default_query_dirs()` search only standard `vee` OS directories (`%LOCALAPPDATA%\vee\{parsers,queries}`, `$XDG_DATA_HOME/vee/{parsers,queries}`, `$XDG_CONFIG_HOME/vee/queries`).
+   - Remove `default_mason_bin_dirs()` from `LspConfig` and `FormatConfig` so Neovim/Mason reuse is strictly user-configured in `config.toml`.
+   - Default `[treesitter].languages = []`.
+3. Standalone Parser & Query Manager (`crates/vee-syntax/src/manager.rs`):
+   - Fetch and cache `nvim-treesitter`'s `lua/nvim-treesitter/parsers.lua` catalog over HTTPS.
+   - Download parser source tarballs over HTTPS, optionally generate `parser.c` from `grammar.json` via `tree-sitter-generate`, and compile via `tree-sitter-loader`.
+   - Download `.scm` queries and recursively resolve `; inherits:` parent language queries.
+4. Floating Toast UI (`crates/vee-ui`) & `:treesitter` Picker (`crates/vee-finder`, `crates/vee-editor`):
+   - Add stacked bottom-right `render_notifications` toasts in `vee-ui`.
+   - Add `PickerKind::TreeSitter` and `:treesitter` (`:TSInstall`, `:TSUninstall`, `:TSUpdate`) commands.
+   - Install in the background with live progress toasts, write installed language to active config file via `toml_edit` preserving comments, and hot-reload syntax highlighting in open buffers.
+5. Verify with `cargo test --workspace` and `vee-syntax` benchmarks.

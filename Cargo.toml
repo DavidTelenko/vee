@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/tree-sitter"]
 members = [
     "crates/vee-core",
     "crates/vee-syntax",
@@ -79,9 +80,14 @@ unicode-segmentation = "1.12"
 unicode-width = "0.2"
 url = "2.5"
 
-# Tree-sitter
+# Tree-sitter (bundled via vendor/tree-sitter submodule)
 libc = "0.2"
-tree-sitter = "0.25"
+tar = "0.4"
+toml_edit = "0.22"
+tree-sitter = { path = "vendor/tree-sitter/lib" }
+tree-sitter-generate = { path = "vendor/tree-sitter/cli/generate" }
+tree-sitter-loader = { path = "vendor/tree-sitter/cli/loader", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 
 # Internal crates
 vee-core = { path = "crates/vee-core" }

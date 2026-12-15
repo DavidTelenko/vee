@@ -3180,10 +3180,143 @@ pub fn render_cursor_popup(
     cursor_screen
 }
 
+/// Severity/status level for floating editor toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationLevel {
+    Info,
+    Progress,
+    Success,
+    Error,
+}
+
+/// Data model for a single floating bottom-right notification toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationToast {
+    pub title: String,
+    pub message: String,
+    pub level: NotificationLevel,
+}
+
+/// Renders stacked floating notification toasts in the bottom-right corner above `bottom_chrome`.
+pub fn render_notifications(
+    surface: &mut Surface,
+    toasts: &[NotificationToast],
+    theme: &Theme,
+    bottom_chrome: u16,
+    border: BorderStyle,
+) {
+    if toasts.is_empty() {
+        return;
+    }
+    let w = surface.width;
+    let h = surface.height;
+    let avail_h = h.saturating_sub(bottom_chrome);
+    if w < 20 || avail_h < 3 {
+        return;
+    }
+
+    let max_toasts = 4usize;
+    let max_box_w = w.saturating_sub(2).min(56);
+    let mut next_bottom = avail_h;
+
+    for toast in toasts.iter().rev().take(max_toasts) {
+        let (icon, accent_fg) = match toast.level {
+            NotificationLevel::Info => ("ℹ ", theme.diag_info.fg),
+            NotificationLevel::Progress => ("⟳ ", theme.diag_warn.fg),
+            NotificationLevel::Success => ("✓ ", theme.git_add.fg),
+            NotificationLevel::Error => ("✗ ", theme.diag_error.fg),
+        };
+        let accent_style = Style {
+            fg: accent_fg,
+            bg: theme.float_bg.bg,
+            bold: true,
+            ..Style::default()
+        };
+        let border_style = Style {
+            fg: accent_fg,
+            bg: theme.float_bg.bg,
+            ..Style::default()
+        };
+        let body_lines: Vec<&str> = if toast.message.is_empty() {
+            vec![""]
+        } else {
+            toast.message.lines().take(3).collect()
+        };
+        let box_h = (body_lines.len() as u16) + 2;
+        if next_bottom < box_h {
+            break;
+        }
+        let y0 = next_bottom - box_h;
+
+        let title_str = format!("{icon}{}", toast.title);
+        let max_line_w = body_lines
+            .iter()
+            .map(|l| l.width())
+            .max()
+            .unwrap_or(0)
+            .max(title_str.width() + 2);
+        let box_w = ((max_line_w as u16) + 4).clamp(24, max_box_w);
+        let x0 = w.saturating_sub(box_w + 1);
+
+        surface.draw_box_styled(
+            x0,
+            y0,
+            box_w,
+            box_h,
+            &title_str,
+            theme.float_bg,
+            border_style,
+            accent_style,
+            border,
+        );
+        let right_limit = x0 + box_w.saturating_sub(2);
+        for (idx, line) in body_lines.iter().enumerate() {
+            surface.put_str(
+                x0 + 2,
+                y0 + 1 + idx as u16,
+                line,
+                theme.float_bg,
+                right_limit,
+            );
+        }
+
+        next_bottom = y0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crossterm::style::Color;
+
+    #[test]
+    fn render_notifications_stacks_toasts_bottom_right() {
+        let mut surface = Surface::new(80, 24);
+        let theme = Theme::gruvbox();
+        let toasts = vec![
+            NotificationToast {
+                title: "Tree-sitter".into(),
+                message: "Compiling rust...".into(),
+                level: NotificationLevel::Progress,
+            },
+            NotificationToast {
+                title: "Tree-sitter".into(),
+                message: "json installed & parsed".into(),
+                level: NotificationLevel::Success,
+            },
+        ];
+        render_notifications(&mut surface, &toasts, &theme, 2, BorderStyle::Rounded);
+        let rendered: String = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| surface.cell_at(x, y).map(|c| c.ch).unwrap_or(' '))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("json installed & parsed"));
+        assert!(rendered.contains("Compiling rust..."));
+    }
 
     #[test]
     fn finder_default_layout_has_black_bg_bottom_prompt_and_right_preview() {

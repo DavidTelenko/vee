@@ -1,8 +1,9 @@
-# Language Server Protocol configuration (piggybacks off Neovim's Mason binaries by default).
+# Language Server Protocol configuration.
 # Override any server's `command` (name or explicit path, supports `~/...`), `args`, or `enabled`.
 [lsp]
 enabled = true
-bin_dirs = ["~/.local/share/nvim/mason/bin"]
+# Optional extra binary directories searched before PATH (e.g. Neovim Mason):
+# bin_dirs = ["~/.local/share/nvim/mason/bin"]
 
 [lsp.servers.rust]
 command = "rust-analyzer"

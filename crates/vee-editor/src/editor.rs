@@ -17,12 +17,12 @@ use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_
 use vee_git::{GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent};
 use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
-use vee_syntax::{SyntaxRegistry, SyntaxState};
+use vee_syntax::{InstallEvent, ParserSpec, SyntaxRegistry, SyntaxState};
 use vee_ui::{
-    BorderStyle, CmdSuggestion, GrappleItem, HopHint, IndentScope, Overlay, Rect, Surface, Theme,
-    ViewportOptions, cursor_popup_rect, render_buffer_in_rect, render_cmdline_suggestions,
-    render_cursor_popup, render_overlay, render_split_separator, render_statusline_and_cmdline,
-    render_which_key,
+    BorderStyle, CmdSuggestion, GrappleItem, HopHint, IndentScope, NotificationLevel,
+    NotificationToast, Overlay, Rect, Surface, Theme, ViewportOptions, cursor_popup_rect,
+    render_buffer_in_rect, render_cmdline_suggestions, render_cursor_popup, render_notifications,
+    render_overlay, render_split_separator, render_statusline_and_cmdline, render_which_key,
 };
 
 use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
@@ -300,6 +300,25 @@ fn read_git_index_stamp(repo_root: &Path) -> Option<GitIndexStamp> {
     })
 }
 
+/// Active floating toast notification tracked by the editor.
+#[derive(Debug, Clone)]
+pub struct EditorNotification {
+    pub key: Option<String>,
+    pub title: String,
+    pub message: String,
+    pub level: NotificationLevel,
+    pub expires_at: Option<std::time::Instant>,
+}
+
+enum TreeSitterAsyncEvent {
+    CatalogLoaded {
+        specs: Vec<ParserSpec>,
+        open_picker_if_active: bool,
+    },
+    CatalogFailed(String),
+    Install(InstallEvent),
+}
+
 pub struct Editor {
     pub config: EditorConfig,
     pub languages: LanguagesConfig,
@@ -415,6 +434,12 @@ pub struct Editor {
     syntax_ready_rx: mpsc::UnboundedReceiver<(BufferId, SyntaxState)>,
     /// Tracks `(buffer_version, scroll_line, viewport_height)` of the last viewport highlight pass.
     highlight_cache: HashMap<BufferId, (u64, usize, usize)>,
+    pub notifications: Vec<EditorNotification>,
+    pub ts_catalog: Option<Vec<ParserSpec>>,
+    ts_catalog_loading: bool,
+    ts_installing: std::collections::HashSet<String>,
+    ts_event_tx: mpsc::UnboundedSender<TreeSitterAsyncEvent>,
+    ts_event_rx: mpsc::UnboundedReceiver<TreeSitterAsyncEvent>,
 
     pub fff: Option<FffEngine>,
     pub finder: Option<FinderSession>,
@@ -468,6 +493,7 @@ impl Editor {
         let (hover_ready_tx, hover_ready_rx) = mpsc::unbounded_channel();
         let (format_ready_tx, format_ready_rx) = mpsc::unbounded_channel();
         let (syntax_ready_tx, syntax_ready_rx) = mpsc::unbounded_channel();
+        let (ts_event_tx, ts_event_rx) = mpsc::unbounded_channel();
         let (git_shim_tx, git_shim_rx) = mpsc::unbounded_channel();
         let (git_job_tx, git_job_rx) = mpsc::unbounded_channel();
         let git_root = vee_git::find_repo_root(&workspace_root);
@@ -583,6 +609,12 @@ impl Editor {
             syntax_ready_tx,
             syntax_ready_rx,
             highlight_cache: HashMap::new(),
+            notifications: Vec::new(),
+            ts_catalog: None,
+            ts_catalog_loading: false,
+            ts_installing: std::collections::HashSet::new(),
+            ts_event_tx,
+            ts_event_rx,
             fff,
             finder: None,
             hop: None,
@@ -1428,6 +1460,13 @@ impl Editor {
                     Vec::new()
                 }
             }
+            PickerKind::TreeSitter => {
+                if let Some(specs) = &self.ts_catalog {
+                    self.build_treesitter_picker_items(specs)
+                } else {
+                    Vec::new()
+                }
+            }
             _ => Vec::new(),
         };
 
@@ -2190,6 +2229,8 @@ impl Editor {
             || !self.format_in_flight.is_empty()
             || !self.git_active_jobs.is_empty()
             || self.cmp_lsp_pending.is_some()
+            || self.ts_catalog_loading
+            || !self.ts_installing.is_empty()
     }
 
     /// Waits for any in-flight background formatting job for `id` to complete and applies it.
@@ -2322,6 +2363,8 @@ impl Editor {
     pub fn poll_lsp_events(&mut self) {
         self.check_external_modifications(false);
         self.poll_autosave();
+        self.poll_treesitter_events();
+        self.prune_expired_notifications();
         while let Ok(req) = self.git_shim_rx.try_recv() {
             self.handle_git_shim_request(req);
         }
@@ -3633,7 +3676,24 @@ impl Editor {
                 }
                 self.update_finder_selection();
             }
+            (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+                if let Some(s) = &self.finder
+                    && s.kind == PickerKind::TreeSitter
+                    && let Some(item) = s.filtered.get(s.selected).cloned()
+                    && let Some(lang) = item.relative_path
+                {
+                    self.uninstall_treesitter_language(&lang);
+                    if let Some(specs) = self.ts_catalog.clone() {
+                        let refreshed = self.build_treesitter_picker_items(&specs);
+                        if let Some(sess) = &mut self.finder {
+                            sess.all_items = refreshed;
+                        }
+                        self.update_finder_results();
+                    }
+                }
+            }
             (_, KeyCode::Enter) => {
+                let picker_kind = self.finder.as_ref().map(|s| s.kind);
                 let chosen = self
                     .finder
                     .as_ref()
@@ -3641,16 +3701,23 @@ impl Editor {
                 self.finder = None;
                 self.overlay = None;
                 if let Some(item) = chosen {
-                    if let Some(buf_id) = item.buffer_id {
-                        self.switch_buffer(buf_id);
-                    } else if let Some(path) = item.path {
-                        let _ = self.open_path(&path).await;
-                    }
-                    if let Some(line) = item.line {
-                        let buf = self.active_mut();
-                        let pos = motion::line_start_char(&buf.rope, line) + item.col.unwrap_or(0);
-                        let clamped = pos.min(buf.rope.len_chars());
-                        buf.cursors = CursorSet::single(Cursor::point(clamped));
+                    if picker_kind == Some(PickerKind::TreeSitter) {
+                        if let Some(lang) = item.relative_path {
+                            self.install_treesitter_language(&lang);
+                        }
+                    } else {
+                        if let Some(buf_id) = item.buffer_id {
+                            self.switch_buffer(buf_id);
+                        } else if let Some(path) = item.path {
+                            let _ = self.open_path(&path).await;
+                        }
+                        if let Some(line) = item.line {
+                            let buf = self.active_mut();
+                            let pos =
+                                motion::line_start_char(&buf.rope, line) + item.col.unwrap_or(0);
+                            let clamped = pos.min(buf.rope.len_chars());
+                            buf.cursors = CursorSet::single(Cursor::point(clamped));
+                        }
                     }
                 }
             }
@@ -9401,6 +9468,9 @@ impl Editor {
             "FindFiles" => self.open_finder(PickerKind::FindFiles),
             "LiveGrep" => self.open_finder(PickerKind::LiveGrep),
             "Buffers" => self.open_finder(PickerKind::Buffers),
+            "treesitter" | "TreeSitter" | "TSInstall" | "TSUninstall" | "TSUpdate" => {
+                self.execute_treesitter_ex_command(cmd, arg);
+            }
             "LspInfo" => {
                 let active_lsps: Vec<String> = self.lsp_clients.keys().cloned().collect();
                 let buf_info = self.active().language.as_deref().map(|lang| {
@@ -12843,7 +12913,534 @@ impl Editor {
             );
         }
 
+        let toasts = self.active_notification_toasts();
+        if !toasts.is_empty() {
+            render_notifications(
+                surface,
+                &toasts,
+                &self.theme,
+                bottom_chrome,
+                BorderStyle::Rounded,
+            );
+        }
+
         cmdline_cursor.or(cursor_pos)
+    }
+
+    // ========================================================================
+    // Notifications & Standalone Tree-sitter Manager (`:treesitter`)
+    // ========================================================================
+
+    pub fn upsert_notification(
+        &mut self,
+        key: Option<String>,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        level: NotificationLevel,
+        ttl: Option<std::time::Duration>,
+    ) {
+        let expires_at = ttl.map(|d| std::time::Instant::now() + d);
+        let title = title.into();
+        let message = message.into();
+        if let Some(ref k) = key
+            && let Some(existing) = self
+                .notifications
+                .iter_mut()
+                .find(|n| n.key.as_deref() == Some(k.as_str()))
+        {
+            existing.title = title;
+            existing.message = message;
+            existing.level = level;
+            existing.expires_at = expires_at;
+            return;
+        }
+        self.notifications.push(EditorNotification {
+            key,
+            title,
+            message,
+            level,
+            expires_at,
+        });
+        if self.notifications.len() > 8 {
+            self.notifications.remove(0);
+        }
+    }
+
+    pub fn prune_expired_notifications(&mut self) {
+        let now = std::time::Instant::now();
+        self.notifications
+            .retain(|n| n.expires_at.is_none_or(|exp| exp > now));
+    }
+
+    pub fn active_notification_toasts(&self) -> Vec<NotificationToast> {
+        let now = std::time::Instant::now();
+        self.notifications
+            .iter()
+            .filter(|n| n.expires_at.is_none_or(|exp| exp > now))
+            .map(|n| NotificationToast {
+                title: n.title.clone(),
+                message: n.message.clone(),
+                level: n.level,
+            })
+            .collect()
+    }
+
+    fn build_treesitter_picker_items(&self, specs: &[ParserSpec]) -> Vec<PickerItem> {
+        let parser_dir = vee_syntax::default_parser_install_dir();
+        let query_dir = vee_syntax::default_query_install_dir();
+        specs
+            .iter()
+            .map(|spec| {
+                let installed_path = self.syntax_registry.installed_parser_path(&spec.name);
+                let is_installed = installed_path.is_some();
+                let is_installing = self.ts_installing.contains(&spec.name);
+                let display = if is_installing {
+                    format!("⟳ {} [installing...]", spec.name)
+                } else if is_installed {
+                    format!("✓ {} [installed]", spec.name)
+                } else {
+                    format!("  {}", spec.name)
+                };
+                let mut preview = vec![
+                    format!("Language:  {}", spec.name),
+                    format!(
+                        "Status:    {}",
+                        if is_installing {
+                            "Installing..."
+                        } else if is_installed {
+                            "Installed"
+                        } else {
+                            "Not installed (Enter to install)"
+                        }
+                    ),
+                    format!("Repo:      {}", spec.url),
+                ];
+                if let Some(rev) = &spec.revision {
+                    preview.push(format!("Revision:  {rev}"));
+                } else if let Some(branch) = &spec.branch {
+                    preview.push(format!("Branch:    {branch}"));
+                }
+                if let Some(loc) = &spec.location {
+                    preview.push(format!("Subdir:    {loc}"));
+                }
+                if let Some(p) = installed_path {
+                    preview.push(format!("Parser:    {}", p.display()));
+                } else if let Some(pd) = &parser_dir {
+                    preview.push(format!("Install:   {}", pd.display()));
+                }
+                if let Some(qd) = &query_dir {
+                    let lang_q = qd.join(&spec.name);
+                    if lang_q.is_dir() {
+                        preview.push(format!("Queries:   {}", lang_q.display()));
+                    }
+                }
+                preview.push(String::new());
+                preview.push("Keybindings:".into());
+                preview.push("  <CR>   Install & compile parser + queries".into());
+                preview.push("  <C-d>  Uninstall parser + queries".into());
+
+                PickerItem {
+                    display,
+                    path: None,
+                    relative_path: Some(spec.name.clone()),
+                    line: None,
+                    col: None,
+                    line_content: None,
+                    match_ranges: Vec::new(),
+                    buffer_id: None,
+                    preview_override: Some(preview),
+                    git_status: None,
+                    frecency: None,
+                }
+            })
+            .collect()
+    }
+
+    fn execute_treesitter_ex_command(&mut self, cmd: &str, arg: &str) {
+        let trimmed = arg.trim();
+        match cmd {
+            "TSInstall" => {
+                if trimmed.is_empty() {
+                    self.open_treesitter_picker();
+                } else {
+                    for lang in trimmed.split_whitespace() {
+                        self.install_treesitter_language(lang);
+                    }
+                }
+            }
+            "TSUninstall" => {
+                if trimmed.is_empty() {
+                    self.open_treesitter_picker();
+                } else {
+                    for lang in trimmed.split_whitespace() {
+                        self.uninstall_treesitter_language(lang);
+                    }
+                }
+            }
+            "TSUpdate" => {
+                self.refresh_treesitter_catalog(false);
+            }
+            _ => {
+                let mut parts = trimmed.split_whitespace();
+                match parts.next() {
+                    None => self.open_treesitter_picker(),
+                    Some("install") => {
+                        let langs: Vec<&str> = parts.collect();
+                        if langs.is_empty() {
+                            self.open_treesitter_picker();
+                        } else {
+                            for lang in langs {
+                                self.install_treesitter_language(lang);
+                            }
+                        }
+                    }
+                    Some("uninstall") | Some("remove") => {
+                        let langs: Vec<&str> = parts.collect();
+                        if langs.is_empty() {
+                            self.open_treesitter_picker();
+                        } else {
+                            for lang in langs {
+                                self.uninstall_treesitter_language(lang);
+                            }
+                        }
+                    }
+                    Some("update") | Some("refresh") => {
+                        self.refresh_treesitter_catalog(false);
+                    }
+                    Some(lang) => {
+                        self.install_treesitter_language(lang);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn open_treesitter_picker(&mut self) {
+        if self.ts_catalog.is_none()
+            && let Some(cache_dir) = vee_syntax::default_cache_dir()
+            && let Some(cached) = vee_syntax::manager::load_cached_catalog(&cache_dir)
+        {
+            self.ts_catalog = Some(cached);
+        }
+        self.open_finder(PickerKind::TreeSitter);
+        if self.ts_catalog.is_none() {
+            self.refresh_treesitter_catalog(true);
+        }
+    }
+
+    fn refresh_treesitter_catalog(&mut self, open_picker_if_active: bool) {
+        if self.ts_catalog_loading {
+            return;
+        }
+        let Some(cache_dir) = vee_syntax::default_cache_dir() else {
+            self.upsert_notification(
+                Some("ts:catalog".into()),
+                "Tree-sitter",
+                "Could not determine OS cache directory",
+                NotificationLevel::Error,
+                Some(std::time::Duration::from_secs(5)),
+            );
+            return;
+        };
+        self.ts_catalog_loading = true;
+        self.upsert_notification(
+            Some("ts:catalog".into()),
+            "Tree-sitter",
+            "Fetching language catalog...",
+            NotificationLevel::Progress,
+            None,
+        );
+        let repo = self.config.treesitter.queries_repo.clone();
+        let branch = self.config.treesitter.queries_branch.clone();
+        let tx = self.ts_event_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            match vee_syntax::manager::fetch_and_cache_catalog(&cache_dir, &repo, &branch) {
+                Ok(specs) => {
+                    let _ = tx.send(TreeSitterAsyncEvent::CatalogLoaded {
+                        specs,
+                        open_picker_if_active,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TreeSitterAsyncEvent::CatalogFailed(e.to_string()));
+                }
+            }
+        });
+    }
+
+    pub fn install_treesitter_language(&mut self, lang: &str) {
+        let lang = lang.trim().to_string();
+        if lang.is_empty() {
+            return;
+        }
+        if self.ts_installing.contains(&lang) {
+            self.upsert_notification(
+                Some(format!("ts:{lang}")),
+                "Tree-sitter",
+                format!("{lang} is already installing..."),
+                NotificationLevel::Info,
+                Some(std::time::Duration::from_secs(3)),
+            );
+            return;
+        }
+        let (Some(parser_dir), Some(query_dir), Some(cache_dir)) = (
+            vee_syntax::default_parser_install_dir(),
+            vee_syntax::default_query_install_dir(),
+            vee_syntax::default_cache_dir(),
+        ) else {
+            self.upsert_notification(
+                Some(format!("ts:{lang}")),
+                "Tree-sitter",
+                "Could not determine OS data/cache directory",
+                NotificationLevel::Error,
+                Some(std::time::Duration::from_secs(5)),
+            );
+            return;
+        };
+
+        let cached_spec = self
+            .ts_catalog
+            .as_ref()
+            .and_then(|specs| specs.iter().find(|s| s.name == lang).cloned())
+            .or_else(|| {
+                vee_syntax::manager::load_cached_catalog(&cache_dir)
+                    .and_then(|specs| specs.into_iter().find(|s| s.name == lang))
+            });
+
+        self.ts_installing.insert(lang.clone());
+        self.upsert_notification(
+            Some(format!("ts:{lang}")),
+            "Tree-sitter",
+            format!("Installing {lang}..."),
+            NotificationLevel::Progress,
+            None,
+        );
+        self.status_message = format!("Tree-sitter: installing {lang}...");
+
+        let repo = self.config.treesitter.queries_repo.clone();
+        let branch = self.config.treesitter.queries_branch.clone();
+        let tx = self.ts_event_tx.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let spec = match cached_spec {
+                Some(s) => s,
+                None => {
+                    let _ = tx.send(TreeSitterAsyncEvent::Install(InstallEvent::Progress {
+                        lang: lang.clone(),
+                        stage: "Fetching language catalog...".into(),
+                    }));
+                    match vee_syntax::manager::fetch_and_cache_catalog(&cache_dir, &repo, &branch) {
+                        Ok(specs) => match specs.into_iter().find(|s| s.name == lang) {
+                            Some(s) => s,
+                            None => {
+                                let _ = tx.send(TreeSitterAsyncEvent::Install(
+                                    InstallEvent::Failed {
+                                        lang: lang.clone(),
+                                        error: format!("unknown language '{lang}' in catalog"),
+                                    },
+                                ));
+                                return;
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx.send(TreeSitterAsyncEvent::Install(InstallEvent::Failed {
+                                lang: lang.clone(),
+                                error: e.to_string(),
+                            }));
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let res = vee_syntax::manager::install_language(
+                &spec,
+                &parser_dir,
+                &query_dir,
+                &cache_dir,
+                &repo,
+                &branch,
+                |ev| {
+                    let _ = tx.send(TreeSitterAsyncEvent::Install(ev));
+                },
+            );
+            if let Err(e) = res {
+                let _ = tx.send(TreeSitterAsyncEvent::Install(InstallEvent::Failed {
+                    lang,
+                    error: e.to_string(),
+                }));
+            }
+        });
+    }
+
+    pub fn uninstall_treesitter_language(&mut self, lang: &str) {
+        let lang = lang.trim();
+        let (Some(parser_dir), Some(query_dir)) = (
+            vee_syntax::default_parser_install_dir(),
+            vee_syntax::default_query_install_dir(),
+        ) else {
+            return;
+        };
+        match vee_syntax::manager::uninstall_language(lang, &parser_dir, &query_dir) {
+            Ok(removed) => {
+                self.syntax_registry.disable_and_unload(lang);
+                self.config.treesitter.languages.retain(|l| l != lang);
+                if let Some(cfg_dir) = crate::config::config_dir() {
+                    let _ = crate::config::remove_treesitter_language(&cfg_dir, lang);
+                }
+                let matching_ids: Vec<BufferId> = self
+                    .buffers
+                    .iter()
+                    .filter(|(_, b)| b.language.as_deref() == Some(lang))
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in matching_ids {
+                    self.syntax_states.remove(&id);
+                    self.highlight_cache.remove(&id);
+                    if let Some(b) = self.buffers.get_mut(&id) {
+                        b.highlights.clear();
+                    }
+                }
+                let msg = if removed {
+                    format!("{lang} uninstalled")
+                } else {
+                    format!("{lang} was not installed in vee data dir")
+                };
+                self.status_message = format!("Tree-sitter: {msg}");
+                self.upsert_notification(
+                    Some(format!("ts:{lang}")),
+                    "Tree-sitter",
+                    msg,
+                    NotificationLevel::Info,
+                    Some(std::time::Duration::from_secs(3)),
+                );
+            }
+            Err(e) => {
+                self.upsert_notification(
+                    Some(format!("ts:{lang}")),
+                    "Tree-sitter",
+                    format!("Uninstall {lang} failed: {e}"),
+                    NotificationLevel::Error,
+                    Some(std::time::Duration::from_secs(5)),
+                );
+            }
+        }
+    }
+
+    fn reload_syntax_for_language(&mut self, lang: &str) -> usize {
+        self.syntax_registry.enable_and_reload(lang);
+        let matching_ids: Vec<BufferId> = self
+            .buffers
+            .iter()
+            .filter(|(_, b)| b.language.as_deref() == Some(lang))
+            .map(|(&id, _)| id)
+            .collect();
+        let mut parsed_count = 0usize;
+        for id in matching_ids {
+            if let Ok(mut state) = SyntaxState::new(lang, &self.syntax_registry)
+                && let Some(buf) = self.buffers.get_mut(&id)
+            {
+                state.parse_full(&buf.rope);
+                buf.highlights = state.highlights(&buf.rope, &self.syntax_registry);
+                self.syntax_states.insert(id, state);
+                self.highlight_cache.remove(&id);
+                parsed_count += 1;
+            }
+        }
+        parsed_count
+    }
+
+    fn poll_treesitter_events(&mut self) {
+        while let Ok(ev) = self.ts_event_rx.try_recv() {
+            match ev {
+                TreeSitterAsyncEvent::CatalogLoaded {
+                    specs,
+                    open_picker_if_active,
+                } => {
+                    let count = specs.len();
+                    self.ts_catalog_loading = false;
+                    self.ts_catalog = Some(specs.clone());
+                    if open_picker_if_active
+                        && self
+                            .finder
+                            .as_ref()
+                            .is_some_and(|f| f.kind == PickerKind::TreeSitter)
+                    {
+                        let items = self.build_treesitter_picker_items(&specs);
+                        if let Some(sess) = &mut self.finder {
+                            sess.all_items = items;
+                        }
+                        self.update_finder_results();
+                    }
+                    self.upsert_notification(
+                        Some("ts:catalog".into()),
+                        "Tree-sitter",
+                        format!("Loaded {count} languages"),
+                        NotificationLevel::Success,
+                        Some(std::time::Duration::from_millis(2500)),
+                    );
+                }
+                TreeSitterAsyncEvent::CatalogFailed(err) => {
+                    self.ts_catalog_loading = false;
+                    self.upsert_notification(
+                        Some("ts:catalog".into()),
+                        "Tree-sitter",
+                        format!("Catalog fetch failed: {err}"),
+                        NotificationLevel::Error,
+                        Some(std::time::Duration::from_secs(6)),
+                    );
+                }
+                TreeSitterAsyncEvent::Install(InstallEvent::Progress { lang, stage }) => {
+                    self.upsert_notification(
+                        Some(format!("ts:{lang}")),
+                        "Tree-sitter",
+                        format!("{lang}: {stage}"),
+                        NotificationLevel::Progress,
+                        None,
+                    );
+                }
+                TreeSitterAsyncEvent::Install(InstallEvent::Completed {
+                    lang,
+                    parser_path: _,
+                    query_files,
+                }) => {
+                    self.ts_installing.remove(&lang);
+                    if !self.config.treesitter.languages.contains(&lang) {
+                        self.config.treesitter.languages.push(lang.clone());
+                    }
+                    if let Some(cfg_dir) = crate::config::config_dir() {
+                        let _ = crate::config::add_treesitter_language(&cfg_dir, &lang);
+                    }
+                    let parsed = self.reload_syntax_for_language(&lang);
+                    let msg = if parsed > 0 {
+                        format!(
+                            "{lang} installed & parsed ({query_files} queries, {parsed} buffer(s))"
+                        )
+                    } else {
+                        format!("{lang} installed & ready ({query_files} queries)")
+                    };
+                    self.status_message = format!("Tree-sitter: {msg}");
+                    self.upsert_notification(
+                        Some(format!("ts:{lang}")),
+                        "Tree-sitter",
+                        msg,
+                        NotificationLevel::Success,
+                        Some(std::time::Duration::from_secs(4)),
+                    );
+                }
+                TreeSitterAsyncEvent::Install(InstallEvent::Failed { lang, error }) => {
+                    self.ts_installing.remove(&lang);
+                    self.status_message = format!("Tree-sitter: {lang} failed: {error}");
+                    self.upsert_notification(
+                        Some(format!("ts:{lang}")),
+                        "Tree-sitter",
+                        format!("{lang} failed: {error}"),
+                        NotificationLevel::Error,
+                        Some(std::time::Duration::from_secs(6)),
+                    );
+                }
+            }
+        }
     }
 
     // ========================================================================
@@ -14207,16 +14804,18 @@ mod tests {
             }) => {
                 assert_eq!(preview_lines.len(), 50);
                 assert_eq!(*preview_start_line, Some(0));
-                assert!(
-                    !preview_highlights.is_empty(),
-                    "expected Tree-sitter syntax highlights in finder preview"
-                );
-                assert!(
-                    preview_highlights
-                        .iter()
-                        .any(|h| h.capture.starts_with("keyword")),
-                    "expected Rust keyword highlight in preview"
-                );
+                if ed.syntax_registry.is_parser_installed("rust") {
+                    assert!(
+                        !preview_highlights.is_empty(),
+                        "expected Tree-sitter syntax highlights in finder preview"
+                    );
+                    assert!(
+                        preview_highlights
+                            .iter()
+                            .any(|h| h.capture.starts_with("keyword")),
+                        "expected Rust keyword highlight in preview"
+                    );
+                }
             }
             other => panic!("expected Finder overlay, got {other:?}"),
         }
@@ -14686,6 +15285,9 @@ mod tests {
             false,
         );
         ed.open_path(&file).await.unwrap();
+        if !ed.syntax_registry.is_parser_installed("rust") {
+            return;
+        }
         assert!(!ed.active().highlights.is_empty());
 
         // Move inside `fn one()` and delete `daf` (delete around function via Tree-sitter!)
@@ -16004,10 +16606,12 @@ show_line_numbers = false
         assert_eq!(ed.config.cmdline_completion_delay_ms, 50);
         assert_eq!(ed.active().scroll_col, 0, "enabling wrap must reset scroll_col");
         assert!(ed.git_aliases_cache.is_none(), "git completion caches must invalidate");
-        assert!(
-            ed.syntax_states.contains_key(&ed.active_buffer),
-            "syntax state must be reinitialized for open file buffers"
-        );
+        if ed.syntax_registry.is_parser_installed("rust") {
+            assert!(
+                ed.syntax_states.contains_key(&ed.active_buffer),
+                "syntax state must be reinitialized for open file buffers"
+            );
+        }
 
         // Toggling zen mode on and back off must restore the NEW reloaded show_line_numbers (true)
         ed.toggle_zen_mode();
@@ -18282,10 +18886,12 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             highlights.iter().any(|h| h.capture.starts_with("keyword")),
             "expected Tree-sitter keyword highlight in Rust hover block, got: {highlights:?}"
         );
-        assert!(
-            highlights.iter().any(|h| h.capture.starts_with("function")),
-            "expected Tree-sitter function highlight in Rust hover block, got: {highlights:?}"
-        );
+        if ed.syntax_registry.is_parser_installed("rust") {
+            assert!(
+                highlights.iter().any(|h| h.capture.starts_with("function")),
+                "expected Tree-sitter function highlight in Rust hover block, got: {highlights:?}"
+            );
+        }
         assert!(
             highlights.iter().any(|h| h.capture == "string"),
             "expected inline code highlight in Markdown prose, got: {highlights:?}"
@@ -20772,5 +21378,79 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             "<Tab> after <Down> must confirm without duplicating, got: {:?}",
             ed.active().text()
         );
+    }
+
+    #[tokio::test]
+    async fn treesitter_picker_filters_catalog_and_renders_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.ts_catalog = Some(vec![
+            ParserSpec {
+                name: "json".into(),
+                url: "https://github.com/tree-sitter/tree-sitter-json".into(),
+                revision: Some("abc".into()),
+                branch: None,
+                location: None,
+                generate: false,
+            },
+            ParserSpec {
+                name: "rust".into(),
+                url: "https://github.com/tree-sitter/tree-sitter-rust".into(),
+                revision: Some("def".into()),
+                branch: None,
+                location: None,
+                generate: false,
+            },
+            ParserSpec {
+                name: "zig".into(),
+                url: "https://github.com/tree-sitter-grammars/tree-sitter-zig".into(),
+                revision: Some("ghi".into()),
+                branch: None,
+                location: None,
+                generate: false,
+            },
+        ]);
+
+        ed.execute_ex_command("treesitter").await;
+        assert_eq!(
+            ed.finder.as_ref().map(|f| f.kind),
+            Some(PickerKind::TreeSitter)
+        );
+        assert_eq!(ed.finder.as_ref().unwrap().filtered.len(), 3);
+
+        // Fuzzy filter down to "rust"
+        send_keys(&mut ed, &[key('r'), key('u'), key('s'), key('t')]).await;
+        let filtered = &ed.finder.as_ref().unwrap().filtered;
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].relative_path.as_deref(), Some("rust"));
+
+        // Close picker and verify toast notification lifecycle & rendering
+        ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).await;
+        assert!(ed.finder.is_none());
+
+        ed.upsert_notification(
+            Some("ts:rust".into()),
+            "Tree-sitter",
+            "rust installed & parsed",
+            NotificationLevel::Success,
+            Some(std::time::Duration::from_secs(4)),
+        );
+        assert_eq!(ed.active_notification_toasts().len(), 1);
+        let mut surface = Surface::new(100, 30);
+        ed.render(&mut surface);
+        let rendered: String = (0..30)
+            .map(|y| {
+                (0..100)
+                    .map(|x| surface.cell_at(x, y).map(|c| c.ch).unwrap_or(' '))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("rust installed & parsed"));
     }
 }

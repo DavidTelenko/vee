@@ -57,6 +57,7 @@ pub enum PickerKind {
     LspSymbols,
     GitCommits,
     CurrentBuffer,
+    TreeSitter,
 }
 
 impl PickerKind {
@@ -70,6 +71,7 @@ impl PickerKind {
             PickerKind::LspSymbols => "LSP Symbols",
             PickerKind::GitCommits => "Git Commits",
             PickerKind::CurrentBuffer => "Current Buffer",
+            PickerKind::TreeSitter => "Tree-sitter Languages",
         }
     }
 }
