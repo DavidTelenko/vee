@@ -1,6 +1,7 @@
 # TODO
 
-- [x] fix: `gm` motion can match a matching character inside string, ensure that we can leverage treesitter for such use cases (e.g when I select `{` on the last line of the editor.rs, it jumps to string `}`)
+- [x] feat: Add `M` motion for multicursor in visual mode. When pressed it asks for regex and then adds multicursor on each occurance that matched an expression.
+- [ ] feat: Implement case manipulation motions `u` lowercase `U` uppercase and `~` switch case.
 
 - [ ] feat: Add CLI arguments, version (with semver + latest commit hash on alpha) grill-me.
 - [ ] feat: implement meta schema for configurations, each configuration should be self documented via the schema and user should get lsp errors in case they type wrong key or value.

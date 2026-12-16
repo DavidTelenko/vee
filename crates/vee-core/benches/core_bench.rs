@@ -121,6 +121,18 @@ fn bench_search_and_motions(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("search_rope_in_ranges_100_lines_of_10k", |b| {
+        let opts = motion::SearchOptions::default();
+        let start = rope.line_to_char(5_000);
+        let end = motion::line_last_char(&rope, 5_099, true);
+        b.iter(|| {
+            let matches =
+                motion::search_rope_in_ranges(&rope, &[(start, end)], r"compute_\d+", opts)
+                    .unwrap();
+            black_box(matches.len())
+        });
+    });
+
     group.bench_function("word_forward_1000_steps", |b| {
         b.iter(|| {
             let pos = motion::move_word_forward(&rope, 0, 1000, false);

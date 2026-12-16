@@ -68,11 +68,38 @@ pub struct CursorPopupState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualKind {
+    Char,
+    Line,
+    Block,
+}
+
+impl VisualKind {
+    pub fn from_mode(mode: Mode) -> Option<Self> {
+        match mode {
+            Mode::Visual => Some(Self::Char),
+            Mode::VisualLine => Some(Self::Line),
+            Mode::VisualBlock => Some(Self::Block),
+            _ => None,
+        }
+    }
+
+    pub fn to_mode(self) -> Mode {
+        match self {
+            Self::Char => Mode::Visual,
+            Self::Line => Mode::VisualLine,
+            Self::Block => Mode::VisualBlock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdKind {
     Ex,
     SearchForward,
     SearchBackward,
     HopPattern { for_visual: bool },
+    MulticursorMatch { visual_kind: VisualKind },
 }
 
 #[derive(Debug, Clone)]
@@ -3533,6 +3560,7 @@ impl Editor {
                             CmdKind::SearchForward
                                 | CmdKind::SearchBackward
                                 | CmdKind::HopPattern { .. }
+                                | CmdKind::MulticursorMatch { .. }
                         )
                 )
                 || matches!(
@@ -4478,6 +4506,7 @@ impl Editor {
                 KeyAction::MulticursorSkipPrev => self.multicursor_skip_occurrence(false),
                 KeyAction::MulticursorAddAll => self.multicursor_add_all_occurrences(),
                 KeyAction::MulticursorAddVisual => self.multicursor_add_for_visual_selection(),
+                KeyAction::MulticursorMatch => self.start_multicursor_match(),
                 KeyAction::MulticursorRestore => self.multicursor_restore(),
                 KeyAction::MulticursorAlign => self.multicursor_align(),
                 KeyAction::MulticursorToggle => {
@@ -7385,6 +7414,9 @@ impl Editor {
             KeyCode::Char('A') if self.mode != Mode::VisualBlock => {
                 self.multicursor_visual_insert(true)
             }
+            KeyCode::Char('M') => {
+                self.start_multicursor_match();
+            }
             KeyCode::Tab => self.jump_forward(),
             KeyCode::Char('G') => {
                 let last = self.active().line_count().saturating_sub(1);
@@ -9537,6 +9569,124 @@ impl Editor {
         self.status_message = format!("{} cursors active", self.active().cursors.len());
     }
 
+    /// Computes the half-open char ranges covered by the current visual selection(s)
+    /// for `VisualKind::Char`, `VisualKind::Line`, or `VisualKind::Block`.
+    fn visual_selection_ranges(&self, visual_kind: VisualKind) -> Vec<(usize, usize)> {
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let mut ranges = Vec::new();
+        match visual_kind {
+            VisualKind::Char => {
+                for c in buf.cursors.cursors() {
+                    let (s, e) = c.range();
+                    ranges.push((s.min(len), (e + 1).min(len)));
+                }
+            }
+            VisualKind::Line => {
+                for c in buf.cursors.cursors() {
+                    let (s, e) = c.range();
+                    let sl = buf.rope.char_to_line(s.min(len));
+                    let el = buf.rope.char_to_line(e.min(len));
+                    let start = buf.rope.line_to_char(sl);
+                    let end = motion::line_last_char(&buf.rope, el, true);
+                    ranges.push((start, end));
+                }
+            }
+            VisualKind::Block => {
+                for c in buf.cursors.cursors() {
+                    let (l1, c1) = buf.cursor_line_col(c.anchor);
+                    let (l2, c2) = buf.cursor_line_col(c.head);
+                    let min_l = l1.min(l2);
+                    let max_l = l1.max(l2);
+                    let min_c = c1.min(c2);
+                    let max_c = c1.max(c2);
+                    for line in min_l..=max_l {
+                        let ls = motion::line_start_char(&buf.rope, line);
+                        let eol = motion::line_last_char(&buf.rope, line, true);
+                        let rs = (ls + min_c).min(eol);
+                        let re = (ls + max_c + 1).min(eol);
+                        if rs < re {
+                            ranges.push((rs, re));
+                        }
+                    }
+                }
+            }
+        }
+        ranges
+    }
+
+    /// Visual `M` (`multicursor.nvim` `matchCursors`): prompts for a regex pattern and creates
+    /// a multicursor on every match within the current visual selection(s).
+    pub fn start_multicursor_match(&mut self) {
+        let Some(visual_kind) = VisualKind::from_mode(self.mode) else {
+            return;
+        };
+        self.cmd_clear_input();
+        self.incsearch_matches.clear();
+        self.mode = Mode::Command(CmdKind::MulticursorMatch { visual_kind });
+    }
+
+    fn update_multicursor_match_preview(&mut self, visual_kind: VisualKind) {
+        self.incsearch_matches.clear();
+        if self.cmd_input.is_empty() {
+            return;
+        }
+        let ranges = self.visual_selection_ranges(visual_kind);
+        let opts = self.search_options();
+        let len = self.active().rope.len_chars();
+        if let Ok(matches) =
+            motion::search_rope_in_ranges(&self.active().rope, &ranges, &self.cmd_input, opts)
+        {
+            self.incsearch_matches = matches
+                .into_iter()
+                .map(|(s, e)| {
+                    if e > s {
+                        (s, e)
+                    } else {
+                        (s, (s + 1).min(len))
+                    }
+                })
+                .collect();
+        }
+    }
+
+    fn execute_multicursor_match(&mut self, pattern: &str, visual_kind: VisualKind) {
+        if pattern.is_empty() {
+            self.mode = visual_kind.to_mode();
+            return;
+        }
+        let ranges = self.visual_selection_ranges(visual_kind);
+        let opts = self.search_options();
+        let matches = match motion::search_rope_in_ranges(&self.active().rope, &ranges, pattern, opts)
+        {
+            Ok(m) => m,
+            Err(e) => {
+                self.status_message = format!("Invalid regex: {e}");
+                self.mode = visual_kind.to_mode();
+                return;
+            }
+        };
+        if matches.is_empty() {
+            self.status_message = format!("No matches for: {pattern}");
+            self.mode = visual_kind.to_mode();
+            return;
+        }
+        let len = self.active().rope.len_chars();
+        let cursors: Vec<Cursor> = matches
+            .into_iter()
+            .map(|(ms, me)| {
+                if me > ms {
+                    Cursor::selection(ms, me - 1)
+                } else {
+                    Cursor::point(ms.min(len))
+                }
+            })
+            .collect();
+        self.active_mut().cursors = CursorSet::from_cursors(cursors, 0);
+        self.mode = Mode::Visual;
+        self.status_message = format!("{} cursors active", self.active().cursors.len());
+    }
+
     /// Visual `ga` (multicursor.nvim `addCursorOperator`): places a cursor on every line
     /// spanned by the visual selection and exits to Normal mode with all cursors active.
     pub fn multicursor_add_for_visual_selection(&mut self) {
@@ -9946,6 +10096,9 @@ impl Editor {
             }
             CmdKind::SearchForward => self.update_incsearch(true),
             CmdKind::SearchBackward => self.update_incsearch(false),
+            CmdKind::MulticursorMatch { visual_kind } => {
+                self.update_multicursor_match_preview(visual_kind);
+            }
             _ => {}
         }
     }
@@ -10094,7 +10247,10 @@ impl Editor {
                 self.cmd_clear_input();
                 self.clear_cmdline_suggestions();
                 self.cancel_incsearch();
-                self.mode = Mode::Normal;
+                self.mode = match kind {
+                    CmdKind::MulticursorMatch { visual_kind } => visual_kind.to_mode(),
+                    _ => Mode::Normal,
+                };
             }
             KeyCode::Left => {
                 self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
@@ -10122,7 +10278,10 @@ impl Editor {
                 if !self.cmd_backspace() {
                     self.clear_cmdline_suggestions();
                     self.cancel_incsearch();
-                    self.mode = Mode::Normal;
+                    self.mode = match kind {
+                        CmdKind::MulticursorMatch { visual_kind } => visual_kind.to_mode(),
+                        _ => Mode::Normal,
+                    };
                 } else {
                     self.notify_cmd_input_changed(kind);
                 }
@@ -10152,6 +10311,10 @@ impl Editor {
                         if !input.is_empty() {
                             self.start_hop_pattern(&input, for_visual);
                         }
+                    }
+                    CmdKind::MulticursorMatch { visual_kind } => {
+                        self.incsearch_matches.clear();
+                        self.execute_multicursor_match(&input, visual_kind);
                     }
                 }
             }
@@ -14146,6 +14309,9 @@ impl Editor {
             Mode::Command(CmdKind::SearchForward) => Some(format!("/{}", self.cmd_input)),
             Mode::Command(CmdKind::SearchBackward) => Some(format!("?{}", self.cmd_input)),
             Mode::Command(CmdKind::HopPattern { .. }) => Some(format!("Hop /{}", self.cmd_input)),
+            Mode::Command(CmdKind::MulticursorMatch { .. }) => {
+                Some(format!("Match: {}", self.cmd_input))
+            }
             _ => None,
         };
 
@@ -14245,8 +14411,21 @@ impl Editor {
             list_chars: self.config.listchars.to_options(),
             indent_guides: self.config.indent.to_options(self.config.tab_size),
             mode_name: self.mode.label().to_string(),
-            is_visual: matches!(self.mode, Mode::Visual | Mode::VisualBlock),
-            is_visual_line: self.mode == Mode::VisualLine,
+            is_visual: matches!(
+                self.mode,
+                Mode::Visual
+                    | Mode::VisualBlock
+                    | Mode::Command(CmdKind::MulticursorMatch {
+                        visual_kind: VisualKind::Char | VisualKind::Block
+                    })
+            ),
+            is_visual_line: matches!(
+                self.mode,
+                Mode::VisualLine
+                    | Mode::Command(CmdKind::MulticursorMatch {
+                        visual_kind: VisualKind::Line
+                    })
+            ),
             is_insert: self.mode == Mode::Insert,
             wrap: self.config.wrap,
             cursor_is_block: self.terminal_focused && self.desired_cursor_shape().is_block(),
@@ -14267,6 +14446,7 @@ impl Editor {
         let cmdline_cursor = opts.cmdline.as_ref().map(|_| {
             let prefix_len = match self.mode {
                 Mode::Command(CmdKind::HopPattern { .. }) => 5, // "Hop /"
+                Mode::Command(CmdKind::MulticursorMatch { .. }) => 7, // "Match: "
                 _ => 1,                                         // ":", "/", "?"
             };
             let cx = ((prefix_len + self.cmd_cursor.min(self.cmd_input.chars().count())) as u16)
@@ -23909,5 +24089,138 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
                 .cursor_line_col(ed.active().cursors.primary().head),
             (5, 24)
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_visual_m_multicursor_regex_match() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("mc_match.txt");
+        std::fs::write(&file, "foo1 bar2\nbaz3 foo4\nfoo5 keep6\n").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg.clone(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Visual-Line select lines 0..=1, press `M`, type `\d+`
+        send_keys(&mut ed, &[key('V'), key('j'), key('M')]).await;
+        assert_eq!(
+            ed.mode,
+            Mode::Command(CmdKind::MulticursorMatch {
+                visual_kind: VisualKind::Line
+            })
+        );
+        send_keys(&mut ed, &[key('\\'), key('d'), key('+')]).await;
+        // Live preview highlights all 4 digits in lines 0..=1, NOT line 2
+        assert_eq!(ed.incsearch_matches.len(), 4);
+
+        // Confirm with <Enter> -> 4 visual cursors on 1, 2, 3, 4
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.mode, Mode::Visual);
+        assert_eq!(ed.active().cursors.len(), 4);
+        assert!(ed.incsearch_matches.is_empty());
+
+        // Simultaneously replace all 4 matches with `X`
+        send_keys(
+            &mut ed,
+            &[
+                key('c'),
+                key('X'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "fooX barX\nbazX fooX\nfoo5 keep6\n");
+
+        // Collapse multicursors
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.active().cursors.len(), 1);
+
+        // 2. Visual char + `M` + `<Esc>` cancels cleanly and preserves Visual mode
+        send_keys(
+            &mut ed,
+            &[
+                key('g'),
+                key('g'),
+                key('v'),
+                key('$'),
+                key('M'),
+                key('f'),
+                key('o'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Visual);
+        assert!(ed.incsearch_matches.is_empty());
+
+        // 3. Invalid regex reports error and restores Visual mode
+        send_keys(
+            &mut ed,
+            &[
+                key('M'),
+                key('['),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Visual);
+        assert!(ed.status_message.starts_with("Invalid regex:"));
+
+        // 4. Zero matches reports message and restores Visual mode
+        send_keys(
+            &mut ed,
+            &[
+                key('M'),
+                key('z'),
+                key('z'),
+                key('z'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Visual);
+        assert!(ed.status_message.starts_with("No matches for:"));
+
+        // 5. Visual-Block `<C-v>` only matches within block columns
+        let file2 = dir.path().join("mc_block.txt");
+        std::fs::write(&file2, "a_a a\na_a a\na_a a\n").unwrap();
+        let mut ed2 = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed2.open_path(&file2).await.unwrap();
+        send_keys(
+            &mut ed2,
+            &[
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+                key('j'),
+                key('j'),
+                key('2'),
+                key('l'),
+                key('M'),
+                key('a'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed2.mode, Mode::Visual);
+        assert_eq!(ed2.active().cursors.len(), 6);
+        send_keys(
+            &mut ed2,
+            &[
+                key('c'),
+                key('Z'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed2.active().text(), "Z_Z a\nZ_Z a\nZ_Z a\n");
     }
 }

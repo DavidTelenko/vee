@@ -1233,6 +1233,81 @@ pub fn search_rope(
     Ok(results)
 }
 
+/// Searches for all occurrences of `pattern` strictly within the given half-open char `ranges`
+/// of `rope`, returning `(start_char, end_char)` offsets relative to `rope`.
+///
+/// Only scans the requested slices (O(selection) rather than O(file)) and compiles any regex once.
+pub fn search_rope_in_ranges(
+    rope: &Rope,
+    ranges: &[(usize, usize)],
+    pattern: &str,
+    opts: SearchOptions,
+) -> Result<Vec<(usize, usize)>, String> {
+    if pattern.is_empty() || ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (processed, case_insensitive) = preprocess_search_pattern(pattern, opts);
+    if processed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let len = rope.len_chars();
+    let plain_literal = !case_insensitive && (!opts.regex || is_plain_literal(&processed));
+    let re = if plain_literal {
+        None
+    } else {
+        let effective = if opts.regex {
+            processed.clone()
+        } else {
+            regex::escape(&processed)
+        };
+        Some(
+            regex::RegexBuilder::new(&effective)
+                .case_insensitive(case_insensitive)
+                .multi_line(true)
+                .build()
+                .map_err(|e| e.to_string())?,
+        )
+    };
+
+    let mut results = Vec::new();
+    let needle_chars = processed.chars().count();
+    for &(raw_start, raw_end) in ranges {
+        let rs = raw_start.min(len);
+        let re_end = raw_end.min(len);
+        if rs > re_end {
+            continue;
+        }
+        let slice = rope.slice(rs..re_end);
+        let owned;
+        let haystack: &str = match slice.as_str() {
+            Some(s) => s,
+            None => {
+                owned = slice.to_string();
+                &owned
+            }
+        };
+
+        if let Some(ref re) = re {
+            for m in re.find_iter(haystack) {
+                let start_char = rs + slice.byte_to_char(m.start());
+                let end_char = rs + slice.byte_to_char(m.end());
+                results.push((start_char, end_char));
+            }
+        } else {
+            let mut byte_off = 0usize;
+            while let Some(rel) = haystack[byte_off..].find(&processed) {
+                let abs_byte = byte_off + rel;
+                let start_char = rs + slice.byte_to_char(abs_byte);
+                results.push((start_char, start_char + needle_chars));
+                byte_off = abs_byte + processed.len();
+            }
+        }
+    }
+    Ok(results)
+}
+
 /// Converts Vim-style `\1`..`\9` capture references in a replacement string into
 /// Rust `regex` `$1`..`$9` syntax while preserving `\\` and `$` references.
 fn normalize_substitute_replacement(rep: &str) -> String {
@@ -1973,5 +2048,42 @@ mod tests {
         assert_eq!(count_ci, 3);
 
         assert!(substitute_regex("abc", "[unclosed", "x", opts).is_err());
+    }
+
+    #[test]
+    fn search_rope_in_ranges_scopes_matches_and_handles_regex_utf8_and_zero_width() {
+        let rope = Rope::from_str("foo1 café foo2\nfoo3 bar foo4\n");
+        let opts = SearchOptions::default();
+
+        // Only search the second line ("foo3 bar foo4")
+        let line1_start = rope.line_to_char(1);
+        let line1_end = line_last_char(&rope, 1, true);
+        let matches =
+            search_rope_in_ranges(&rope, &[(line1_start, line1_end)], r"foo\d", opts).unwrap();
+        let texts: Vec<String> = matches
+            .iter()
+            .map(|&(s, e)| rope.slice(s..e).to_string())
+            .collect();
+        assert_eq!(texts, vec!["foo3", "foo4"]);
+
+        // Multi-range literal fast path with UTF-8 prefix
+        let line0_end = line_last_char(&rope, 0, true);
+        let lit = search_rope_in_ranges(
+            &rope,
+            &[(0, line0_end), (line1_start, line1_end)],
+            "foo",
+            opts,
+        )
+        .unwrap();
+        assert_eq!(lit.len(), 4);
+        assert_eq!(rope.slice(lit[1].0..lit[1].1).to_string(), "foo");
+
+        // Zero-width `^` matches start of each line in range
+        let anchors =
+            search_rope_in_ranges(&rope, &[(0, line1_end)], "^", opts).unwrap();
+        assert_eq!(anchors, vec![(0, 0), (line1_start, line1_start)]);
+
+        // Invalid regex returns Err
+        assert!(search_rope_in_ranges(&rope, &[(0, line0_end)], "[bad", opts).is_err());
     }
 }
