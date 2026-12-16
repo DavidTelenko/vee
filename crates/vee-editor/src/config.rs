@@ -556,9 +556,36 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Looks up an environment variable by exact name, falling back to ASCII
+/// case-insensitive matching on non-Windows platforms for Windows-style `%VAR%` references.
+fn lookup_env_var_ci(name: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(name)
+        && !val.is_empty()
+    {
+        return Some(val);
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::vars().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(name) && !v.is_empty() {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
 /// Expands `%VAR%`, `${VAR}`, and `$VAR` environment variables in `s` when set and non-empty.
 /// Unknown or unset variables are preserved verbatim.
 fn expand_env_vars(s: &str) -> String {
+    if !s.contains('%') && !s.contains('$') {
+        return s.to_string();
+    }
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -569,8 +596,7 @@ fn expand_env_vars(s: &str) -> String {
                 if !name.is_empty()
                     && !name.contains('/')
                     && !name.contains('\\')
-                    && let Ok(val) = std::env::var(name)
-                    && !val.is_empty()
+                    && let Some(val) = lookup_env_var_ci(name)
                 {
                     out.push_str(&val);
                     i += rel_end + 2;
@@ -625,13 +651,22 @@ pub fn expand_path_vars(path: &Path) -> PathBuf {
         return tilde_expanded;
     };
     let expanded = expand_env_vars(s);
+    let expanded_path = if expanded.starts_with('~') {
+        expand_tilde(Path::new(&expanded))
+    } else {
+        PathBuf::from(expanded)
+    };
     #[cfg(windows)]
     {
-        PathBuf::from(expanded.replace('/', "\\"))
+        if let Some(es) = expanded_path.to_str() {
+            PathBuf::from(es.replace('/', "\\"))
+        } else {
+            expanded_path
+        }
     }
     #[cfg(not(windows))]
     {
-        PathBuf::from(expanded)
+        expanded_path
     }
 }
 
@@ -2030,6 +2065,10 @@ on_save = false
         assert_eq!(expand_path_vars(Path::new(&posix_style)), expected);
         assert_eq!(expand_path_vars(Path::new(&braced_style)), expected);
 
+        // Case-insensitive `%var%` lookup (Windows env var semantics)
+        let lower_win_style = format!("%{}%/nvim-data/mason/bin", var_name.to_ascii_lowercase());
+        assert_eq!(expand_path_vars(Path::new(&lower_win_style)), expected);
+
         // Unknown env vars are preserved verbatim
         let unknown = expand_path_vars(Path::new("%VEE_NONEXISTENT_ENV_VAR_XYZ%/bin"));
         assert!(
@@ -2037,5 +2076,21 @@ on_save = false
                 .to_string_lossy()
                 .contains("%VEE_NONEXISTENT_ENV_VAR_XYZ%")
         );
+    }
+
+    #[test]
+    fn expand_path_vars_expands_tilde_from_env_var_value() {
+        let Some(home) = home_dir() else {
+            return;
+        };
+        let var = "VEE_TEST_TILDE_ENV_VAR_7419";
+        unsafe {
+            std::env::set_var(var, "~/sub");
+        }
+        let expanded = expand_path_vars(Path::new(&format!("${var}/file.txt")));
+        unsafe {
+            std::env::remove_var(var);
+        }
+        assert_eq!(expanded, home.join("sub").join("file.txt"));
     }
 }

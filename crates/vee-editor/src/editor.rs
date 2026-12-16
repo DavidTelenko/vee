@@ -252,6 +252,9 @@ pub struct FinderSession {
     pub grep_regex_error: Option<String>,
     pub preview_cache: HashMap<PreviewCacheKey, CachedPreviewData>,
     pub preview_syntax_states: HashMap<String, SyntaxState>,
+    /// Optional 0-based `(line, col)` jump to apply when confirming a `FindFiles` selection
+    /// opened via `gf` on a `path:line[:col]` reference.
+    pub pending_location: Option<(usize, Option<usize>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1045,8 +1048,15 @@ impl Editor {
     }
 
     /// Opens a file path (or `oil` directory buffer if `path` is a directory).
+    /// Expands leading `~` and environment variables (`%VAR%`, `$VAR`, `${VAR}`).
     pub async fn open_path(&mut self, path: impl AsRef<Path>) -> Result<BufferId> {
-        let path = path.as_ref();
+        let raw_path = path.as_ref();
+        let expanded: std::borrow::Cow<'_, Path> = if raw_path.is_absolute() && raw_path.exists() {
+            std::borrow::Cow::Borrowed(raw_path)
+        } else {
+            std::borrow::Cow::Owned(crate::config::expand_path_vars(raw_path))
+        };
+        let path = expanded.as_ref();
         if path.is_dir() {
             return self.open_oil(path, true);
         }
@@ -2405,6 +2415,7 @@ impl Editor {
             grep_regex_error: None,
             preview_cache: HashMap::new(),
             preview_syntax_states: HashMap::new(),
+            pending_location: None,
         });
         self.update_finder_results();
     }
@@ -3837,7 +3848,9 @@ impl Editor {
         match self.mode {
             Mode::Normal => self.handle_normal_key(key).await,
             Mode::Insert => self.handle_insert_key(key).await,
-            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.handle_visual_key(key),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                self.handle_visual_key(key).await
+            }
             Mode::Replace => self.handle_replace_key(key),
             Mode::Command(kind) => self.handle_command_key(key, kind).await,
         }
@@ -4694,6 +4707,7 @@ impl Editor {
             }
             (_, KeyCode::Enter) => {
                 let picker_kind = self.finder.as_ref().map(|s| s.kind);
+                let pending_location = self.finder.as_ref().and_then(|s| s.pending_location);
                 let chosen = self
                     .finder
                     .as_ref()
@@ -4712,11 +4726,9 @@ impl Editor {
                             let _ = self.open_path(&path).await;
                         }
                         if let Some(line) = item.line {
-                            let buf = self.active_mut();
-                            let pos =
-                                motion::line_start_char(&buf.rope, line) + item.col.unwrap_or(0);
-                            let clamped = pos.min(buf.rope.len_chars());
-                            buf.cursors = CursorSet::single(Cursor::point(clamped));
+                            self.jump_to_line_col(line, item.col);
+                        } else if let Some((line, col)) = pending_location {
+                            self.jump_to_line_col(line, col);
                         }
                     }
                 }
@@ -6940,7 +6952,7 @@ impl Editor {
         }
     }
 
-    fn handle_visual_key(&mut self, key: KeyEvent) {
+    async fn handle_visual_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::F(1) {
             return;
         }
@@ -7070,6 +7082,7 @@ impl Editor {
                     KeyCode::Char('V') => self.multicursor_restore(),
                     KeyCode::Char('J') => self.visual_join_lines(false),
                     KeyCode::Char('c') => self.apply_visual_comment(),
+                    KeyCode::Char('f') => self.open_file_under_cursor().await,
                     KeyCode::Char('m') => {
                         self.move_cursors_to_matching_bracket(true);
                     }
@@ -13473,50 +13486,156 @@ impl Editor {
         self.status_message = format!("Yanked path: {rel}");
     }
 
+    fn jump_to_line_col(&mut self, line: usize, col: Option<usize>) {
+        if matches!(self.active().kind, BufferKind::Oil(_)) {
+            return;
+        }
+        let buf = self.active_mut();
+        if buf.rope.len_lines() == 0 {
+            return;
+        }
+        let target_line = line.min(buf.rope.len_lines().saturating_sub(1));
+        let line_start = motion::line_start_char(&buf.rope, target_line);
+        let line_len = buf
+            .rope
+            .line(target_line)
+            .chars()
+            .take_while(|&c| c != '\n' && c != '\r')
+            .count();
+        let clamped_col = col.unwrap_or(0).min(line_len.saturating_sub(1));
+        let pos = (line_start + clamped_col).min(buf.rope.len_chars());
+        buf.cursors = CursorSet::single(Cursor::point(pos));
+    }
+
     async fn open_file_under_cursor(&mut self) {
-        let candidate = {
+        let is_visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
+        let (candidates, fallback_idx) = if is_visual {
+            let raw_sel = if self.mode == Mode::VisualLine {
+                let buf = self.active();
+                let len = buf.rope.len_chars();
+                let (s, e) = buf.cursors.primary().range();
+                let sl = buf.rope.char_to_line(s.min(len));
+                let el = buf.rope.char_to_line(e.min(len));
+                let start = buf.rope.line_to_char(sl);
+                let end = if el + 1 < buf.rope.len_lines() {
+                    buf.rope.line_to_char(el + 1)
+                } else {
+                    len
+                };
+                buf.rope.slice(start..end).to_string()
+            } else {
+                self.visual_primary_selection_text()
+            };
+            self.mode = Mode::Normal;
+            self.active_mut().cursors.collapse_selections();
+            let trimmed = strip_matching_quotes(raw_sel.trim());
+            if trimmed.is_empty() {
+                return;
+            }
+            (vec![trimmed.to_string()], 0)
+        } else {
             let buf = self.active();
             let pos = buf.cursors.primary().head.min(buf.rope.len_chars());
             let line_idx = buf.rope.char_to_line(pos);
             let line_start = buf.rope.line_to_char(line_idx);
             let line_str = buf.rope.line(line_idx).to_string();
             let col = pos.saturating_sub(line_start);
-            let chars: Vec<char> = line_str.chars().collect();
-            let is_path_ch =
-                |c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~');
-            if col < chars.len() && is_path_ch(chars[col]) {
-                let mut s = col;
-                while s > 0 && is_path_ch(chars[s - 1]) {
-                    s -= 1;
-                }
-                let mut e = col;
-                while e < chars.len() && is_path_ch(chars[e]) {
-                    e += 1;
-                }
-                Some(chars[s..e].iter().collect::<String>())
-            } else {
-                None
-            }
+            extract_gf_candidates(&line_str, col)
         };
-        if let Some(raw) = candidate {
-            let base = self
-                .active()
-                .kind
-                .file_path()
-                .and_then(|p| p.parent().map(PathBuf::from))
-                .unwrap_or_else(|| self.workspace_root.clone());
-            let target = if Path::new(&raw).is_absolute() {
-                PathBuf::from(&raw)
-            } else if base.join(&raw).exists() {
-                base.join(&raw)
-            } else {
-                self.workspace_root.join(&raw)
-            };
-            if target.exists() {
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        let base = self
+            .active()
+            .kind
+            .file_path()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| self.workspace_root.clone());
+
+        struct ParsedGfCandidate {
+            raw_path: String,
+            expanded_path: PathBuf,
+            location: Option<(usize, Option<usize>)>,
+        }
+
+        let mut parsed = Vec::with_capacity(candidates.len());
+        for raw in &candidates {
+            let exact_expanded = crate::config::expand_path_vars(Path::new(raw));
+            if let Some(target) =
+                resolve_existing_gf_path(&exact_expanded, &base, &self.workspace_root)
+            {
                 let _ = self.open_path(&target).await;
-            } else {
-                self.status_message = format!("File not found: {raw}");
+                return;
             }
+            let (path_part, location) = split_path_and_location(raw);
+            let expanded = if path_part == raw {
+                exact_expanded
+            } else {
+                crate::config::expand_path_vars(Path::new(path_part))
+            };
+            if location.is_some()
+                && let Some(target) =
+                    resolve_existing_gf_path(&expanded, &base, &self.workspace_root)
+            {
+                if self.open_path(&target).await.is_ok()
+                    && let Some((line, col)) = location
+                {
+                    self.jump_to_line_col(line, col);
+                }
+                return;
+            }
+            parsed.push(ParsedGfCandidate {
+                raw_path: path_part.to_string(),
+                expanded_path: expanded,
+                location,
+            });
+        }
+
+        let primary = &parsed[fallback_idx.min(parsed.len() - 1)];
+
+        // Fall back to fff file picker when the path isn't found directly on disk
+        if let Some(fff) = &self.fff {
+            if let Some(query) =
+                gf_fff_query(&primary.raw_path, &primary.expanded_path, &self.workspace_root)
+            {
+                let current_file = self
+                    .active()
+                    .kind
+                    .file_path()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let matches = fff.find_files(&query, current_file.as_deref(), 100);
+                if matches.len() == 1
+                    && let Some(path) = matches[0].path.clone()
+                {
+                    if self.open_path(&path).await.is_ok()
+                        && let Some((line, col)) = primary.location
+                    {
+                        self.jump_to_line_col(line, col);
+                    }
+                    return;
+                } else if matches.len() > 1 {
+                    self.open_finder_with_query(PickerKind::FindFiles, &query);
+                    if let Some(session) = &mut self.finder {
+                        session.pending_location = primary.location;
+                    }
+                    return;
+                }
+            }
+        }
+
+        let expanded_display = primary.expanded_path.display().to_string();
+        if expanded_display != primary.raw_path {
+            self.status_message = format!(
+                "File not found: {expanded_display} (from {})",
+                primary.raw_path
+            );
+        } else {
+            self.status_message = format!("File not found: {expanded_display}");
         }
     }
 
@@ -15699,6 +15818,269 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => normalize_lexical_path(a) == normalize_lexical_path(b),
+    }
+}
+
+fn is_gf_path_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            '/' | '\\' | '.' | '_' | '-' | '~' | '%' | '$' | '{' | '}' | ':' | '+' | '@' | '#'
+        )
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\''))
+            || (s.starts_with('`') && s.ends_with('`')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+fn looks_like_explicit_path(s: &str) -> bool {
+    s.starts_with('~')
+        || s.starts_with('%')
+        || s.starts_with('$')
+        || s.starts_with('/')
+        || s.starts_with('\\')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with(".\\")
+        || s.starts_with("..\\")
+        || is_windows_drive_prefix(s)
+}
+
+fn clean_unquoted_gf_token(raw: &str) -> &str {
+    let mut s = raw.trim_end_matches(':');
+    while let Some(rest) = s.strip_prefix('{') {
+        s = rest;
+    }
+    while s.ends_with('}') && s.matches('}').count() > s.matches("${").count() {
+        s = &s[..s.len() - 1];
+    }
+    s.trim_end_matches(':')
+}
+
+fn find_enclosing_quoted_span(chars: &[char], col: usize) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let is_quote = match ch {
+            '"' | '`' => true,
+            '\'' => i == 0 || !chars[i - 1].is_alphanumeric(),
+            _ => false,
+        };
+        if is_quote {
+            let start = i;
+            let mut j = i + 1;
+            while j < chars.len() {
+                if ch != '`' && chars[j] == '\\' && j + 1 < chars.len() && chars[j + 1] == ch {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == ch {
+                    if col >= start && col <= j && start + 1 < j {
+                        return Some((start + 1, j));
+                    }
+                    i = j + 1;
+                    break;
+                }
+                j += 1;
+            }
+            if j >= chars.len() {
+                i = start + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Extracts ordered candidate file path strings under `col` in `line`, along with
+/// the preferred index to use for `fff` fallback / error reporting if none exist on disk.
+fn extract_gf_candidates(line: &str, col: usize) -> (Vec<String>, usize) {
+    let trimmed_line = line.trim_end_matches(['\r', '\n']);
+    let chars: Vec<char> = trimmed_line.chars().collect();
+    if chars.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let quoted = find_enclosing_quoted_span(&chars, col).and_then(|(qs, qe)| {
+        let inner = chars[qs..qe].iter().collect::<String>();
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+
+    let unquoted = if col < chars.len() && is_gf_path_char(chars[col]) {
+        let mut s = col;
+        while s > 0 && is_gf_path_char(chars[s - 1]) {
+            s -= 1;
+        }
+        let mut e = col;
+        while e < chars.len() && is_gf_path_char(chars[e]) {
+            e += 1;
+        }
+        let raw: String = chars[s..e].iter().collect();
+        let cleaned = clean_unquoted_gf_token(&raw);
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned.to_string())
+        }
+    } else {
+        None
+    };
+
+    let mut out = Vec::new();
+    let mut fallback_idx = 0;
+
+    match (quoted, unquoted) {
+        (Some(q), Some(u)) if q != u => {
+            let prefer_unquoted_fallback =
+                q.chars().any(char::is_whitespace) && !looks_like_explicit_path(&q);
+            out.push(q);
+            out.push(u);
+            if prefer_unquoted_fallback {
+                fallback_idx = 1;
+            }
+        }
+        (Some(q), _) => out.push(q),
+        (None, Some(u)) => out.push(u),
+        (None, None) => return (out, 0),
+    }
+
+    // Handle `prefix:path` (e.g. `file:~/foo.txt` or `error:src/main.rs:10`) without breaking `C:\...`
+    let extra: Vec<String> = out
+        .iter()
+        .filter_map(|cand| {
+            if is_windows_drive_prefix(cand) {
+                return None;
+            }
+            let (_, rest) = cand.split_once(':')?;
+            let rest = rest.trim();
+            if !rest.is_empty()
+                && !rest.bytes().all(|b| b.is_ascii_digit())
+                && (looks_like_explicit_path(rest) || rest.contains('/') || rest.contains('\\'))
+            {
+                Some(rest.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for item in extra {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+
+    (out, fallback_idx)
+}
+
+/// Parses optional trailing `:line` or `:line:col` (1-based) from a path reference,
+/// returning `(path_part, Some((line_0based, col_0based)))` while preserving Windows drive letters.
+fn split_path_and_location(raw: &str) -> (&str, Option<(usize, Option<usize>)>) {
+    let trimmed = raw.trim_end_matches(':');
+    let Some((before_last, last)) = trimmed.rsplit_once(':') else {
+        return (trimmed, None);
+    };
+    if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+        return (trimmed, None);
+    }
+    if before_last.is_empty()
+        || (before_last.len() == 1 && before_last.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return (trimmed, None);
+    }
+    let Ok(n1) = last.parse::<usize>() else {
+        return (trimmed, None);
+    };
+    if let Some((before_prev, prev)) = before_last.rsplit_once(':')
+        && !before_prev.is_empty()
+        && !(before_prev.len() == 1 && before_prev.as_bytes()[0].is_ascii_alphabetic())
+        && !prev.is_empty()
+        && prev.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(line_1based) = prev.parse::<usize>()
+    {
+        return (
+            before_prev,
+            Some((line_1based.saturating_sub(1), Some(n1.saturating_sub(1)))),
+        );
+    }
+    (before_last, Some((n1.saturating_sub(1), None)))
+}
+
+fn resolve_existing_gf_path(
+    expanded: &Path,
+    base: &Path,
+    workspace_root: &Path,
+) -> Option<PathBuf> {
+    let try_one = |p: &Path| -> Option<PathBuf> {
+        if p.is_absolute() {
+            p.exists().then(|| p.to_path_buf())
+        } else {
+            let rel_base = base.join(p);
+            if rel_base.exists() {
+                return Some(rel_base);
+            }
+            let rel_root = workspace_root.join(p);
+            if rel_root.exists() {
+                return Some(rel_root);
+            }
+            None
+        }
+    };
+
+    if let Some(found) = try_one(expanded) {
+        return Some(found);
+    }
+
+    #[cfg(not(windows))]
+    if let Some(s) = expanded.to_str()
+        && s.contains('\\')
+    {
+        let normalized = s.replace('\\', "/");
+        if let Some(found) = try_one(Path::new(&normalized)) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+fn gf_fff_query(_raw_path: &str, expanded_path: &Path, workspace_root: &Path) -> Option<String> {
+    if expanded_path.is_absolute() {
+        let norm_exp = normalize_lexical_path(expanded_path);
+        let norm_root = normalize_lexical_path(workspace_root);
+        let rel = norm_exp.strip_prefix(&norm_root).ok().or_else(|| {
+            std::fs::canonicalize(workspace_root)
+                .ok()
+                .and_then(|canon_root| norm_exp.strip_prefix(&canon_root).ok())
+        });
+        return rel.and_then(|r| {
+            let s = r.to_string_lossy().replace('\\', "/");
+            if s.is_empty() { None } else { Some(s) }
+        });
+    }
+    let s = expanded_path.to_string_lossy().replace('\\', "/");
+    if s.is_empty() || s.contains('%') || s.contains('$') {
+        None
+    } else {
+        Some(s)
     }
 }
 
@@ -24482,5 +24864,288 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         )
         .await;
         assert!(!ed.active().dirty);
+    }
+
+    #[test]
+    fn gf_extract_candidates_and_split_location_unit() {
+        // Unquoted Windows env var + backslashes + line:col
+        let line = r"open %USERPROFILE%\AppData\Local\init.lua:42:7 please";
+        let col = line.find("AppData").unwrap();
+        let (cands, idx) = extract_gf_candidates(line, col);
+        assert_eq!(cands, vec![r"%USERPROFILE%\AppData\Local\init.lua:42:7"]);
+        assert_eq!(idx, 0);
+        assert_eq!(
+            split_path_and_location(&cands[0]),
+            (r"%USERPROFILE%\AppData\Local\init.lua", Some((41, Some(6))))
+        );
+
+        // Windows drive letter without line suffix is preserved intact
+        let win_line = r"path = C:\Users\david\project\main.rs";
+        let (cands, _) = extract_gf_candidates(win_line, win_line.find("david").unwrap());
+        assert_eq!(cands, vec![r"C:\Users\david\project\main.rs"]);
+        assert_eq!(
+            split_path_and_location(&cands[0]),
+            (r"C:\Users\david\project\main.rs", None)
+        );
+        assert_eq!(split_path_and_location("C:123"), ("C:123", None));
+
+        // Windows drive letter WITH line:col suffix
+        assert_eq!(
+            split_path_and_location(r"C:\Users\david\main.rs:10:3:"),
+            (r"C:\Users\david\main.rs", Some((9, Some(2))))
+        );
+
+        // Quoted path with spaces
+        let quoted_line = r#"open "~/My Docs/notes.md:5" now"#;
+        let (cands, idx) = extract_gf_candidates(quoted_line, quoted_line.find("Docs").unwrap());
+        assert_eq!(cands[0], "~/My Docs/notes.md:5");
+        assert_eq!(idx, 0);
+
+        // Prose inside quotes containing a path prefers unquoted for fallback
+        let prose_line = r#"msg = "See ~/missing.md for details""#;
+        let (cands, idx) = extract_gf_candidates(prose_line, prose_line.find("missing").unwrap());
+        assert_eq!(cands, vec!["See ~/missing.md for details", "~/missing.md"]);
+        assert_eq!(idx, 1);
+
+        // Apostrophe inside English word does not break later single-quoted path
+        let apos_line = "don't forget '~/notes/todo.md'";
+        let (cands, _) = extract_gf_candidates(apos_line, apos_line.find("todo").unwrap());
+        assert_eq!(cands, vec!["~/notes/todo.md"]);
+
+        // Braced env var `${HOME}/a.rs` vs wrapper `{src/main.rs}`
+        let braced = "see ${HOME}/a.rs and {src/main.rs}";
+        let (cands1, _) = extract_gf_candidates(braced, braced.find("HOME").unwrap());
+        assert_eq!(cands1, vec!["${HOME}/a.rs"]);
+        let (cands2, _) = extract_gf_candidates(braced, braced.find("main").unwrap());
+        assert_eq!(cands2, vec!["src/main.rs"]);
+
+        // Prefix `key:path` adds the stripped path candidate
+        let prefixed = "include:~/cfg/init.lua:12";
+        let (cands, _) = extract_gf_candidates(prefixed, prefixed.find("init").unwrap());
+        assert!(cands.contains(&"~/cfg/init.lua:12".to_string()));
+    }
+
+    #[tokio::test]
+    async fn e2e_gf_path_expansion_visual_location_and_open_path() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "line1\nline2\n0123456789\nline4\n").unwrap();
+
+        let sub_dir = dir.path().join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let win_file = sub_dir.join("win.txt");
+        std::fs::write(&win_file, "win content\n").unwrap();
+
+        let spaced_dir = dir.path().join("dir with spaces");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        let spaced_file = spaced_dir.join("spaced file.txt");
+        std::fs::write(&spaced_file, "spaced content\n").unwrap();
+
+        let var = "VEE_TEST_GF_ROOT_92831";
+        unsafe {
+            std::env::set_var(var, dir.path());
+        }
+
+        let index = dir.path().join("index.txt");
+        let index_content = format!(
+            "%{var}%/target.txt:3:5\n\
+             %vee_test_gf_root_92831%\\sub\\win.txt\n\
+             ${var}/target.txt\n\
+             ${{{var}}}/target.txt\n\
+             open \"%{var}%/dir with spaces/spaced file.txt\" here\n\
+             msg = \"See ${var}/target.txt for info\"\n\
+             ${var}/dir with spaces/spaced file.txt\n\
+             ~\n\
+             ~/nonexistent_vee_gf_test_92831.txt\n\
+             %VEE_UNSET_GF_VAR_92831%/missing.txt\n"
+        );
+        std::fs::write(&index, &index_content).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let index_id = ed.open_path(&index).await.unwrap();
+
+        // 1. `%VAR%/target.txt:3:5` opens target.txt and jumps to line 3 col 5 (0-based 2, 4)
+        send_keys(&mut ed, &[key('g'), key('f')]).await;
+        assert_eq!(ed.active().kind.file_path(), Some(target.as_path()));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (2, 4)
+        );
+
+        // 2. Lowercase `%var%\sub\win.txt` (case-insensitive + backslash normalization)
+        ed.switch_buffer(index_id);
+        send_keys(&mut ed, &[key('2'), key('G'), key('0'), key('g'), key('f')]).await;
+        assert_eq!(ed.active().kind.file_path(), Some(win_file.as_path()));
+
+        // 3. `$VAR/target.txt`
+        ed.switch_buffer(index_id);
+        send_keys(&mut ed, &[key('3'), key('G'), key('0'), key('g'), key('f')]).await;
+        assert_eq!(ed.active().kind.file_path(), Some(target.as_path()));
+
+        // 4. `${VAR}/target.txt`
+        ed.switch_buffer(index_id);
+        send_keys(&mut ed, &[key('4'), key('G'), key('0'), key('g'), key('f')]).await;
+        assert_eq!(ed.active().kind.file_path(), Some(target.as_path()));
+
+        // 5. Quoted path with spaces (cursor on `spaces`)
+        ed.switch_buffer(index_id);
+        let line5_start = ed.active().rope.line_to_char(4);
+        let line5 = ed.active().rope.line(4).to_string();
+        let spaces_col = line5.find("spaces").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(line5_start + spaces_col));
+        send_keys(&mut ed, &[key('g'), key('f')]).await;
+        assert_eq!(ed.active().kind.file_path(), Some(spaced_file.as_path()));
+
+        // 6. Prose inside quotes containing a path resolves the unquoted path under cursor
+        ed.switch_buffer(index_id);
+        let line6_start = ed.active().rope.line_to_char(5);
+        let line6 = ed.active().rope.line(5).to_string();
+        let target_col = line6.find("target").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(line6_start + target_col));
+        send_keys(&mut ed, &[key('g'), key('f')]).await;
+        assert_eq!(ed.active().kind.file_path(), Some(target.as_path()));
+
+        // 7. Visual-mode `gf` opens unquoted path with spaces from selection
+        ed.switch_buffer(index_id);
+        send_keys(&mut ed, &[key('7'), key('G'), key('V'), key('g'), key('f')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().kind.file_path(), Some(spaced_file.as_path()));
+
+        // 8. `~` expands to home directory and opens oil directory buffer
+        if let Some(home) = crate::config::home_dir() {
+            ed.switch_buffer(index_id);
+            send_keys(&mut ed, &[key('8'), key('G'), key('0'), key('g'), key('f')]).await;
+            assert!(
+                matches!(&ed.active().kind, BufferKind::Oil(p) if paths_match(p, &home)),
+                "expected oil buffer at {}, got {:?}",
+                home.display(),
+                ed.active().kind
+            );
+
+            // 9. Missing `~/...` shows expanded path and raw path in status message
+            ed.switch_buffer(index_id);
+            send_keys(&mut ed, &[key('9'), key('G'), key('0'), key('g'), key('f')]).await;
+            assert_eq!(ed.active_buffer, index_id);
+            let expected_missing = home.join("nonexistent_vee_gf_test_92831.txt");
+            assert!(
+                ed.status_message
+                    .contains(&expected_missing.display().to_string()),
+                "expected expanded missing path in status_message, got: {}",
+                ed.status_message
+            );
+            assert!(
+                ed.status_message
+                    .contains("(from ~/nonexistent_vee_gf_test_92831.txt)"),
+                "expected raw path note in status_message, got: {}",
+                ed.status_message
+            );
+        }
+
+        // 10. Unset env var is preserved verbatim in status message
+        ed.switch_buffer(index_id);
+        send_keys(
+            &mut ed,
+            &[key('1'), key('0'), key('G'), key('0'), key('g'), key('f')],
+        )
+        .await;
+        assert_eq!(ed.active_buffer, index_id);
+        assert_eq!(
+            ed.status_message,
+            "File not found: %VEE_UNSET_GF_VAR_92831%/missing.txt"
+        );
+
+        // 11. `:e` expands env vars via `open_path`
+        ed.execute_ex_command(&format!("e %{var}%/sub/win.txt"))
+            .await;
+        assert_eq!(ed.active().kind.file_path(), Some(win_file.as_path()));
+
+        unsafe {
+            std::env::remove_var(var);
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_gf_fff_fallback_unique_and_multi_match() {
+        let dir = tempdir().unwrap();
+        let nested_a = dir.path().join("pkg_a").join("src");
+        let nested_b = dir.path().join("pkg_b").join("src");
+        std::fs::create_dir_all(&nested_a).unwrap();
+        std::fs::create_dir_all(&nested_b).unwrap();
+
+        let unique = nested_a.join("unique_gf_target.rs");
+        std::fs::write(&unique, "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        let dup_a = nested_a.join("shared_mod.rs");
+        let dup_b = nested_b.join("shared_mod.rs");
+        std::fs::write(&dup_a, "line1\nline2_a\nline3_a\n").unwrap();
+        std::fs::write(&dup_b, "line1\nline2_b\nline3_b\n").unwrap();
+
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, "unique_gf_target.rs:2:4\nshared_mod.rs:3:2\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            true,
+        );
+        if let Some(fff) = &ed.fff {
+            assert!(fff.wait_for_initial_scan(std::time::Duration::from_secs(5)));
+        }
+        let notes_id = ed.open_path(&notes).await.unwrap();
+
+        // 1. Unique fff fallback auto-opens nested file and jumps to `:2:4` (0-based 1, 3)
+        send_keys(&mut ed, &[key('g'), key('f')]).await;
+        assert!(ed.finder.is_none());
+        assert!(
+            ed.active()
+                .kind
+                .file_path()
+                .is_some_and(|p| paths_match(p, &unique)),
+            "expected {}, got {:?}",
+            unique.display(),
+            ed.active().kind
+        );
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 3)
+        );
+
+        // 2. Multiple fff matches open FindFiles picker pre-populated with query and apply `:3:2` on Enter
+        ed.switch_buffer(notes_id);
+        send_keys(&mut ed, &[key('2'), key('G'), key('0'), key('g'), key('f')]).await;
+        let session = ed
+            .finder
+            .as_ref()
+            .expect("expected FindFiles picker to open for multiple matches");
+        assert_eq!(session.kind, PickerKind::FindFiles);
+        assert_eq!(ed.buffers[&session.prompt_buf].text(), "shared_mod.rs");
+        assert!(session.filtered.len() >= 2);
+        assert_eq!(session.pending_location, Some((2, Some(1))));
+
+        // Pressing Enter opens selected file and jumps to line 3 col 2 (0-based 2, 1)
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(ed.finder.is_none());
+        let opened = ed.active().kind.file_path().expect("expected file buffer");
+        assert!(paths_match(opened, &dup_a) || paths_match(opened, &dup_b));
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (2, 1)
+        );
     }
 }
