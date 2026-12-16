@@ -10,6 +10,7 @@
 - Prioritize bug resolution over feature implementation.
 - Ensure that no new bugs are introduced, test and pin behavior.
 - Do not over inflate the codebase, be smart and reuse code, introduce relevant abstractions.
+- Treat warnings as errors
 
 ## When you're done
 
