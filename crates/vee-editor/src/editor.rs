@@ -815,6 +815,10 @@ impl Editor {
     }
 
     pub fn switch_buffer(&mut self, id: BufferId) {
+        self.switch_buffer_inner(id, true);
+    }
+
+    fn switch_buffer_inner(&mut self, id: BufferId, refresh_oil: bool) {
         if self.buffers.contains_key(&id) {
             let switched = self.active_buffer != id;
             let prev_id = self.active_buffer;
@@ -828,6 +832,9 @@ impl Editor {
             self.windows.active_window_mut().buffer = id;
             if switched {
                 self.check_git_index_changed();
+                if refresh_oil {
+                    self.refresh_clean_oil_buffer(id);
+                }
             }
         }
     }
@@ -858,6 +865,7 @@ impl Editor {
             self.previous_buffer = Some(self.active_buffer);
             self.active_buffer = win_buf;
             self.check_git_index_changed();
+            self.refresh_clean_oil_buffer(win_buf);
         }
     }
 
@@ -1116,8 +1124,8 @@ impl Editor {
         Ok(id)
     }
 
-    /// Reloads a file buffer from disk, or refreshes a Fugitive view buffer (`:e` / `:e!`).
-    /// When `force == false`, refuses if a file buffer has unsaved local edits.
+    /// Reloads a file buffer from disk, or refreshes a Fugitive or Oil view buffer (`:e` / `:e!`).
+    /// When `force == false`, refuses if the buffer has unsaved local edits.
     pub fn reload_buffer(&mut self, id: BufferId, force: bool) -> bool {
         if let Some(ok) = self.reload_fugitive_buffer(id) {
             self.highlight_cache.remove(&id);
@@ -1126,6 +1134,24 @@ impl Editor {
         let Some(buf) = self.buffers.get(&id) else {
             return false;
         };
+        if let BufferKind::Oil(dir) = buf.kind.clone()
+            && !self.archive_views.contains_key(&id)
+        {
+            if !force && buf.dirty {
+                self.status_message = "No write since last change (add ! to override)".into();
+                return false;
+            }
+            return match self.refresh_oil_buffer(id) {
+                Ok(_) => {
+                    self.status_message = format!("Reloaded {}", dir.display());
+                    true
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to read {}: {e}", dir.display());
+                    false
+                }
+            };
+        }
         let BufferKind::File(path) = buf.kind.clone() else {
             self.status_message = "Not a file buffer".into();
             return false;
@@ -1171,6 +1197,7 @@ impl Editor {
         }
         self.last_mtime_check = std::time::Instant::now();
         self.check_git_index_changed();
+        self.check_external_oil_modifications(force_check);
         let id = self.active_buffer;
         let Some(buf) = self.buffers.get(&id) else {
             return;
@@ -1294,18 +1321,20 @@ impl Editor {
                 if let Some(b) = self.buffers.get_mut(&existing_id) {
                     b.set_virtual_content(&text);
                 }
+                self.record_buffer_mtime(existing_id, &canon_dir);
             }
             existing_id
         } else {
             let view = self.oil_cache.open_view(&canon_dir, show_hidden)?;
             let text = view.render_buffer_text();
             let dir_path = view.dir.clone();
-            let id = self.create_buffer(BufferKind::Oil(dir_path), &text);
+            let id = self.create_buffer(BufferKind::Oil(dir_path.clone()), &text);
             self.oil_views.insert(id, view);
+            self.record_buffer_mtime(id, &dir_path);
             id
         };
 
-        self.switch_buffer(id);
+        self.switch_buffer_inner(id, false);
         if let Some(name) = select_entry {
             let target_line = self.oil_views.get(&id).and_then(|view| {
                 let offset = usize::from(view.dir.parent().is_some());
@@ -1331,21 +1360,139 @@ impl Editor {
         Ok(id)
     }
 
+    fn record_buffer_mtime(&mut self, id: BufferId, path: &Path) {
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Ok(mtime) = meta.modified()
+        {
+            self.buffer_mtimes.insert(id, mtime);
+        }
+    }
+
     /// Force-refreshes an oil buffer from disk (discarding unsaved buffer edits).
-    fn refresh_oil_buffer(&mut self, id: BufferId) {
-        let Some((dir, show_hidden)) = self
-            .oil_views
+    /// When the buffer is already clean and the rendered listing is unchanged, avoids
+    /// mutating the buffer rope, cursors, or highlight cache.
+    fn refresh_oil_buffer(&mut self, id: BufferId) -> Result<bool, String> {
+        let Some((dir, show_hidden, selected_name)) = self.oil_views.get(&id).map(|v| {
+            let selected = self.buffers.get(&id).and_then(|b| {
+                let head = b.cursors.primary().head.min(b.rope.len_chars());
+                let cur_line = b.rope.char_to_line(head);
+                let offset = usize::from(v.dir.parent().is_some());
+                cur_line
+                    .checked_sub(offset)
+                    .and_then(|idx| v.entries.get(idx))
+                    .map(|e| e.name.clone())
+            });
+            (v.dir.clone(), v.show_hidden, selected)
+        }) else {
+            return Err("not an oil buffer".into());
+        };
+        let refreshed = self
+            .oil_cache
+            .open_view(&dir, show_hidden)
+            .map_err(|e| e.to_string())?;
+        let text = refreshed.render_buffer_text();
+        self.record_buffer_mtime(id, &dir);
+
+        let unchanged_clean = self
+            .buffers
             .get(&id)
-            .map(|v| (v.dir.clone(), v.show_hidden))
-        else {
+            .is_some_and(|b| !b.dirty && b.text() == text);
+        if unchanged_clean {
+            self.oil_views.insert(id, refreshed);
+            return Ok(false);
+        }
+
+        let target_line = selected_name.as_deref().and_then(|name| {
+            let offset = usize::from(refreshed.dir.parent().is_some());
+            refreshed
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .map(|idx| idx + offset)
+        });
+        self.oil_views.insert(id, refreshed);
+        if let Some(b) = self.buffers.get_mut(&id) {
+            b.set_virtual_content(&text);
+            if let Some(line_idx) = target_line
+                && line_idx < b.rope.len_lines()
+            {
+                let pos =
+                    b.rope.line_to_char(line_idx) + Self::oil_line_prefix_len(&b.rope, line_idx);
+                b.cursors = CursorSet::single(Cursor::point(pos));
+            }
+        }
+        self.highlight_cache.remove(&id);
+        if id == self.active_buffer {
+            self.clamp_oil_cursors();
+        }
+        Ok(true)
+    }
+
+    /// Refreshes a single non-archive Oil buffer if it has no unsaved edits.
+    fn refresh_clean_oil_buffer(&mut self, id: BufferId) {
+        if self.oil_views.contains_key(&id)
+            && !self.archive_views.contains_key(&id)
+            && self.buffers.get(&id).is_some_and(|b| !b.dirty)
+        {
+            let _ = self.refresh_oil_buffer(id);
+        }
+    }
+
+    /// Refreshes open clean Oil buffers whose backing directory changed on disk.
+    /// On periodic ticks (`force_check == false`), uses one `stat` per open oil buffer;
+    /// on explicit checks (`FocusGained` / `:checktime`), also re-checks the active clean
+    /// oil buffer to catch changes within the same filesystem mtime tick.
+    fn check_external_oil_modifications(&mut self, force_check: bool) {
+        let candidates: Vec<(BufferId, PathBuf)> = self
+            .oil_views
+            .iter()
+            .filter_map(|(&id, view)| {
+                if self.archive_views.contains_key(&id) {
+                    return None;
+                }
+                let buf = self.buffers.get(&id)?;
+                (!buf.dirty).then(|| (id, view.dir.clone()))
+            })
+            .collect();
+
+        for (id, dir) in candidates {
+            let disk_mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            let prev_mtime = self.buffer_mtimes.get(&id).copied();
+            let mtime_changed = matches!((prev_mtime, disk_mtime), (Some(p), Some(d)) if p != d);
+            if mtime_changed || (force_check && id == self.active_buffer) {
+                let _ = self.refresh_oil_buffer(id);
+            } else if prev_mtime.is_none()
+                && let Some(disk) = disk_mtime
+            {
+                self.buffer_mtimes.insert(id, disk);
+            }
+        }
+    }
+
+    /// Refreshes any open clean Oil buffer showing the parent directory of `path`.
+    fn refresh_clean_oil_buffers_for_parent(&mut self, path: &Path) {
+        let Some(parent) = path.parent() else {
             return;
         };
-        if let Ok(refreshed) = self.oil_cache.open_view(&dir, show_hidden) {
-            let text = refreshed.render_buffer_text();
-            self.oil_views.insert(id, refreshed);
-            if let Some(b) = self.buffers.get_mut(&id) {
-                b.set_virtual_content(&text);
-            }
+        let parent = if parent.as_os_str().is_empty() {
+            self.workspace_root.as_path()
+        } else {
+            parent
+        };
+        let canon_parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+        let oil_ids: Vec<BufferId> = self
+            .oil_views
+            .iter()
+            .filter_map(|(&id, view)| {
+                if self.archive_views.contains_key(&id) || view.dir != canon_parent {
+                    return None;
+                }
+                let buf = self.buffers.get(&id)?;
+                (!buf.dirty).then_some(id)
+            })
+            .collect();
+        for id in oil_ids {
+            let _ = self.refresh_oil_buffer(id);
         }
     }
 
@@ -1421,7 +1568,7 @@ impl Editor {
             .filter(|bid| !self.archive_views.contains_key(bid) && self.buffers.contains_key(bid))
             .collect();
         for bid in oil_ids {
-            self.refresh_oil_buffer(bid);
+            let _ = self.refresh_oil_buffer(bid);
         }
         self.clamp_oil_cursors();
     }
@@ -4407,7 +4554,7 @@ impl Editor {
                 KeyAction::OilArchive => self.oil_archive_at_cursor(None),
                 KeyAction::OilRefresh => {
                     if matches!(self.active().kind, BufferKind::Oil(_)) {
-                        self.refresh_oil_buffer(self.active_buffer);
+                        let _ = self.refresh_oil_buffer(self.active_buffer);
                         self.clamp_oil_cursors();
                         self.status_message = "oil: refreshed".into();
                     }
@@ -11398,6 +11545,8 @@ impl Editor {
                     if let Ok(()) = std::fs::write(&target, &text) {
                         self.active_mut().kind = BufferKind::File(target.clone());
                         self.active_mut().mark_saved();
+                        self.record_buffer_mtime(id, &target);
+                        self.refresh_clean_oil_buffers_for_parent(&target);
                         self.status_message = format!("\"{}\" written", target.display());
                     }
                 } else {
@@ -11445,13 +11594,10 @@ impl Editor {
                 } else {
                     None
                 };
-                if let Ok(meta) = std::fs::metadata(&target)
-                    && let Ok(mtime) = meta.modified()
-                {
-                    self.buffer_mtimes.insert(id, mtime);
-                }
+                self.record_buffer_mtime(id, &target);
                 self.buffer_w12_mtimes.remove(&id);
                 self.reload_git_base_and_signs(id);
+                self.refresh_clean_oil_buffers_for_parent(&target);
                 if let Some(lang) = &lang_opt {
                     if let Some(client) = self.lsp_clients.get(lang) {
                         let _ = client.did_save(&target, Some(&text));
@@ -25146,6 +25292,114 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.active()
                 .cursor_line_col(ed.active().cursors.primary().head),
             (2, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_updates_on_edit_reload_external_creation_switch_and_save() {
+        let dir = tempdir().unwrap();
+        let existing = dir.path().join("mid.txt");
+        std::fs::write(&existing, "hello\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let oil_id = ed.open_oil(dir.path(), true).unwrap();
+        assert!(ed.active().text().contains("mid.txt"));
+
+        // Move cursor onto `mid.txt` so we can verify cursor preservation across refreshes
+        let mid_line = ed
+            .active()
+            .text()
+            .lines()
+            .position(|l| l.ends_with("mid.txt"))
+            .unwrap();
+        let mid_pos = ed.active().rope.line_to_char(mid_line)
+            + Editor::oil_line_prefix_len(&ed.active().rope, mid_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(mid_pos));
+
+        // 1. Create a file externally (alphabetically before `mid.txt`): `:e` refreshes clean oil
+        //    buffer and keeps cursor on `mid.txt`.
+        std::fs::write(dir.path().join("aaa_new.txt"), "new\n").unwrap();
+        ed.execute_ex_command("e").await;
+        assert!(ed.active().text().contains("aaa_new.txt"));
+        assert!(ed.active().text().contains("mid.txt"));
+        assert!(!ed.active().dirty);
+        let cur_line = ed
+            .active()
+            .rope
+            .char_to_line(ed.active().cursors.primary().head);
+        assert!(
+            ed.active()
+                .rope
+                .line(cur_line)
+                .to_string()
+                .trim_end()
+                .ends_with("mid.txt"),
+            "cursor should stay on mid.txt after oil refresh"
+        );
+
+        // 2. Dirty oil buffer: `:e` refuses with `add !`, external check does not clobber edits,
+        //    and `:e!` force-reloads from disk.
+        send_keys(
+            &mut ed,
+            &[
+                key('o'),
+                key('d'),
+                key('r'),
+                key('a'),
+                key('f'),
+                key('t'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert!(ed.active().dirty);
+        std::fs::write(dir.path().join("bbb_created.txt"), "b\n").unwrap();
+
+        ed.execute_ex_command("e").await;
+        assert!(ed.status_message.contains("add !"));
+        assert!(ed.active().text().contains("draft"));
+        assert!(!ed.active().text().contains("bbb_created.txt"));
+
+        ed.check_external_modifications(true);
+        assert!(ed.active().text().contains("draft"));
+        assert!(!ed.active().text().contains("bbb_created.txt"));
+
+        ed.execute_ex_command("e!").await;
+        assert!(!ed.active().dirty);
+        assert!(ed.active().text().contains("bbb_created.txt"));
+        assert!(!ed.active().text().contains("draft"));
+
+        // 3. External creation while clean oil buffer is active is picked up by FocusGained /
+        //    `:checktime` (`check_external_modifications(true)`).
+        std::fs::write(dir.path().join("ccc_focus.txt"), "c\n").unwrap();
+        ed.set_terminal_focused(false);
+        ed.set_terminal_focused(true);
+        assert!(ed.active().text().contains("ccc_focus.txt"));
+
+        // 4. Switching away to a file buffer, creating a new file externally, and switching back
+        //    via `switch_buffer` immediately refreshes the clean oil buffer.
+        ed.open_path(&existing).await.unwrap();
+        assert_ne!(ed.active_buffer, oil_id);
+        std::fs::write(dir.path().join("ddd_switch.txt"), "d\n").unwrap();
+        ed.switch_buffer(oil_id);
+        assert!(ed.active().text().contains("ddd_switch.txt"));
+
+        // 5. Creating and saving a new file from inside vee (`:e` + `:w`) immediately refreshes
+        //    the open clean oil buffer for that directory.
+        let saved_in_vee = dir.path().join("eee_from_vee.txt");
+        ed.execute_ex_command(&format!("e {}", saved_in_vee.display()))
+            .await;
+        ed.execute_ex_command("w").await;
+        assert!(
+            ed.buffers[&oil_id].text().contains("eee_from_vee.txt"),
+            "clean oil buffer should refresh immediately when a new file is saved in its dir"
         );
     }
 }

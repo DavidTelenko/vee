@@ -107,8 +107,19 @@
 - [x] fix: When rename buffer is focused the word `focused` is cut, make sure it can fit the prompt no matter what.
 - [x] cmp: add colorization, set type of suggestion before the suggestion not after (<type> <suggestion>), add icons, each lsp entity should get it's own and other "sources" should get it too. Review how nvim-cmp works.
 - [x] cmp: change the behavior of selection, if on cmp completion window I press <arrow-down> it should insert the completion i land on right away, if I press tab it should insert first completion.
+- [x] fugitive: After COMMIT_EDITMSG is closed and commit is successful delete this buffer.
+- [x] oil: Ensure that new file (copy or move target) is always highlighted as a "new" entry. I would suggest editing the icon style and similar style to what you did when creating new directory, grill-me.
+- [x] feat: Add highlight to regex find and replace (%s/foo/bar).
+- [x] feat: Add ability to delete (close) buffer (`:bd`).
+- [x] feat: Ensure that search by buffer aligns icons and numbers properly.
+- [x] feat: add ability to set filetype (vim's `set ft=`) to a file.
+- [x] fix: build takes a lot of time on 315/317 (fff-search)
+- [x] feat: Implement `:wa` (write all) command. If lsp or user changed a lot of files we need to be able to save all of them.
+- [x] fix: In oil buffer I cannot delete empty lines in insert mode with backspace.
+- [x] feat: when `:<command>` does not exist, notify user about it.
+- [x] fix: `gm` motion can match a matching character inside string, ensure that we can leverage treesitter for such use cases (e.g when I select `{` on the last line of the editor.rs, it jumps to string `}`)
 - [x] feat: Add `M` motion for multicursor in visual mode. When pressed it asks for regex and then adds multicursor on each occurance that matched an expression.
 - [x] feat: Implement case manipulation motions `u` lowercase `U` uppercase and `~` switch case.
 - [x] fix: In foot terminal the cursor in normal mode is invisible.
 - [x] feat: expand file paths for `gf` motion. When there's `~` symbol it should expand to home directory, same for windows env var interpolation.
-
+- [x] fix(oil): when new file created in the cwd oil buffer is not updated even with `:e`.
