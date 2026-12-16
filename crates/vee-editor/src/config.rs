@@ -1805,8 +1805,9 @@ enabled = false
 
     #[test]
     fn runtime_config_toml_parses_cleanly() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml");
-        let cfg = EditorConfig::from_file(&path).expect("runtime/config.toml must parse");
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/config/config.toml");
+        let cfg = EditorConfig::from_file(&path).expect("examples/config/config.toml must parse");
         assert!(cfg.lsp.enabled);
         assert!(
             cfg.lsp

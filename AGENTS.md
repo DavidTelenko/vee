@@ -10,5 +10,9 @@
 - Prioritize bug resolution over feature implementation.
 - Ensure that no new bugs are introduced, test and pin behavior.
 - Do not over inflate the codebase, be smart and reuse code, introduce relevant abstractions.
-- When you're done move item that is done from TODO into HISTORY (do this only when relevant).
-- When you're done send `notify-send` message with really succint status.
+
+## When you're done
+
+- Move item that is done from TODO into HISTORY (do this only when relevant).
+- Run `cargo install --path .`.
+- Send `notify-send` message with really succint status (add your icon in the notification).

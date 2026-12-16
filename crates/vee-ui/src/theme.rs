@@ -4,10 +4,9 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use crossterm::style::Color;
 
-const BUILTIN_GRUVBOX: &str = include_str!("../../../runtime/themes/gruvbox.toml");
-const BUILTIN_GRUVBOX_TRANSPARENT: &str =
-    include_str!("../../../runtime/themes/gruvbox-transparent.toml");
-const BUILTIN_DEFAULT: &str = include_str!("../../../runtime/themes/default.toml");
+const BUILTIN_GRUVBOX: &str = include_str!("../themes/gruvbox.toml");
+const BUILTIN_GRUVBOX_TRANSPARENT: &str = include_str!("../themes/gruvbox-transparent.toml");
+const BUILTIN_DEFAULT: &str = include_str!("../themes/default.toml");
 
 /// Styling attributes for a single terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

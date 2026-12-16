@@ -18106,7 +18106,7 @@ mod tests {
     async fn e2e_spider_hop_and_zen_signcolumn() {
         let dir = tempdir().unwrap();
         let runtime_cfg_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/config/config.toml");
         let mut cfg = EditorConfig::from_file(&runtime_cfg_path).unwrap();
         cfg.enable_lsp = false;
         assert!(cfg.spider.enabled);
@@ -20155,10 +20155,12 @@ show_line_numbers = false
         .await;
         assert_eq!(ed.active().text(), "(x)");
 
-        // 9. Verify reference `runtime/config.toml` parses cleanly with surround keybindings & aliases
+        // 9. Verify reference `examples/config/config.toml` parses cleanly with surround keybindings & aliases
         let ref_path =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/config.toml");
-        let parsed = EditorConfig::from_file(&ref_path).expect("runtime/config.toml must parse");
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/config/config.toml");
+        let parsed =
+            EditorConfig::from_file(&ref_path).expect("examples/config/config.toml must parse");
         assert!(parsed.surround.enabled);
         assert!(parsed.surround.char_aliases().contains_key(&'j'));
     }
