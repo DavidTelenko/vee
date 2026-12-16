@@ -113,5 +113,13 @@ vee-editor = { path = "crates/vee-editor" }
 [profile.dev.package.fff-search]
 debug = 0
 
+[profile.fast-dev]
+inherits = "dev"
+opt-level = 1
+
+[profile.fast-dev.package.fff-search]
+opt-level = 0
+debug = 0
+
 [profile.release.package.fff-search]
 opt-level = 0
