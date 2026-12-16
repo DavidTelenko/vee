@@ -468,9 +468,6 @@ pub struct ViewportOptions {
     pub is_insert: bool,
     /// Soft-wrap long lines across visual rows (`:set wrap`).
     pub wrap: bool,
-    /// When `true`, paint the primary cursor cell with `theme.cursor_primary` block highlight.
-    /// When `false` (e.g. Insert mode bar/line cursor), rely on the terminal's hardware cursor shape.
-    pub cursor_is_block: bool,
     pub git_branch: Option<String>,
     pub status_message: String,
     pub cmdline: Option<String>,
@@ -504,7 +501,6 @@ impl Default for ViewportOptions {
             is_visual_line: false,
             is_insert: false,
             wrap: false,
-            cursor_is_block: true,
             git_branch: None,
             status_message: String::new(),
             cmdline: None,
@@ -1138,8 +1134,10 @@ pub fn render_buffer_in_rect(
                     style = theme.statusline_mode_visual;
                 }
 
-                // Advance sorted cursor sweep pointer in O(1) amortized time
-                let mut is_primary_block_cursor = false;
+                // Advance sorted cursor sweep pointer in O(1) amortized time.
+                // The primary cursor is rendered exclusively by the terminal's hardware cursor
+                // (never software-painted with `theme.cursor_primary`), avoiding double-inversion
+                // in terminals whose default block cursor inverts the cell's fg/bg (e.g. foot).
                 let mut is_secondary_cursor = false;
                 if is_focused {
                     while cursor_idx < cursors.len() && cursors[cursor_idx].head < abs_char {
@@ -1157,10 +1155,6 @@ pub fn render_buffer_in_rect(
                         scan += 1;
                     }
                     if has_primary {
-                        if opts.cursor_is_block {
-                            style = theme.cursor_primary;
-                            is_primary_block_cursor = true;
-                        }
                         primary_screen_pos = Some((ox + x, y));
                     } else if has_secondary {
                         style = theme.cursor_secondary;
@@ -1169,10 +1163,6 @@ pub fn render_buffer_in_rect(
                         && let Some(is_prim) = concealed_cursor_is_primary.take()
                     {
                         if is_prim {
-                            if opts.cursor_is_block {
-                                style = theme.cursor_primary;
-                                is_primary_block_cursor = true;
-                            }
                             primary_screen_pos = Some((ox + x, y));
                         } else {
                             style = theme.cursor_secondary;
@@ -1198,7 +1188,7 @@ pub fn render_buffer_in_rect(
 
                 let (display_ch, cell_style) = if let Some((gch, gfg)) = indent_guide_cell {
                     let mut st = style;
-                    if !is_primary_block_cursor && !is_secondary_cursor {
+                    if !is_secondary_cursor {
                         st.fg = if hop_dimmed {
                             theme.hop_unmatched.fg
                         } else {
@@ -1215,21 +1205,21 @@ pub fn render_buffer_in_rect(
                                 opts.list_chars.space
                             };
                             let mut st = style;
-                            if !is_primary_block_cursor {
+                            if !is_secondary_cursor {
                                 st.fg = theme.line_nr.fg;
                             }
                             (sym, st)
                         }
                         '\t' => {
                             let mut st = style;
-                            if !is_primary_block_cursor {
+                            if !is_secondary_cursor {
                                 st.fg = theme.line_nr.fg;
                             }
                             (opts.list_chars.tab, st)
                         }
                         '\u{00a0}' => {
                             let mut st = style;
-                            if !is_primary_block_cursor {
+                            if !is_secondary_cursor {
                                 st.fg = theme.line_nr.fg;
                             }
                             (opts.list_chars.nbsp, st)
@@ -1351,9 +1341,6 @@ pub fn render_buffer_in_rect(
                     }
                     if x < w {
                         if has_primary {
-                            if opts.cursor_is_block {
-                                surface.set(ox + x, y, ' ', theme.cursor_primary);
-                            }
                             primary_screen_pos = Some((ox + x, y));
                         } else {
                             surface.set(ox + x, y, ' ', theme.cursor_secondary);
@@ -1363,9 +1350,6 @@ pub fn render_buffer_in_rect(
                     && x < w
                 {
                     if is_prim {
-                        if opts.cursor_is_block {
-                            surface.set(ox + x, y, ' ', theme.cursor_primary);
-                        }
                         primary_screen_pos = Some((ox + x, y));
                     } else {
                         surface.set(ox + x, y, ' ', theme.cursor_secondary);
@@ -3233,7 +3217,6 @@ pub fn render_cursor_popup(
     anchor_x: u16,
     anchor_y: u16,
     focused: bool,
-    paint_block_cursor: bool,
     border: BorderStyle,
     theme: &Theme,
     bottom_chrome: u16,
@@ -3348,9 +3331,6 @@ pub fn render_cursor_popup(
                     }
                 }
                 if focused && line_idx == cur_line && col == cur_col {
-                    if paint_block_cursor {
-                        st = theme.cursor_primary;
-                    }
                     cursor_screen = Some((inner_x + drawn_x as u16, y));
                 }
 
@@ -3367,9 +3347,6 @@ pub fn render_cursor_popup(
         if focused && line_idx == cur_line && cursor_screen.is_none() && cur_col >= scroll_col {
             let rel = (cur_col - scroll_col).min(inner_w.saturating_sub(1));
             let cx = inner_x + rel as u16;
-            if paint_block_cursor {
-                surface.set(cx, y, ' ', theme.cursor_primary);
-            }
             cursor_screen = Some((cx, y));
         }
     }
@@ -4464,7 +4441,6 @@ mod tests {
                     4,
                     2,
                     true,
-                    true,
                     BorderStyle::Rounded,
                     &theme,
                     2,
@@ -4587,6 +4563,81 @@ mod tests {
         assert_eq!(
             surface.cell_at(match_x, 3).unwrap().style.fg,
             theme.diag_info.fg
+        );
+    }
+
+    #[test]
+    fn primary_cursor_preserves_cell_style_while_secondary_cursors_paint_highlight() {
+        let theme = Theme::gruvbox();
+        let mut buf = Buffer::new(
+            vee_core::BufferId(1),
+            BufferKind::Scratch("test".into()),
+            "hello world\n\n",
+        );
+        // Primary cursor on 'h' (col 0), secondary cursors on ' ' (col 5) and 'w' (col 6)
+        buf.cursors = vee_core::CursorSet::from_cursors(
+            vec![
+                vee_core::Cursor::point(0),
+                vee_core::Cursor::point(5),
+                vee_core::Cursor::point(6),
+            ],
+            0,
+        );
+
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = false;
+        opts.list_chars.enabled = true;
+
+        let mut surface = Surface::new(30, 6);
+        surface.clear(theme.normal);
+        let pos = render_buffer(&mut surface, &buf, &theme, &opts)
+            .expect("primary cursor position must be reported");
+        assert_eq!(pos, (0, 0));
+
+        // Primary cursor cell MUST keep its underlying style (never theme.cursor_primary)
+        // so cell-inverting terminals like foot do not double-invert it to invisible.
+        assert_eq!(surface.cell_at(0, 0).unwrap().style, theme.normal);
+        assert_ne!(surface.cell_at(0, 0).unwrap().style, theme.cursor_primary);
+
+        // Secondary multicursors remain software-highlighted with cursor_secondary
+        assert_eq!(surface.cell_at(5, 0).unwrap().style, theme.cursor_secondary);
+        assert_eq!(surface.cell_at(6, 0).unwrap().style, theme.cursor_secondary);
+
+        // Empty-line primary cursor also preserves normal bg/fg
+        buf.cursors = vee_core::CursorSet::single(vee_core::Cursor::point(buf.rope.line_to_char(1)));
+        surface.clear(theme.normal);
+        let eol_pos = render_buffer(&mut surface, &buf, &theme, &opts)
+            .expect("empty-line cursor position must be reported");
+        assert_eq!(eol_pos, (0, 1));
+        assert_eq!(surface.cell_at(0, 1).unwrap().style, theme.normal);
+
+        // Focused cursor popup also preserves float cell style instead of double-painting cursor_primary
+        let popup_buf = Buffer::new(
+            vee_core::BufferId(2),
+            BufferKind::Scratch("Hover".into()),
+            "fn demo()\n",
+        );
+        surface.clear(theme.normal);
+        let popup_pos = render_cursor_popup(
+            &mut surface,
+            &popup_buf,
+            "Hover",
+            2,
+            0,
+            true,
+            BorderStyle::Rounded,
+            &theme,
+            1,
+        )
+        .expect("focused popup must report cursor position");
+        assert_eq!(
+            surface.cell_at(popup_pos.0, popup_pos.1).unwrap().style,
+            theme.float_bg
+        );
+        assert_ne!(
+            surface.cell_at(popup_pos.0, popup_pos.1).unwrap().style,
+            theme.cursor_primary
         );
     }
 }

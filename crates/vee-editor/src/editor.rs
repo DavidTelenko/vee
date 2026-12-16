@@ -14243,8 +14243,8 @@ impl Editor {
     }
 
     /// Returns the configured terminal cursor shape for the current editor mode.
-    /// When the terminal window is unfocused, returns `CursorShape::Block` (without painting a solid
-    /// cell fill) so the terminal emulator renders its native empty square cursor outline, matching Neovim.
+    /// When the terminal window is unfocused, returns `CursorShape::Block` so the terminal
+    /// emulator renders its native empty square cursor outline in all modes, matching Neovim.
     pub fn desired_cursor_shape(&self) -> CursorShape {
         if !self.terminal_focused {
             return CursorShape::Block;
@@ -14555,7 +14555,6 @@ impl Editor {
             ),
             is_insert: self.mode == Mode::Insert,
             wrap: self.config.wrap,
-            cursor_is_block: self.terminal_focused && self.desired_cursor_shape().is_block(),
             git_branch: display_git_branch,
             status_message: display_status_message,
             cmdline,
@@ -14700,7 +14699,6 @@ impl Editor {
                     ax,
                     ay,
                     popup.focused,
-                    opts.cursor_is_block,
                     popup.border,
                     &self.theme,
                     bottom_chrome,
@@ -22545,14 +22543,26 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         );
         ed.open_path(&file).await.unwrap();
 
-        // Focused in Normal mode: solid `theme.cursor_primary` block cell + Block hardware cursor
+        // Focused in Normal mode: relies on hardware Block cursor without painting solid
+        // `theme.cursor_primary` over the cell (preventing double-inversion in terminals like foot).
         let mut surf = vee_ui::Surface::new(40, 10);
         let pos = ed.render(&mut surf).expect("cursor must be visible");
         assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
-        assert_eq!(
-            surf.cell_at(pos.0, pos.1).unwrap().style,
-            ed.theme.cursor_primary
+        assert_ne!(
+            surf.cell_at(pos.0, pos.1).unwrap().style.bg,
+            ed.theme.cursor_primary.bg,
+            "normal mode must not double-invert primary cursor cell over hardware block cursor"
         );
+
+        // Focused in Visual mode: cell keeps selection bg, not cursor_primary fill
+        send_keys(&mut ed, &[key('v')]).await;
+        let pos_vis = ed.render(&mut surf).expect("visual cursor must be visible");
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
+        assert_eq!(
+            surf.cell_at(pos_vis.0, pos_vis.1).unwrap().style.bg,
+            ed.theme.selection.bg
+        );
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
 
         // Unfocused in Normal mode: no solid block fill (so terminal draws native empty square),
         // hardware cursor still positioned & Block shape
@@ -22571,16 +22581,19 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(ed.mode, Mode::Insert);
         assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
 
-        // Regaining focus restores Insert bar cursor and Normal solid block fill
+        // Regaining focus restores Insert bar cursor and Normal Block hardware cursor
         ed.set_terminal_focused(true);
         assert_eq!(ed.desired_cursor_shape(), CursorShape::Bar);
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.desired_cursor_shape(), CursorShape::Block);
         let pos_refocused = ed.render(&mut surf).expect("cursor must be visible");
-        assert_eq!(
+        assert_eq!(pos_refocused, pos);
+        assert_ne!(
             surf.cell_at(pos_refocused.0, pos_refocused.1)
                 .unwrap()
-                .style,
-            ed.theme.cursor_primary
+                .style
+                .bg,
+            ed.theme.cursor_primary.bg
         );
     }
 

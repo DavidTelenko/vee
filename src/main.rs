@@ -151,21 +151,13 @@ async fn main() -> Result<()> {
         loop {
             editor.poll_lsp_events();
             let cursor_pos = editor.render(&mut surface);
-            let did_flush = surface.flush(&mut out)?;
-
             let desired_shape = editor.desired_cursor_shape();
-            if last_cursor_shape != Some(desired_shape) {
-                execute!(out, desired_shape.to_crossterm())?;
-                last_cursor_shape = Some(desired_shape);
-            }
-            if did_flush || last_cursor_pos != Some(cursor_pos) {
-                if let Some((cx, cy)) = cursor_pos {
-                    execute!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
-                } else {
-                    execute!(out, cursor::Hide)?;
-                }
-                last_cursor_pos = Some(cursor_pos);
-            }
+            let shape_update = (last_cursor_shape != Some(desired_shape))
+                .then(|| desired_shape.to_crossterm());
+            let pos_changed = last_cursor_pos != Some(cursor_pos);
+            surface.flush_with_cursor(&mut out, cursor_pos, shape_update, pos_changed)?;
+            last_cursor_shape = Some(desired_shape);
+            last_cursor_pos = Some(cursor_pos);
 
             if editor.should_quit {
                 break;

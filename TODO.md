@@ -1,7 +1,6 @@
 # TODO
 
-- [x] feat: Add `M` motion for multicursor in visual mode. When pressed it asks for regex and then adds multicursor on each occurance that matched an expression.
-- [x] feat: Implement case manipulation motions `u` lowercase `U` uppercase and `~` switch case.
+- [x] fix: in foot terminal the cursor in normal mode is invisible.
 
 - [ ] feat: Add CLI arguments, version (with semver + latest commit hash on alpha) grill-me.
 - [ ] feat: implement meta schema for configurations, each configuration should be self documented via the schema and user should get lsp errors in case they type wrong key or value.

@@ -213,11 +213,10 @@ impl Surface {
         }
     }
 
-    /// Flushes only changed cells to `out` and swaps buffers.
-    /// Elides redundant `MoveTo` escapes for contiguous runs on the same row,
-    /// wraps non-empty updates in DEC synchronized output (`?2026h`/`?2026l`),
-    /// and returns `true` if any cell changed.
-    pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<bool> {
+    /// Writes changed cells to `out`, opening a DEC 2026 synchronized update (`?2026h`)
+    /// and hiding the hardware cursor on the first diff. Caller is responsible for closing
+    /// `?2026l` and calling `out.flush()` when `true` is returned.
+    fn write_diff_cells<W: Write>(&mut self, out: &mut W) -> Result<bool> {
         let mut last_style: Option<Style> = None;
         let mut last_pos: Option<(u16, u16)> = None;
         let mut any_changed = false;
@@ -294,11 +293,53 @@ impl Surface {
                 }
             }
         }
+        Ok(any_changed)
+    }
+
+    /// Flushes only changed cells to `out` and swaps buffers.
+    /// Elides redundant `MoveTo` escapes for contiguous runs on the same row,
+    /// wraps non-empty updates in DEC synchronized output (`?2026h`/`?2026l`),
+    /// and returns `true` if any cell changed.
+    pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<bool> {
+        let any_changed = self.write_diff_cells(out)?;
         if any_changed {
             out.write_all(b"\x1b[?2026l")?;
             out.flush()?;
         }
         Ok(any_changed)
+    }
+
+    /// Flushes changed cells together with hardware cursor shape, position, and visibility
+    /// inside a single DEC 2026 synchronized update (`?2026h`..`?2026l`) and a single `flush()`.
+    /// Prevents intermediate cursor-hidden frames on terminals like `foot`.
+    /// Returns `true` if any output was written.
+    pub fn flush_with_cursor<W: Write>(
+        &mut self,
+        out: &mut W,
+        cursor_pos: Option<(u16, u16)>,
+        cursor_shape: Option<cursor::SetCursorStyle>,
+        update_cursor_pos: bool,
+    ) -> Result<bool> {
+        let any_changed = self.write_diff_cells(out)?;
+        if !any_changed && cursor_shape.is_none() && !update_cursor_pos {
+            return Ok(false);
+        }
+        if !any_changed {
+            out.write_all(b"\x1b[?2026h")?;
+        }
+        if let Some(shape) = cursor_shape {
+            queue!(out, shape)?;
+        }
+        if any_changed || update_cursor_pos {
+            if let Some((cx, cy)) = cursor_pos {
+                queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+            } else if !any_changed {
+                queue!(out, cursor::Hide)?;
+            }
+        }
+        out.write_all(b"\x1b[?2026l")?;
+        out.flush()?;
+        Ok(true)
     }
 
     pub fn cell_at(&self, x: u16, y: u16) -> Option<Cell> {
@@ -377,5 +418,66 @@ mod tests {
         s.set(1, 0, 'x', st);
         assert_eq!(s.cell_at(0, 0).unwrap().ch, ' ');
         assert_eq!(s.cell_at(1, 0).unwrap().ch, 'x');
+    }
+
+    #[test]
+    fn flush_with_cursor_wraps_cells_and_cursor_in_single_sync_frame() {
+        let mut s = Surface::new(10, 2);
+        let st = Style::default();
+        s.clear(st);
+        s.put_str(0, 0, "hello", st, 10);
+
+        // Frame 1: cell diff + cursor shape + cursor position inside a single DEC 2026 frame
+        let mut out1 = Vec::new();
+        assert!(
+            s.flush_with_cursor(
+                &mut out1,
+                Some((3, 0)),
+                Some(cursor::SetCursorStyle::SteadyBlock),
+                true,
+            )
+            .unwrap()
+        );
+        let ansi1 = String::from_utf8_lossy(&out1);
+        assert!(ansi1.starts_with("\x1b[?2026h"), "got: {ansi1:?}");
+        assert!(ansi1.ends_with("\x1b[?2026l"), "got: {ansi1:?}");
+        assert_eq!(
+            ansi1.matches("\x1b[?2026h").count(),
+            1,
+            "single sync start: {ansi1:?}"
+        );
+        assert_eq!(
+            ansi1.matches("\x1b[?2026l").count(),
+            1,
+            "single sync end: {ansi1:?}"
+        );
+        let shape_idx = ansi1.find("\x1b[2 q").expect("SteadyBlock DECSCUSR");
+        let move_idx = ansi1.rfind("\x1b[1;4H").expect("MoveTo(3, 0)");
+        let show_idx = ansi1.rfind("\x1b[?25h").expect("cursor::Show");
+        let sync_end = ansi1.rfind("\x1b[?2026l").unwrap();
+        assert!(
+            shape_idx < move_idx && move_idx < show_idx && show_idx < sync_end,
+            "cursor shape, MoveTo, and Show must be ordered before ?2026l: {ansi1:?}"
+        );
+
+        // Frame 2: idle frame writes zero bytes
+        let mut out2 = Vec::new();
+        assert!(!s.flush_with_cursor(&mut out2, Some((3, 0)), None, false).unwrap());
+        assert!(out2.is_empty());
+
+        // Frame 3: cursor-only move without cell diff
+        let mut out3 = Vec::new();
+        assert!(s.flush_with_cursor(&mut out3, Some((5, 0)), None, true).unwrap());
+        let ansi3 = String::from_utf8_lossy(&out3);
+        assert!(ansi3.starts_with("\x1b[?2026h"), "got: {ansi3:?}");
+        assert!(ansi3.contains("\x1b[1;6H\x1b[?25h"), "got: {ansi3:?}");
+        assert!(ansi3.ends_with("\x1b[?2026l"), "got: {ansi3:?}");
+
+        // Frame 4: hide cursor without cell diff
+        let mut out4 = Vec::new();
+        assert!(s.flush_with_cursor(&mut out4, None, None, true).unwrap());
+        let ansi4 = String::from_utf8_lossy(&out4);
+        assert!(ansi4.contains("\x1b[?25l"), "got: {ansi4:?}");
+        assert!(!ansi4.contains("\x1b[?25h"), "got: {ansi4:?}");
     }
 }
