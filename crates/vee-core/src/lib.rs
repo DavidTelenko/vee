@@ -1,4 +1,5 @@
 pub mod buffer;
+pub mod language;
 pub mod motion;
 pub mod registers;
 pub mod selection;
@@ -8,7 +9,11 @@ pub mod undotree;
 
 pub use buffer::{
     Buffer, BufferId, BufferKind, BufferTraits, Diagnostic, DiagnosticSeverity, GitSignKind,
-    HighlightSpan, SpecialBufferType, detect_language_from_path,
+    HighlightSpan, SpecialBufferType,
+};
+pub use language::{
+    TREESITTER_LANGUAGES, comment_tokens_for_language, detect_language_from_path,
+    normalize_language_id, supported_languages,
 };
 pub use registers::{RegisterBank, RegisterContent};
 pub use selection::{Cursor, CursorSet};

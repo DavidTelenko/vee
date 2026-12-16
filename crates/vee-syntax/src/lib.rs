@@ -282,7 +282,22 @@ pub struct LanguageGrammar {
 
 impl LanguageGrammar {
     pub fn injections_query(&self) -> Option<&Query> {
-        if !matches!(self.name.as_str(), "markdown" | "typst" | "vimdoc" | "html") {
+        if !matches!(
+            self.name.as_str(),
+            "markdown"
+                | "typst"
+                | "vimdoc"
+                | "html"
+                | "svelte"
+                | "vue"
+                | "astro"
+                | "angular"
+                | "blade"
+                | "heex"
+                | "eex"
+                | "djot"
+                | "superhtml"
+        ) {
             return None;
         }
         self.injections_query
@@ -1177,21 +1192,7 @@ fn parse_rope(parser: &mut Parser, rope: &Rope, old_tree: Option<&Tree>) -> Opti
 
 /// Maps fenced-code / injection language identifiers to canonical `SyntaxRegistry` names.
 fn normalize_injection_lang(raw: &str) -> Cow<'_, str> {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "rs" => Cow::Borrowed("rust"),
-        "py" | "python3" => Cow::Borrowed("python"),
-        "js" | "mjs" | "cjs" => Cow::Borrowed("javascript"),
-        "ts" | "mts" | "cts" => Cow::Borrowed("typescript"),
-        "sh" | "shell" | "zsh" => Cow::Borrowed("bash"),
-        "yml" => Cow::Borrowed("yaml"),
-        "md" => Cow::Borrowed("markdown"),
-        "c++" | "cc" | "cxx" => Cow::Borrowed("cpp"),
-        "nushell" => Cow::Borrowed("nu"),
-        "viml" | "vimscript" => Cow::Borrowed("vim"),
-        _ => Cow::Owned(lower),
-    }
+    vee_core::normalize_language_id(raw)
 }
 
 /// Applies `nvim-treesitter` `(#offset! @cap sr sc er ec)` row/col adjustments to a node range.
@@ -1852,7 +1853,12 @@ fn is_closing_sibling(sib: Node<'_>, close: char) -> bool {
     }
 }
 
-fn is_delimiter_token_for_char(leaf: Node<'_>, ch: char, start_byte: usize, end_byte: usize) -> bool {
+fn is_delimiter_token_for_char(
+    leaf: Node<'_>,
+    ch: char,
+    start_byte: usize,
+    end_byte: usize,
+) -> bool {
     let Some((open, close)) = bracket_pair_for(ch) else {
         return false;
     };
@@ -1949,7 +1955,10 @@ fn match_bracket_at_node(tree: &Tree, rope: &Rope, start_char: usize, ch: char) 
 
     // For `<` / `>`, do not fall back to whole-file text scan on well-parsed operators (e.g. `a < b`).
     if ch == '<' || ch == '>' {
-        if leaf.parent().is_some_and(|p| !p.is_error() && !p.has_error()) {
+        if leaf
+            .parent()
+            .is_some_and(|p| !p.is_error() && !p.has_error())
+        {
             return None;
         }
     }
@@ -2274,8 +2283,8 @@ mod tests {
             if nvim_parsers.is_dir() && !cfg.parser_dirs.contains(&nvim_parsers) {
                 cfg.parser_dirs.push(nvim_parsers);
             }
-            let nvim_queries = PathBuf::from(&home)
-                .join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries");
+            let nvim_queries =
+                PathBuf::from(&home).join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries");
             if nvim_queries.is_dir() && !cfg.query_dirs.contains(&nvim_queries) {
                 cfg.query_dirs.push(nvim_queries);
             }
@@ -2343,8 +2352,8 @@ mod tests {
         let Ok(mut st) = SyntaxState::new("rust", &reg) else {
             return;
         };
-        let editor_rs = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../vee-editor/src/editor.rs");
+        let editor_rs =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vee-editor/src/editor.rs");
         let Ok(src) = std::fs::read_to_string(&editor_rs) else {
             return;
         };

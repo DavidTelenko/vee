@@ -765,13 +765,25 @@ impl Editor {
         self.buffer_mtimes.remove(&id);
         self.last_edit_at.remove(&id);
         self.buffer_w12_mtimes.remove(&id);
-        if self.saved_multicursors.as_ref().is_some_and(|(b, _)| *b == id) {
+        if self
+            .saved_multicursors
+            .as_ref()
+            .is_some_and(|(b, _)| *b == id)
+        {
             self.saved_multicursors = None;
         }
-        if self.yank_highlight.as_ref().is_some_and(|(b, _, _)| *b == id) {
+        if self
+            .yank_highlight
+            .as_ref()
+            .is_some_and(|(b, _, _)| *b == id)
+        {
             self.yank_highlight = None;
         }
-        if self.search_origin.as_ref().is_some_and(|(b, _, _, _)| *b == id) {
+        if self
+            .search_origin
+            .as_ref()
+            .is_some_and(|(b, _, _, _)| *b == id)
+        {
             self.search_origin = None;
         }
         self.oil_views.remove(&id);
@@ -1479,7 +1491,9 @@ impl Editor {
         } else {
             parent
         };
-        let canon_parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+        let canon_parent = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
         let oil_ids: Vec<BufferId> = self
             .oil_views
             .iter()
@@ -7688,8 +7702,7 @@ impl Editor {
             return;
         };
         let ranges = self.visual_selection_ranges(visual_kind);
-        let is_single_block =
-            visual_kind == VisualKind::Block && !self.active().cursors.is_multi();
+        let is_single_block = visual_kind == VisualKind::Block && !self.active().cursors.is_multi();
         self.mode = Mode::Normal;
         if !ranges.is_empty() {
             let cursors = if is_single_block {
@@ -7827,7 +7840,9 @@ impl Editor {
                 };
                 self.clamp_normal_cursors();
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+                unreachable!()
+            }
         }
     }
 
@@ -7887,7 +7902,10 @@ impl Editor {
                     Operator::Change => {
                         self.pending = Pending::SurroundChangeTarget { linewise: false };
                     }
-                    Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
+                    Operator::Indent
+                    | Operator::Outdent
+                    | Operator::Comment
+                    | Operator::Case(_) => unreachable!(),
                 }
                 return;
             }
@@ -7902,7 +7920,11 @@ impl Editor {
                     Operator::Change => {
                         self.pending = Pending::SurroundChangeTarget { linewise: true };
                     }
-                    Operator::Delete | Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+                    Operator::Delete
+                    | Operator::Indent
+                    | Operator::Outdent
+                    | Operator::Comment
+                    | Operator::Case(_) => {
                         unreachable!()
                     }
                 }
@@ -8879,7 +8901,9 @@ impl Editor {
                         delete_ranges.push((line_start, slice_end));
                     }
                 }
-                Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
+                Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+                    unreachable!()
+                }
             }
         }
 
@@ -8924,7 +8948,9 @@ impl Editor {
                 }
                 self.mode = Mode::Insert;
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+                unreachable!()
+            }
         }
     }
 
@@ -8947,16 +8973,7 @@ impl Editor {
     }
 
     fn comment_tokens_for_language(lang: Option<&str>) -> Option<(&'static str, &'static str)> {
-        match lang? {
-            "rust" | "c" | "c3" | "cpp" | "go" | "javascript" | "typescript" | "tsx" | "gleam"
-            | "odin" | "zig" | "typst" | "json" => Some(("//", "")),
-            "python" | "bash" | "yaml" | "toml" | "elixir" | "nu" | "caddy" => Some(("#", "")),
-            "lua" | "sql" => Some(("--", "")),
-            "vim" => Some(("\"", "")),
-            "html" | "svelte" | "markdown" => Some(("<!--", "-->")),
-            "css" => Some(("/*", "*/")),
-            _ => None,
-        }
+        vee_core::comment_tokens_for_language(lang?)
     }
 
     fn apply_comment_line_ranges(&mut self, line_ranges: Vec<(usize, usize)>) {
@@ -9298,7 +9315,9 @@ impl Editor {
                 self.apply_tx(Transaction::from_changes(changes), "change", Assoc::Before);
                 self.mode = Mode::Insert;
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+                unreachable!()
+            }
         }
     }
 
@@ -9926,13 +9945,7 @@ impl Editor {
         {
             self.incsearch_matches = matches
                 .into_iter()
-                .map(|(s, e)| {
-                    if e > s {
-                        (s, e)
-                    } else {
-                        (s, (s + 1).min(len))
-                    }
-                })
+                .map(|(s, e)| if e > s { (s, e) } else { (s, (s + 1).min(len)) })
                 .collect();
         }
     }
@@ -9944,15 +9957,15 @@ impl Editor {
         }
         let ranges = self.visual_selection_ranges(visual_kind);
         let opts = self.search_options();
-        let matches = match motion::search_rope_in_ranges(&self.active().rope, &ranges, pattern, opts)
-        {
-            Ok(m) => m,
-            Err(e) => {
-                self.status_message = format!("Invalid regex: {e}");
-                self.mode = visual_kind.to_mode();
-                return;
-            }
-        };
+        let matches =
+            match motion::search_rope_in_ranges(&self.active().rope, &ranges, pattern, opts) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.status_message = format!("Invalid regex: {e}");
+                    self.mode = visual_kind.to_mode();
+                    return;
+                }
+            };
         if matches.is_empty() {
             self.status_message = format!("No matches for: {pattern}");
             self.mode = visual_kind.to_mode();
@@ -11522,7 +11535,8 @@ impl Editor {
             BufferKind::File(existing_path) => {
                 match self.save_file_buffer(id, &existing_path, path_override, force) {
                     SaveFileOutcome::Written { target, bytes } => {
-                        self.status_message = format!("\"{}\" {}B written", target.display(), bytes);
+                        self.status_message =
+                            format!("\"{}\" {}B written", target.display(), bytes);
                     }
                     SaveFileOutcome::Conflict => {
                         self.open_prompt(PromptKind::WriteConflict {
@@ -11658,9 +11672,7 @@ impl Editor {
             parts.push(format!("Wrote {} {noun}", written_ids.len()));
         }
         if conflicts > 0 {
-            parts.push(format!(
-                "{conflicts} skipped (modified on disk, use :wa!)"
-            ));
+            parts.push(format!("{conflicts} skipped (modified on disk, use :wa!)"));
         }
         if !errors.is_empty() {
             parts.push(format!("{} error(s): {}", errors.len(), errors[0]));
@@ -13746,9 +13758,11 @@ impl Editor {
 
         // Fall back to fff file picker when the path isn't found directly on disk
         if let Some(fff) = &self.fff {
-            if let Some(query) =
-                gf_fff_query(&primary.raw_path, &primary.expanded_path, &self.workspace_root)
-            {
+            if let Some(query) = gf_fff_query(
+                &primary.raw_path,
+                &primary.expanded_path,
+                &self.workspace_root,
+            ) {
                 let current_file = self
                     .active()
                     .kind
@@ -14042,8 +14056,10 @@ impl Editor {
         let tx = diff_to_transaction(&orig, &replaced);
         self.apply_tx(tx, "substitute", Assoc::Before);
         self.clamp_normal_cursors();
-        self.status_message =
-            format!("Replaced {count} occurrence(s): '{}' -> '{rep}'", spec.pattern);
+        self.status_message = format!(
+            "Replaced {count} occurrence(s): '{}' -> '{rep}'",
+            spec.pattern
+        );
     }
 
     pub(crate) fn take_count(&mut self) -> usize {
@@ -14125,7 +14141,10 @@ impl Editor {
             .cursors
             .cursors()
             .iter()
-            .map(|c| self.match_bracket_in_active_buffer(c.head).unwrap_or(c.head))
+            .map(|c| {
+                self.match_bracket_in_active_buffer(c.head)
+                    .unwrap_or(c.head)
+            })
             .collect();
         let buf = self.active_mut();
         for (c, new_head) in buf.cursors.cursors_mut().iter_mut().zip(targets) {
@@ -16230,32 +16249,6 @@ fn gf_fff_query(_raw_path: &str, expanded_path: &Path, workspace_root: &Path) ->
     }
 }
 
-/// Normalizes Markdown fenced code block language tags to `vee-syntax` language names.
-fn normalize_fence_language(tag: &str) -> &str {
-    match tag.trim().to_ascii_lowercase().as_str() {
-        "rs" | "rust" => "rust",
-        "ts" | "typescript" => "typescript",
-        "tsx" => "tsx",
-        "js" | "javascript" | "mjs" | "cjs" => "javascript",
-        "py" | "python" => "python",
-        "go" | "golang" => "go",
-        "lua" => "lua",
-        "c" => "c",
-        "cc" | "cxx" | "cpp" | "c++" => "cpp",
-        "sh" | "bash" | "zsh" | "shell" => "bash",
-        "json" | "jsonc" => "json",
-        "toml" => "toml",
-        "yml" | "yaml" => "yaml",
-        "md" | "markdown" => "markdown",
-        "css" => "css",
-        "sql" => "sql",
-        "zig" => "zig",
-        "diff" | "patch" => "diff",
-        "vim" | "viml" => "vim",
-        _ => tag.trim(),
-    }
-}
-
 /// Highlights an LSP hover Markdown string using Tree-sitter for fenced code blocks
 /// (via zero-Rope `SyntaxRegistry::highlight_str` with reused thread-local parser/cursor)
 /// and lightweight Markdown prose highlighting for headings, rules, bold, and inline code.
@@ -16266,7 +16259,7 @@ pub fn highlight_lsp_hover(
 ) -> Vec<HighlightSpan> {
     let mut spans: Vec<HighlightSpan> = Vec::with_capacity(text.len() / 16);
     let mut in_fence = false;
-    let mut fence_lang: Option<&str> = None;
+    let mut fence_lang: Option<std::borrow::Cow<'_, str>> = None;
     let mut block_start_byte: usize = 0;
     let mut offset: usize = 0;
 
@@ -16297,7 +16290,7 @@ pub fn highlight_lsp_hover(
                 flush_code_block(
                     &text[block_start_byte..offset],
                     block_start_byte,
-                    fence_lang,
+                    fence_lang.as_deref(),
                     &mut spans,
                 );
                 in_fence = false;
@@ -16308,7 +16301,7 @@ pub fn highlight_lsp_hover(
                 fence_lang = if tag.is_empty() {
                     None
                 } else {
-                    Some(normalize_fence_language(tag))
+                    Some(vee_core::normalize_language_id(tag))
                 };
                 block_start_byte = offset + line_len;
             }
@@ -16379,7 +16372,7 @@ pub fn highlight_lsp_hover(
         flush_code_block(
             &text[block_start_byte..],
             block_start_byte,
-            fence_lang,
+            fence_lang.as_deref(),
             &mut spans,
         );
     }
@@ -16558,21 +16551,7 @@ fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
 }
 
 fn normalize_filetype(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "rs" => "rust".into(),
-        "py" | "pyi" => "python".into(),
-        "js" | "mjs" | "cjs" | "jsx" => "javascript".into(),
-        "ts" | "mts" | "cts" => "typescript".into(),
-        "sh" | "zsh" => "bash".into(),
-        "md" | "mdx" => "markdown".into(),
-        "yml" => "yaml".into(),
-        "cc" | "cxx" | "hpp" => "cpp".into(),
-        "ex" | "exs" => "elixir".into(),
-        "typ" => "typst".into(),
-        "jsonc" => "json".into(),
-        _ => lower,
-    }
+    vee_core::normalize_language_id(raw).into_owned()
 }
 
 fn shell_quote_path(path: &Path) -> String {
@@ -19187,7 +19166,11 @@ mod tests {
             send_keys(&mut ed, &[key(ch)]).await;
         }
         assert_eq!(ed.incsearch_matches.len(), 3);
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
         assert!(ed.incsearch_matches.is_empty());
         assert_eq!(ed.active().text(), "qux_1 bar qux_2\nqux_3 baz\n");
     }
@@ -20156,9 +20139,8 @@ show_line_numbers = false
         assert_eq!(ed.active().text(), "(x)");
 
         // 9. Verify reference `examples/config/config.toml` parses cleanly with surround keybindings & aliases
-        let ref_path =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../examples/config/config.toml");
+        let ref_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/config/config.toml");
         let parsed =
             EditorConfig::from_file(&ref_path).expect("examples/config/config.toml must parse");
         assert!(parsed.surround.enabled);
@@ -24743,7 +24725,15 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         // Inside string `"inner (ok) }"` on line 5, `gm` on `(` jumps to `)` within the string.
         send_keys(
             &mut ed,
-            &[key('5'), key('j'), key('0'), key('f'), key('('), key('g'), key('m')],
+            &[
+                key('5'),
+                key('j'),
+                key('0'),
+                key('f'),
+                key('('),
+                key('g'),
+                key('m'),
+            ],
         )
         .await;
         assert_eq!(
@@ -24789,7 +24779,11 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert_eq!(ed.incsearch_matches.len(), 4);
 
         // Confirm with <Enter> -> 4 visual cursors on 1, 2, 3, 4
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
         assert_eq!(ed.mode, Mode::Visual);
         assert_eq!(ed.active().cursors.len(), 4);
         assert!(ed.incsearch_matches.is_empty());

@@ -914,7 +914,7 @@ impl Editor {
                             "filetype="
                         };
                         let mut langs: Vec<String> = self.syntax_registry.supported_languages();
-                        for &builtin in BUILTIN_FILETYPES {
+                        for &builtin in vee_core::supported_languages() {
                             if !langs.iter().any(|l| l == builtin) {
                                 langs.push(builtin.to_string());
                             }
@@ -934,7 +934,8 @@ impl Editor {
                         }
                     } else {
                         for &(opt, desc) in SET_OPTIONS {
-                            if let Some(rank) = match_rank(&opt.to_ascii_lowercase(), &partial_lower)
+                            if let Some(rank) =
+                                match_rank(&opt.to_ascii_lowercase(), &partial_lower)
                             {
                                 suggestions.push((
                                     rank,
@@ -950,7 +951,7 @@ impl Editor {
                 }
                 "setf" | "setfiletype" => {
                     let mut langs: Vec<String> = self.syntax_registry.supported_languages();
-                    for &builtin in BUILTIN_FILETYPES {
+                    for &builtin in vee_core::supported_languages() {
                         if !langs.iter().any(|l| l == builtin) {
                             langs.push(builtin.to_string());
                         }
@@ -3362,37 +3363,6 @@ const EX_COMMANDS: &[(&str, &str)] = &[
     ("trim", "Trim trailing whitespace"),
     ("TrimWhitespace", "Trim trailing whitespace"),
     ("Git", "Open Fugitive status or run git command"),
-];
-
-const BUILTIN_FILETYPES: &[&str] = &[
-    "bash",
-    "c",
-    "c3",
-    "caddy",
-    "cpp",
-    "css",
-    "diff",
-    "elixir",
-    "gleam",
-    "go",
-    "html",
-    "javascript",
-    "json",
-    "lua",
-    "markdown",
-    "nu",
-    "odin",
-    "python",
-    "rust",
-    "sql",
-    "svelte",
-    "toml",
-    "tsx",
-    "typescript",
-    "typst",
-    "vim",
-    "yaml",
-    "zig",
 ];
 
 const SET_OPTIONS: &[(&str, &str)] = &[

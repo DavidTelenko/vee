@@ -419,42 +419,4 @@ impl Buffer {
     }
 }
 
-pub fn detect_language_from_path(path: &Path) -> Option<&'static str> {
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if name == "Caddyfile" || name.starts_with("Caddyfile.") {
-            return Some("caddy");
-        }
-    }
-    let ext = path.extension()?.to_str()?;
-    match ext {
-        "rs" => Some("rust"),
-        "py" | "pyi" => Some("python"),
-        "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
-        "ts" | "mts" | "cts" => Some("typescript"),
-        "tsx" => Some("tsx"),
-        "json" | "jsonc" => Some("json"),
-        "toml" => Some("toml"),
-        "c" | "h" => Some("c"),
-        "c3" | "c3i" | "c3t" => Some("c3"),
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some("cpp"),
-        "caddy" => Some("caddy"),
-        "css" => Some("css"),
-        "diff" | "patch" => Some("diff"),
-        "ex" | "exs" => Some("elixir"),
-        "gleam" => Some("gleam"),
-        "go" => Some("go"),
-        "html" | "htm" | "twig" | "hbs" => Some("html"),
-        "lua" => Some("lua"),
-        "md" | "markdown" | "mdx" => Some("markdown"),
-        "nu" => Some("nu"),
-        "odin" => Some("odin"),
-        "sh" | "bash" | "zsh" => Some("bash"),
-        "sql" => Some("sql"),
-        "svelte" => Some("svelte"),
-        "typ" => Some("typst"),
-        "vim" => Some("vim"),
-        "yaml" | "yml" => Some("yaml"),
-        "zig" | "zon" => Some("zig"),
-        _ => None,
-    }
-}
+pub use crate::language::detect_language_from_path;
