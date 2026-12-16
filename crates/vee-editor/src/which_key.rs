@@ -246,6 +246,9 @@ impl Editor {
                     item("+", "Undo later"),
                     item("q", "Format buffer"),
                     item("c", "Comment (gcc / gc<motion>)"),
+                    item("u", "Lowercase (guu / gu<motion>)"),
+                    item("U", "Uppercase (gUU / gU<motion>)"),
+                    item("~", "Switch case (g~~ / g~<motion>)"),
                     item("A", "Multicursor all"),
                     item("V", "Restore multicursors"),
                 ],
@@ -335,6 +338,9 @@ impl Editor {
                     Operator::Indent => (">", "Indent"),
                     Operator::Outdent => ("<", "Outdent"),
                     Operator::Comment => ("gc", "Comment"),
+                    Operator::Case(vee_core::motion::CaseOp::Lower) => ("gu", "Lowercase"),
+                    Operator::Case(vee_core::motion::CaseOp::Upper) => ("gU", "Uppercase"),
+                    Operator::Case(vee_core::motion::CaseOp::Toggle) => ("g~", "Switch case"),
                 };
                 let mut v = vec![
                     item(sym, &format!("{name} line")),
@@ -353,7 +359,10 @@ impl Editor {
                         Operator::Yank => v.push(item("s", "Add surround")),
                         Operator::Delete => v.push(item("s", "Delete surround")),
                         Operator::Change => v.push(item("s", "Change surround")),
-                        Operator::Indent | Operator::Outdent | Operator::Comment => {}
+                        Operator::Indent
+                        | Operator::Outdent
+                        | Operator::Comment
+                        | Operator::Case(_) => {}
                     }
                 }
                 (format!(" {sym} · +{name} "), v)

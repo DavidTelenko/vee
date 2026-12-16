@@ -1380,6 +1380,64 @@ pub fn substitute_regex(
     Ok((replaced, count))
 }
 
+/// Case transformation operation for `u`/`gu` (lowercase), `U`/`gU` (uppercase),
+/// and `~`/`g~` (toggle/switch case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseOp {
+    Lower,
+    Upper,
+    Toggle,
+}
+
+impl CaseOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lower => "lowercase",
+            Self::Upper => "uppercase",
+            Self::Toggle => "toggle case",
+        }
+    }
+}
+
+/// Applies `op` (`Lower`, `Upper`, or `Toggle`) to `text`, using a fast ASCII path
+/// and full Unicode case conversion for non-ASCII characters.
+pub fn transform_case(text: &str, op: CaseOp) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            let mapped = match op {
+                CaseOp::Lower => ch.to_ascii_lowercase(),
+                CaseOp::Upper => ch.to_ascii_uppercase(),
+                CaseOp::Toggle => {
+                    if ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else if ch.is_ascii_uppercase() {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ch
+                    }
+                }
+            };
+            out.push(mapped);
+        } else {
+            match op {
+                CaseOp::Lower => out.extend(ch.to_lowercase()),
+                CaseOp::Upper => out.extend(ch.to_uppercase()),
+                CaseOp::Toggle => {
+                    if ch.is_lowercase() {
+                        out.extend(ch.to_uppercase());
+                    } else if ch.is_uppercase() {
+                        out.extend(ch.to_lowercase());
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Options for `nvim-spider` subword motions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpiderOptions {
@@ -2085,5 +2143,17 @@ mod tests {
 
         // Invalid regex returns Err
         assert!(search_rope_in_ranges(&rope, &[(0, line0_end)], "[bad", opts).is_err());
+    }
+
+    #[test]
+    fn transform_case_handles_ascii_unicode_and_punctuation() {
+        assert_eq!(transform_case("Hello, World! 123", CaseOp::Lower), "hello, world! 123");
+        assert_eq!(transform_case("Hello, World! 123", CaseOp::Upper), "HELLO, WORLD! 123");
+        assert_eq!(transform_case("Hello, World! 123", CaseOp::Toggle), "hELLO, wORLD! 123");
+
+        // Unicode (Latin accented, Cyrillic, German ß -> SS)
+        assert_eq!(transform_case("Café Привет ß", CaseOp::Upper), "CAFÉ ПРИВЕТ SS");
+        assert_eq!(transform_case("CAFÉ ПРИВЕТ", CaseOp::Lower), "café привет");
+        assert_eq!(transform_case("Café Привет", CaseOp::Toggle), "cAFÉ пРИВЕТ");
     }
 }

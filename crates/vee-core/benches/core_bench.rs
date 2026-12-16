@@ -133,6 +133,13 @@ fn bench_search_and_motions(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("transform_case_toggle_10k_lines", |b| {
+        b.iter(|| {
+            let out = motion::transform_case(&src, motion::CaseOp::Toggle);
+            black_box(out.len())
+        });
+    });
+
     group.bench_function("word_forward_1000_steps", |b| {
         b.iter(|| {
             let pos = motion::move_word_forward(&rope, 0, 1000, false);

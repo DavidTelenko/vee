@@ -143,6 +143,7 @@ pub enum Operator {
     Indent,
     Outdent,
     Comment,
+    Case(motion::CaseOp),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5030,6 +5031,27 @@ impl Editor {
                             op_count,
                         };
                     }
+                    KeyCode::Char('u') => {
+                        let op_count = self.count.take();
+                        self.pending = Pending::Operator {
+                            op: Operator::Case(motion::CaseOp::Lower),
+                            op_count,
+                        };
+                    }
+                    KeyCode::Char('U') => {
+                        let op_count = self.count.take();
+                        self.pending = Pending::Operator {
+                            op: Operator::Case(motion::CaseOp::Upper),
+                            op_count,
+                        };
+                    }
+                    KeyCode::Char('~') => {
+                        let op_count = self.count.take();
+                        self.pending = Pending::Operator {
+                            op: Operator::Case(motion::CaseOp::Toggle),
+                            op_count,
+                        };
+                    }
                     _ => {}
                 }
                 return;
@@ -6003,6 +6025,9 @@ impl Editor {
                 }
             }
             KeyCode::Char('~') => {
+                if !self.guard_modifiable() {
+                    return;
+                }
                 let mut changes: Vec<Change> = Vec::new();
                 let mut advance_targets: Vec<usize> = Vec::new();
                 {
@@ -6013,20 +6038,9 @@ impl Editor {
                             let line = rope.char_to_line(c.head);
                             let eol = motion::line_last_char(rope, line, true);
                             let end = (c.head + count).min(eol);
-                            let orig = rope.slice(c.head..end);
-                            let toggled: String = orig
-                                .chars()
-                                .map(|ch| {
-                                    if ch.is_lowercase() {
-                                        ch.to_uppercase().next().unwrap_or(ch)
-                                    } else if ch.is_uppercase() {
-                                        ch.to_lowercase().next().unwrap_or(ch)
-                                    } else {
-                                        ch
-                                    }
-                                })
-                                .collect();
-                            if orig != toggled.as_str() {
+                            let orig = rope.slice(c.head..end).to_string();
+                            let toggled = motion::transform_case(&orig, motion::CaseOp::Toggle);
+                            if orig != toggled {
                                 changes.push(Change::new(c.head, end, toggled));
                             }
                             advance_targets.push(end);
@@ -7473,6 +7487,15 @@ impl Editor {
             KeyCode::Char('<') => {
                 self.apply_visual_indent(false, count);
             }
+            KeyCode::Char('u') => {
+                self.apply_visual_case(motion::CaseOp::Lower);
+            }
+            KeyCode::Char('U') => {
+                self.apply_visual_case(motion::CaseOp::Upper);
+            }
+            KeyCode::Char('~') => {
+                self.apply_visual_case(motion::CaseOp::Toggle);
+            }
             _ => {}
         }
     }
@@ -7498,6 +7521,76 @@ impl Editor {
             cursors.push(Cursor::point(pos));
         }
         self.active_mut().cursors = CursorSet::from_cursors(cursors, 0);
+    }
+
+    fn apply_visual_case(&mut self, case_op: motion::CaseOp) {
+        let Some(visual_kind) = VisualKind::from_mode(self.mode) else {
+            return;
+        };
+        let ranges = self.visual_selection_ranges(visual_kind);
+        let is_single_block =
+            visual_kind == VisualKind::Block && !self.active().cursors.is_multi();
+        self.mode = Mode::Normal;
+        if !ranges.is_empty() {
+            let cursors = if is_single_block {
+                vec![Cursor::point(ranges[0].0)]
+            } else {
+                ranges.iter().map(|&(s, _)| Cursor::point(s)).collect()
+            };
+            self.active_mut().cursors = CursorSet::from_cursors(cursors, 0);
+        } else {
+            self.active_mut().cursors.collapse_selections();
+        }
+        self.apply_case_ranges(case_op, ranges);
+    }
+
+    fn apply_case_ranges(&mut self, case_op: motion::CaseOp, ranges: Vec<(usize, usize)>) {
+        if ranges.is_empty() || !self.guard_modifiable() {
+            self.clamp_normal_cursors();
+            return;
+        }
+        let changes: Vec<Change> = {
+            let rope = &self.active().rope;
+            let len = rope.len_chars();
+            ranges
+                .iter()
+                .filter_map(|&(s, e)| {
+                    let s = s.min(len);
+                    let e = e.min(len);
+                    if s >= e {
+                        return None;
+                    }
+                    let orig = rope.slice(s..e).to_string();
+                    let transformed = motion::transform_case(&orig, case_op);
+                    if transformed != orig {
+                        Some(Change::new(s, e, transformed))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if !changes.is_empty() {
+            if ranges.len() == self.active().cursors.len() {
+                for (cursor, &(s, _)) in self
+                    .active_mut()
+                    .cursors
+                    .cursors_mut()
+                    .iter_mut()
+                    .zip(&ranges)
+                {
+                    cursor.anchor = s;
+                    cursor.head = s;
+                    cursor.sticky_col = None;
+                }
+            }
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                case_op.label(),
+                Assoc::Before,
+            );
+        }
+        self.clamp_normal_cursors();
     }
 
     fn apply_visual_operator(&mut self, op: Operator) {
@@ -7574,7 +7667,7 @@ impl Editor {
                 };
                 self.clamp_normal_cursors();
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
         }
     }
 
@@ -7634,7 +7727,7 @@ impl Editor {
                     Operator::Change => {
                         self.pending = Pending::SurroundChangeTarget { linewise: false };
                     }
-                    Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
+                    Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
                 }
                 return;
             }
@@ -7649,7 +7742,7 @@ impl Editor {
                     Operator::Change => {
                         self.pending = Pending::SurroundChangeTarget { linewise: true };
                     }
-                    Operator::Delete | Operator::Indent | Operator::Outdent | Operator::Comment => {
+                    Operator::Delete | Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
                         unreachable!()
                     }
                 }
@@ -7742,6 +7835,21 @@ impl Editor {
             KeyCode::Char('<') if op == Operator::Outdent => {
                 self.pending = Pending::None;
                 self.apply_linewise_operator(Operator::Outdent, count);
+                return;
+            }
+            KeyCode::Char('u') if op == Operator::Case(motion::CaseOp::Lower) => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(op, count);
+                return;
+            }
+            KeyCode::Char('U') if op == Operator::Case(motion::CaseOp::Upper) => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(op, count);
+                return;
+            }
+            KeyCode::Char('~') if op == Operator::Case(motion::CaseOp::Toggle) => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(op, count);
                 return;
             }
             // Linewise vertical motions: j, k, G, _, {, }
@@ -8556,6 +8664,21 @@ impl Editor {
             self.apply_comment_line_ranges(line_ranges);
             return;
         }
+        if let Operator::Case(case_op) = op {
+            let ranges: Vec<(usize, usize)> = {
+                let rope = &self.active().rope;
+                line_ranges
+                    .into_iter()
+                    .map(|(sl, el)| {
+                        let start = rope.line_to_char(sl);
+                        let end = motion::line_last_char(rope, el, true);
+                        (start, end)
+                    })
+                    .collect()
+            };
+            self.apply_case_ranges(case_op, ranges);
+            return;
+        }
         let buf = self.active();
         let total_lines = buf.rope.len_lines();
         let len = buf.rope.len_chars();
@@ -8596,7 +8719,7 @@ impl Editor {
                         delete_ranges.push((line_start, slice_end));
                     }
                 }
-                Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
+                Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
             }
         }
 
@@ -8641,7 +8764,7 @@ impl Editor {
                 }
                 self.mode = Mode::Insert;
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
         }
     }
 
@@ -8949,6 +9072,10 @@ impl Editor {
         if ranges.is_empty() {
             return;
         }
+        if let Operator::Case(case_op) = op {
+            self.apply_case_ranges(case_op, ranges);
+            return;
+        }
         if matches!(op, Operator::Indent | Operator::Outdent | Operator::Comment) {
             let rope = &self.active().rope;
             let len = rope.len_chars();
@@ -9011,7 +9138,7 @@ impl Editor {
                 self.apply_tx(Transaction::from_changes(changes), "change", Assoc::Before);
                 self.mode = Mode::Insert;
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment => unreachable!(),
+            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => unreachable!(),
         }
     }
 
@@ -24222,5 +24349,125 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         )
         .await;
         assert_eq!(ed2.active().text(), "Z_Z a\nZ_Z a\nZ_Z a\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_case_manipulation_visual_and_normal_operators() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("case_ops.txt");
+        std::fs::write(&file, "Hello World\nfoo BAR baz\nMiXeD 123\n").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Visual char `U` (uppercase), `u` (lowercase), `~` (switch case)
+        send_keys(&mut ed, &[key('v'), key('e'), key('U')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "HELLO World\nfoo BAR baz\nMiXeD 123\n");
+
+        send_keys(&mut ed, &[key('v'), key('e'), key('u')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "hello World\nfoo BAR baz\nMiXeD 123\n");
+
+        send_keys(&mut ed, &[key('w'), key('v'), key('e'), key('~')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "hello wORLD\nfoo BAR baz\nMiXeD 123\n");
+
+        // 2. VisualLine `U` and `u`
+        send_keys(&mut ed, &[key('j'), key('V'), key('U')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().text(), "hello wORLD\nFOO BAR BAZ\nMiXeD 123\n");
+
+        send_keys(&mut ed, &[key('V'), key('u')]).await;
+        assert_eq!(ed.active().text(), "hello wORLD\nfoo bar baz\nMiXeD 123\n");
+
+        // 3. Normal `gUw`, `guw`, `g~iw`, `gUU`, `guu`, `g~~`
+        send_keys(&mut ed, &[key('0'), key('g'), key('U'), key('w')]).await;
+        assert_eq!(ed.active().text(), "hello wORLD\nFOO bar baz\nMiXeD 123\n");
+
+        send_keys(&mut ed, &[key('g'), key('u'), key('w')]).await;
+        assert_eq!(ed.active().text(), "hello wORLD\nfoo bar baz\nMiXeD 123\n");
+
+        send_keys(&mut ed, &[key('j'), key('g'), key('~'), key('i'), key('w')]).await;
+        assert_eq!(ed.active().text(), "hello wORLD\nfoo bar baz\nmIxEd 123\n");
+
+        send_keys(&mut ed, &[key('g'), key('U'), key('U')]).await;
+        assert_eq!(ed.active().text(), "hello wORLD\nfoo bar baz\nMIXED 123\n");
+
+        send_keys(&mut ed, &[key('g'), key('u'), key('u')]).await;
+        assert_eq!(ed.active().text(), "hello wORLD\nfoo bar baz\nmixed 123\n");
+
+        send_keys(&mut ed, &[key('g'), key('~'), key('~')]).await;
+        assert_eq!(ed.active().text(), "hello wORLD\nfoo bar baz\nMIXED 123\n");
+
+        // Undo reverses last case transform cleanly
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "hello wORLD\nfoo bar baz\nmixed 123\n");
+
+        // 4. Visual-Block `<C-v>` + `U` transforms only block columns and exits with 1 cursor
+        send_keys(
+            &mut ed,
+            &[
+                key('g'),
+                key('g'),
+                key('0'),
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+                key('j'),
+                key('j'),
+                key('l'),
+                key('U'),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().cursors.len(), 1);
+        assert_eq!(ed.active().text(), "HEllo wORLD\nFOo bar baz\nMIxed 123\n");
+
+        // 5. Visual multicursor (via `M`) + `U` transforms all matched cursors simultaneously
+        send_keys(
+            &mut ed,
+            &[
+                key('g'),
+                key('g'),
+                key('V'),
+                key('G'),
+                key('M'),
+                key('b'),
+                key('a'),
+                key('.'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                key('U'),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().cursors.len(), 2);
+        assert_eq!(ed.active().text(), "HEllo wORLD\nFOo BAR BAZ\nMIxed 123\n");
+
+        // 6. No-op visual `u` on already-lowercase text does not mark clean buffer dirty
+        ed.active_mut().dirty = false;
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                key('g'),
+                key('g'),
+                key('0'),
+                key('2'),
+                key('l'),
+                key('v'),
+                key('2'),
+                key('l'),
+                key('u'),
+            ],
+        )
+        .await;
+        assert!(!ed.active().dirty);
     }
 }
