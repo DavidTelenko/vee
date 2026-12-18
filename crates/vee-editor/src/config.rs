@@ -521,8 +521,16 @@ impl TreeSitterConfig {
     pub fn to_syntax_config(&self) -> vee_syntax::SyntaxConfig {
         vee_syntax::SyntaxConfig {
             languages: self.languages.clone(),
-            parser_dirs: self.parser_dirs.iter().map(|p| expand_tilde(p)).collect(),
-            query_dirs: self.query_dirs.iter().map(|p| expand_tilde(p)).collect(),
+            parser_dirs: self
+                .parser_dirs
+                .iter()
+                .map(|p| expand_path_vars(p))
+                .collect(),
+            query_dirs: self
+                .query_dirs
+                .iter()
+                .map(|p| expand_path_vars(p))
+                .collect(),
         }
     }
 }
