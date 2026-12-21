@@ -11,7 +11,6 @@
 - [ ] fix: `vat` and `vit` (tag motions) does not seem to work. grill-me
 - [ ] feat: implement autotag feature toggleable in settings, when it's active it'll automatically close tags for me in languages with tags (html, xml, svg, tsx, jsx).
 
-- [ ] fix: prevent oil going to the top from `/` (root). When I press `h` I don't want to land on the `.` after `/` is reached, I just want to stop at `/`.
 - [ ] feat: remove the hard limitation of `~` and `/` directories for fuzzy finder. It works fine if optimized.
 
 ## Medium

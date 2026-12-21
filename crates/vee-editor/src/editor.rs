@@ -13457,10 +13457,15 @@ impl Editor {
                 p.parent().map(PathBuf::from),
                 p.file_name().map(|n| n.to_string_lossy().into_owned()),
             ),
-            BufferKind::Oil(d) => (
-                d.parent().map(PathBuf::from),
-                d.file_name().map(|n| n.to_string_lossy().into_owned()),
-            ),
+            BufferKind::Oil(d) => {
+                let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    return;
+                };
+                (
+                    Some(parent.to_path_buf()),
+                    d.file_name().map(|n| n.to_string_lossy().into_owned()),
+                )
+            }
             _ => (Some(self.workspace_root.clone()), None),
         };
         let target_dir = target_dir.unwrap_or_else(|| self.workspace_root.clone());
@@ -18701,6 +18706,24 @@ mod tests {
                 .to_string()
                 .contains("child/")
         );
+
+        // At filesystem root (`/`), pressing `h` or `-` must stop at `/` instead of jumping to `.`
+        #[cfg(unix)]
+        {
+            let root_id = ed.open_oil("/", true).unwrap();
+            assert_eq!(ed.active().kind, BufferKind::Oil(PathBuf::from("/")));
+            assert!(!ed.active().text().starts_with("../"));
+            send_keys(&mut ed, &[key('j')]).await;
+            let cursor_before = ed.active().cursors.primary().head;
+            send_keys(&mut ed, &[key('h')]).await;
+            assert_eq!(ed.active_buffer, root_id);
+            assert_eq!(ed.active().kind, BufferKind::Oil(PathBuf::from("/")));
+            assert_eq!(ed.active().cursors.primary().head, cursor_before);
+            send_keys(&mut ed, &[key('-')]).await;
+            assert_eq!(ed.active_buffer, root_id);
+            assert_eq!(ed.active().kind, BufferKind::Oil(PathBuf::from("/")));
+            assert_eq!(ed.active().cursors.primary().head, cursor_before);
+        }
 
         // Zen mode starts enabled by default: `<leader>z` toggles it off (showing line numbers) and back on!
         assert!(ed.zen_mode);
