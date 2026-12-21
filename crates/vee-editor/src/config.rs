@@ -1313,6 +1313,9 @@ pub struct EditorConfig {
     /// `nvim-autopairs` auto-closing brackets/quotes and smart `<CR>` indentation (`[autopairs]`).
     #[serde(default)]
     pub autopairs: AutopairsConfig,
+    /// Auto-closing markup/JSX tags when typing `>` (`[autotag]`).
+    #[serde(default)]
+    pub autotag: AutotagConfig,
     /// Automatic buffer saving configuration (`[auto_save]`).
     #[serde(default)]
     pub auto_save: AutoSaveConfig,
@@ -1405,6 +1408,71 @@ impl Default for AutopairsConfig {
             cmp_confirm_parens: true,
             disable_in_oil: true,
         }
+    }
+}
+
+/// Configuration for automatic closing tags (`[autotag]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutotagConfig {
+    pub enabled: bool,
+    /// Filetypes / extensions where autotag is active (e.g. `html`, `xml`, `svg`, `tsx`, `jsx`).
+    pub filetypes: Vec<String>,
+}
+
+impl Default for AutotagConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            filetypes: vec![
+                "html".into(),
+                "xml".into(),
+                "svg".into(),
+                "tsx".into(),
+                "jsx".into(),
+                "svelte".into(),
+                "vue".into(),
+                "astro".into(),
+                "heex".into(),
+                "php".into(),
+            ],
+        }
+    }
+}
+
+impl AutotagConfig {
+    /// Returns `true` if autotag is enabled and applies to a buffer with `language` / `path`.
+    pub fn applies_to(&self, language: Option<&str>, path: Option<&Path>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let ext = path
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let lang = language.map(str::to_ascii_lowercase);
+
+        self.filetypes.iter().any(|raw| {
+            let ft = raw.trim().to_ascii_lowercase();
+            if ft.is_empty() {
+                return false;
+            }
+            if ext.as_deref() == Some(ft.as_str()) {
+                return true;
+            }
+            if lang.as_deref() == Some(ft.as_str()) {
+                return true;
+            }
+            // Allow normalized aliases (e.g. `typescriptreact` -> `tsx`, `svg` -> `xml`),
+            // except keep `jsx` scoped to `.jsx` / explicit `jsx` rather than all plain `.js` files.
+            if ft != "jsx" {
+                let norm = vee_core::normalize_language_id(&ft);
+                if lang.as_deref() == Some(norm.as_ref()) {
+                    return true;
+                }
+            }
+            false
+        })
     }
 }
 
@@ -1530,6 +1598,7 @@ impl Default for EditorConfig {
             grapple: GrappleConfig::default(),
             cmp: CmpConfig::default(),
             autopairs: AutopairsConfig::default(),
+            autotag: AutotagConfig::default(),
             auto_save: AutoSaveConfig::default(),
         }
     }

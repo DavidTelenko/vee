@@ -7419,7 +7419,42 @@ impl Editor {
                 }
             }
             (_, KeyCode::Char(c)) => {
-                if self.autopairs_active() {
+                let autotag_plan = if c == '>' && self.autotag_active() {
+                    let id = self.active_buffer;
+                    let buf = self.active();
+                    let rope = buf.rope.clone();
+                    let cursors: Vec<Cursor> = buf.cursors.cursors().to_vec();
+                    let is_html = buf.language.as_deref() == Some("html");
+                    let allow_jsx_fragment = matches!(
+                        buf.language.as_deref(),
+                        Some("tsx" | "jsx" | "javascript")
+                    ) || buf
+                        .kind
+                        .file_path()
+                        .and_then(|p| p.extension())
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx")
+                        });
+                    crate::autopairs::plan_autotag_close(
+                        &rope,
+                        &cursors,
+                        is_html,
+                        allow_jsx_fragment,
+                        |char_pos| {
+                            let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
+                            self.syntax_states
+                                .get(&id)
+                                .is_some_and(|st| st.is_in_string_or_comment(byte_pos))
+                        },
+                    )
+                } else {
+                    None
+                };
+
+                if let Some(plan) = autotag_plan {
+                    self.apply_autopair_plan(plan, "autotag");
+                } else if self.autopairs_active() {
                     let id = self.active_buffer;
                     let rope = self.active().rope.clone();
                     let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
@@ -11585,6 +11620,25 @@ impl Editor {
                 "scs" | "smartcase" => self.config.smartcase = true,
                 "noscs" | "nosmartcase" => self.config.smartcase = false,
                 "scs!" | "smartcase!" => self.config.smartcase = !self.config.smartcase,
+                "autotag" => {
+                    self.config.autotag.enabled = true;
+                    self.status_message = "autotag = on".into();
+                }
+                "noautotag" => {
+                    self.config.autotag.enabled = false;
+                    self.status_message = "autotag = off".into();
+                }
+                "autotag!" => {
+                    self.config.autotag.enabled = !self.config.autotag.enabled;
+                    self.status_message = format!(
+                        "autotag = {}",
+                        if self.config.autotag.enabled {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                }
                 "autosave" => {
                     self.config.auto_save.mode = crate::config::AutoSaveMode::OnModeChange;
                     self.status_message = "auto_save = on_mode_change".into();
@@ -13589,6 +13643,17 @@ impl Editor {
         self.config.autopairs.enabled
             && !(self.config.autopairs.disable_in_oil
                 && matches!(self.active().kind, BufferKind::Oil(_)))
+    }
+
+    /// Returns `true` when `[autotag]` is enabled and applies to the active buffer's language/path.
+    fn autotag_active(&self) -> bool {
+        let buf = self.active();
+        if buf.readonly || matches!(buf.kind, BufferKind::Oil(_)) {
+            return false;
+        }
+        self.config
+            .autotag
+            .applies_to(buf.language.as_deref(), buf.kind.file_path())
     }
 
     fn insert_newline_at_cursors(&mut self, label: &str) {
@@ -27741,5 +27806,118 @@ display_name = "emmet"
             ed.active().text(),
             "header TOP\nfooter foo\ndelta BAZ\ncharlie BAZ\nbeta BAR\nalpha BAR\n"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_autotag_toggleable_across_tag_languages() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        let type_insert = |s: &str| -> Vec<KeyEvent> {
+            let mut keys = vec![key('i')];
+            keys.extend(s.chars().map(key));
+            keys.push(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            keys
+        };
+
+        // 1. HTML: auto-closes `<div>`, expands `<CR>` between `<div>|</div>`, skips `<br>` void tag
+        let html = dir.path().join("page.html");
+        std::fs::write(&html, "").unwrap();
+        ed.open_path(&html).await.unwrap();
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                key('<'),
+                key('d'),
+                key('i'),
+                key('v'),
+                key('>'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                key('h'),
+                key('i'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.active().text(), "<div>\n    hi\n</div>");
+
+        // 2. SVG (`xml` language + `.svg` extension): auto-closes `<svg>` and `<path>`
+        let svg = dir.path().join("icon.svg");
+        std::fs::write(&svg, "").unwrap();
+        ed.open_path(&svg).await.unwrap();
+        send_keys(&mut ed, &type_insert("<svg>")).await;
+        assert_eq!(ed.active().text(), "<svg></svg>");
+
+        // 3. XML: auto-closes `<note>`
+        let xml = dir.path().join("data.xml");
+        std::fs::write(&xml, "").unwrap();
+        ed.open_path(&xml).await.unwrap();
+        send_keys(&mut ed, &type_insert("<note>")).await;
+        assert_eq!(ed.active().text(), "<note></note>");
+
+        // 4. TSX: auto-closes `<Button>` and fragment `<>`, ignores TS generics `useState<number>` & `() =>`
+        let tsx = dir.path().join("App.tsx");
+        std::fs::write(&tsx, "").unwrap();
+        ed.open_path(&tsx).await.unwrap();
+        send_keys(&mut ed, &type_insert("const f = () => <Button>")).await;
+        assert_eq!(ed.active().text(), "const f = () => <Button></Button>");
+
+        let tsx2 = dir.path().join("Frag.tsx");
+        std::fs::write(&tsx2, "").unwrap();
+        ed.open_path(&tsx2).await.unwrap();
+        send_keys(
+            &mut ed,
+            &type_insert("const x = useState<number>(0); const y = <>"),
+        )
+        .await;
+        assert_eq!(
+            ed.active().text(),
+            "const x = useState<number>(0); const y = <></>"
+        );
+
+        // 5. JSX: auto-closes `<Card>`, while plain `.js` does NOT auto-close
+        let jsx = dir.path().join("Card.jsx");
+        std::fs::write(&jsx, "").unwrap();
+        ed.open_path(&jsx).await.unwrap();
+        send_keys(&mut ed, &type_insert("<Card>")).await;
+        assert_eq!(ed.active().text(), "<Card></Card>");
+
+        let js = dir.path().join("util.js");
+        std::fs::write(&js, "").unwrap();
+        ed.open_path(&js).await.unwrap();
+        send_keys(&mut ed, &type_insert("<Card>")).await;
+        assert_eq!(ed.active().text(), "<Card>");
+
+        // 6. Rust (non-tag language): does NOT auto-close
+        let rs = dir.path().join("lib.rs");
+        std::fs::write(&rs, "").unwrap();
+        ed.open_path(&rs).await.unwrap();
+        send_keys(&mut ed, &type_insert("Vec<String>")).await;
+        assert_eq!(ed.active().text(), "Vec<String>");
+
+        // 7. Toggleable via `:set noautotag` / `:set autotag!` and `[autotag].enabled = false`
+        let html2 = dir.path().join("toggle.html");
+        std::fs::write(&html2, "").unwrap();
+        ed.open_path(&html2).await.unwrap();
+        ed.execute_ex_command("set noautotag").await;
+        assert!(!ed.config.autotag.enabled);
+        send_keys(&mut ed, &type_insert("<span>")).await;
+        assert_eq!(ed.active().text(), "<span>");
+
+        ed.execute_ex_command("set autotag!").await;
+        assert!(ed.config.autotag.enabled);
+        let html3 = dir.path().join("toggle2.html");
+        std::fs::write(&html3, "").unwrap();
+        ed.open_path(&html3).await.unwrap();
+        send_keys(&mut ed, &type_insert("<span>")).await;
+        assert_eq!(ed.active().text(), "<span></span>");
     }
 }

@@ -249,6 +249,164 @@ pub fn plan_char_input(
     }
 }
 
+const HTML_VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+fn is_tag_name_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+fn is_tag_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.')
+}
+
+/// Scans backward from `pos` (just before typing `>`) to find an unclosed opening tag name
+/// (or empty string `""` for a JSX fragment `<>`). Returns `None` if `>` does not close a
+/// tag opener (self-closing `/>`, arrow `=>`/`->`, comment `-->`, TS generic `Foo<T>`, etc.).
+fn find_opening_tag_before_gt(
+    rope: &Rope,
+    pos: usize,
+    is_html: bool,
+    allow_jsx_fragment: bool,
+) -> Option<String> {
+    let prev = char_before(rope, pos)?;
+    if matches!(prev, '/' | '=' | '-' | '?' | ']') {
+        return None;
+    }
+
+    // Bounded backward scan to locate the matching `<` outside quotes and `{...}` expressions.
+    let min_scan = pos.saturating_sub(2048);
+    let mut quote: Option<char> = None;
+    let mut brace_depth = 0usize;
+    let mut lt_pos = None;
+    let mut i = pos;
+    while i > min_scan {
+        i -= 1;
+        let ch = rope.char(i);
+        if let Some(q) = quote {
+            if ch == q && (i == 0 || rope.char(i - 1) != '\\') {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '`' => quote = Some(ch),
+            '}' => brace_depth += 1,
+            '{' => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+            }
+            '>' if brace_depth == 0 => return None,
+            '<' if brace_depth == 0 => {
+                lt_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let lt = lt_pos?;
+
+    // Guard against TypeScript generics (`useState<number>`, `Array<Foo>`) and comparisons (`a<b`).
+    if let Some(before_lt) = char_before(rope, lt)
+        && (before_lt.is_alphanumeric() || matches!(before_lt, '_' | ')' | ']' | '$'))
+    {
+        return None;
+    }
+
+    // JSX fragment: `<>` -> `</>`
+    if lt + 1 == pos {
+        if allow_jsx_fragment {
+            return Some(String::new());
+        }
+        return None;
+    }
+
+    let first = rope.char(lt + 1);
+    if !is_tag_name_start(first) {
+        return None;
+    }
+
+    let mut name = String::new();
+    let mut idx = lt + 1;
+    while idx < pos {
+        let ch = rope.char(idx);
+        if is_tag_name_char(ch) {
+            name.push(ch);
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+
+    // After the tag name, only whitespace (attributes) or immediate `>` is valid.
+    if idx < pos && !rope.char(idx).is_whitespace() {
+        return None;
+    }
+
+    // HTML5 void elements never take a closing tag.
+    if is_html && HTML_VOID_TAGS.contains(&name.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+
+    // Avoid duplicating an immediate closing tag already right after cursor.
+    let expected_close = format!("</{name}>");
+    let close_len = expected_close.chars().count();
+    if pos + close_len <= rope.len_chars() && rope.slice(pos..pos + close_len) == expected_close {
+        return None;
+    }
+
+    Some(name)
+}
+
+/// Plans typing `>` in Insert mode when `[autotag]` is active across all cursors.
+/// Returns `Some(plan)` if at least one cursor auto-closed a tag; otherwise `None`.
+pub fn plan_autotag_close(
+    rope: &Rope,
+    cursors: &[Cursor],
+    is_html: bool,
+    allow_jsx_fragment: bool,
+    in_string_or_comment: impl Fn(usize) -> bool,
+) -> Option<AutopairEditPlan> {
+    let mut changes: Vec<Change> = Vec::with_capacity(cursors.len());
+    let mut next_cursors: Vec<usize> = Vec::with_capacity(cursors.len());
+    let mut delta: isize = 0;
+    let mut handled = false;
+
+    for c in cursors {
+        let pos = c.head.min(rope.len_chars());
+        let tag_opt = if in_string_or_comment(pos) {
+            None
+        } else {
+            find_opening_tag_before_gt(rope, pos, is_html, allow_jsx_fragment)
+        };
+        if let Some(tag_name) = tag_opt {
+            let inserted = format!("></{tag_name}>");
+            let ins_len = inserted.chars().count() as isize;
+            changes.push(Change::insert(pos, inserted));
+            next_cursors.push((pos as isize + delta + 1) as usize);
+            delta += ins_len;
+            handled = true;
+        } else {
+            changes.push(Change::insert(pos, ">".to_string()));
+            next_cursors.push((pos as isize + delta + 1) as usize);
+            delta += 1;
+        }
+    }
+
+    handled.then(|| AutopairEditPlan {
+        tx: Transaction::from_changes(changes),
+        next_cursors,
+        handled: true,
+    })
+}
+
 /// Plans `<BS>` in Insert mode: if any cursor is immediately between an empty pair
 /// (`(|)`, `[|]`, `{|}`, `"|"`, `'|'`, `` `|` ``), deletes both delimiters atomically.
 /// Returns `None` if no cursor is inside an empty pair (so normal backspace runs).
@@ -339,9 +497,12 @@ pub fn plan_enter(
         let prev = char_before(rope, pos);
         let next = char_at(rope, pos);
 
-        // Case 1: Between matching brackets: `(|)`, `[|]`, `{|}`
-        if let (Some(a), Some(b)) = (prev, next)
-            && is_bracket_pair(a, b)
+        // Case 1: Between matching brackets (`(|)`, `[|]`, `{|}`) or empty tag (`<div>|</div>`)
+        let between_empty_tag = prev == Some('>')
+            && next == Some('<')
+            && char_at(rope, pos + 1) == Some('/');
+        if between_empty_tag
+            || matches!((prev, next), (Some(a), Some(b)) if is_bracket_pair(a, b))
         {
             let middle_indent = format!("{base_indent}{indent_unit}");
             let inserted = format!("\n{middle_indent}\n{base_indent}");
@@ -489,5 +650,72 @@ mod tests {
         let mut out_py = py.clone();
         plan_py.tx.apply(&mut out_py);
         assert_eq!(out_py.to_string(), "def foo():\n    \n");
+    }
+
+    #[test]
+    fn autotag_closes_html_xml_svg_tsx_jsx_and_avoids_false_positives() {
+        let apply = |src: &str, is_html: bool, jsx: bool| -> (String, usize, bool) {
+            let mut rope = Rope::from_str(src);
+            let cursors = vec![Cursor::point(rope.len_chars())];
+            if let Some(plan) = plan_autotag_close(&rope, &cursors, is_html, jsx, |_| false) {
+                plan.tx.apply(&mut rope);
+                (rope.to_string(), plan.next_cursors[0], true)
+            } else {
+                (src.to_string(), rope.len_chars(), false)
+            }
+        };
+
+        // HTML basic + attributes + custom element
+        let (out, cur, ok) = apply("<div", true, false);
+        assert!(ok);
+        assert_eq!(out, "<div></div>");
+        assert_eq!(cur, 5);
+
+        let (out, cur, ok) = apply("<section class=\"a > b\" data-id='1'", true, false);
+        assert!(ok);
+        assert_eq!(out, "<section class=\"a > b\" data-id='1'></section>");
+        assert_eq!(cur, "<section class=\"a > b\" data-id='1'>".len());
+
+        let (out, _, ok) = apply("<my-card", true, false);
+        assert!(ok);
+        assert_eq!(out, "<my-card></my-card>");
+
+        // HTML void elements do NOT auto-close
+        for void_src in ["<br", "<img src=\"a.png\"", "<input type=\"text\"", "<hr"] {
+            let (_, _, ok) = apply(void_src, true, false);
+            assert!(!ok, "void tag should not auto-close: {void_src}");
+        }
+
+        // XML / SVG namespaced tag
+        let (out, _, ok) = apply("<svg:path d=\"M0 0\"", false, false);
+        assert!(ok);
+        assert_eq!(out, "<svg:path d=\"M0 0\"></svg:path>");
+
+        // TSX / JSX component, member tag, and fragment `<>`
+        let (out, _, ok) = apply("return (<Menu.Item onClick={() => 1}", false, true);
+        assert!(ok);
+        assert_eq!(
+            out,
+            "return (<Menu.Item onClick={() => 1}></Menu.Item>"
+        );
+        let (out, cur, ok) = apply("return (<", false, true);
+        assert!(ok);
+        assert_eq!(out, "return (<></>");
+        assert_eq!(cur, "return (<>".len());
+
+        // Guards: self-closing, arrow, comment, TS generics, comparisons, closing tags
+        for skip in [
+            "<Icon /",
+            "const f = (x) =",
+            "<!-- comment --",
+            "useState<number",
+            "Map<string, number",
+            "a < b",
+            "</div",
+            "<?xml version=\"1.0\"?",
+        ] {
+            let (_, _, ok) = apply(skip, false, true);
+            assert!(!ok, "must not auto-close: {skip}");
+        }
     }
 }
