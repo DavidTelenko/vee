@@ -4961,14 +4961,14 @@ impl Editor {
                             self.switch_buffer(prev);
                         }
                     } else {
-                        self.execute_ex_command("Git diff").await;
+                        self.execute_ex_command("git diff").await;
                     }
                 }
                 KeyAction::GitPreviewHunk => self.git_preview_current_hunk(),
                 KeyAction::GitStageHunk => self.git_stage_current_hunk(),
                 KeyAction::GitResetHunk => self.git_reset_current_hunk(),
                 KeyAction::GitBlameLine => self.git_blame_current_line(),
-                KeyAction::GitBlameFile => self.execute_ex_command("Git blame").await,
+                KeyAction::GitBlameFile => self.execute_ex_command("git blame").await,
                 KeyAction::NextGitHunk => self.jump_git_hunk(true),
                 KeyAction::PrevGitHunk => self.jump_git_hunk(false),
                 KeyAction::InsertBlankLineBelow => self.insert_blank_lines(true),
@@ -5787,14 +5787,14 @@ impl Editor {
                                 self.switch_buffer(prev);
                             }
                         } else {
-                            self.execute_ex_command("Git diff").await;
+                            self.execute_ex_command("git diff").await;
                         }
                     }
                     KeyCode::Char('p') => self.git_preview_current_hunk(),
                     KeyCode::Char('s') => self.git_stage_current_hunk(),
                     KeyCode::Char('r') => self.git_reset_current_hunk(),
                     KeyCode::Char('b') => self.git_blame_current_line(),
-                    KeyCode::Char('B') => self.execute_ex_command("Git blame").await,
+                    KeyCode::Char('B') => self.execute_ex_command("git blame").await,
                     _ => {}
                 }
                 return;
@@ -6756,8 +6756,8 @@ impl Editor {
                 "g.        Toggle hidden files".into(),
                 "<C-l>     Refresh directory".into(),
                 "<C-c>     Close oil".into(),
-                "<leader>7u Unpack archive under cursor (:OilUnpack)".into(),
-                "<leader>7a Archive file/dir under cursor (:OilArchive [7z|zip|tar.gz])".into(),
+                "<leader>7u Unpack archive under cursor (:oil unpack)".into(),
+                "<leader>7a Archive file/dir under cursor (:oil archive [7z|zip|tar.gz])".into(),
                 ":w        Preview & apply FS changes (create/rename/copy/move/delete)".into(),
             ],
         });
@@ -11400,78 +11400,94 @@ impl Editor {
                     }
                 }
             }
-            "reload" | "config-reload" => {
+            "reload" => {
                 self.reload_config();
             }
-            "Undotree" | "undotree" => {
+            "config" => match arg {
+                "reload" => self.reload_config(),
+                "" => self.status_message = "Usage: :config reload".into(),
+                other => self.status_message = format!("Unknown config subcommand: {other}"),
+            },
+            "undotree" => {
                 self.open_undotree();
             }
-            "qnext" | "cnext" | "cn" => {
-                self.quickfix_step(true).await;
-            }
-            "qprev" | "cprev" | "cp" => {
-                self.quickfix_step(false).await;
-            }
-            "qopen" | "copen" => {
-                self.open_quickfix();
-            }
-            "qclose" | "cclose" => {
-                self.close_quickfix();
-            }
-            "qtoggle" => {
-                self.toggle_quickfix();
-            }
-            "qclear" => {
-                self.clear_quickfix();
-            }
-            "qexport" => {
-                self.export_quickfix(if arg.is_empty() { None } else { Some(arg) });
-            }
-            "qimport" => {
-                self.import_quickfix(if arg.is_empty() { None } else { Some(arg) });
-            }
-            "Oil" | "oil" => {
-                let dir = if arg.is_empty() {
-                    self.active()
-                        .kind
-                        .file_path()
-                        .and_then(|p| p.parent().map(PathBuf::from))
-                        .unwrap_or_else(|| self.workspace_root.clone())
-                } else {
-                    PathBuf::from(arg)
-                };
-                if let Err(e) = self.open_oil(&dir, true) {
-                    self.status_message = format!("oil error: {e}");
+            "quickfix" | "qf" => {
+                let mut sub_parts = arg.splitn(2, char::is_whitespace);
+                let sub = sub_parts.next().unwrap_or("");
+                let sub_arg = sub_parts.next().unwrap_or("").trim();
+                match sub {
+                    "" | "open" => {
+                        self.open_quickfix();
+                    }
+                    "close" => self.close_quickfix(),
+                    "toggle" => self.toggle_quickfix(),
+                    "next" => self.quickfix_step(true).await,
+                    "prev" => self.quickfix_step(false).await,
+                    "clear" => self.clear_quickfix(),
+                    "export" => {
+                        self.export_quickfix((!sub_arg.is_empty()).then_some(sub_arg));
+                    }
+                    "import" => {
+                        self.import_quickfix((!sub_arg.is_empty()).then_some(sub_arg));
+                    }
+                    other => {
+                        self.status_message = format!("Unknown quickfix subcommand: {other}");
+                    }
                 }
             }
-            "OilUnpack" | "oilunpack" => self.oil_unpack_at_cursor(),
-            "OilArchive" | "oilarchive" => {
-                self.oil_archive_at_cursor(if arg.is_empty() { None } else { Some(arg) });
+            "cn" => {
+                self.quickfix_step(true).await;
             }
-            "Format" | "format" => {
+            "cp" => {
+                self.quickfix_step(false).await;
+            }
+            "oil" => {
+                let mut sub_parts = arg.splitn(2, char::is_whitespace);
+                let sub = sub_parts.next().unwrap_or("");
+                let sub_arg = sub_parts.next().unwrap_or("").trim();
+                match sub {
+                    "unpack" => self.oil_unpack_at_cursor(),
+                    "archive" => {
+                        self.oil_archive_at_cursor((!sub_arg.is_empty()).then_some(sub_arg));
+                    }
+                    _ => {
+                        let dir = if arg.is_empty() {
+                            self.active()
+                                .kind
+                                .file_path()
+                                .and_then(|p| p.parent().map(PathBuf::from))
+                                .unwrap_or_else(|| self.workspace_root.clone())
+                        } else {
+                            PathBuf::from(arg)
+                        };
+                        if let Err(e) = self.open_oil(&dir, true) {
+                            self.status_message = format!("oil error: {e}");
+                        }
+                    }
+                }
+            }
+            "format" => {
                 self.format_active_buffer(false).await;
             }
-            "Grapple" | "grapple" => {
+            "grapple" => {
                 self.execute_grapple_ex_command(arg).await;
             }
-            "FindFiles" => self.open_finder(PickerKind::FindFiles),
-            "LiveGrep" => self.open_finder(PickerKind::LiveGrep),
-            "Buffers" => self.open_finder(PickerKind::Buffers),
-            "treesitter" | "TreeSitter" | "TSInstall" | "TSUninstall" | "TSUpdate" => {
-                self.execute_treesitter_ex_command(cmd, arg);
+            "finder" => match arg {
+                "files" => self.open_finder(PickerKind::FindFiles),
+                "grep" => self.open_finder(PickerKind::LiveGrep),
+                "buffers" => self.open_finder(PickerKind::Buffers),
+                "" => self.status_message = "Usage: :finder <files|grep|buffers>".into(),
+                other => self.status_message = format!("Unknown finder subcommand: {other}"),
+            },
+            "treesitter" => {
+                self.execute_treesitter_ex_command(arg);
             }
-            "LspInfo" => {
-                self.show_lsp_info();
-            }
-            "lsp" if arg == "info" => {
-                self.show_lsp_info();
-            }
-            "LspRestart" => {
-                self.restart_lsp_for_active_buffer();
-            }
-            "lsp" if arg == "restart" => {
-                self.restart_lsp_for_active_buffer();
-            }
+            "lsp" => match arg {
+                "info" => self.show_lsp_info(),
+                "restart" => self.restart_lsp_for_active_buffer(),
+                "" => self.status_message = "Usage: :lsp <info|restart>".into(),
+                other => self.status_message = format!("Unknown lsp subcommand: {other}"),
+            },
             "set" => match arg {
                 "nu" | "number" => self.config.show_line_numbers = true,
                 "nonu" | "nonumber" => self.config.show_line_numbers = false,
@@ -11563,7 +11579,7 @@ impl Editor {
             "setf" | "setfiletype" => {
                 self.set_active_filetype(arg);
             }
-            "trim" | "TrimWhitespace" => {
+            "trim" => {
                 let removed = self.trim_trailing_whitespace_in_active_buffer();
                 self.status_message = format!("Trimmed trailing whitespace on {removed} line(s)");
             }
@@ -15855,61 +15871,35 @@ impl Editor {
             .collect()
     }
 
-    fn execute_treesitter_ex_command(&mut self, cmd: &str, arg: &str) {
-        let trimmed = arg.trim();
-        match cmd {
-            "TSInstall" => {
-                if trimmed.is_empty() {
+    fn execute_treesitter_ex_command(&mut self, arg: &str) {
+        let mut parts = arg.trim().split_whitespace();
+        match parts.next() {
+            None => self.open_treesitter_picker(),
+            Some("install") => {
+                let langs: Vec<&str> = parts.collect();
+                if langs.is_empty() {
                     self.open_treesitter_picker();
                 } else {
-                    for lang in trimmed.split_whitespace() {
+                    for lang in langs {
                         self.install_treesitter_language(lang);
                     }
                 }
             }
-            "TSUninstall" => {
-                if trimmed.is_empty() {
+            Some("uninstall") | Some("remove") => {
+                let langs: Vec<&str> = parts.collect();
+                if langs.is_empty() {
                     self.open_treesitter_picker();
                 } else {
-                    for lang in trimmed.split_whitespace() {
+                    for lang in langs {
                         self.uninstall_treesitter_language(lang);
                     }
                 }
             }
-            "TSUpdate" => {
+            Some("update") | Some("refresh") => {
                 self.refresh_treesitter_catalog(false);
             }
-            _ => {
-                let mut parts = trimmed.split_whitespace();
-                match parts.next() {
-                    None => self.open_treesitter_picker(),
-                    Some("install") => {
-                        let langs: Vec<&str> = parts.collect();
-                        if langs.is_empty() {
-                            self.open_treesitter_picker();
-                        } else {
-                            for lang in langs {
-                                self.install_treesitter_language(lang);
-                            }
-                        }
-                    }
-                    Some("uninstall") | Some("remove") => {
-                        let langs: Vec<&str> = parts.collect();
-                        if langs.is_empty() {
-                            self.open_treesitter_picker();
-                        } else {
-                            for lang in langs {
-                                self.uninstall_treesitter_language(lang);
-                            }
-                        }
-                    }
-                    Some("update") | Some("refresh") => {
-                        self.refresh_treesitter_catalog(false);
-                    }
-                    Some(lang) => {
-                        self.install_treesitter_language(lang);
-                    }
-                }
+            Some(lang) => {
+                self.install_treesitter_language(lang);
             }
         }
     }
@@ -16589,15 +16579,15 @@ impl Editor {
                     };
                 }
             }
-            "toggle_tags" | "open_tags" | "tags" => self.grapple_toggle_menu(),
-            "cycle_tags" | "cycle" => {
+            "tags" => self.grapple_toggle_menu(),
+            "cycle" => {
                 let dir = parts.next().unwrap_or("next");
                 let next = !matches!(dir, "prev" | "previous" | "backward");
                 self.grapple_cycle(next).await;
             }
             "select" => {
                 let Some(key) = parts.next() else {
-                    self.status_message = "Usage: :Grapple select <index|name>".into();
+                    self.status_message = "Usage: :grapple select <index|name>".into();
                     return;
                 };
                 let tag = {
@@ -17349,8 +17339,8 @@ mod tests {
         send_keys(&mut ed, &[key('g'), key('-')]).await;
         assert_eq!(ed.active().text(), "rust bar rust baz rust");
 
-        // Open :Undotree buffer and verify it renders as a real buffer
-        ed.execute_ex_command("Undotree").await;
+        // Open :undotree buffer and verify it renders as a real buffer
+        ed.execute_ex_command("undotree").await;
         assert!(matches!(ed.active().kind, BufferKind::UndoTree { .. }));
         assert!(ed.active().text().contains("Undotree"));
     }
@@ -19243,7 +19233,7 @@ mod tests {
         assert!(!ed.buffers[&id].git_signs.is_empty());
 
         // Hide the buffer (without waiting for the 1s tick), commit outside, then re-open.
-        ed.execute_ex_command("Git").await;
+        ed.execute_ex_command("git").await;
         vee_git::run_git(root, &["commit", "-am", "extra"]).unwrap();
         ed.open_path(&file).await.unwrap();
         assert!(
@@ -19545,7 +19535,7 @@ mod tests {
         cfg.which_key.delay_ms = 0;
         let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Git").await;
+        ed.execute_ex_command("git").await;
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
 
         // With nothing staged, `cc` must NOT open a GitCommit buffer
@@ -19583,7 +19573,7 @@ mod tests {
         cfg.which_key.delay_ms = 0;
         let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Git").await;
+        ed.execute_ex_command("git").await;
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
         assert!(ed.active().text().contains("Unpushed"));
 
@@ -19645,7 +19635,7 @@ mod tests {
         // Focus the window below before running `:Git push`
         let mut surf = Surface::new(100, 30);
         ed.render(&mut surf);
-        ed.execute_ex_command("Git push").await;
+        ed.execute_ex_command("git push").await;
         assert!(ed.is_git_push_in_flight());
         ed.wait_for_git_push().await;
         assert!(matches!(
@@ -19664,10 +19654,10 @@ mod tests {
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         assert!(ed.overlay.is_none());
 
-        // 5. `p<Space>` populates `:Git push ` on command line
+        // 5. `p<Space>` populates `:git push ` on command line
         send_keys(&mut ed, &[key('p'), key(' ')]).await;
         assert!(matches!(ed.mode, Mode::Command(CmdKind::Ex)));
-        assert_eq!(ed.cmd_input, "Git push ");
+        assert_eq!(ed.cmd_input, "git push ");
     }
 
     #[tokio::test]
@@ -19693,7 +19683,7 @@ mod tests {
         assert_eq!(ed.windows.window_count(), 1);
 
         // Open Fugitive in top split (now 2 windows: top = GitStatus, bottom = a.txt)
-        ed.execute_ex_command("Git").await;
+        ed.execute_ex_command("git").await;
         assert_eq!(ed.windows.window_count(), 2);
         let fugitive_win = ed.windows.active;
         let fugitive_buf = ed.active_buffer;
@@ -19737,7 +19727,7 @@ mod tests {
         ed.open_path(&file_a).await.unwrap();
 
         // 1. Open Fugitive status window
-        ed.execute_ex_command("Git").await;
+        ed.execute_ex_command("git").await;
         let fugitive_buf = ed.active_buffer;
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
         assert!(!ed.active().text().contains("new_file.txt"));
@@ -19765,7 +19755,7 @@ mod tests {
         assert!(ed.active().text().contains("Staged (1)"));
 
         // 2. Open `:Git diff` and verify `:e` updates the diff view in place
-        ed.execute_ex_command("Git diff").await;
+        ed.execute_ex_command("git diff").await;
         let diff_buf = ed.active_buffer;
         assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
         assert!(ed.active().text().contains("+beta"));
@@ -19806,7 +19796,7 @@ mod tests {
         ed.open_path(&file).await.unwrap();
 
         // 1. `:Git` opens highlighted status buffer positioned on untracked file
-        ed.execute_ex_command("Git").await;
+        ed.execute_ex_command("git").await;
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
         assert!(ed.active().text().contains("Head:"));
         assert!(ed.active().text().contains("Help: g?"));
@@ -19836,7 +19826,7 @@ mod tests {
         );
 
         // 4. Commit staged file via `:Git commit -m "initial commit"` (async runner auto-closes output split)
-        ed.execute_ex_command("Git commit -m \"initial commit\"")
+        ed.execute_ex_command("git commit -m \"initial commit\"")
             .await;
         ed.wait_for_git_jobs().await;
         // Stays in status buffer with commit in Recent/Unpushed
@@ -19872,7 +19862,7 @@ mod tests {
 
         // 6. Test `:Git diff`, `:Git blame`, `:Git log`, `:Git grep`, `:Git edit`, `:Git! browse`
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Git diff").await;
+        ed.execute_ex_command("git diff").await;
         assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
         assert!(
             ed.active()
@@ -19882,11 +19872,11 @@ mod tests {
         );
 
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Git blame").await;
+        ed.execute_ex_command("git blame").await;
         assert!(matches!(ed.active().kind, BufferKind::GitBlame { .. }));
         assert!(!ed.active().highlights.is_empty());
 
-        ed.execute_ex_command("Git log").await;
+        ed.execute_ex_command("git log").await;
         assert!(matches!(ed.active().kind, BufferKind::GitLog { .. }));
         assert!(
             ed.active()
@@ -19895,25 +19885,26 @@ mod tests {
                 .any(|h| h.capture == "fugitive.hash")
         );
 
-        ed.execute_ex_command("Git grep println").await;
+        ed.execute_ex_command("git grep println").await;
         assert!(matches!(ed.active().kind, BufferKind::GitGrep { .. }));
         assert!(ed.active().text().contains("main.rs:"));
         assert!(!ed.active().highlights.is_empty());
 
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Git edit HEAD:%").await;
+        ed.execute_ex_command("git edit HEAD:%").await;
         assert!(matches!(ed.active().kind, BufferKind::GitObject { .. }));
         assert!(ed.active().text().contains("println!(\"hello\")"));
 
         ed.open_path(&file).await.unwrap();
-        ed.execute_ex_command("Git! browse").await;
+        ed.execute_ex_command("git! browse").await;
         assert!(
             ed.status_message
                 .contains("https://github.com/example/repo/blob/")
         );
 
-        // 7. Legacy `G<command>` aliases are removed; only `:Git <command>` is accepted
+        // 7. Legacy `G<command>` and capitalized `Git` aliases are removed; only `:git <command>` is accepted
         for removed in [
+            "Git",
             "G",
             "Gstatus",
             "Gdiff",
@@ -19928,8 +19919,9 @@ mod tests {
                 format!("Not an editor command: {removed}")
             );
         }
-        send_keys(&mut ed, &[key(':'), key('G')]).await;
-        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "Git"));
+        send_keys(&mut ed, &[key(':'), key('g')]).await;
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "git"));
+        assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "Git"));
         assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "G"));
         assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "Gdiff"));
         assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "Gblame"));
@@ -22059,7 +22051,7 @@ on_save = false
         ed.execute_ex_command("w").await;
         assert!(!ed.has_pending_async_work());
         assert_eq!(ed.active().text(), "fn main() {}\n");
-        ed.execute_ex_command("Format").await;
+        ed.execute_ex_command("format").await;
         ed.flush_pending_format(rs_id).await;
         assert_eq!(ed.active().text(), "FN MAIN() {}\n");
 
@@ -22134,7 +22126,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         std::fs::write(&file, "hello again\n").unwrap();
         ed.reload_buffer(id, true);
         let t1 = std::time::Instant::now();
-        ed.execute_ex_command("Format").await;
+        ed.execute_ex_command("format").await;
         assert!(t1.elapsed() < std::time::Duration::from_millis(60));
         assert!(ed.has_pending_async_work());
 
@@ -22228,14 +22220,14 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         // 5. Switch git branch to `feature` -> separate empty quick list!
         git(&["checkout", "-b", "feature"]);
         ed.open_path(&f3).await.unwrap();
-        ed.execute_ex_command("Grapple toggle").await;
+        ed.execute_ex_command("grapple toggle").await;
         assert!(ed.status_message.contains("[feature]"));
         assert!(ed.status_message.contains("1 total"));
 
         // 6. Switch back to `main` in a fresh Editor -> main's 2 tags are still persisted!
         git(&["checkout", "main"]);
         let mut ed2 = Editor::new(repo.clone(), cfg, LanguagesConfig::default(), false);
-        ed2.execute_ex_command("Grapple select 2").await;
+        ed2.execute_ex_command("grapple select 2").await;
         assert_eq!(
             std::fs::canonicalize(ed2.active().kind.file_path().unwrap()).unwrap(),
             std::fs::canonicalize(&f2).unwrap()
@@ -22485,14 +22477,14 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
 
         let toml_cfg = r#"
             [keys.fugitive]
-            X = "prompt:Git reset <commit>^"
-            rI = ":Git echo-info <commit> <branch>"
+            X = "prompt:git reset <commit>^"
+            rI = ":git echo-info <commit> <branch>"
         "#;
         let cfg: EditorConfig = toml::from_str(toml_cfg).unwrap();
         let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
 
         // Open Fugitive status buffer
-        ed.execute_ex_command("Git").await;
+        ed.execute_ex_command("git").await;
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
 
         // Move cursor onto the Recent commit line containing `head_short`
@@ -22507,11 +22499,11 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         let ch = ed.active().rope.line_to_char(commit_line);
         ed.active_mut().cursors = CursorSet::single(Cursor::point(ch));
 
-        // 1. Press `X` -> pastes `Git reset <commit>^` into Ex command line
+        // 1. Press `X` -> pastes `git reset <commit>^` into Ex command line
         ed.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
             .await;
         assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
-        assert_eq!(ed.cmd_input, format!("Git reset {head_short}^"));
+        assert_eq!(ed.cmd_input, format!("git reset {head_short}^"));
 
         // Escape back to normal mode
         ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -22535,10 +22527,10 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             "expected echo-info output, got {echo_out:?}"
         );
 
-        // 3. `:Git ` auto-suggestions include custom aliases (`auto-commit`, `stack`)
+        // 3. `:git ` auto-suggestions include custom aliases (`auto-commit`, `stack`)
         ed.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
             .await;
-        for c in "Git auto".chars() {
+        for c in "git auto".chars() {
             ed.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
                 .await;
         }
@@ -22568,7 +22560,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         // Press `<Tab>` to complete `auto-commit`, add quoted message, press `<Enter>`
         ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
             .await;
-        assert_eq!(ed.cmd_input, "Git auto-commit");
+        assert_eq!(ed.cmd_input, "git auto-commit");
         for c in " \"ship it\"".chars() {
             ed.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
                 .await;
@@ -22589,8 +22581,8 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.status_message
         );
 
-        // 4. `:Git stack` custom alias passthrough + `:Git checkout fe<Tab>` ref completion
-        ed.execute_ex_command("Git stack").await;
+        // 4. `:git stack` custom alias passthrough + `:git checkout fe<Tab>` ref completion
+        ed.execute_ex_command("git stack").await;
         ed.wait_for_git_jobs().await;
         let stack_out = ed
             .buffers
@@ -22606,7 +22598,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
 
         ed.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
             .await;
-        for c in "Git checkout fe".chars() {
+        for c in "git checkout fe".chars() {
             ed.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
                 .await;
         }
@@ -22619,7 +22611,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         );
         ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
             .await;
-        assert_eq!(ed.cmd_input, "Git checkout feature/demo");
+        assert_eq!(ed.cmd_input, "git checkout feature/demo");
     }
 
     #[tokio::test]
@@ -22986,7 +22978,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             false,
         );
 
-        ed.execute_ex_command("Git").await;
+        ed.execute_ex_command("git").await;
         assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
 
         // Move cursor onto the second commit line in Recent commits
@@ -23005,7 +22997,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
             .await;
         assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
-        assert_eq!(ed.cmd_input, format!("Git reset {second_short}^"));
+        assert_eq!(ed.cmd_input, format!("git reset {second_short}^"));
 
         // 2. Pressing <CR> executes the reset and moves HEAD back to first_hash
         ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -23038,29 +23030,29 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         );
 
         // 4. Pressing `X` on a commit in `:Git log` also pre-fills `:Git reset <hash>^`
-        ed.execute_ex_command("Git log --oneline -n 5").await;
+        ed.execute_ex_command("git log --oneline -n 5").await;
         assert!(matches!(ed.active().kind, BufferKind::GitLog { .. }));
         ed.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
             .await;
         assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
         assert!(
-            ed.cmd_input.starts_with("Git reset ") && ed.cmd_input.ends_with('^'),
-            "expected Git reset <hash>^, got {:?}",
+            ed.cmd_input.starts_with("git reset ") && ed.cmd_input.ends_with('^'),
+            "expected git reset <hash>^, got {:?}",
             ed.cmd_input
         );
 
-        // 5. Even when [keys.fugitive] maps `X = "prompt:Git reset <commit>^"`,
-        // pressing `X` on a modified file in `:Git` falls back to discarding the file.
+        // 5. Even when [keys.fugitive] maps `X = "prompt:git reset <commit>^"`,
+        // pressing `X` on a modified file in `:git` falls back to discarding the file.
         std::fs::write(root.join("a.txt"), "dirty again\n").unwrap();
         let cfg: EditorConfig = toml::from_str(
             r#"
             [keys.fugitive]
-            X = "prompt:Git reset <commit>^"
+            X = "prompt:git reset <commit>^"
             "#,
         )
         .unwrap();
         let mut ed2 = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
-        ed2.execute_ex_command("Git").await;
+        ed2.execute_ex_command("git").await;
         let file_line2 = ed2
             .git_status_views
             .get(&ed2.active_buffer)
@@ -23569,7 +23561,7 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         let pkg_line = text.lines().position(|l| l.ends_with("pkg/")).unwrap();
         let pch = ed.active().rope.line_to_char(pkg_line);
         ed.active_mut().cursors = CursorSet::single(Cursor::point(pch));
-        ed.execute_ex_command("OilArchive tar.gz").await;
+        ed.execute_ex_command("oil archive tar.gz").await;
         assert!(root.join("pkg.tar.gz").is_file());
         assert!(ed.active().text().contains("pkg.tar.gz"));
 
@@ -26883,8 +26875,8 @@ args = ["--stdio"]
         assert_eq!(ed.active().diagnostics[0].message, "html-ls error");
         assert_eq!(ed.active().diagnostics[1].message, "emmet-ls warning");
 
-        // 2. `:LspInfo` lists both active servers
-        ed.execute_ex_command("LspInfo").await;
+        // 2. `:lsp info` lists both active servers
+        ed.execute_ex_command("lsp info").await;
         assert!(ed.status_message.contains("html-ls"));
         assert!(ed.status_message.contains("emmet-ls"));
 
@@ -27024,9 +27016,9 @@ display_name = "emmet"
             "did not expect raw binary name in lualine, got: {bottom_row:?}"
         );
 
-        // 2. `:LspInfo` opens a visible centered popup even when `hide_cmdline = true`,
+        // 2. `:lsp info` opens a visible centered popup even when `hide_cmdline = true`,
         //    displaying custom display names, active state, and command paths.
-        ed.execute_ex_command("LspInfo").await;
+        ed.execute_ex_command("lsp info").await;
         assert!(
             matches!(ed.overlay, Some(Overlay::Popup { ref title, .. }) if title == "LSP Info"),
             "expected LSP Info popup overlay, got: {:?}",
@@ -27057,11 +27049,11 @@ display_name = "emmet"
             "command path missing:\n{screen}"
         );
 
-        // 3. Pressing `q` dismisses the `:LspInfo` popup.
+        // 3. Pressing `q` dismisses the `:lsp info` popup.
         send_keys(&mut ed, &[key('q')]).await;
         assert!(ed.overlay.is_none());
 
-        // 4. `:lsp info` alias also opens the popup and `Esc` dismisses it.
+        // 4. Re-opening `:lsp info` and dismissing with `Esc` also works.
         ed.execute_ex_command("lsp info").await;
         assert!(
             matches!(ed.overlay, Some(Overlay::Popup { ref title, .. }) if title == "LSP Info")
@@ -27069,12 +27061,114 @@ display_name = "emmet"
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         assert!(ed.overlay.is_none());
 
-        // 5. `:LspRestart` reports custom display_names in status_message.
-        ed.execute_ex_command("LspRestart").await;
+        // 5. `:lsp restart` reports custom display_names in status_message.
+        ed.execute_ex_command("lsp restart").await;
         assert!(
             ed.status_message.contains("html-ls") && ed.status_message.contains("emmet"),
             "expected display names in restart message, got: {}",
             ed.status_message
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_ex_commands_are_lowercase_and_categorized() {
+        // Every registered Ex command in completion table must be lowercase and free of hyphens/camelCase.
+        for &(cmd, _) in crate::fugitive::EX_COMMANDS {
+            assert!(
+                !cmd.chars().any(char::is_uppercase),
+                "EX_COMMANDS contains capitalized command: {cmd}"
+            );
+            assert!(
+                !cmd.contains('-') && !cmd.contains('_'),
+                "EX_COMMANDS contains multiword delimiter in command: {cmd}"
+            );
+        }
+
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // Legacy capitalized & compound/multiword commands must all be rejected.
+        for legacy in [
+            "LspInfo",
+            "LspRestart",
+            "TSInstall",
+            "TSUninstall",
+            "TSUpdate",
+            "TreeSitter",
+            "Oil",
+            "OilUnpack",
+            "OilArchive",
+            "oilunpack",
+            "oilarchive",
+            "Git",
+            "Undotree",
+            "Format",
+            "Grapple",
+            "FindFiles",
+            "LiveGrep",
+            "Buffers",
+            "TrimWhitespace",
+            "config-reload",
+            "qnext",
+            "qprev",
+            "qopen",
+            "qclose",
+            "qtoggle",
+            "qclear",
+            "qexport",
+            "qimport",
+        ] {
+            ed.execute_ex_command(legacy).await;
+            assert_eq!(
+                ed.status_message,
+                format!("Not an editor command: {legacy}"),
+                "legacy command `{legacy}` should have been removed"
+            );
+        }
+
+        // Categorized lowercase commands work cleanly.
+        ed.execute_ex_command("finder files").await;
+        assert_eq!(
+            ed.finder.as_ref().map(|f| f.kind),
+            Some(PickerKind::FindFiles)
+        );
+        ed.finder = None;
+
+        ed.execute_ex_command("finder grep").await;
+        assert_eq!(
+            ed.finder.as_ref().map(|f| f.kind),
+            Some(PickerKind::LiveGrep)
+        );
+        ed.finder = None;
+
+        ed.execute_ex_command("finder buffers").await;
+        assert_eq!(
+            ed.finder.as_ref().map(|f| f.kind),
+            Some(PickerKind::Buffers)
+        );
+        ed.finder = None;
+
+        ed.execute_ex_command("config reload").await;
+        assert!(
+            ed.status_message.contains("Reloaded config")
+                || ed.status_message.contains("Config reload error")
+        );
+
+        // Subcommand completion works for category commands.
+        send_keys(&mut ed, &[key(':')]).await;
+        for c in "finder ".chars() {
+            ed.handle_key(key(c)).await;
+        }
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "files"));
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "grep"));
+        assert!(ed.cmd_suggestions.iter().any(|s| s.label == "buffers"));
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
     }
 }

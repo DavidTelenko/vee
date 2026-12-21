@@ -215,10 +215,10 @@ async fn quickfix_navigation_toggle_and_ex_commands() {
         (1, 2)
     );
 
-    // `:qnext` and `:qprev` Ex commands work identically
-    ed.execute_ex_command("qnext").await;
+    // `:quickfix next` and `:quickfix prev` Ex commands work identically
+    ed.execute_ex_command("quickfix next").await;
     assert_eq!(ed.active().kind.file_path(), Some(f2.as_path()));
-    ed.execute_ex_command("qprev").await;
+    ed.execute_ex_command("quickfix prev").await;
     assert_eq!(ed.active().kind.file_path(), Some(f1.as_path()));
 
     // Inside quickfix buffer: `j` + `<CR>` jumps to second entry; `q` closes split
@@ -363,7 +363,7 @@ async fn quickfix_export_import_and_non_file_guard() {
     assert_eq!(exported, "lib.rs:1\nlib.rs:2:8\n");
 
     // Clear and reload with `<leader>Ql`
-    ed.execute_ex_command("qclear").await;
+    ed.execute_ex_command("quickfix clear").await;
     assert!(ed.quickfix.is_empty());
 
     ed.handle_key(key(KeyCode::Char(' '))).await;
@@ -373,11 +373,11 @@ async fn quickfix_export_import_and_non_file_guard() {
     assert_eq!(ed.quickfix.entries[0].text, "pub fn a() {}");
     assert_eq!(ed.quickfix.entries[1].col, Some(7));
 
-    // Also test explicit `:qexport` / `:qimport` with custom path
-    ed.execute_ex_command("qexport saved/list.qf").await;
+    // Also test explicit `:quickfix export` / `:quickfix import` with custom path
+    ed.execute_ex_command("quickfix export saved/list.qf").await;
     assert!(dir.path().join("saved/list.qf").exists());
-    ed.execute_ex_command("qclear").await;
-    ed.execute_ex_command("qimport saved/list.qf").await;
+    ed.execute_ex_command("quickfix clear").await;
+    ed.execute_ex_command("quickfix import saved/list.qf").await;
     assert_eq!(ed.quickfix.len(), 2);
 
     // Non-file entry (scratch/temp buffer) must block export
@@ -411,7 +411,7 @@ async fn quickfix_export_import_and_non_file_guard() {
         },
     ]);
     assert!(!ed.quickfix.can_export());
-    ed.execute_ex_command("qexport blocked.qf").await;
+    ed.execute_ex_command("quickfix export blocked.qf").await;
     assert!(
         !dir.path().join("blocked.qf").exists(),
         "export must be refused when non-file entries exist"

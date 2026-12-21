@@ -1008,7 +1008,7 @@ impl Editor {
                         }
                     }
                 }
-                "Grapple" | "grapple" => {
+                "grapple" => {
                     for &(sub, desc) in GRAPPLE_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
@@ -1036,10 +1036,80 @@ impl Editor {
                         }
                     }
                 }
+                "finder" => {
+                    for &(sub, desc) in FINDER_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
+                "treesitter" => {
+                    for &(sub, desc) in TREESITTER_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
+                "quickfix" | "qf" => {
+                    for &(sub, desc) in QUICKFIX_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
+                "config" => {
+                    for &(sub, desc) in CONFIG_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
+                "oil" => {
+                    for &(sub, desc) in OIL_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                    complete_fs_paths(&self.workspace_root, partial, true, &mut suggestions);
+                }
                 "e" | "edit" | "e!" | "edit!" | "w" | "write" | "sp" | "split" | "vs" | "vsp"
-                | "vsplit" | "Oil" | "oil" | "restart" | "restart!" => {
-                    let dirs_only = matches!(cmd, "Oil" | "oil");
-                    complete_fs_paths(&self.workspace_root, partial, dirs_only, &mut suggestions);
+                | "vsplit" | "restart" | "restart!" => {
+                    complete_fs_paths(&self.workspace_root, partial, false, &mut suggestions);
                 }
                 _ => {}
             }
@@ -1302,7 +1372,7 @@ impl Editor {
                     } else if let StatusLineInfo::Commit(c) = li
                         && c.section == StatusSection::Unpushed
                     {
-                        self.populate_ex_cmdline(&format!("Git push origin {}:HEAD", c.hash));
+                        self.populate_ex_cmdline(&format!("git push origin {}:HEAD", c.hash));
                     }
                 }
             }
@@ -1314,9 +1384,9 @@ impl Editor {
             F::CmdlinePrepopulate => {
                 if let Some(li) = line_info {
                     if let Some(e) = li.file_entry() {
-                        self.populate_ex_cmdline(&format!("Git  {}", e.path));
+                        self.populate_ex_cmdline(&format!("git  {}", e.path));
                     } else if let Some(h) = li.commit_hash() {
-                        self.populate_ex_cmdline(&format!("Git  {h}"));
+                        self.populate_ex_cmdline(&format!("git  {h}"));
                     }
                 }
             }
@@ -1960,12 +2030,12 @@ impl Editor {
                         .as_deref()
                         .map(|h| rebase_upstream_for_commit(&root, h))
                         .unwrap_or_else(|| "@{upstream}".into());
-                    self.populate_ex_cmdline(&format!("Git rebase -i {up}"));
+                    self.populate_ex_cmdline(&format!("git rebase -i {up}"));
                 }
             }
             F::RebaseInteractiveReword | F::RebaseInteractiveModify => {
                 if let Some(hash) = commit_under_cursor {
-                    self.populate_ex_cmdline(&format!("Git rebase -i {hash}^"));
+                    self.populate_ex_cmdline(&format!("git rebase -i {hash}^"));
                 }
             }
 
@@ -2068,13 +2138,13 @@ impl Editor {
             F::BlameCmdlinePrepopulate => {
                 let line_text = self.active().rope.line(line).to_string();
                 if let Some(h) = extract_blame_hash(&line_text) {
-                    self.populate_ex_cmdline(&format!("Git  {h}"));
+                    self.populate_ex_cmdline(&format!("git  {h}"));
                 }
             }
             F::BlameResetParent => {
                 let line_text = self.active().rope.line(line).to_string();
                 if let Some(h) = extract_blame_hash(&line_text) {
-                    self.populate_ex_cmdline(&format!("Git reset {h}^"));
+                    self.populate_ex_cmdline(&format!("git reset {h}^"));
                 }
             }
             F::LogOpenCommit => {
@@ -2088,7 +2158,7 @@ impl Editor {
             }
             F::LogResetParent => {
                 if let Some(hash) = commit_under_cursor {
-                    self.populate_ex_cmdline(&format!("Git reset {hash}^"));
+                    self.populate_ex_cmdline(&format!("git reset {hash}^"));
                 }
             }
             F::GrepOpenLocation => {
@@ -2194,7 +2264,7 @@ impl Editor {
                     });
                     self.mode = Mode::Normal;
                     if let Some(target) = reset_commit {
-                        self.populate_ex_cmdline(&format!("Git reset {target}"));
+                        self.populate_ex_cmdline(&format!("git reset {target}"));
                     }
                     return;
                 }
@@ -2222,7 +2292,7 @@ impl Editor {
         };
 
         match base_cmd {
-            "Git" => {
+            "git" => {
                 self.execute_git_subcommand(arg, bang).await;
                 true
             }
@@ -2746,7 +2816,7 @@ impl Editor {
                 }
             }
             StatusLineInfo::Commit(c) => {
-                self.populate_ex_cmdline(&format!("Git reset {}^", c.hash));
+                self.populate_ex_cmdline(&format!("git reset {}^", c.hash));
             }
             StatusLineInfo::SectionHeading {
                 section: StatusSection::Unpushed | StatusSection::Unpulled,
@@ -2758,7 +2828,7 @@ impl Editor {
                     .and_then(|rest| rest.split_whitespace().next())
                     .filter(|r| !r.is_empty() && *r != "*");
                 if let Some(target_ref) = target {
-                    self.populate_ex_cmdline(&format!("Git reset {target_ref}"));
+                    self.populate_ex_cmdline(&format!("git reset {target_ref}"));
                 }
             }
             _ => {}
@@ -3100,7 +3170,7 @@ pub(crate) fn split_shell_args(input: &str) -> Vec<String> {
 }
 
 fn strip_git_cmd_prefix(trimmed_start: &str) -> Option<&str> {
-    for prefix in ["Git! ", "Git "] {
+    for prefix in ["git! ", "git "] {
         if let Some(rest) = trimmed_start.strip_prefix(prefix) {
             return Some(rest);
         }
@@ -3278,7 +3348,7 @@ fn git_flags_for_subcommand(subcmd: &str) -> &'static [(&'static str, &'static s
     }
 }
 
-const EX_COMMANDS: &[(&str, &str)] = &[
+pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
     ("w", "Write current buffer"),
     ("write", "Write current buffer"),
     ("wa", "Write all modified buffers"),
@@ -3333,36 +3403,21 @@ const EX_COMMANDS: &[(&str, &str)] = &[
     ("colorscheme", "Switch colorscheme"),
     ("colo", "Switch colorscheme"),
     ("reload", "Reload config.toml and keymaps"),
-    ("config-reload", "Reload config.toml and keymaps"),
-    ("Oil", "Open oil.nvim directory buffer"),
-    ("OilUnpack", "Unpack archive under cursor in Oil"),
-    (
-        "OilArchive",
-        "Archive entry under cursor in Oil [7z|zip|tar.gz]",
-    ),
-    ("oil", "Open oil.nvim directory buffer"),
-    ("Undotree", "Open interactive non-linear undotree"),
+    ("config", "Configuration commands (reload)"),
+    ("oil", "Open oil.nvim directory buffer or run oil subcommand"),
     ("undotree", "Open interactive non-linear undotree"),
-    ("Format", "Format current buffer"),
     ("format", "Format current buffer"),
-    ("Grapple", "Manage per-branch Grapple quick list"),
     ("grapple", "Manage per-branch Grapple quick list"),
-    ("FindFiles", "Open file finder"),
-    ("LiveGrep", "Open live grep finder"),
-    ("Buffers", "Open buffer switcher"),
+    ("finder", "Open fuzzy finder (files, grep, buffers)"),
     (
         "treesitter",
-        "Fuzzy-search & install Tree-sitter parsers + queries",
+        "Manage Tree-sitter parsers + queries (install, uninstall, update)",
     ),
-    ("TSInstall", "Install a Tree-sitter parser + queries"),
-    ("TSUninstall", "Uninstall a Tree-sitter parser + queries"),
-    ("TSUpdate", "Refresh Tree-sitter parser catalog"),
-    ("LspInfo", "Show active LSP servers"),
-    ("LspRestart", "Restart LSP server for current buffer"),
-    ("lsp", "LSP control commands"),
+    ("lsp", "LSP control commands (info, restart)"),
+    ("quickfix", "Quickfix list commands (open, close, next, prev, ...)"),
+    ("qf", "Quickfix list commands (shorthand)"),
     ("trim", "Trim trailing whitespace"),
-    ("TrimWhitespace", "Trim trailing whitespace"),
-    ("Git", "Open Fugitive status or run git command"),
+    ("git", "Open Fugitive status or run git command"),
 ];
 
 const SET_OPTIONS: &[(&str, &str)] = &[
@@ -3428,19 +3483,49 @@ const GRAPPLE_SUBCOMMANDS: &[(&str, &str)] = &[
     ("toggle", "Toggle tag on current file"),
     ("tag", "Tag current file"),
     ("untag", "Untag current file"),
-    ("toggle_tags", "Open/close Grapple tag menu"),
-    ("open_tags", "Open Grapple tag menu"),
-    ("tags", "Open Grapple tag menu"),
-    ("cycle_tags", "Cycle to next/prev tagged file"),
+    ("tags", "Open/close Grapple tag menu"),
     ("cycle", "Cycle to next/prev tagged file"),
     ("select", "Jump to tagged file by index or name"),
     ("reset", "Clear all tags in current scope"),
-    ("prune", "Remove tags pointing to deleted files"),
+    ("clear", "Clear all tags in current scope"),
 ];
 
 const LSP_SUBCOMMANDS: &[(&str, &str)] = &[
     ("info", "Show active LSP servers"),
     ("restart", "Restart LSP server for current buffer"),
+];
+
+const FINDER_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("files", "Open file finder"),
+    ("grep", "Open live grep finder"),
+    ("buffers", "Open buffer switcher"),
+];
+
+const TREESITTER_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("install", "Install a Tree-sitter parser + queries"),
+    ("uninstall", "Uninstall a Tree-sitter parser + queries"),
+    ("update", "Refresh Tree-sitter parser catalog"),
+];
+
+const QUICKFIX_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("open", "Open quickfix split"),
+    ("close", "Close quickfix split"),
+    ("toggle", "Toggle quickfix split"),
+    ("next", "Jump to next quickfix entry"),
+    ("prev", "Jump to previous quickfix entry"),
+    ("clear", "Clear quickfix list"),
+    ("export", "Export quickfix list to file"),
+    ("import", "Import quickfix list from file"),
+];
+
+const CONFIG_SUBCOMMANDS: &[(&str, &str)] = &[("reload", "Reload config.toml and keymaps")];
+
+const OIL_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("unpack", "Unpack archive under cursor in Oil"),
+    (
+        "archive",
+        "Archive entry under cursor in Oil [7z|zip|tar.gz]",
+    ),
 ];
 
 fn complete_fs_paths(

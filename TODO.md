@@ -2,8 +2,6 @@
 
 ## High
 
-- [ ] refactor: remove capitalized and multiword commands (e.g LspInfo), every command should follow (<command> or <category> <command> or if applicable <category> <command> <subcommand...>)
-
 - [ ] feat: implement `:<number>` command which goes to the line number `<number>`.
 - [ ] feat: implement `:sort` command.
 - [ ] feat: ensure `:sort` and `:s` work in visual mode. grill-me.

@@ -1,6 +1,6 @@
 # Language Server Protocol configuration.
 # Override any server's `command` (name or explicit path, supports `~/...`), `args`,
-# `display_name` (shown in lualine and `:LspInfo`), or `enabled`.
+# `display_name` (shown in lualine and `:lsp info`), or `enabled`.
 # Multiple concurrent servers per language are supported in two ways:
 #   1. Array of tables under the same language:
 #        [[lsp.servers.html]]

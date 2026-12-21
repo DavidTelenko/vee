@@ -216,7 +216,7 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind(
         "c<Space>",
         leader,
-        KeyAction::CmdlinePrefill("Git commit ".into()),
+        KeyAction::CmdlinePrefill("git commit ".into()),
     );
     normal.bind("c?", leader, KeyAction::Fugitive(F::HelpCommit));
 
@@ -227,7 +227,7 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind(
         "cv<Space>",
         leader,
-        KeyAction::CmdlinePrefill("Git commit -v ".into()),
+        KeyAction::CmdlinePrefill("git commit -v ".into()),
     );
 
     // Reset-author commit (`cR*`)
@@ -253,12 +253,12 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind(
         "cr<Space>",
         leader,
-        KeyAction::CmdlinePrefill("Git revert ".into()),
+        KeyAction::CmdlinePrefill("git revert ".into()),
     );
     normal.bind(
         "cr<CR>",
         leader,
-        KeyAction::CmdlinePrefill("Git revert ".into()),
+        KeyAction::CmdlinePrefill("git revert ".into()),
     );
     normal.bind("cr?", leader, KeyAction::Fugitive(F::HelpRevert));
 
@@ -266,25 +266,25 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind(
         "cm<Space>",
         leader,
-        KeyAction::CmdlinePrefill("Git merge ".into()),
+        KeyAction::CmdlinePrefill("git merge ".into()),
     );
     normal.bind(
         "cm<CR>",
         leader,
-        KeyAction::CmdlinePrefill("Git merge ".into()),
+        KeyAction::CmdlinePrefill("git merge ".into()),
     );
-    normal.bind("cmt", leader, KeyAction::ExCommand("Git mergetool".into()));
+    normal.bind("cmt", leader, KeyAction::ExCommand("git mergetool".into()));
     normal.bind("cm?", leader, KeyAction::Fugitive(F::HelpMerge));
 
     normal.bind(
         "cb<Space>",
         leader,
-        KeyAction::CmdlinePrefill("Git branch ".into()),
+        KeyAction::CmdlinePrefill("git branch ".into()),
     );
     normal.bind(
         "cb<CR>",
         leader,
-        KeyAction::CmdlinePrefill("Git branch ".into()),
+        KeyAction::CmdlinePrefill("git branch ".into()),
     );
     normal.bind("cb?", leader, KeyAction::Fugitive(F::HelpBranch));
 
@@ -292,12 +292,12 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind(
         "co<Space>",
         leader,
-        KeyAction::CmdlinePrefill("Git checkout ".into()),
+        KeyAction::CmdlinePrefill("git checkout ".into()),
     );
     normal.bind(
         "co<CR>",
         leader,
-        KeyAction::CmdlinePrefill("Git checkout ".into()),
+        KeyAction::CmdlinePrefill("git checkout ".into()),
     );
     normal.bind("co?", leader, KeyAction::Fugitive(F::HelpBranch));
 
@@ -312,7 +312,7 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind(
         "cz<Space>",
         leader,
-        KeyAction::CmdlinePrefill("Git stash ".into()),
+        KeyAction::CmdlinePrefill("git stash ".into()),
     );
     normal.bind("cz?", leader, KeyAction::Fugitive(F::HelpStash));
 
@@ -329,12 +329,12 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind(
         "ru",
         leader,
-        KeyAction::CmdlinePrefill("Git rebase -i @{upstream}".into()),
+        KeyAction::CmdlinePrefill("git rebase -i @{upstream}".into()),
     );
     normal.bind(
         "rp",
         leader,
-        KeyAction::CmdlinePrefill("Git rebase -i @{push}".into()),
+        KeyAction::CmdlinePrefill("git rebase -i @{push}".into()),
     );
     normal.bind(
         "rw",
@@ -349,12 +349,12 @@ fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
     normal.bind(
         "r<Space>",
         leader,
-        KeyAction::CmdlinePrefill("Git rebase ".into()),
+        KeyAction::CmdlinePrefill("git rebase ".into()),
     );
     normal.bind(
         "r<CR>",
         leader,
-        KeyAction::CmdlinePrefill("Git rebase ".into()),
+        KeyAction::CmdlinePrefill("git rebase ".into()),
     );
     normal.bind("r?", leader, KeyAction::Fugitive(F::HelpRebase));
 }
@@ -432,7 +432,7 @@ impl FugitiveStatusSpecialBuffer {
         normal.bind(
             "p<Space>",
             leader,
-            KeyAction::CmdlinePrefill("Git push ".into()),
+            KeyAction::CmdlinePrefill("git push ".into()),
         );
         normal.bind("p?", leader, KeyAction::Fugitive(F::HelpPush));
 
