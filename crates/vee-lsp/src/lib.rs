@@ -204,6 +204,7 @@ pub struct CodeActionItem {
 /// Server-initiated events delivered to the editor's async event loop.
 pub enum LspEvent {
     Diagnostics {
+        server: String,
         path: PathBuf,
         version: Option<i64>,
         diagnostics: Vec<Diagnostic>,
@@ -213,10 +214,12 @@ pub enum LspEvent {
         edit: WorkspaceEdit,
     },
     ClientReady {
+        server: String,
         language: String,
         client: Arc<LspClient>,
     },
     SpawnFailed {
+        server: String,
         language: String,
         error: String,
     },
@@ -227,6 +230,7 @@ type PendingMap = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
 
 /// Async JSON-RPC 2.0 Language Server Protocol client over stdio.
 pub struct LspClient {
+    pub server_id: String,
     pub language: String,
     next_id: AtomicI64,
     save_include_text: AtomicBool,
@@ -243,6 +247,19 @@ pub struct LspClient {
 impl LspClient {
     /// Spawns an external LSP server process and performs the `initialize` / `initialized` handshake.
     pub async fn spawn(
+        language: impl Into<String>,
+        command: &str,
+        args: &[String],
+        root_dir: &Path,
+        events_tx: mpsc::UnboundedSender<LspEvent>,
+    ) -> Result<Self> {
+        let lang = language.into();
+        Self::spawn_named(lang.clone(), lang, command, args, root_dir, events_tx).await
+    }
+
+    /// Spawns an external LSP server process tagged with an explicit `server_id`.
+    pub async fn spawn_named(
+        server_id: impl Into<String>,
         language: impl Into<String>,
         command: &str,
         args: &[String],
@@ -270,13 +287,29 @@ impl LspClient {
             let _ = child.wait().await;
         });
 
-        let client = Self::from_streams(language, stdin, stdout, events_tx);
+        let client = Self::from_streams_named(server_id, language, stdin, stdout, events_tx);
         client.initialize(root_dir).await?;
         Ok(client)
     }
 
     /// Creates an LSP client over arbitrary async streams (also used for in-process mock testing).
     pub fn from_streams<W, R>(
+        language: impl Into<String>,
+        writer: W,
+        reader: R,
+        events_tx: mpsc::UnboundedSender<LspEvent>,
+    ) -> Self
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let lang = language.into();
+        Self::from_streams_named(lang.clone(), lang, writer, reader, events_tx)
+    }
+
+    /// Creates an LSP client over arbitrary async streams tagged with an explicit `server_id`.
+    pub fn from_streams_named<W, R>(
+        server_id: impl Into<String>,
         language: impl Into<String>,
         mut writer: W,
         reader: R,
@@ -286,6 +319,7 @@ impl LspClient {
         W: AsyncWrite + Unpin + Send + 'static,
         R: AsyncRead + Unpin + Send + 'static,
     {
+        let server_id = server_id.into();
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
 
@@ -306,6 +340,7 @@ impl LspClient {
         // Reader task (reuses header and body buffers across messages)
         let pending_reader = pending.clone();
         let outbound_reply = outbound_tx.clone();
+        let reader_server_id = server_id.clone();
         tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             let mut header_buf = String::with_capacity(64);
@@ -372,12 +407,13 @@ impl LspClient {
                     continue;
                 }
                 if let Some(method) = has_method {
-                    handle_notification(method, msg.get("params"), &events_tx);
+                    handle_notification(&reader_server_id, method, msg.get("params"), &events_tx);
                 }
             }
         });
 
         Self {
+            server_id,
             language: language.into(),
             next_id: AtomicI64::new(1),
             save_include_text: AtomicBool::new(false),
@@ -1168,6 +1204,7 @@ fn extract_locations(val: &Value) -> Vec<(PathBuf, usize, usize)> {
 }
 
 fn handle_notification(
+    server: &str,
     method: &str,
     params: Option<&Value>,
     events_tx: &mpsc::UnboundedSender<LspEvent>,
@@ -1209,6 +1246,7 @@ fn handle_notification(
             }
             let version = p.get("version").and_then(|v| v.as_i64());
             let _ = events_tx.send(LspEvent::Diagnostics {
+                server: server.to_string(),
                 path,
                 version,
                 diagnostics: diags,

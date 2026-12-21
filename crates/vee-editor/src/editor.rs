@@ -105,8 +105,7 @@ pub enum CmdKind {
 #[derive(Debug, Clone)]
 pub(crate) struct CodeActionMenuState {
     pub title: String,
-    pub language: String,
-    pub items: Vec<vee_lsp::CodeActionItem>,
+    pub items: Vec<(String, vee_lsp::CodeActionItem)>,
     pub selected: usize,
 }
 
@@ -504,6 +503,8 @@ pub struct Editor {
     lsp_spawning: std::collections::HashSet<String>,
     lsp_spawn_errors: HashMap<String, String>,
     lsp_opened_docs: std::collections::HashSet<(String, PathBuf)>,
+    lsp_diagnostics: HashMap<(BufferId, String), Vec<vee_core::Diagnostic>>,
+    lsp_server_display_names: HashMap<String, String>,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
     pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,
     /// Active inline `nvim-cmp` completion popup state.
@@ -684,6 +685,8 @@ impl Editor {
             lsp_spawning: std::collections::HashSet::new(),
             lsp_spawn_errors: HashMap::new(),
             lsp_opened_docs: std::collections::HashSet::new(),
+            lsp_diagnostics: HashMap::new(),
+            lsp_server_display_names: HashMap::new(),
             lsp_events_tx,
             lsp_events_rx,
             cmp: None,
@@ -815,6 +818,7 @@ impl Editor {
             self.cmp_lsp_pending = None;
         }
         self.hover_cache.retain(|entry| entry.buffer_id != id);
+        self.lsp_diagnostics.retain(|(bid, _), _| *bid != id);
 
         if let Some(buf) = removed
             && let BufferKind::File(path) = buf.kind
@@ -825,9 +829,9 @@ impl Editor {
                 .filter(|(_, p)| p == &path)
                 .cloned()
                 .collect();
-            for (lang, p) in matching_keys {
-                self.lsp_opened_docs.remove(&(lang.clone(), p.clone()));
-                if let Some(client) = self.lsp_clients.get(&lang) {
+            for (server_id, p) in matching_keys {
+                self.lsp_opened_docs.remove(&(server_id.clone(), p.clone()));
+                if let Some(client) = self.lsp_clients.get(&server_id) {
                     let _ = client.did_close(&p);
                 }
             }
@@ -1232,12 +1236,7 @@ impl Editor {
         self.init_syntax_for_buffer(id);
         self.reload_git_base_and_signs(id);
         self.highlight_cache.remove(&id);
-        if let Some(buf) = self.buffers.get(&id)
-            && let Some(lang) = &buf.language
-            && let Some(client) = self.lsp_clients.get(lang)
-        {
-            let _ = client.did_change(&path, buf.version as i32, &text);
-        }
+        self.notify_lsp_did_change(id);
         self.status_message = format!("Reloaded {}", path.display());
         true
     }
@@ -3173,7 +3172,103 @@ impl Editor {
         self.git_hunks.insert(id, hunks);
     }
 
-    /// Spawns the language server in a non-blocking background task so file open never stalls.
+    /// Returns all configured LSP servers that apply to buffer `id` (including multi-server and `"*"` entries).
+    fn resolved_servers_for_buffer(&self, id: BufferId) -> Vec<crate::config::ResolvedLspServer> {
+        let Some(buf) = self.buffers.get(&id) else {
+            return Vec::new();
+        };
+        if buf.kind.file_path().is_none() {
+            return Vec::new();
+        }
+        self.config
+            .lsp
+            .resolve_servers_for_buffer(buf.language.as_deref(), &self.languages)
+    }
+
+    /// Returns all active LSP clients attached to buffer `id`, in deterministic order.
+    fn clients_for_buffer(&self, id: BufferId) -> Vec<(String, Arc<LspClient>)> {
+        let Some(buf) = self.buffers.get(&id) else {
+            return Vec::new();
+        };
+        if buf.kind.file_path().is_none() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, Arc<LspClient>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for resolved in self.resolved_servers_for_buffer(id) {
+            if let Some(client) = self.lsp_clients.get(&resolved.id)
+                && seen.insert(resolved.id.clone())
+            {
+                out.push((resolved.id, client.clone()));
+            }
+        }
+
+        // Also match clients inserted directly by language key or carrying `client.language == lang`
+        // (supports direct test/benchmark injection and servers spawned before config reload).
+        if let Some(lang) = buf.language.as_deref() {
+            if let Some(client) = self.lsp_clients.get(lang)
+                && seen.insert(lang.to_string())
+            {
+                out.push((lang.to_string(), client.clone()));
+            }
+            let mut extra_keys: Vec<&String> = self
+                .lsp_clients
+                .iter()
+                .filter(|(k, c)| {
+                    !seen.contains(k.as_str()) && (c.language == lang || c.language == "*")
+                })
+                .map(|(k, _)| k)
+                .collect();
+            extra_keys.sort();
+            for key in extra_keys {
+                if let Some(client) = self.lsp_clients.get(key)
+                    && seen.insert(key.clone())
+                {
+                    out.push((key.clone(), client.clone()));
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Rebuilds `buf.diagnostics` by merging per-server diagnostics from all active LSP servers.
+    fn rebuild_buffer_diagnostics(&mut self, id: BufferId) {
+        let mut merged: Vec<vee_core::Diagnostic> = self
+            .lsp_diagnostics
+            .iter()
+            .filter(|((bid, _), _)| *bid == id)
+            .flat_map(|(_, diags)| diags.iter().cloned())
+            .collect();
+        merged.sort_by(|a, b| {
+            let sev = |s: DiagnosticSeverity| match s {
+                DiagnosticSeverity::Error => 0u8,
+                DiagnosticSeverity::Warning => 1,
+                DiagnosticSeverity::Info => 2,
+                DiagnosticSeverity::Hint => 3,
+            };
+            (a.line, a.col, sev(a.severity), &a.message).cmp(&(
+                b.line,
+                b.col,
+                sev(b.severity),
+                &b.message,
+            ))
+        });
+        if let Some(buf) = self.buffers.get_mut(&id) {
+            buf.diagnostics = merged;
+        }
+    }
+
+    /// Broadcasts `didSave` and `didChangeWatchedFiles` to all LSP clients attached to `id`.
+    fn notify_lsp_did_save(&self, id: BufferId, path: &Path, text: &str) {
+        for (_, client) in self.clients_for_buffer(id) {
+            let _ = client.did_save(path, Some(text));
+            let _ = client.did_change_watched_files(path, 2);
+        }
+    }
+
+    /// Spawns all matching language servers in non-blocking background tasks so file open never stalls.
     pub fn ensure_lsp_for_buffer(&mut self, id: BufferId) {
         if !self.config.enable_lsp || !self.config.lsp.enabled {
             return;
@@ -3181,42 +3276,66 @@ impl Editor {
         let Some(buf) = self.buffers.get(&id) else {
             return;
         };
-        let (Some(lang), Some(path)) = (
-            buf.language.clone(),
-            buf.kind.file_path().map(PathBuf::from),
-        ) else {
+        let Some(path) = buf.kind.file_path().map(PathBuf::from) else {
             return;
         };
+        let lang_opt = buf.language.clone();
+        let lsp_lang_id = lang_opt.clone().unwrap_or_else(|| "plaintext".to_string());
+        let version = buf.version as i32;
+        let text = buf.text();
 
-        if let Some(client) = self.lsp_clients.get(&lang) {
-            if self.lsp_opened_docs.insert((lang.clone(), path.clone())) {
-                let _ = client.did_open(&path, &lang, buf.version as i32, &buf.text());
+        let servers = self
+            .config
+            .lsp
+            .resolve_servers_for_buffer(lang_opt.as_deref(), &self.languages);
+        for resolved in servers {
+            self.lsp_server_display_names
+                .insert(resolved.id.clone(), resolved.display_name.clone());
+
+            if let Some(client) = self.lsp_clients.get(&resolved.id) {
+                if self
+                    .lsp_opened_docs
+                    .insert((resolved.id.clone(), path.clone()))
+                {
+                    let _ = client.did_open(&path, &lsp_lang_id, version, &text);
+                }
+                continue;
             }
-            return;
-        }
 
-        if self.lsp_spawning.contains(&lang) {
-            return;
-        }
+            if self.lsp_spawning.contains(&resolved.id) {
+                continue;
+            }
 
-        if let Some(resolved) = self.config.lsp.resolve_server(&lang, &self.languages) {
-            self.lsp_spawning.insert(lang.clone());
+            self.lsp_spawning.insert(resolved.id.clone());
+            let server_id = resolved.id;
+            let lang_for_spawn = lsp_lang_id.clone();
             let cmd = resolved.command.to_string_lossy().into_owned();
             let args = resolved.args;
             let root = self.workspace_root.clone();
             let tx = self.lsp_events_tx.clone();
             tokio::spawn(async move {
-                match LspClient::spawn(lang.clone(), &cmd, &args, &root, tx.clone()).await {
+                match LspClient::spawn_named(
+                    server_id.clone(),
+                    lang_for_spawn.clone(),
+                    &cmd,
+                    &args,
+                    &root,
+                    tx.clone(),
+                )
+                .await
+                {
                     Ok(client) => {
                         let client = Arc::new(client);
                         let _ = tx.send(LspEvent::ClientReady {
-                            language: lang,
+                            server: server_id,
+                            language: lang_for_spawn,
                             client,
                         });
                     }
                     Err(err) => {
                         let _ = tx.send(LspEvent::SpawnFailed {
-                            language: lang,
+                            server: server_id,
+                            language: lang_for_spawn,
                             error: err.to_string(),
                         });
                     }
@@ -3655,15 +3774,7 @@ impl Editor {
                                 }
                                 self.buffer_w12_mtimes.remove(&ready.buffer_id);
                                 self.reload_git_base_and_signs(ready.buffer_id);
-                                if let Some(lang) = self
-                                    .buffers
-                                    .get(&ready.buffer_id)
-                                    .and_then(|b| b.language.clone())
-                                    && let Some(client) = self.lsp_clients.get(&lang)
-                                {
-                                    let _ = client.did_save(&target, Some(&text));
-                                    let _ = client.did_change_watched_files(&target, 2);
-                                }
+                                self.notify_lsp_did_save(ready.buffer_id, &target, &text);
                                 self.status_message = format!(
                                     "\"{}\" {}B written (formatted with {formatter_name})",
                                     target.display(),
@@ -3817,53 +3928,82 @@ impl Editor {
         while let Ok(ev) = self.lsp_events_rx.try_recv() {
             match ev {
                 LspEvent::Diagnostics {
+                    server,
                     path,
                     version,
                     diagnostics,
                 } => {
-                    for b in self.buffers.values_mut() {
-                        if let Some(buf_path) = b.kind.file_path()
-                            && paths_match(buf_path, &path)
-                        {
+                    let matching_ids: Vec<BufferId> = self
+                        .buffers
+                        .values()
+                        .filter_map(|b| {
+                            let buf_path = b.kind.file_path()?;
+                            if !paths_match(buf_path, &path) {
+                                return None;
+                            }
                             if let Some(diag_ver) = version
                                 && diag_ver < b.version as i64
                             {
-                                continue;
+                                return None;
                             }
-                            b.diagnostics = diagnostics.clone();
-                        }
+                            Some(b.id)
+                        })
+                        .collect();
+                    for bid in matching_ids {
+                        self.lsp_diagnostics
+                            .insert((bid, server.clone()), diagnostics.clone());
+                        self.rebuild_buffer_diagnostics(bid);
                     }
                 }
                 LspEvent::ApplyEdit { label, edit } => {
                     let lbl = label.as_deref().unwrap_or("lsp applyEdit");
                     self.apply_workspace_edit(edit, lbl);
                 }
-                LspEvent::ClientReady { language, client } => {
-                    self.lsp_spawning.remove(&language);
-                    self.lsp_spawn_errors.remove(&language);
-                    // Send didOpen once for any open buffers of this language (with latest text & version).
-                    for b in self.buffers.values() {
-                        if b.language.as_deref() == Some(language.as_str()) {
-                            if let Some(path) = b.kind.file_path() {
-                                if self
-                                    .lsp_opened_docs
-                                    .insert((language.clone(), path.to_path_buf()))
-                                {
-                                    let _ = client.did_open(
-                                        path,
-                                        &language,
-                                        b.version as i32,
-                                        &b.text(),
-                                    );
-                                }
+                LspEvent::ClientReady {
+                    server,
+                    language,
+                    client,
+                } => {
+                    self.lsp_spawning.remove(&server);
+                    self.lsp_spawn_errors.remove(&server);
+                    // Send didOpen once for every open file buffer this server attaches to.
+                    let open_targets: Vec<(PathBuf, String, i32, String)> = self
+                        .buffers
+                        .values()
+                        .filter_map(|b| {
+                            let path = b.kind.file_path()?;
+                            let matches_config = self
+                                .config
+                                .lsp
+                                .resolve_servers_for_buffer(b.language.as_deref(), &self.languages)
+                                .iter()
+                                .any(|s| s.id == server);
+                            let matches_lang =
+                                b.language.as_deref() == Some(language.as_str()) || language == "*";
+                            if !matches_config && !matches_lang {
+                                return None;
                             }
+                            let lang_id = b
+                                .language
+                                .clone()
+                                .unwrap_or_else(|| "plaintext".to_string());
+                            Some((path.to_path_buf(), lang_id, b.version as i32, b.text()))
+                        })
+                        .collect();
+                    for (path, lang_id, ver, text) in open_targets {
+                        if self.lsp_opened_docs.insert((server.clone(), path.clone())) {
+                            let _ = client.did_open(&path, &lang_id, ver, &text);
                         }
                     }
-                    self.lsp_clients.insert(language, client);
+                    self.lsp_clients.insert(server, client);
                 }
-                LspEvent::SpawnFailed { language, error } => {
-                    self.lsp_spawning.remove(&language);
-                    self.lsp_spawn_errors.insert(language, error);
+                LspEvent::SpawnFailed {
+                    server,
+                    language: _,
+                    error,
+                } => {
+                    self.lsp_spawning.remove(&server);
+                    self.lsp_spawn_errors.insert(server, error);
                 }
                 LspEvent::LogMessage(msg) => {
                     self.status_message = msg;
@@ -3919,14 +4059,8 @@ impl Editor {
         {
             self.refresh_git_signs(id);
         }
-        // Notify LSP didChange only if a client is active for this language
-        if let Some(buf) = self.buffers.get(&id) {
-            if let (Some(lang), Some(path)) = (&buf.language, buf.kind.file_path()) {
-                if let Some(client) = self.lsp_clients.get(lang) {
-                    let _ = client.did_change(path, buf.version as i32, &buf.text());
-                }
-            }
-        }
+        // Notify all attached LSP clients for this buffer
+        self.notify_lsp_did_change(id);
     }
 
     /// Layout-independent key event entry point (supports Kitty `base_layout_key` + fallback).
@@ -4291,14 +4425,7 @@ impl Editor {
         }
         self.buffer_w12_mtimes.remove(&id);
         self.reload_git_base_and_signs(id);
-        if let Some(buf) = self.buffers.get(&id) {
-            if let Some(lang) = &buf.language {
-                if let Some(client) = self.lsp_clients.get(lang) {
-                    let _ = client.did_save(&path, Some(&text));
-                    let _ = client.did_change_watched_files(&path, 2);
-                }
-            }
-        }
+        self.notify_lsp_did_save(id, &path, &text);
         if self.config.auto_save.format_on_auto_save && self.mode != Mode::Insert {
             self.dispatch_format_buffer(id, true, Some(path));
         }
@@ -11233,18 +11360,32 @@ impl Editor {
                 self.execute_treesitter_ex_command(cmd, arg);
             }
             "LspInfo" => {
-                let active_lsps: Vec<String> = self.lsp_clients.keys().cloned().collect();
-                let buf_info = self.active().language.as_deref().map(|lang| {
-                    let resolved = match self.config.lsp.resolve_server(lang, &self.languages) {
-                        Some(s) => format!("{lang} -> {}", s.command.display()),
-                        None => format!("{lang} -> (none)"),
-                    };
-                    if let Some(err) = self.lsp_spawn_errors.get(lang) {
-                        format!("{resolved} [failed: {err}]")
-                    } else {
-                        resolved
-                    }
-                });
+                let mut active_lsps: Vec<String> = self.lsp_clients.keys().cloned().collect();
+                active_lsps.sort();
+                let resolved = self.resolved_servers_for_buffer(self.active_buffer);
+                let lang_label = self.active().language.as_deref().unwrap_or("plaintext");
+                let buf_info = if !resolved.is_empty() {
+                    let parts: Vec<String> = resolved
+                        .iter()
+                        .map(|s| {
+                            if self.lsp_clients.contains_key(&s.id) {
+                                format!("{} ({} [active])", s.id, s.command.display())
+                            } else if let Some(err) = self.lsp_spawn_errors.get(&s.id) {
+                                format!("{} ({} [failed: {err}])", s.id, s.command.display())
+                            } else if self.lsp_spawning.contains(&s.id) {
+                                format!("{} ({} [starting])", s.id, s.command.display())
+                            } else {
+                                format!("{} ({})", s.id, s.command.display())
+                            }
+                        })
+                        .collect();
+                    Some(format!("{lang_label} -> {}", parts.join(", ")))
+                } else {
+                    self.active()
+                        .language
+                        .as_deref()
+                        .map(|l| format!("{l} -> (none)"))
+                };
                 self.status_message = match (active_lsps.is_empty(), buf_info) {
                     (true, Some(info)) => format!("LSP inactive ({info})"),
                     (true, None) => "LSP: no active servers".into(),
@@ -11255,28 +11396,10 @@ impl Editor {
                 };
             }
             "LspRestart" => {
-                if let Some(lang) = self.active().language.clone() {
-                    self.lsp_clients.remove(&lang);
-                    self.lsp_spawning.remove(&lang);
-                    self.lsp_spawn_errors.remove(&lang);
-                    let id = self.active_buffer;
-                    self.ensure_lsp_for_buffer(id);
-                    self.status_message = format!("LSP restarting for {lang}");
-                } else {
-                    self.status_message = "LSP: no language detected for current buffer".into();
-                }
+                self.restart_lsp_for_active_buffer();
             }
             "lsp" if arg == "restart" => {
-                if let Some(lang) = self.active().language.clone() {
-                    self.lsp_clients.remove(&lang);
-                    self.lsp_spawning.remove(&lang);
-                    self.lsp_spawn_errors.remove(&lang);
-                    let id = self.active_buffer;
-                    self.ensure_lsp_for_buffer(id);
-                    self.status_message = format!("LSP restarting for {lang}");
-                } else {
-                    self.status_message = "LSP: no language detected for current buffer".into();
-                }
+                self.restart_lsp_for_active_buffer();
             }
             "set" => match arg {
                 "nu" | "number" => self.config.show_line_numbers = true,
@@ -11429,6 +11552,8 @@ impl Editor {
         self.lsp_spawning.clear();
         self.lsp_spawn_errors.clear();
         self.lsp_opened_docs.clear();
+        self.lsp_diagnostics.clear();
+        self.lsp_server_display_names.clear();
         self.hover_cache.clear();
         self.hover_in_flight = None;
 
@@ -11845,12 +11970,7 @@ impl Editor {
                 self.buffer_w12_mtimes.remove(&id);
                 self.reload_git_base_and_signs(id);
                 self.refresh_clean_oil_buffers_for_parent(&target);
-                if let Some(lang) = &lang_opt {
-                    if let Some(client) = self.lsp_clients.get(lang) {
-                        let _ = client.did_save(&target, Some(&text));
-                        let _ = client.did_change_watched_files(&target, 2);
-                    }
-                }
+                self.notify_lsp_did_save(id, &target, &text);
                 // Non-blocking format_after_save: buffer remains 100% responsive while formatting.
                 if let Some(lang) = lang_opt
                     && self.config.format.should_format_on_save(&lang)
@@ -11987,10 +12107,10 @@ impl Editor {
             });
         let lsp_fallback = self.config.format.lsp_fallback;
         let lsp_client = if lsp_fallback {
-            self.lsp_clients
-                .get(&lang)
-                .filter(|c| c.supports_formatting())
-                .cloned()
+            self.clients_for_buffer(buf_id)
+                .into_iter()
+                .map(|(_, c)| c)
+                .find(|c| c.supports_formatting())
         } else {
             None
         };
@@ -12346,14 +12466,15 @@ impl Editor {
             self.status_message = "LSP rename: not a file buffer".into();
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+        let clients = self.clients_for_buffer(self.active_buffer);
+        if clients.is_empty() {
             self.status_message = format!("LSP rename: no active client for {lang}");
             return;
-        };
-        if !client.supports_rename() {
+        }
+        let Some((_, client)) = clients.into_iter().find(|(_, c)| c.supports_rename()) else {
             self.status_message = format!("LSP rename: {lang} server does not support rename");
             return;
-        }
+        };
         let mut initial = word;
         if client.supports_prepare_rename() {
             match client.prepare_rename(&path, line, u16_col).await {
@@ -12430,7 +12551,7 @@ impl Editor {
     }
 
     async fn lsp_rename_apply(&mut self, new_name: &str) {
-        let Some((lang, path, line, u16_col)) = ({
+        let Some((_, path, line, u16_col)) = ({
             let buf = self.active();
             let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
             let u16_col = Self::char_col_to_utf16(&buf.rope, line, col);
@@ -12441,7 +12562,11 @@ impl Editor {
         }) else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+        let Some((_, client)) = self
+            .clients_for_buffer(self.active_buffer)
+            .into_iter()
+            .find(|(_, c)| c.supports_rename())
+        else {
             return;
         };
         match client.rename(&path, line, u16_col, new_name).await {
@@ -12485,51 +12610,65 @@ impl Editor {
             self.mode = Mode::Normal;
             self.active_mut().cursors.collapse_selections();
         }
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+        let clients = self.clients_for_buffer(self.active_buffer);
+        if clients.is_empty() {
             self.status_message = format!("LSP code action: no active client for {lang}");
             return;
-        };
-        if !client.supports_code_action() {
+        }
+        let capable: Vec<(String, Arc<LspClient>)> = clients
+            .into_iter()
+            .filter(|(_, c)| c.supports_code_action())
+            .collect();
+        if capable.is_empty() {
             self.status_message = format!("LSP: {lang} server does not support code actions");
             return;
         }
-        match client
-            .code_actions(&path, sl, sc, el, ec, only_kinds, &diags)
-            .await
-        {
-            Ok(items) if items.is_empty() => {
+        let mut collected: Vec<(String, vee_lsp::CodeActionItem)> = Vec::new();
+        let mut last_err: Option<String> = None;
+        for (server_id, client) in capable {
+            match client
+                .code_actions(&path, sl, sc, el, ec, only_kinds, &diags)
+                .await
+            {
+                Ok(items) => {
+                    for item in items {
+                        collected.push((server_id.clone(), item));
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+        if collected.is_empty() {
+            if let Some(err) = last_err {
+                self.status_message = format!("LSP codeAction error: {err}");
+            } else {
                 let label = only_kinds
                     .and_then(|k| k.first().copied())
                     .unwrap_or("code action");
                 self.status_message = format!("LSP: no {label} actions available");
             }
-            Ok(mut items) if only_kinds.is_some() && items.len() == 1 => {
-                let item = items.remove(0);
-                self.execute_code_action_item(&lang, item).await;
-            }
-            Ok(items) => {
-                let title = match only_kinds.and_then(|k| k.first().copied()) {
-                    Some("refactor.extract") => "LSP Extract".to_string(),
-                    Some("refactor.inline") => "LSP Inline".to_string(),
-                    _ => "LSP Code Actions".to_string(),
-                };
-                self.open_code_action_menu(title, lang, items);
-            }
-            Err(err) => {
-                self.status_message = format!("LSP codeAction error: {err}");
-            }
+        } else if only_kinds.is_some() && collected.len() == 1 {
+            let (server_id, item) = collected.remove(0);
+            self.execute_code_action_item(&server_id, item).await;
+        } else {
+            let title = match only_kinds.and_then(|k| k.first().copied()) {
+                Some("refactor.extract") => "LSP Extract".to_string(),
+                Some("refactor.inline") => "LSP Inline".to_string(),
+                _ => "LSP Code Actions".to_string(),
+            };
+            self.open_code_action_menu(title, collected);
         }
     }
 
     pub(crate) fn open_code_action_menu(
         &mut self,
         title: String,
-        language: String,
-        items: Vec<vee_lsp::CodeActionItem>,
+        items: Vec<(String, vee_lsp::CodeActionItem)>,
     ) {
         self.code_action_menu = Some(CodeActionMenuState {
             title,
-            language,
             items,
             selected: 0,
         });
@@ -12541,7 +12680,7 @@ impl Editor {
             return;
         };
         let mut lines = Vec::with_capacity(menu.items.len() + 2);
-        for (i, item) in menu.items.iter().enumerate() {
+        for (i, (_, item)) in menu.items.iter().enumerate() {
             let marker = if i == menu.selected { "▶" } else { " " };
             let star = if item.is_preferred { " ★" } else { "" };
             let kind_tag = item
@@ -12589,8 +12728,8 @@ impl Editor {
                 if let Some(mut menu) = self.code_action_menu.take() {
                     self.overlay = None;
                     if menu.selected < menu.items.len() {
-                        let item = menu.items.remove(menu.selected);
-                        self.execute_code_action_item(&menu.language, item).await;
+                        let (server_id, item) = menu.items.remove(menu.selected);
+                        self.execute_code_action_item(&server_id, item).await;
                     }
                 }
             }
@@ -12599,8 +12738,8 @@ impl Editor {
                 if let Some(mut menu) = self.code_action_menu.take() {
                     self.overlay = None;
                     if idx < menu.items.len() {
-                        let item = menu.items.remove(idx);
-                        self.execute_code_action_item(&menu.language, item).await;
+                        let (server_id, item) = menu.items.remove(idx);
+                        self.execute_code_action_item(&server_id, item).await;
                     }
                 }
             }
@@ -12610,10 +12749,10 @@ impl Editor {
 
     async fn execute_code_action_item(
         &mut self,
-        language: &str,
+        server_id: &str,
         mut item: vee_lsp::CodeActionItem,
     ) {
-        let client = self.lsp_clients.get(language).cloned();
+        let client = self.lsp_clients.get(server_id).cloned();
         if item.edit.is_none()
             && let Some(c) = &client
             && c.supports_code_action_resolve()
@@ -12948,26 +13087,49 @@ impl Editor {
             return;
         }
 
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+        let clients: Vec<Arc<LspClient>> = self
+            .clients_for_buffer(buf_id)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        if clients.is_empty() {
             return;
-        };
+        }
 
-        // Non-blocking async hover: offload both LSP roundtrip and Tree-sitter highlighting
-        // so the editor remains 100% responsive while waiting for the language server.
+        // Non-blocking async hover across all attached LSP servers: offload LSP roundtrips
+        // and Tree-sitter highlighting so the editor remains 100% responsive.
         self.hover_request_seq = self.hover_request_seq.wrapping_add(1);
         let seq = self.hover_request_seq;
         self.hover_in_flight = Some(seq);
         let tx = self.hover_ready_tx.clone();
         let registry = self.syntax_registry.clone();
         tokio::spawn(async move {
-            let result = match client.hover_detailed(&path, line, col).await {
-                Ok(Some(resp)) => {
-                    let highlights =
-                        Arc::new(highlight_lsp_hover(&resp.text, Some(&lang), &registry));
-                    let text: Arc<str> = Arc::from(resp.text);
-                    Some((resp.range, text, highlights))
+            let mut handles = Vec::with_capacity(clients.len());
+            for client in clients {
+                let p = path.clone();
+                handles.push(tokio::spawn(async move {
+                    client.hover_detailed(&p, line, col).await.ok().flatten()
+                }));
+            }
+            let mut combined_parts: Vec<String> = Vec::new();
+            let mut first_range = None;
+            for h in handles {
+                if let Ok(Some(resp)) = h.await {
+                    if first_range.is_none() {
+                        first_range = resp.range;
+                    }
+                    if !resp.text.trim().is_empty() {
+                        combined_parts.push(resp.text);
+                    }
                 }
-                _ => None,
+            }
+            let result = if combined_parts.is_empty() {
+                None
+            } else {
+                let combined = combined_parts.join("\n\n---\n\n");
+                let highlights = Arc::new(highlight_lsp_hover(&combined, Some(&lang), &registry));
+                let text: Arc<str> = Arc::from(combined);
+                Some((first_range, text, highlights))
             };
             let _ = tx.send(HoverReady {
                 seq,
@@ -12982,44 +13144,54 @@ impl Editor {
     }
 
     async fn lsp_goto_definition(&mut self) {
-        let (Some(lang), Some(path)) = (
-            self.active().language.clone(),
-            self.active().kind.file_path().map(PathBuf::from),
-        ) else {
+        let Some(path) = self.active().kind.file_path().map(PathBuf::from) else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+        let clients = self.clients_for_buffer(self.active_buffer);
+        if clients.is_empty() {
             return;
-        };
+        }
         let (line, col) = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head);
-        if let Ok(Some((dst_path, dst_line, dst_col))) =
-            client.goto_definition(&path, line, col).await
-        {
-            let _ = self
-                .goto_path_location(&dst_path, dst_line, Some(dst_col))
-                .await;
+        for (_, client) in clients {
+            if let Ok(Some((dst_path, dst_line, dst_col))) =
+                client.goto_definition(&path, line, col).await
+            {
+                let _ = self
+                    .goto_path_location(&dst_path, dst_line, Some(dst_col))
+                    .await;
+                return;
+            }
         }
     }
 
     async fn lsp_references(&mut self) {
-        let (Some(lang), Some(path)) = (
-            self.active().language.clone(),
-            self.active().kind.file_path().map(PathBuf::from),
-        ) else {
+        let Some(path) = self.active().kind.file_path().map(PathBuf::from) else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+        let clients = self.clients_for_buffer(self.active_buffer);
+        if clients.is_empty() {
             return;
-        };
+        }
         let (line, col) = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head);
-        if let Ok(locs) = client.references(&path, line, col).await {
+        let mut all_locs: Vec<(PathBuf, usize, usize)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, client) in clients {
+            if let Ok(locs) = client.references(&path, line, col).await {
+                for loc in locs {
+                    if seen.insert(loc.clone()) {
+                        all_locs.push(loc);
+                    }
+                }
+            }
+        }
+        if !all_locs.is_empty() {
             self.open_finder(PickerKind::LspSymbols);
             if let Some(s) = &mut self.finder {
-                s.all_items = locs
+                s.all_items = all_locs
                     .into_iter()
                     .map(|(p, l, c)| PickerItem {
                         display: format!("{}:{}", p.display(), l + 1),
@@ -13042,19 +13214,28 @@ impl Editor {
     }
 
     async fn lsp_document_symbols(&mut self) {
-        let (Some(lang), Some(path)) = (
-            self.active().language.clone(),
-            self.active().kind.file_path().map(PathBuf::from),
-        ) else {
+        let Some(path) = self.active().kind.file_path().map(PathBuf::from) else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+        let clients = self.clients_for_buffer(self.active_buffer);
+        if clients.is_empty() {
             return;
-        };
-        if let Ok(syms) = client.document_symbols(&path).await {
+        }
+        let mut all_syms: Vec<(String, usize)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, client) in clients {
+            if let Ok(syms) = client.document_symbols(&path).await {
+                for sym in syms {
+                    if seen.insert(sym.clone()) {
+                        all_syms.push(sym);
+                    }
+                }
+            }
+        }
+        if !all_syms.is_empty() {
             self.open_finder(PickerKind::LspSymbols);
             if let Some(s) = &mut self.finder {
-                s.all_items = syms
+                s.all_items = all_syms
                     .into_iter()
                     .map(|(name, l)| PickerItem {
                         display: format!("{name} (line {})", l + 1),
@@ -13127,7 +13308,7 @@ impl Editor {
             self.cmp = Some(next);
         }
 
-        // Dispatch non-blocking LSP completion request if an LSP client is attached
+        // Dispatch non-blocking LSP completion requests across all attached clients
         self.cmp_lsp_pending = None;
         let lsp_enabled = self
             .config
@@ -13135,20 +13316,32 @@ impl Editor {
             .sources
             .iter()
             .any(|s| s.enabled && matches!(s.name.as_str(), "lsp" | "nvim_lsp"));
-        if lsp_enabled
-            && let (Some(lang), Some(path)) = (
-                self.active().language.clone(),
-                self.active().kind.file_path().map(PathBuf::from),
-            )
-            && let Some(client) = self.lsp_clients.get(&lang).cloned()
-        {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            self.cmp_lsp_pending = Some((bid, ver, line, col, manual, rx));
-            tokio::spawn(async move {
-                if let Ok(items) = client.completion(&path, line, col).await {
-                    let _ = tx.send(items);
-                }
-            });
+        if lsp_enabled && let Some(path) = self.active().kind.file_path().map(PathBuf::from) {
+            let clients: Vec<Arc<LspClient>> = self
+                .clients_for_buffer(bid)
+                .into_iter()
+                .map(|(_, c)| c)
+                .collect();
+            if !clients.is_empty() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.cmp_lsp_pending = Some((bid, ver, line, col, manual, rx));
+                tokio::spawn(async move {
+                    let mut handles = Vec::with_capacity(clients.len());
+                    for client in clients {
+                        let p = path.clone();
+                        handles.push(tokio::spawn(async move {
+                            client.completion(&p, line, col).await.unwrap_or_default()
+                        }));
+                    }
+                    let mut merged = Vec::new();
+                    for h in handles {
+                        if let Ok(items) = h.await {
+                            merged.extend(items);
+                        }
+                    }
+                    let _ = tx.send(merged);
+                });
+            }
         }
     }
 
@@ -14749,11 +14942,51 @@ impl Editor {
 
     fn notify_lsp_did_change(&self, id: BufferId) {
         if let Some(buf) = self.buffers.get(&id)
-            && let (Some(lang), Some(path)) = (&buf.language, buf.kind.file_path())
-            && let Some(client) = self.lsp_clients.get(lang)
+            && let Some(path) = buf.kind.file_path()
         {
-            let _ = client.did_change(path, buf.version as i32, &buf.text());
+            let ver = buf.version as i32;
+            let text = buf.text();
+            for (_, client) in self.clients_for_buffer(id) {
+                let _ = client.did_change(path, ver, &text);
+            }
         }
+    }
+
+    fn restart_lsp_for_active_buffer(&mut self) {
+        let id = self.active_buffer;
+        let resolved_ids: Vec<String> = self
+            .resolved_servers_for_buffer(id)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let active_ids: Vec<String> = self
+            .clients_for_buffer(id)
+            .into_iter()
+            .map(|(sid, _)| sid)
+            .collect();
+        let mut server_ids = resolved_ids;
+        for sid in active_ids {
+            if !server_ids.contains(&sid) {
+                server_ids.push(sid);
+            }
+        }
+        if server_ids.is_empty() {
+            self.status_message = "LSP: no servers configured for current buffer".into();
+            return;
+        }
+        for sid in &server_ids {
+            self.lsp_clients.remove(sid);
+            self.lsp_spawning.remove(sid);
+            self.lsp_spawn_errors.remove(sid);
+            self.lsp_opened_docs.retain(|(s, _)| s != sid);
+            self.lsp_diagnostics.retain(|(_, s), _| s != sid);
+        }
+        let all_buf_ids: Vec<BufferId> = self.buffers.keys().copied().collect();
+        for bid in all_buf_ids {
+            self.rebuild_buffer_diagnostics(bid);
+        }
+        self.ensure_lsp_for_buffer(id);
+        self.status_message = format!("LSP restarting: {}", server_ids.join(", "));
     }
 
     fn start_edit_recording(&mut self, first_key: KeyEvent) {
@@ -15024,19 +15257,20 @@ impl Editor {
             _ => None,
         };
         let lsp_clients: Vec<String> = self
-            .active()
-            .language
-            .as_deref()
-            .and_then(|lang| {
-                self.lsp_clients.get(lang).map(|_| {
-                    self.config
-                        .lsp
-                        .resolve_server(lang, &self.languages)
-                        .map(|s| s.display_name)
-                        .unwrap_or_else(|| lang.to_string())
-                })
-            })
+            .clients_for_buffer(self.active_buffer)
             .into_iter()
+            .map(|(sid, _)| {
+                self.lsp_server_display_names
+                    .get(&sid)
+                    .cloned()
+                    .or_else(|| {
+                        self.resolved_servers_for_buffer(self.active_buffer)
+                            .into_iter()
+                            .find(|s| s.id == sid)
+                            .map(|s| s.display_name)
+                    })
+                    .unwrap_or(sid)
+            })
             .collect();
 
         let mut highlight_ranges = Vec::new();
@@ -21170,6 +21404,7 @@ show_line_numbers = false
         ));
         client.initialize(dir.path()).await.unwrap();
         let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+            server: "rust".into(),
             language: "rust".into(),
             client,
         });
@@ -21217,6 +21452,7 @@ show_line_numbers = false
         // 3. Stale versioned diagnostic from an older buffer version must be ignored
         let stale_ver = (ed.active().version as i64) - 1;
         let _ = ed.lsp_events_tx.send(LspEvent::Diagnostics {
+            server: "rust".into(),
             path: file.clone(),
             version: Some(stale_ver),
             diagnostics: vec![vee_core::Diagnostic {
@@ -24431,36 +24667,41 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         // Code action menu navigation (`j` + `<CR>`) applies selected extract action
         ed.open_code_action_menu(
             "LSP Extract".into(),
-            "rust".into(),
             vec![
-                vee_lsp::CodeActionItem {
-                    title: "Extract variable".into(),
-                    kind: Some("refactor.extract".into()),
-                    is_preferred: false,
-                    edit: None,
-                    command: None,
-                    raw: serde_json::Value::Null,
-                },
-                vee_lsp::CodeActionItem {
-                    title: "Extract into function".into(),
-                    kind: Some("refactor.extract".into()),
-                    is_preferred: true,
-                    edit: Some(vee_lsp::WorkspaceEdit {
-                        file_edits: vec![(
-                            f1.clone(),
-                            vec![vee_lsp::LspTextEdit {
-                                start_line: 0,
-                                start_col: 24,
-                                end_line: 0,
-                                end_col: 25,
-                                new_text: "compute()".into(),
-                            }],
-                        )],
-                        resource_ops: Vec::new(),
-                    }),
-                    command: None,
-                    raw: serde_json::Value::Null,
-                },
+                (
+                    "rust".into(),
+                    vee_lsp::CodeActionItem {
+                        title: "Extract variable".into(),
+                        kind: Some("refactor.extract".into()),
+                        is_preferred: false,
+                        edit: None,
+                        command: None,
+                        raw: serde_json::Value::Null,
+                    },
+                ),
+                (
+                    "rust".into(),
+                    vee_lsp::CodeActionItem {
+                        title: "Extract into function".into(),
+                        kind: Some("refactor.extract".into()),
+                        is_preferred: true,
+                        edit: Some(vee_lsp::WorkspaceEdit {
+                            file_edits: vec![(
+                                f1.clone(),
+                                vec![vee_lsp::LspTextEdit {
+                                    start_line: 0,
+                                    start_col: 24,
+                                    end_line: 0,
+                                    end_col: 25,
+                                    new_text: "compute()".into(),
+                                }],
+                            )],
+                            resource_ops: Vec::new(),
+                        }),
+                        command: None,
+                        raw: serde_json::Value::Null,
+                    },
+                ),
             ],
         );
         assert!(ed.code_action_menu.is_some());
@@ -25905,5 +26146,365 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             send_keys(&mut ed, &[ctrl('i')]).await;
             assert!(!dead_ids.contains(&ed.active_buffer));
         }
+    }
+
+    #[tokio::test]
+    async fn e2e_multiple_concurrent_lsp_servers_merge_diagnostics_hover_cmp_and_goto_def() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn read_msg(
+            reader: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        ) -> Option<serde_json::Value> {
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.ok()? == 0 {
+                    return None;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                    content_len = rest.trim().parse().ok()?;
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).await.ok()?;
+            serde_json::from_slice(&body).ok()
+        }
+
+        async fn write_msg(
+            writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            val: &serde_json::Value,
+        ) {
+            let s = val.to_string();
+            let framed = format!("Content-Length: {}\r\n\r\n{}", s.len(), s);
+            let _ = writer.write_all(framed.as_bytes()).await;
+            let _ = writer.flush().await;
+        }
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("index.html");
+        std::fs::write(&file, "<div>hello</div>\n<p>target</p>\n").unwrap();
+        let file_uri = url::Url::from_file_path(&file).unwrap().to_string();
+
+        let cfg = EditorConfig::from_toml_str(
+            r#"
+[editor]
+enable_lsp = false
+
+[lsp]
+enabled = true
+
+[[lsp.servers.html]]
+name = "html-ls"
+command = "vscode-html-language-server"
+args = ["--stdio"]
+
+[[lsp.servers.html]]
+name = "emmet-ls"
+command = "emmet-language-server"
+args = ["--stdio"]
+"#,
+        )
+        .unwrap();
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let _buf_id = ed.open_path(&file).await.unwrap();
+        assert_eq!(ed.active().language.as_deref(), Some("html"));
+
+        let saved_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saved_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Mock server A (`html-ls`): emits line-0 diagnostic, hover "HTML element", completion "div_a", def -> null
+        let (a_client_io, a_server_io) = tokio::io::duplex(32768);
+        let (ac_r, ac_w) = tokio::io::split(a_client_io);
+        let (as_r, mut as_w) = tokio::io::split(a_server_io);
+        let saved_a_bg = saved_a.clone();
+        let uri_a = file_uri.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(as_r);
+            while let Some(msg) = read_msg(&mut reader).await {
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        write_msg(
+                            &mut as_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "capabilities": { "hoverProvider": true, "definitionProvider": true, "completionProvider": {} } }
+                            }),
+                        )
+                        .await;
+                    }
+                    "textDocument/didOpen" => {
+                        write_msg(
+                            &mut as_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "textDocument/publishDiagnostics",
+                                "params": {
+                                    "uri": uri_a,
+                                    "diagnostics": [{
+                                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 5 } },
+                                        "severity": 1,
+                                        "message": "html-ls error"
+                                    }]
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    "textDocument/didSave" => {
+                        saved_a_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // Clear server A diagnostics on save; server B's diagnostic must survive!
+                        write_msg(
+                            &mut as_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "textDocument/publishDiagnostics",
+                                "params": { "uri": uri_a, "diagnostics": [] }
+                            }),
+                        )
+                        .await;
+                    }
+                    "textDocument/hover" => {
+                        write_msg(
+                            &mut as_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "contents": "HTML element" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "textDocument/definition" => {
+                        write_msg(
+                            &mut as_w,
+                            &serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                        )
+                        .await;
+                    }
+                    "textDocument/completion" => {
+                        write_msg(
+                            &mut as_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": [{ "label": "div_from_html_ls", "kind": 14 }]
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Mock server B (`emmet-ls`): emits line-1 warning, hover "Emmet abbreviation", completion "div_b", def -> line 1 col 3
+        let (b_client_io, b_server_io) = tokio::io::duplex(32768);
+        let (bc_r, bc_w) = tokio::io::split(b_client_io);
+        let (bs_r, mut bs_w) = tokio::io::split(b_server_io);
+        let saved_b_bg = saved_b.clone();
+        let uri_b = file_uri.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(bs_r);
+            while let Some(msg) = read_msg(&mut reader).await {
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        write_msg(
+                            &mut bs_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "capabilities": { "hoverProvider": true, "definitionProvider": true, "completionProvider": {} } }
+                            }),
+                        )
+                        .await;
+                    }
+                    "textDocument/didOpen" => {
+                        write_msg(
+                            &mut bs_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "textDocument/publishDiagnostics",
+                                "params": {
+                                    "uri": uri_b,
+                                    "diagnostics": [{
+                                        "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 3 } },
+                                        "severity": 2,
+                                        "message": "emmet-ls warning"
+                                    }]
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    "textDocument/didSave" => {
+                        saved_b_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    "textDocument/hover" => {
+                        write_msg(
+                            &mut bs_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "contents": "Emmet abbreviation" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "textDocument/definition" => {
+                        write_msg(
+                            &mut bs_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "uri": uri_b,
+                                    "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 9 } }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    "textDocument/completion" => {
+                        write_msg(
+                            &mut bs_w,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": [{ "label": "div_from_emmet_ls", "kind": 15 }]
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client_a = Arc::new(LspClient::from_streams_named(
+            "html-ls",
+            "html",
+            ac_w,
+            ac_r,
+            ed.lsp_events_tx.clone(),
+        ));
+        let client_b = Arc::new(LspClient::from_streams_named(
+            "emmet-ls",
+            "html",
+            bc_w,
+            bc_r,
+            ed.lsp_events_tx.clone(),
+        ));
+        client_a.initialize(dir.path()).await.unwrap();
+        client_b.initialize(dir.path()).await.unwrap();
+
+        let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+            server: "html-ls".into(),
+            language: "html".into(),
+            client: client_a,
+        });
+        let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+            server: "emmet-ls".into(),
+            language: "html".into(),
+            client: client_b,
+        });
+
+        // 1. Both servers receive didOpen and publish diagnostics that merge cleanly
+        for _ in 0..40 {
+            ed.poll_lsp_events();
+            if ed.active().diagnostics.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(ed.active().diagnostics.len(), 2);
+        assert_eq!(ed.active().diagnostics[0].message, "html-ls error");
+        assert_eq!(ed.active().diagnostics[1].message, "emmet-ls warning");
+
+        // 2. `:LspInfo` lists both active servers
+        ed.execute_ex_command("LspInfo").await;
+        assert!(ed.status_message.contains("html-ls"));
+        assert!(ed.status_message.contains("emmet-ls"));
+
+        // 3. Hover combines responses from BOTH servers
+        ed.lsp_hover().await;
+        for _ in 0..40 {
+            ed.poll_lsp_events();
+            if ed.cursor_popup.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let popup_buf_id = ed.cursor_popup.as_ref().expect("hover popup").buffer_id;
+        let hover_text = ed.buffers[&popup_buf_id].text();
+        assert!(hover_text.contains("HTML element"), "got: {hover_text}");
+        assert!(
+            hover_text.contains("Emmet abbreviation"),
+            "got: {hover_text}"
+        );
+        ed.dismiss_cursor_popup();
+
+        // 4. Completions merge items from BOTH servers
+        ed.mode = Mode::Insert;
+        ed.trigger_cmp(true).await;
+        for _ in 0..40 {
+            ed.poll_lsp_events();
+            if ed.cmp_lsp_pending.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let labels: Vec<String> = ed
+            .cmp
+            .as_ref()
+            .map(|c| c.items.iter().map(|i| i.label.clone()).collect())
+            .unwrap_or_default();
+        assert!(labels.iter().any(|l| l == "div_from_html_ls"), "{labels:?}");
+        assert!(
+            labels.iter().any(|l| l == "div_from_emmet_ls"),
+            "{labels:?}"
+        );
+        ed.mode = Mode::Normal;
+        ed.cmp = None;
+
+        // 5. Goto-definition falls through server A (null) and jumps using server B -> line 1 col 3
+        ed.lsp_goto_definition().await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 3)
+        );
+
+        // 6. Save broadcasts didSave to BOTH servers; server A clears its diagnostics while
+        //    server B's diagnostic remains intact!
+        ed.execute_ex_command("w").await;
+        for _ in 0..40 {
+            ed.poll_lsp_events();
+            if saved_a.load(std::sync::atomic::Ordering::SeqCst)
+                && saved_b.load(std::sync::atomic::Ordering::SeqCst)
+                && ed.active().diagnostics.len() == 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(saved_a.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(saved_b.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(ed.active().diagnostics.len(), 1);
+        assert_eq!(ed.active().diagnostics[0].message, "emmet-ls warning");
     }
 }

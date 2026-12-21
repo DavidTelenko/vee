@@ -707,9 +707,13 @@ fn resolve_binary_in_dirs(command: &str, bin_dirs: &[PathBuf]) -> PathBuf {
     PathBuf::from(command)
 }
 
-/// Single language server entry under `[lsp.servers.<lang>]` in `config.toml`.
+/// Single language server entry under `[lsp.servers.<lang>]`, `[[lsp.servers.<lang>]]`,
+/// or `[lsp.servers.<name>]` (with `filetypes = [...]`) in `config.toml` / `lsp.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LspServerConfig {
+    /// Optional explicit server identifier (defaults to named table key or binary basename).
+    #[serde(default)]
+    pub name: Option<String>,
     /// Binary name (resolved via `lsp.bin_dirs` then `PATH`) or explicit path (supports `~/...`).
     pub command: String,
     #[serde(default)]
@@ -718,11 +722,35 @@ pub struct LspServerConfig {
     pub enabled: bool,
     #[serde(default)]
     pub root_markers: Vec<String>,
+    /// Optional list of filetypes/languages this server attaches to (supports `"*"` for all buffers).
+    /// When omitted under `[lsp.servers.<key>]`, `<key>` is treated as the language name.
+    #[serde(default, alias = "languages")]
+    pub filetypes: Vec<String>,
+}
+
+/// Configuration value under `[lsp.servers.<key>]`: either a single table or an array of tables
+/// (`[[lsp.servers.<lang>]]`) to attach multiple concurrent servers to the same language.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LspServerEntry {
+    One(LspServerConfig),
+    Many(Vec<LspServerConfig>),
+}
+
+impl LspServerEntry {
+    pub fn as_slice(&self) -> &[LspServerConfig] {
+        match self {
+            Self::One(single) => std::slice::from_ref(single),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
 }
 
 /// Resolved LSP server ready to spawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedLspServer {
+    /// Stable server identifier used to deduplicate and share running server instances across buffers.
+    pub id: String,
     /// Resolved executable path (from explicit path, `bin_dirs` such as Mason, or bare command for `PATH`).
     pub command: PathBuf,
     /// Display name (basename of the binary, e.g. `rust-analyzer`).
@@ -798,8 +826,9 @@ pub struct LspConfig {
     pub enabled: bool,
     /// Extra directories searched for LSP binaries before falling back to `PATH` (supports `~/...`).
     pub bin_dirs: Vec<PathBuf>,
-    /// Per-language overrides under `[lsp.servers.<lang>]`. Merged on top of built-in defaults.
-    pub servers: HashMap<String, LspServerConfig>,
+    /// Per-language or named server definitions under `[lsp.servers.<key>]` or `[[lsp.servers.<lang>]]`.
+    /// Merged on top of built-in defaults.
+    pub servers: HashMap<String, LspServerEntry>,
 }
 
 impl Default for LspConfig {
@@ -820,10 +849,12 @@ impl LspConfig {
             s.insert(
                 lang.to_string(),
                 LspServerConfig {
+                    name: None,
                     command: cmd.to_string(),
                     args: args.iter().map(|a| (*a).to_string()).collect(),
                     enabled: true,
                     root_markers: Vec::new(),
+                    filetypes: Vec::new(),
                 },
             );
         };
@@ -858,51 +889,148 @@ impl LspConfig {
         resolve_binary_in_dirs(command, &self.bin_dirs)
     }
 
-    /// Resolves the LSP server configuration and executable path for `lang`.
-    /// Priority: `[lsp.servers.<lang>]` in `config.toml` -> built-in Mason defaults -> `languages.toml`.
-    pub fn resolve_server(
-        &self,
-        lang: &str,
-        fallback_langs: &LanguagesConfig,
-    ) -> Option<ResolvedLspServer> {
-        if !self.enabled {
-            return None;
-        }
-        let spec = if let Some(user_spec) = self.servers.get(lang) {
-            if !user_spec.enabled || user_spec.command.trim().is_empty() {
-                return None;
-            }
-            user_spec.clone()
-        } else if let Some(default_spec) = Self::default_servers().remove(lang) {
-            default_spec
-        } else if let Some(entry) = fallback_langs.languages.get(lang) {
-            let cmd = entry.lsp_command.as_ref()?;
-            if cmd.trim().is_empty() {
-                return None;
-            }
-            LspServerConfig {
-                command: cmd.clone(),
-                args: entry.lsp_args.clone(),
-                enabled: true,
-                root_markers: Vec::new(),
-            }
-        } else {
-            return None;
-        };
-
+    fn build_resolved(&self, spec: &LspServerConfig, named_key: Option<&str>) -> ResolvedLspServer {
         let resolved_cmd = self.resolve_binary(&spec.command);
         let display_name = resolved_cmd
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&spec.command)
             .to_string();
-
-        Some(ResolvedLspServer {
+        let id = spec
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| named_key.map(str::to_string))
+            .unwrap_or_else(|| display_name.clone());
+        ResolvedLspServer {
+            id,
             command: resolved_cmd,
             display_name,
-            args: spec.args,
-            root_markers: spec.root_markers,
-        })
+            args: spec.args.clone(),
+            root_markers: spec.root_markers.clone(),
+        }
+    }
+
+    fn filetype_matches(ft: &str, lang: Option<&str>) -> bool {
+        let trimmed = ft.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        let Some(lang) = lang else {
+            return false;
+        };
+        if trimmed.eq_ignore_ascii_case(lang) {
+            return true;
+        }
+        vee_core::language::normalize_language_id(trimmed)
+            == vee_core::language::normalize_language_id(lang)
+    }
+
+    /// Resolves ALL LSP servers configured to attach to a buffer with optional language `lang`.
+    ///
+    /// Supports:
+    /// - `[lsp.servers.<lang>]` (single table overriding the built-in default for `<lang>`)
+    /// - `[[lsp.servers.<lang>]]` (array of tables attaching multiple servers to `<lang>`)
+    /// - `[lsp.servers.<name>]` with `filetypes = ["html", "tsx"]` or `filetypes = ["*"]`
+    pub fn resolve_servers_for_buffer(
+        &self,
+        lang: Option<&str>,
+        fallback_langs: &LanguagesConfig,
+    ) -> Vec<ResolvedLspServer> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let mut out: Vec<ResolvedLspServer> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut push_unique = |server: ResolvedLspServer| {
+            if seen_ids.insert(server.id.clone()) {
+                out.push(server);
+            }
+        };
+
+        // 1. Primary language-keyed servers (user override -> built-in default -> languages.toml)
+        if let Some(lang_str) = lang {
+            if let Some(entry) = self.servers.get(lang_str) {
+                for spec in entry.as_slice() {
+                    if !spec.enabled || spec.command.trim().is_empty() {
+                        continue;
+                    }
+                    if !spec.filetypes.is_empty()
+                        && !spec
+                            .filetypes
+                            .iter()
+                            .any(|ft| Self::filetype_matches(ft, Some(lang_str)))
+                    {
+                        continue;
+                    }
+                    push_unique(self.build_resolved(spec, None));
+                }
+            } else if let Some(default_spec) = Self::default_servers().remove(lang_str) {
+                push_unique(self.build_resolved(&default_spec, None));
+            } else if let Some(entry) = fallback_langs.languages.get(lang_str)
+                && let Some(cmd) = entry.lsp_command.as_ref()
+                && !cmd.trim().is_empty()
+            {
+                let spec = LspServerConfig {
+                    name: None,
+                    command: cmd.clone(),
+                    args: entry.lsp_args.clone(),
+                    enabled: true,
+                    root_markers: Vec::new(),
+                    filetypes: Vec::new(),
+                };
+                push_unique(self.build_resolved(&spec, None));
+            }
+        }
+
+        // 2. Named / multi-filetype / wildcard (`"*"`) servers under `[lsp.servers.<name>]`
+        let mut keys: Vec<&String> = self.servers.keys().collect();
+        keys.sort();
+        for key in keys {
+            if lang.is_some_and(|l| key == l) {
+                continue;
+            }
+            let entry = &self.servers[key];
+            let is_many = matches!(entry, LspServerEntry::Many(_));
+            for spec in entry.as_slice() {
+                if !spec.enabled || spec.command.trim().is_empty() || spec.filetypes.is_empty() {
+                    continue;
+                }
+                if spec
+                    .filetypes
+                    .iter()
+                    .any(|ft| Self::filetype_matches(ft, lang))
+                {
+                    let named_key = if is_many { None } else { Some(key.as_str()) };
+                    push_unique(self.build_resolved(spec, named_key));
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Resolves all LSP servers configured for `lang`.
+    pub fn resolve_servers(
+        &self,
+        lang: &str,
+        fallback_langs: &LanguagesConfig,
+    ) -> Vec<ResolvedLspServer> {
+        self.resolve_servers_for_buffer(Some(lang), fallback_langs)
+    }
+
+    /// Resolves the primary LSP server configuration and executable path for `lang`.
+    /// Priority: `[lsp.servers.<lang>]` in `config.toml` -> built-in Mason defaults -> `languages.toml`.
+    pub fn resolve_server(
+        &self,
+        lang: &str,
+        fallback_langs: &LanguagesConfig,
+    ) -> Option<ResolvedLspServer> {
+        self.resolve_servers(lang, fallback_langs)
+            .into_iter()
+            .next()
     }
 }
 
@@ -1996,6 +2124,72 @@ on_save = false
             expand_tilde(Path::new("~\\sub\\file")),
             home.join("sub\\file")
         );
+    }
+
+    #[test]
+    fn lsp_config_resolves_multiple_concurrent_servers_per_language_and_wildcards() {
+        let toml_src = r#"
+[lsp]
+enabled = true
+
+[[lsp.servers.html]]
+command = "vscode-html-language-server"
+args = ["--stdio"]
+
+[[lsp.servers.html]]
+command = "emmet-language-server"
+args = ["--stdio"]
+
+[lsp.servers.cspell]
+command = "cspell-lsp"
+args = ["--stdio"]
+filetypes = ["*"]
+
+[lsp.servers.tailwind]
+command = "tailwindcss-language-server"
+args = ["--stdio"]
+filetypes = ["html", "tsx"]
+
+[lsp.servers.go]
+command = "gopls"
+enabled = false
+"#;
+        let cfg = EditorConfig::from_toml_str(toml_src).unwrap();
+        let langs = LanguagesConfig::default();
+
+        // html gets BOTH array servers + named tailwind + wildcard cspell
+        let html_servers = cfg.lsp.resolve_servers("html", &langs);
+        let html_names: Vec<&str> = html_servers
+            .iter()
+            .map(|s| s.display_name.as_str())
+            .collect();
+        assert_eq!(
+            html_names,
+            vec![
+                "vscode-html-language-server",
+                "emmet-language-server",
+                "cspell-lsp",
+                "tailwindcss-language-server",
+            ]
+        );
+
+        // rust gets built-in default rust-analyzer + wildcard cspell
+        let rust_servers = cfg.lsp.resolve_servers("rust", &langs);
+        let rust_names: Vec<&str> = rust_servers
+            .iter()
+            .map(|s| s.display_name.as_str())
+            .collect();
+        assert_eq!(rust_names, vec!["rust-analyzer", "cspell-lsp"]);
+
+        // go disabled explicitly -> does NOT fall back to default gopls, still gets wildcard cspell
+        let go_servers = cfg.lsp.resolve_servers("go", &langs);
+        let go_names: Vec<&str> = go_servers.iter().map(|s| s.display_name.as_str()).collect();
+        assert_eq!(go_names, vec!["cspell-lsp"]);
+
+        // Buffer with no detected filetype still gets wildcard servers
+        let plain_servers = cfg.lsp.resolve_servers_for_buffer(None, &langs);
+        assert_eq!(plain_servers.len(), 1);
+        assert_eq!(plain_servers[0].id, "cspell");
     }
 
     #[cfg(windows)]

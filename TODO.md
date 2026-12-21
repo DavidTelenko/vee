@@ -1,7 +1,5 @@
 # TODO
 
-- [ ] feat: let multiple lsp servers be configured and run at the same time.
-
 - [ ] refactor: ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults.
 - [ ] refactor: editor.rs file is extremely large, refactor it with modular architecture in mind.
 - [ ] chore: ensure git pre-commit hook is used.
