@@ -864,17 +864,24 @@ impl Editor {
         let mut suggestions: Vec<(u8, CmdSuggestion)> = Vec::new();
 
         // 2. First token (no whitespace yet) -> Ex command name completion
+        //    (strip optional leading range like `'<,'>`, `%`, `3,10` so `:'<,'>so<Tab>` completes `sort`)
         if !trimmed_start.contains(char::is_whitespace) {
-            let query_lower = trimmed_start.to_ascii_lowercase();
+            let (_, after_range) = crate::editor::split_ex_range(trimmed_start);
+            let cmd_query = if after_range.len() < trimmed_start.len() && !after_range.is_empty() {
+                after_range
+            } else {
+                trimmed_start
+            };
+            let query_lower = cmd_query.to_ascii_lowercase();
             for &(name, desc) in EX_COMMANDS {
                 let name_lower = name.to_ascii_lowercase();
                 if let Some(mut rank) = match_rank(&name_lower, &query_lower) {
                     // Slight preference for exact-case prefix matches when user typed uppercase
-                    if !trimmed_start.is_empty() && name.starts_with(trimmed_start) {
+                    if !cmd_query.is_empty() && name.starts_with(cmd_query) {
                         rank = rank.saturating_sub(0);
-                    } else if !trimmed_start.is_empty()
-                        && trimmed_start.chars().any(char::is_uppercase)
-                        && !name.starts_with(trimmed_start)
+                    } else if !cmd_query.is_empty()
+                        && cmd_query.chars().any(char::is_uppercase)
+                        && !name.starts_with(cmd_query)
                     {
                         rank = rank.saturating_add(1);
                     }
@@ -1280,13 +1287,21 @@ impl Editor {
         let chosen = self.cmd_suggestions[next_idx].label.clone();
 
         // Replace the trailing partial token in `cmd_suggestion_base`
+        // (preserving any leading range prefix like `'<,'>` or `3,10` when completing the command)
         let base = &self.cmd_suggestion_base;
         let prefix = if base.ends_with(char::is_whitespace) {
             base.as_str()
         } else if let Some(pos) = base.rfind(char::is_whitespace) {
             &base[..=pos]
         } else {
-            ""
+            let trimmed = base.trim_start();
+            let (_, after_range) = crate::editor::split_ex_range(trimmed);
+            if after_range.len() < trimmed.len() && !after_range.is_empty() {
+                let prefix_len = base.len() - after_range.len();
+                &base[..prefix_len]
+            } else {
+                ""
+            }
         };
         self.cmd_set_input(format!("{prefix}{chosen}"));
         true

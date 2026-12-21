@@ -485,6 +485,8 @@ pub struct Editor {
     /// Tracks whether the last visual operation selected a tag text object (`vit`/`vat`),
     /// allowing repeated `it`/`at` to expand outward even from a 1-char tag body.
     visual_tag_selected: bool,
+    /// Per-buffer last visual line range (`'<`..=`'>`, inclusive 0-based lines).
+    last_visual_line_range: HashMap<BufferId, (usize, usize)>,
     pub notifications: Vec<EditorNotification>,
     pub ts_catalog: Option<Vec<ParserSpec>>,
     ts_catalog_loading: bool,
@@ -670,6 +672,7 @@ impl Editor {
             syntax_ready_rx,
             highlight_cache: HashMap::new(),
             visual_tag_selected: false,
+            last_visual_line_range: HashMap::new(),
             notifications: Vec::new(),
             ts_catalog: None,
             ts_catalog_loading: false,
@@ -735,6 +738,7 @@ impl Editor {
     /// Callers must ensure no window still displays `id` before invoking this.
     pub(crate) fn purge_buffer_metadata(&mut self, id: BufferId) {
         let removed = self.buffers.remove(&id);
+        self.last_visual_line_range.remove(&id);
         self.buffer_order.retain(|&b| b != id);
         if self.previous_buffer == Some(id) {
             self.previous_buffer = None;
@@ -5348,7 +5352,10 @@ impl Editor {
             Pending::Q => {
                 self.pending = Pending::None;
                 if key.code == KeyCode::Char(':') {
-                    self.open_command_window(None);
+                    self.record_visual_marks();
+                    self.mode = Mode::Normal;
+                    self.active_mut().cursors.collapse_selections();
+                    self.open_command_window(Some("'<,'>"));
                 }
                 return;
             }
@@ -7547,7 +7554,10 @@ impl Editor {
             Pending::Q => {
                 self.pending = Pending::None;
                 if key.code == KeyCode::Char(':') {
-                    self.open_command_window(None);
+                    self.record_visual_marks();
+                    self.mode = Mode::Normal;
+                    self.active_mut().cursors.collapse_selections();
+                    self.open_command_window(Some("'<,'>"));
                 }
                 return;
             }
@@ -7786,8 +7796,17 @@ impl Editor {
 
         match key.code {
             KeyCode::Esc => {
+                self.record_visual_marks();
                 self.mode = Mode::Normal;
                 self.active_mut().cursors.collapse_selections();
+            }
+            KeyCode::Char(':') => {
+                self.record_visual_marks();
+                self.mode = Mode::Command(CmdKind::Ex);
+                self.active_mut().cursors.collapse_selections();
+                self.cmd_set_input("'<,'>".to_string());
+                self.cmd_history_idx = None;
+                self.update_cmdline_suggestions();
             }
             KeyCode::Char('v') => {
                 if self.mode == Mode::Visual {
@@ -11235,23 +11254,31 @@ impl Editor {
             self.execute_shell_command(shell_raw).await;
             return;
         }
-        // Handle `:<number>` and `:$` go-to-line Ex commands
-        if trimmed == "$" {
-            self.goto_line_number(usize::MAX);
-            return;
-        }
-        if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            let line_num = trimmed.parse::<usize>().unwrap_or(usize::MAX);
-            self.goto_line_number(line_num);
-            return;
-        }
-        // Handle `:%s/pat/rep/g` and `:s/pat/rep/g` regex substitution (used by `<leader>rr`)
+        // Handle `:s/pat/rep/g`, `:%s/...`, `:'<,'>s/...`, `:3,10s/...` regex substitution
         if let Some(spec) = parse_substitute_cmd(trimmed) {
             self.execute_substitute(&spec);
             return;
         }
 
-        let mut parts = trimmed.splitn(2, ' ');
+        // Preserve `:%bd` shorthand before general range splitting
+        if trimmed == "%bd" {
+            self.close_all_buffers();
+            return;
+        }
+
+        // Parse optional Vim Ex line range prefix (`%`, `'<,'>`, `3,10`, `.,$`, `42`, `$`, ...)
+        let (ex_range, after_range) = split_ex_range(trimmed);
+        if after_range.is_empty() {
+            if let Some(range) = ex_range {
+                match self.resolve_ex_range(range) {
+                    Ok((_, end_line)) => self.goto_line_number(end_line + 1),
+                    Err(msg) => self.status_message = msg,
+                }
+            }
+            return;
+        }
+
+        let mut parts = after_range.splitn(2, ' ');
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
 
@@ -11613,8 +11640,14 @@ impl Editor {
                 let reverse = cmd.ends_with('!');
                 match parse_sort_flags(arg, reverse) {
                     Ok(opts) => {
-                        let last = self.active().line_count().saturating_sub(1);
-                        self.execute_sort_lines(0, last, opts);
+                        let bounds = match ex_range {
+                            Some(range) => self.resolve_ex_range(range),
+                            None => Ok((0, self.active().line_count().saturating_sub(1))),
+                        };
+                        match bounds {
+                            Ok((s_line, e_line)) => self.execute_sort_lines(s_line, e_line, opts),
+                            Err(msg) => self.status_message = msg,
+                        }
                     }
                     Err(msg) => self.status_message = msg,
                 }
@@ -14636,6 +14669,68 @@ impl Editor {
         opts
     }
 
+    /// Records the inclusive 0-based line range touched by the current visual selection (`'<`, `'>`).
+    fn record_visual_marks(&mut self) {
+        let buf = self.active();
+        let len = buf.rope.len_chars();
+        let max_line = buf.line_count().saturating_sub(1);
+        let mut min_line = max_line;
+        let mut max_sel_line = 0usize;
+        let mut any = false;
+        for c in buf.cursors.cursors() {
+            let (s, e) = c.range();
+            let sl = buf.rope.char_to_line(s.min(len)).min(max_line);
+            let el = buf.rope.char_to_line(e.min(len)).min(max_line);
+            min_line = min_line.min(sl);
+            max_sel_line = max_sel_line.max(el);
+            any = true;
+        }
+        if any {
+            self.last_visual_line_range
+                .insert(self.active_buffer, (min_line, max_sel_line));
+        }
+    }
+
+    /// Resolves an `ExRangeSpec` into an inclusive 0-based `(start_line, end_line)` pair in the active buffer.
+    fn resolve_ex_range(&self, range: ExRangeSpec) -> Result<(usize, usize), String> {
+        let buf = self.active();
+        let last_line = buf.line_count().saturating_sub(1);
+        let cur_line = buf
+            .rope
+            .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()))
+            .min(last_line);
+        let marks = self.last_visual_line_range.get(&self.active_buffer).copied();
+
+        let resolve_addr = |addr: ExLineAddrSpec| -> Result<usize, String> {
+            let base = match addr.base {
+                ExLineBase::Number(n) => n.saturating_sub(1).min(last_line),
+                ExLineBase::Current => cur_line,
+                ExLineBase::Last => last_line,
+                ExLineBase::VisualStart => marks
+                    .map(|(s, _)| s.min(last_line))
+                    .ok_or_else(|| "E20: Mark not set".to_string())?,
+                ExLineBase::VisualEnd => marks
+                    .map(|(_, e)| e.min(last_line))
+                    .ok_or_else(|| "E20: Mark not set".to_string())?,
+            };
+            let shifted = (base as isize).saturating_add(addr.offset);
+            Ok(shifted.clamp(0, last_line as isize) as usize)
+        };
+
+        match range {
+            ExRangeSpec::WholeBuffer => Ok((0, last_line)),
+            ExRangeSpec::Single(addr) => {
+                let l = resolve_addr(addr)?;
+                Ok((l, l))
+            }
+            ExRangeSpec::Span(a, b) => {
+                let la = resolve_addr(a)?;
+                let lb = resolve_addr(b)?;
+                Ok((la.min(lb), la.max(lb)))
+            }
+        }
+    }
+
     fn update_substitute_preview(&mut self) {
         let trimmed = self.cmd_input.trim_start();
         let Some(spec) = parse_substitute_cmd(trimmed) else {
@@ -14646,6 +14741,23 @@ impl Editor {
             self.incsearch_matches.clear();
             return;
         }
+        let (s_line, e_line) = match spec.range {
+            Some(range) => match self.resolve_ex_range(range) {
+                Ok(bounds) => bounds,
+                Err(_) => {
+                    self.incsearch_matches.clear();
+                    return;
+                }
+            },
+            None => {
+                let buf = self.active();
+                let cur_line = buf
+                    .rope
+                    .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()))
+                    .min(buf.line_count().saturating_sub(1));
+                (cur_line, cur_line)
+            }
+        };
         let opts = self.substitute_search_options(&spec.flags);
         let matches = match motion::search_rope(&self.active().rope, &spec.pattern, opts) {
             Ok(m) => m,
@@ -14654,20 +14766,17 @@ impl Editor {
                 return;
             }
         };
-        if spec.whole_buffer {
-            self.incsearch_matches = matches;
+        let buf = self.active();
+        let start_char = buf.rope.line_to_char(s_line);
+        let end_char = if e_line + 1 < buf.rope.len_lines() {
+            buf.rope.line_to_char(e_line + 1)
         } else {
-            let buf = self.active();
-            let cur_line = buf
-                .rope
-                .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()));
-            let line_start = buf.rope.line_to_char(cur_line);
-            let line_end = line_start + buf.rope.line(cur_line).len_chars();
-            self.incsearch_matches = matches
-                .into_iter()
-                .filter(|&(s, e)| s >= line_start && e <= line_end)
-                .collect();
-        }
+            buf.rope.len_chars()
+        };
+        self.incsearch_matches = matches
+            .into_iter()
+            .filter(|&(s, e)| s >= start_char && e <= end_char)
+            .collect();
     }
 
     fn execute_substitute(&mut self, spec: &SubstituteSpec) {
@@ -14678,36 +14787,47 @@ impl Editor {
         if spec.pattern.is_empty() {
             return;
         }
+        let (s_line, e_line) = match spec.range {
+            Some(range) => match self.resolve_ex_range(range) {
+                Ok(bounds) => bounds,
+                Err(msg) => {
+                    self.status_message = msg;
+                    return;
+                }
+            },
+            None => {
+                let buf = self.active();
+                let cur_line = buf
+                    .rope
+                    .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()))
+                    .min(buf.line_count().saturating_sub(1));
+                (cur_line, cur_line)
+            }
+        };
         let opts = self.substitute_search_options(&spec.flags);
         let orig = self.active().text();
-        let (replaced, count) = if spec.whole_buffer {
-            match motion::substitute_regex(&orig, &spec.pattern, rep, opts) {
-                Ok(res) => res,
-                Err(e) => {
-                    self.status_message = format!("Invalid regex: {e}");
-                    return;
-                }
-            }
-        } else {
+        let (start_byte, end_byte) = {
             let buf = self.active();
-            let cur_line = buf
-                .rope
-                .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()));
-            let line_start_byte = buf.rope.line_to_byte(cur_line);
-            let line_end_byte = line_start_byte + buf.rope.line(cur_line).len_bytes();
-            let line_str = &orig[line_start_byte..line_end_byte];
-            match motion::substitute_regex(line_str, &spec.pattern, rep, opts) {
-                Ok((new_line, cnt)) => {
-                    let mut out = String::with_capacity(orig.len());
-                    out.push_str(&orig[..line_start_byte]);
-                    out.push_str(&new_line);
-                    out.push_str(&orig[line_end_byte..]);
-                    (out, cnt)
-                }
-                Err(e) => {
-                    self.status_message = format!("Invalid regex: {e}");
-                    return;
-                }
+            let sb = buf.rope.line_to_byte(s_line);
+            let eb = if e_line + 1 < buf.rope.len_lines() {
+                buf.rope.line_to_byte(e_line + 1)
+            } else {
+                buf.rope.len_bytes()
+            };
+            (sb, eb)
+        };
+        let slice = &orig[start_byte..end_byte];
+        let (replaced, count) = match motion::substitute_regex(slice, &spec.pattern, rep, opts) {
+            Ok((new_slice, cnt)) => {
+                let mut out = String::with_capacity(orig.len());
+                out.push_str(&orig[..start_byte]);
+                out.push_str(&new_slice);
+                out.push_str(&orig[end_byte..]);
+                (out, cnt)
+            }
+            Err(e) => {
+                self.status_message = format!("Invalid regex: {e}");
+                return;
             }
         };
         if count == 0 || replaced == orig {
@@ -17307,23 +17427,111 @@ fn find_and_increment_number(
     Some((line_start + full_start, line_start + dec_end, formatted))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExLineBase {
+    Number(usize),
+    Current,
+    Last,
+    VisualStart,
+    VisualEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExLineAddrSpec {
+    base: ExLineBase,
+    offset: isize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExRangeSpec {
+    WholeBuffer,
+    Single(ExLineAddrSpec),
+    Span(ExLineAddrSpec, ExLineAddrSpec),
+}
+
+fn parse_ex_line_addr(input: &str) -> Option<(ExLineAddrSpec, &str)> {
+    let s = input.trim_start();
+    let (base, mut rest) = if let Some(r) = s.strip_prefix("'<") {
+        (ExLineBase::VisualStart, r)
+    } else if let Some(r) = s.strip_prefix("'>") {
+        (ExLineBase::VisualEnd, r)
+    } else if let Some(r) = s.strip_prefix('.') {
+        (ExLineBase::Current, r)
+    } else if let Some(r) = s.strip_prefix('$') {
+        (ExLineBase::Last, r)
+    } else if s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let len = s.bytes().take_while(u8::is_ascii_digit).count();
+        let num = s[..len].parse::<usize>().unwrap_or(usize::MAX);
+        (ExLineBase::Number(num), &s[len..])
+    } else if s.starts_with('+') || s.starts_with('-') {
+        (ExLineBase::Current, s)
+    } else {
+        return None;
+    };
+
+    let mut offset: isize = 0;
+    loop {
+        let trimmed = rest.trim_start();
+        let sign = if trimmed.starts_with('+') {
+            1isize
+        } else if trimmed.starts_with('-') {
+            -1isize
+        } else {
+            break;
+        };
+        let after_sign = &trimmed[1..];
+        let digits_len = after_sign.bytes().take_while(u8::is_ascii_digit).count();
+        let delta = if digits_len == 0 {
+            1isize
+        } else {
+            after_sign[..digits_len]
+                .parse::<isize>()
+                .unwrap_or(isize::MAX)
+        };
+        offset = offset.saturating_add(sign.saturating_mul(delta));
+        rest = &after_sign[digits_len..];
+    }
+
+    Some((ExLineAddrSpec { base, offset }, rest))
+}
+
+/// Splits an optional Vim Ex line range (`%`, `'<,'>`, `3,10`, `.,$`, `42`, `$`, etc.)
+/// from the start of `input`, returning `(Some(range), rest_trimmed)` or `(None, input)`.
+pub(crate) fn split_ex_range(input: &str) -> (Option<ExRangeSpec>, &str) {
+    let s = input.trim_start();
+    if let Some(rest) = s.strip_prefix('%') {
+        return (Some(ExRangeSpec::WholeBuffer), rest.trim_start());
+    }
+    let Some((first, after_first)) = parse_ex_line_addr(s) else {
+        return (None, s);
+    };
+    let after_ws = after_first.trim_start();
+    if let Some(after_sep) = after_ws
+        .strip_prefix(',')
+        .or_else(|| after_ws.strip_prefix(';'))
+    {
+        if let Some((second, after_second)) = parse_ex_line_addr(after_sep) {
+            return (
+                Some(ExRangeSpec::Span(first, second)),
+                after_second.trim_start(),
+            );
+        }
+    }
+    (Some(ExRangeSpec::Single(first)), after_ws)
+}
+
 struct SubstituteSpec {
-    whole_buffer: bool,
+    range: Option<ExRangeSpec>,
     pattern: String,
     replacement: Option<String>,
     flags: String,
 }
 
-/// Parses `:s<delim>pat[<delim>rep[<delim>flags]]` or `:%s<delim>...` (including partial
-/// input while typing so live highlighting activates as soon as the pattern starts).
+/// Parses `:[range]s<delim>pat[<delim>rep[<delim>flags]]` (e.g. `:s/a/b/g`, `:%s/a/b/g`,
+/// `:'<,'>s/a/b/g`, `:3,10s/a/b/g`), including partial input while typing for live highlighting.
 fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
-    let (whole_buffer, rest) = if let Some(r) = input.strip_prefix("%s") {
-        (true, r)
-    } else if let Some(r) = input.strip_prefix('s') {
-        (false, r)
-    } else {
-        return None;
-    };
+    let (range, after_range) = split_ex_range(input);
+    let rest = after_range.strip_prefix('s')?;
     let mut chars = rest.chars();
     let delim = chars.next()?;
     if delim.is_alphanumeric() || delim.is_whitespace() || delim == '\\' || delim == '"' {
@@ -17359,7 +17567,7 @@ fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
     let replacement = segments.get(1).cloned();
     let flags = segments.get(2).cloned().unwrap_or_default();
     Some(SubstituteSpec {
-        whole_buffer,
+        range,
         pattern,
         replacement,
         flags,
@@ -27428,5 +27636,110 @@ display_name = "emmet"
         ed.execute_ex_command("sort z").await;
         assert!(ed.status_message.contains("Invalid sort flag"));
         assert_eq!(ed.active().text(), "header\nv-3\nv2\nv10\n");
+    }
+
+    #[tokio::test]
+    async fn e2e_visual_mode_and_explicit_ranges_for_sort_and_substitute() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("range.txt");
+        std::fs::write(
+            &file,
+            "header foo\ndelta foo\nalpha foo\ncharlie foo\nbeta foo\nfooter foo\n",
+        )
+        .unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 0. Before any visual selection, `:'<,'>sort` reports `E20: Mark not set`
+        ed.execute_ex_command("'<,'>sort").await;
+        assert!(ed.status_message.contains("E20"));
+
+        // 1. Visual-line select lines 2..=5 (`j`, `V`, `3j`) and press `:` -> pre-fills `'<,'>`
+        send_keys(&mut ed, &[key('j'), key('V'), key('3'), key('j'), key(':')]).await;
+        assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+        assert_eq!(ed.cmd_input, "'<,'>");
+
+        // Tab-complete `'<,'>so<Tab>` -> `'<,'>sort` and press Enter
+        send_keys(&mut ed, &[key('s'), key('o'), KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.cmd_input, "'<,'>sort");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(
+            ed.active().text(),
+            "header foo\nalpha foo\nbeta foo\ncharlie foo\ndelta foo\nfooter foo\n"
+        );
+
+        // 2. Charwise visual (`v`) across lines 2..=3, press `:`, type `s/foo/BAR/g`
+        //    Live preview highlights ONLY the 2 matches on lines 2..=3 (not header/charlie/delta/footer)!
+        ed.execute_ex_command("2").await;
+        send_keys(&mut ed, &[key('v'), key('j'), key(':')]).await;
+        assert_eq!(ed.cmd_input, "'<,'>");
+        for ch in "s/foo/BAR/g".chars() {
+            ed.handle_key(key(ch)).await;
+        }
+        assert_eq!(
+            ed.incsearch_matches.len(),
+            2,
+            "live preview must only highlight matches within visual range, got {:?}",
+            ed.incsearch_matches
+        );
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "header foo\nalpha BAR\nbeta BAR\ncharlie foo\ndelta foo\nfooter foo\n"
+        );
+
+        // 3. Visual-block (`<C-v>`) across lines 4..=5 -> `:'<,'>s/foo/BAZ/g` replaces whole touched lines
+        ed.execute_ex_command("4").await;
+        send_keys(
+            &mut ed,
+            &[
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+                key('j'),
+                key(':'),
+            ],
+        )
+        .await;
+        assert_eq!(ed.cmd_input, "'<,'>");
+        for ch in "s/foo/BAZ/g".chars() {
+            ed.handle_key(key(ch)).await;
+        }
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        assert_eq!(
+            ed.active().text(),
+            "header foo\nalpha BAR\nbeta BAR\ncharlie BAZ\ndelta BAZ\nfooter foo\n"
+        );
+
+        // 4. Reusing `:'<,'>sort!` from Normal mode reverses lines 4..=5 using saved visual marks
+        ed.execute_ex_command("'<,'>sort!").await;
+        assert_eq!(
+            ed.active().text(),
+            "header foo\nalpha BAR\nbeta BAR\ndelta BAZ\ncharlie BAZ\nfooter foo\n"
+        );
+
+        // 5. Explicit ranges: `:2,5sort`, `:1,2s/foo/TOP/g`, `:%sort!`
+        ed.execute_ex_command("2,5sort").await;
+        assert_eq!(
+            ed.active().text(),
+            "header foo\nalpha BAR\nbeta BAR\ncharlie BAZ\ndelta BAZ\nfooter foo\n"
+        );
+        ed.execute_ex_command("1,2s/foo/TOP/g").await;
+        assert_eq!(
+            ed.active().text(),
+            "header TOP\nalpha BAR\nbeta BAR\ncharlie BAZ\ndelta BAZ\nfooter foo\n"
+        );
+        ed.execute_ex_command("%sort!").await;
+        assert_eq!(
+            ed.active().text(),
+            "header TOP\nfooter foo\ndelta BAZ\ncharlie BAZ\nbeta BAR\nalpha BAR\n"
+        );
     }
 }
