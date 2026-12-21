@@ -2266,6 +2266,7 @@ dependencies = [
  "anyhow",
  "fff-search",
  "notify",
+ "regex",
  "tempfile",
  "tracing",
  "vee-core",
