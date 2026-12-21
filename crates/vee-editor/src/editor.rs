@@ -412,12 +412,11 @@ pub struct Editor {
     pub cursor_popup: Option<CursorPopupState>,
     code_action_menu: Option<CodeActionMenuState>,
 
-    // Navigation & UI state (per-buffer jumplist + buffer history + Zen mode + viewport height)
+    // Navigation & UI state (cross-buffer jump stack + buffer stack + Zen mode + viewport height)
     pub jumplist: Vec<(BufferId, usize)>,
     pub jump_index: usize,
     pub buffer_history: Vec<BufferId>,
     pub buffer_history_idx: usize,
-    pub buffer_jumplists: HashMap<BufferId, (Vec<usize>, usize)>,
     pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
     /// Tracks last edit timestamp per buffer for `AutoSaveMode::AfterDelay`.
     last_edit_at: HashMap<BufferId, std::time::Instant>,
@@ -616,7 +615,6 @@ impl Editor {
             jump_index: 0,
             buffer_history: Vec::new(),
             buffer_history_idx: 0,
-            buffer_jumplists: HashMap::new(),
             buffer_mtimes: HashMap::new(),
             last_edit_at: HashMap::new(),
             buffer_w12_mtimes: HashMap::new(),
@@ -730,12 +728,14 @@ impl Editor {
         let mut new_jump_idx = self.jump_index;
         let mut write = 0usize;
         for read in 0..self.jumplist.len() {
-            if self.jumplist[read].0 == id {
+            let entry = self.jumplist[read];
+            let drop_entry = entry.0 == id || (write > 0 && self.jumplist[write - 1] == entry);
+            if drop_entry {
                 if read < new_jump_idx {
                     new_jump_idx = new_jump_idx.saturating_sub(1);
                 }
             } else {
-                self.jumplist[write] = self.jumplist[read];
+                self.jumplist[write] = entry;
                 write += 1;
             }
         }
@@ -745,12 +745,14 @@ impl Editor {
         let mut new_hist_idx = self.buffer_history_idx;
         let mut hwrite = 0usize;
         for read in 0..self.buffer_history.len() {
-            if self.buffer_history[read] == id {
+            let bid = self.buffer_history[read];
+            let drop_entry = bid == id || (hwrite > 0 && self.buffer_history[hwrite - 1] == bid);
+            if drop_entry {
                 if read < new_hist_idx {
                     new_hist_idx = new_hist_idx.saturating_sub(1);
                 }
             } else {
-                self.buffer_history[hwrite] = self.buffer_history[read];
+                self.buffer_history[hwrite] = bid;
                 hwrite += 1;
             }
         }
@@ -761,7 +763,6 @@ impl Editor {
             new_hist_idx.min(self.buffer_history.len() - 1)
         };
 
-        self.buffer_jumplists.remove(&id);
         self.buffer_mtimes.remove(&id);
         self.last_edit_at.remove(&id);
         self.buffer_w12_mtimes.remove(&id);
@@ -955,12 +956,35 @@ impl Editor {
         }
     }
 
-    /// Navigate to the previous buffer in history (`Alt+o`) without losing forward history.
+    /// Activates an existing buffer in the active window without modifying `buffer_history` or `jumplist`.
+    fn activate_buffer_without_history(&mut self, id: BufferId, refresh_oil: bool) {
+        if !self.buffers.contains_key(&id) {
+            return;
+        }
+        let switched = self.active_buffer != id;
+        let prev_id = self.active_buffer;
+        if switched && self.config.auto_save.mode == crate::config::AutoSaveMode::OnBufferSwitch {
+            self.auto_save_buffer(prev_id);
+        }
+        if switched {
+            self.previous_buffer = Some(prev_id);
+            self.active_buffer = id;
+        }
+        self.windows.active_window_mut().buffer = id;
+        if switched {
+            self.check_git_index_changed();
+            if refresh_oil {
+                self.refresh_clean_oil_buffer(id);
+            }
+        }
+    }
+
+    /// Navigate to the previous buffer in the buffer stack (`Ctrl+o`) without losing forward history.
     pub fn buffer_prev(&mut self) {
         if self.buffer_history.is_empty() {
             if let Some(prev) = self.previous_buffer {
                 if self.buffers.contains_key(&prev) && prev != self.active_buffer {
-                    self.switch_buffer(prev);
+                    self.activate_buffer_without_history(prev, true);
                 }
             }
             return;
@@ -971,14 +995,13 @@ impl Editor {
             let bid = self.buffer_history[idx];
             if self.buffers.contains_key(&bid) && bid != self.active_buffer {
                 self.buffer_history_idx = idx;
-                self.previous_buffer = Some(self.active_buffer);
-                self.active_buffer = bid;
+                self.activate_buffer_without_history(bid, true);
                 return;
             }
         }
     }
 
-    /// Navigate to the next buffer in history (`Alt+i`).
+    /// Navigate to the next buffer in the buffer stack (`Ctrl+i`).
     pub fn buffer_next(&mut self) {
         let mut idx = self.buffer_history_idx;
         while idx + 1 < self.buffer_history.len() {
@@ -986,76 +1009,87 @@ impl Editor {
             let bid = self.buffer_history[idx];
             if self.buffers.contains_key(&bid) && bid != self.active_buffer {
                 self.buffer_history_idx = idx;
-                self.previous_buffer = Some(self.active_buffer);
-                self.active_buffer = bid;
+                self.activate_buffer_without_history(bid, true);
                 return;
             }
         }
     }
 
+    /// Records a jump point in the cross-buffer jump stack (`Alt+o` / `Alt+i`).
     fn record_jump(&mut self, buf_id: BufferId, pos: usize) {
+        const MAX_JUMPLIST_ENTRIES: usize = 200;
         if self.jump_index < self.jumplist.len() {
             self.jumplist.truncate(self.jump_index);
         }
         if self.jumplist.last() != Some(&(buf_id, pos)) {
             self.jumplist.push((buf_id, pos));
-            self.jump_index = self.jumplist.len();
-        }
-    }
-
-    /// Records a jump point in the active buffer's local jumplist (`Ctrl+o` / `Ctrl+i`).
-    fn record_current_point_jump(&mut self) {
-        let bid = self.active_buffer;
-        let pos = self.active().cursors.primary().head;
-        let (list, idx) = self
-            .buffer_jumplists
-            .entry(bid)
-            .or_insert_with(|| (Vec::new(), 0));
-        if *idx < list.len() {
-            list.truncate(*idx);
-        }
-        if list.last() != Some(&pos) {
-            list.push(pos);
-            *idx = list.len();
-        }
-    }
-
-    /// Jump to previous point in the current buffer (`Ctrl+o`).
-    fn jump_back(&mut self) {
-        let bid = self.active_buffer;
-        let cur_pos = self.active().cursors.primary().head;
-        let Some((list, idx)) = self.buffer_jumplists.get_mut(&bid) else {
-            return;
-        };
-        if list.is_empty() {
-            return;
-        }
-        if *idx == list.len() {
-            if list.last() != Some(&cur_pos) {
-                list.push(cur_pos);
-            } else if *idx > 0 {
-                *idx -= 1;
+            if self.jumplist.len() > MAX_JUMPLIST_ENTRIES {
+                let excess = self.jumplist.len() - MAX_JUMPLIST_ENTRIES;
+                self.jumplist.drain(0..excess);
             }
         }
-        if *idx > 0 {
-            *idx -= 1;
-            let target = list[*idx];
-            let clamped = target.min(self.active().rope.len_chars());
-            self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
+        self.jump_index = self.jumplist.len();
+    }
+
+    /// Records the active buffer's primary cursor position in the cross-buffer jump stack.
+    fn record_current_jump(&mut self) {
+        let bid = self.active_buffer;
+        let pos = self.active().cursors.primary().head;
+        self.record_jump(bid, pos);
+    }
+
+    /// Jump backward through the cross-buffer jump stack (`Alt+o`).
+    pub fn jump_back(&mut self) {
+        if self.jumplist.is_empty() {
+            return;
+        }
+        let cur = (self.active_buffer, self.active().cursors.primary().head);
+        if self.jump_index >= self.jumplist.len() {
+            if self.jumplist.last() != Some(&cur) {
+                self.jumplist.push(cur);
+            }
+            self.jump_index = self.jumplist.len() - 1;
+        } else if self.jump_index + 1 == self.jumplist.len()
+            && self.jumplist[self.jump_index] != cur
+        {
+            self.jumplist[self.jump_index] = cur;
+        }
+
+        let mut idx = self.jump_index;
+        while idx > 0 {
+            idx -= 1;
+            let (target_buf, target_pos) = self.jumplist[idx];
+            if self.buffers.contains_key(&target_buf) && (target_buf, target_pos) != cur {
+                self.jump_index = idx;
+                if target_buf != self.active_buffer {
+                    self.activate_buffer_without_history(target_buf, true);
+                }
+                let clamped = target_pos.min(self.active().rope.len_chars());
+                self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
+                return;
+            }
         }
     }
 
-    /// Jump to next point in the current buffer (`Ctrl+i`).
-    fn jump_forward(&mut self) {
-        let bid = self.active_buffer;
-        let Some((list, idx)) = self.buffer_jumplists.get_mut(&bid) else {
+    /// Jump forward through the cross-buffer jump stack (`Alt+i`).
+    pub fn jump_forward(&mut self) {
+        if self.jumplist.is_empty() {
             return;
-        };
-        if *idx + 1 < list.len() {
-            *idx += 1;
-            let target = list[*idx];
-            let clamped = target.min(self.active().rope.len_chars());
-            self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
+        }
+        let cur = (self.active_buffer, self.active().cursors.primary().head);
+        let mut idx = self.jump_index;
+        while idx + 1 < self.jumplist.len() {
+            idx += 1;
+            let (target_buf, target_pos) = self.jumplist[idx];
+            if self.buffers.contains_key(&target_buf) && (target_buf, target_pos) != cur {
+                self.jump_index = idx;
+                if target_buf != self.active_buffer {
+                    self.activate_buffer_without_history(target_buf, true);
+                }
+                let clamped = target_pos.min(self.active().rope.len_chars());
+                self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
+                return;
+            }
         }
     }
 
@@ -1820,6 +1854,7 @@ impl Editor {
             self.sync_active_buffer_from_window();
         }
 
+        self.record_current_jump();
         if let Some(bid) = entry.buffer_id
             && self.buffers.contains_key(&bid)
         {
@@ -3829,10 +3864,13 @@ impl Editor {
             return;
         }
 
-        // 3. Active Popup overlay (Esc/q/Alt+o dismisses)
+        // 3. Active Popup overlay (Esc/q/Alt+o/Ctrl+o dismisses)
         if matches!(self.overlay, Some(Overlay::Popup { .. }))
             && (matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
-                || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('o')))
+                || (key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('o')))
         {
             self.overlay = None;
             return;
@@ -4797,6 +4835,7 @@ impl Editor {
         match (key.modifiers, key.code) {
             (_, KeyCode::Esc)
             | (KeyModifiers::CONTROL, KeyCode::Char('c'))
+            | (KeyModifiers::CONTROL, KeyCode::Char('o'))
             | (KeyModifiers::ALT, KeyCode::Char('o')) => {
                 self.finder = None;
                 self.overlay = None;
@@ -4881,6 +4920,7 @@ impl Editor {
                             self.install_treesitter_language(&lang);
                         }
                     } else {
+                        self.record_current_jump();
                         if let Some(buf_id) = item.buffer_id {
                             self.switch_buffer(buf_id);
                         } else if let Some(path) = item.path {
@@ -4944,19 +4984,33 @@ impl Editor {
     }
 
     async fn handle_normal_key(&mut self, key: KeyEvent) {
-        // Unified buffer history (`Alt+o` / `Alt+i`) works identically across ALL buffer types
-        // ("Everything is a buffer": files, oil, git status/diff/blame/log/grep/object, undotree).
-        if matches!(self.pending, Pending::None) && key.modifiers.contains(KeyModifiers::ALT) {
-            match key.code {
-                KeyCode::Char('o') => {
-                    self.buffer_prev();
-                    return;
+        // Unified buffer stack (`Ctrl+o` / `Ctrl+i`) and cross-buffer jump stack (`Alt+o` / `Alt+i`)
+        // work identically across ALL buffer types ("Everything is a buffer").
+        if matches!(self.pending, Pending::None) {
+            if key.modifiers == KeyModifiers::CONTROL {
+                match key.code {
+                    KeyCode::Char('o') => {
+                        self.buffer_prev();
+                        return;
+                    }
+                    KeyCode::Char('i') => {
+                        self.buffer_next();
+                        return;
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('i') => {
-                    self.buffer_next();
-                    return;
+            } else if key.modifiers == KeyModifiers::ALT {
+                match key.code {
+                    KeyCode::Char('o') => {
+                        self.jump_back();
+                        return;
+                    }
+                    KeyCode::Char('i') => {
+                        self.jump_forward();
+                        return;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -5083,7 +5137,7 @@ impl Editor {
                 self.pending = Pending::None;
                 match key.code {
                     KeyCode::Char('g') => {
-                        self.record_current_point_jump();
+                        self.record_current_jump();
                         let line = self.count.take().unwrap_or(1).saturating_sub(1);
                         let max_line = self.active().line_count().saturating_sub(1);
                         let target_line = line.min(max_line);
@@ -5559,8 +5613,8 @@ impl Editor {
             match key.code {
                 // Explicitly unmapped in Neovim config (replaced by <A-u>, <A-d>)
                 KeyCode::Char('u') | KeyCode::Char('d') => {}
-                KeyCode::Char('o') => self.jump_back(),
-                KeyCode::Char('i') => self.jump_forward(),
+                KeyCode::Char('o') => self.buffer_prev(),
+                KeyCode::Char('i') => self.buffer_next(),
                 KeyCode::Char('W') => self.execute_ex_command("q").await,
                 KeyCode::Char('w') => self.pending = Pending::CtrlW,
                 KeyCode::Char('r') => {
@@ -5605,8 +5659,8 @@ impl Editor {
             match key.code {
                 KeyCode::Char('u') => self.half_page_scroll(false, false),
                 KeyCode::Char('d') => self.half_page_scroll(true, false),
-                KeyCode::Char('o') => self.buffer_prev(),
-                KeyCode::Char('i') => self.buffer_next(),
+                KeyCode::Char('o') => self.jump_back(),
+                KeyCode::Char('i') => self.jump_forward(),
                 KeyCode::Char('r') => {
                     let count = self.take_count();
                     let mut did_redo = false;
@@ -5948,9 +6002,9 @@ impl Editor {
             KeyCode::Char('s') if self.config.hop.enabled => {
                 self.pending = Pending::HopPrefix;
             }
-            KeyCode::Tab => self.jump_forward(),
+            KeyCode::Tab => self.buffer_next(),
             KeyCode::Char('G') => {
-                self.record_current_point_jump();
+                self.record_current_jump();
                 let last_line = self.active().line_count().saturating_sub(1);
                 let target_line = if has_explicit_count {
                     count.saturating_sub(1).min(last_line)
@@ -5972,15 +6026,14 @@ impl Editor {
                 });
             }
             KeyCode::Char('%') => {
-                self.record_current_point_jump();
                 self.move_cursors_to_matching_bracket(false);
             }
             KeyCode::Char('{') => {
-                self.record_current_point_jump();
+                self.record_current_jump();
                 self.move_all_cursors(|rope, c| motion::move_paragraph(rope, c.head, false, count));
             }
             KeyCode::Char('}') => {
-                self.record_current_point_jump();
+                self.record_current_jump();
                 self.move_all_cursors(|rope, c| motion::move_paragraph(rope, c.head, true, count));
             }
             KeyCode::Char('f') => {
@@ -7325,17 +7378,30 @@ impl Editor {
             }
         }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
-            self.multicursor_add_next_occurrence();
-            return;
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('n') => {
+                    self.multicursor_add_next_occurrence();
+                    return;
+                }
+                KeyCode::Char('o') => {
+                    self.buffer_prev();
+                    return;
+                }
+                KeyCode::Char('i') => {
+                    self.buffer_next();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
                 KeyCode::Char('u') => self.half_page_scroll(false, true),
                 KeyCode::Char('d') => self.half_page_scroll(true, true),
-                KeyCode::Char('o') => self.buffer_prev(),
-                KeyCode::Char('i') => self.buffer_next(),
+                KeyCode::Char('o') => self.jump_back(),
+                KeyCode::Char('i') => self.jump_forward(),
                 KeyCode::Char('c') => {
                     if self.active().cursors.is_multi() {
                         self.active_mut().cursors.collapse_to_primary();
@@ -7605,7 +7671,7 @@ impl Editor {
             KeyCode::Char('M') => {
                 self.start_multicursor_match();
             }
-            KeyCode::Tab => self.jump_forward(),
+            KeyCode::Tab => self.buffer_next(),
             KeyCode::Char('G') => {
                 let last = self.active().line_count().saturating_sub(1);
                 let target = if has_explicit_count {
@@ -8058,7 +8124,7 @@ impl Editor {
                 self.apply_linewise_line_ranges(op, line_ranges);
                 return;
             }
-            KeyCode::Tab => self.jump_forward(),
+            KeyCode::Tab => self.buffer_next(),
             KeyCode::Char('G') => {
                 self.pending = Pending::None;
                 let buf = self.active();
@@ -11405,12 +11471,7 @@ impl Editor {
         };
 
         self.windows.close_active();
-        self.buffers.remove(&cmdwin_id);
-        self.buffer_order.retain(|&id| id != cmdwin_id);
-        self.buffer_history.retain(|&id| id != cmdwin_id);
-        if self.previous_buffer == Some(cmdwin_id) {
-            self.previous_buffer = None;
-        }
+        self.purge_buffer_metadata(cmdwin_id);
 
         if let Some((origin_win, origin_buf)) = self.cmdwin_origin.take() {
             if self.windows.windows.contains_key(&origin_win) {
@@ -11871,6 +11932,7 @@ impl Editor {
             }
         });
         if let Some(line) = target {
+            self.record_current_jump();
             let pos = motion::line_start_char(&self.active().rope, line);
             self.active_mut().cursors = CursorSet::single(Cursor::point(pos));
         }
@@ -12660,6 +12722,7 @@ impl Editor {
                 .or_else(|| diags.last())
         };
         if let Some(d) = target.cloned() {
+            self.record_current_jump();
             let pos = (motion::line_start_char(&self.active().rope, d.line) + d.col)
                 .min(self.active().rope.len_chars());
             self.active_mut().cursors = CursorSet::single(Cursor::point(pos));
@@ -12762,11 +12825,9 @@ impl Editor {
         if let Ok(Some((dst_path, dst_line, dst_col))) =
             client.goto_definition(&path, line, col).await
         {
-            if self.open_path(&dst_path).await.is_ok() {
-                let pos = (motion::line_start_char(&self.active().rope, dst_line) + dst_col)
-                    .min(self.active().rope.len_chars());
-                self.active_mut().cursors = CursorSet::single(Cursor::point(pos));
-            }
+            let _ = self
+                .goto_path_location(&dst_path, dst_line, Some(dst_col))
+                .await;
         }
     }
 
@@ -13558,7 +13619,7 @@ impl Editor {
 
     /// Half-page scroll (`<A-u>`/`<PageUp>`, `<A-d>`/`<PageDown>`), optionally centering cursor (`zz`).
     fn half_page_scroll(&mut self, down: bool, visual: bool) {
-        self.record_current_point_jump();
+        self.record_current_jump();
         let half = (self.last_viewport_height / 2).max(1);
         let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
         if visual {
@@ -13624,6 +13685,10 @@ impl Editor {
         self.buffer_w12_mtimes.clear();
         let scratch = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
         self.active_buffer = scratch;
+        self.windows.only();
+        self.windows.active_window_mut().buffer = scratch;
+        self.jumplist.clear();
+        self.jump_index = 0;
         self.buffer_history = vec![scratch];
         self.buffer_history_idx = 0;
         self.previous_buffer = None;
@@ -13644,14 +13709,27 @@ impl Editor {
         self.status_message = format!("Yanked path: {rel}");
     }
 
+    /// Opens `path` and moves the cursor to `(line, col)`, recording a single origin jump beforehand.
+    pub async fn goto_path_location(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col: Option<usize>,
+    ) -> Result<BufferId> {
+        self.record_current_jump();
+        let id = self.open_path(path).await?;
+        self.jump_to_line_col(line, col);
+        Ok(id)
+    }
+
     fn jump_to_line_col(&mut self, line: usize, col: Option<usize>) {
         if matches!(self.active().kind, BufferKind::Oil(_)) {
             return;
         }
-        let buf = self.active_mut();
-        if buf.rope.len_lines() == 0 {
+        if self.active().rope.len_lines() == 0 {
             return;
         }
+        let buf = self.active_mut();
         let target_line = line.min(buf.rope.len_lines().saturating_sub(1));
         let line_start = motion::line_start_char(&buf.rope, target_line);
         let line_len = buf
@@ -13740,10 +13818,10 @@ impl Editor {
                 && let Some(target) =
                     resolve_existing_gf_path(&expanded, &base, &self.workspace_root)
             {
-                if self.open_path(&target).await.is_ok()
-                    && let Some((line, col)) = location
-                {
-                    self.jump_to_line_col(line, col);
+                if let Some((line, col)) = location {
+                    let _ = self.goto_path_location(&target, line, col).await;
+                } else {
+                    let _ = self.open_path(&target).await;
                 }
                 return;
             }
@@ -13772,10 +13850,10 @@ impl Editor {
                 if matches.len() == 1
                     && let Some(path) = matches[0].path.clone()
                 {
-                    if self.open_path(&path).await.is_ok()
-                        && let Some((line, col)) = primary.location
-                    {
-                        self.jump_to_line_col(line, col);
+                    if let Some((line, col)) = primary.location {
+                        let _ = self.goto_path_location(&path, line, col).await;
+                    } else {
+                        let _ = self.open_path(&path).await;
                     }
                     return;
                 } else if matches.len() > 1 {
@@ -14136,6 +14214,7 @@ impl Editor {
     }
 
     fn move_cursors_to_matching_bracket(&mut self, visual: bool) {
+        let primary_before = self.active().cursors.primary().head;
         let targets: Vec<usize> = self
             .active()
             .cursors
@@ -14146,6 +14225,10 @@ impl Editor {
                     .unwrap_or(c.head)
             })
             .collect();
+        let primary_idx = self.active().cursors.primary_index();
+        if targets.get(primary_idx).copied().unwrap_or(primary_before) != primary_before {
+            self.record_current_jump();
+        }
         let buf = self.active_mut();
         for (c, new_head) in buf.cursors.cursors_mut().iter_mut().zip(targets) {
             c.head = new_head;
@@ -14280,7 +14363,7 @@ impl Editor {
         if self.last_search.is_empty() {
             return;
         }
-        self.record_current_point_jump();
+        self.record_current_jump();
         let matches = match motion::search_rope(
             &self.active().rope,
             &self.last_search,
@@ -15686,6 +15769,7 @@ impl Editor {
             let store = self.ensure_grapple_store();
             store.update_cursor(&cur_path, line1, col);
         }
+        self.record_current_jump();
         if let Some(dir) = split {
             self.window_split(dir, SplitPlacement::After, None);
         }
@@ -17583,14 +17667,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn e2e_buffer_navigation_and_in_buffer_jumplist() {
+    async fn e2e_buffer_navigation_and_cross_buffer_jumplist() {
         let dir = tempdir().unwrap();
         let f1 = dir.path().join("one.txt");
         let f2 = dir.path().join("two.txt");
         let f3 = dir.path().join("three.txt");
         std::fs::write(&f1, "line0\nline1\nline2\nline3\nline4\n").unwrap();
-        std::fs::write(&f2, "two\n").unwrap();
-        std::fs::write(&f3, "three\n").unwrap();
+        std::fs::write(&f2, "two0\ntwo1\ntwo2\ntwo3\n").unwrap();
+        std::fs::write(&f3, "three0\nthree1\n").unwrap();
 
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
@@ -17605,21 +17689,23 @@ mod tests {
         let b3 = ed.open_path(&f3).await.unwrap();
         assert_eq!(ed.active_buffer, b3);
 
-        // Alt+o navigates back through buffers: b3 -> b2 -> b1
+        // Ctrl+o navigates back through buffer stack: b3 -> b2 -> b1
         let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
-        send_keys(&mut ed, &[alt('o')]).await;
+        send_keys(&mut ed, &[ctrl('o')]).await;
         assert_eq!(ed.active_buffer, b2);
-        send_keys(&mut ed, &[alt('o')]).await;
+        assert_eq!(ed.windows.active_window().buffer, b2);
+        send_keys(&mut ed, &[ctrl('o')]).await;
         assert_eq!(ed.active_buffer, b1);
+        assert_eq!(ed.windows.active_window().buffer, b1);
 
-        // Alt+i navigates forward through buffers: b1 -> b2 -> b3
-        send_keys(&mut ed, &[alt('i')]).await;
+        // Ctrl+i navigates forward through buffer stack: b1 -> b2 -> b3
+        send_keys(&mut ed, &[ctrl('i')]).await;
         assert_eq!(ed.active_buffer, b2);
-        send_keys(&mut ed, &[alt('i')]).await;
+        send_keys(&mut ed, &[ctrl('i')]).await;
         assert_eq!(ed.active_buffer, b3);
 
-        // Go back to b1 and test in-buffer point jumplist with Ctrl+o / Ctrl+i
-        send_keys(&mut ed, &[alt('o'), alt('o')]).await;
+        // Go back to b1 via buffer stack and test jump stack with Alt+o / Alt+i
+        send_keys(&mut ed, &[ctrl('o'), ctrl('o')]).await;
         assert_eq!(ed.active_buffer, b1);
         assert_eq!(
             ed.active()
@@ -17628,7 +17714,7 @@ mod tests {
             0
         );
 
-        // Jump to last line (`G`), then to line 2 (`3gg`)
+        // In-buffer jumps: line 0 -> last line (`G`) -> line 2 (`3gg`)
         send_keys(&mut ed, &[key('G')]).await;
         let last_line = ed
             .active()
@@ -17644,8 +17730,44 @@ mod tests {
             2
         );
 
-        // Ctrl+o jumps back to last_line, then back to line 0 (staying in b1!)
-        send_keys(&mut ed, &[ctrl('o')]).await;
+        // Cross-buffer jump (e.g., LSP goto-definition) from b1:line2 -> b2:line3 col 2
+        ed.goto_path_location(&f2, 3, Some(2)).await.unwrap();
+        assert_eq!(ed.active_buffer, b2);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (3, 2)
+        );
+
+        // Same-file jump (e.g., LSP goto-definition within b2) from b2:line3 -> b2:line1 col 1
+        ed.goto_path_location(&f2, 1, Some(1)).await.unwrap();
+        assert_eq!(ed.active_buffer, b2);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 1)
+        );
+
+        // Alt+o jumps back: b2:(1,1) -> b2:(3,2) -> b1:line2 -> b1:last_line -> b1:line0
+        send_keys(&mut ed, &[alt('o')]).await;
+        assert_eq!(ed.active_buffer, b2);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (3, 2)
+        );
+
+        send_keys(&mut ed, &[alt('o')]).await;
+        assert_eq!(ed.active_buffer, b1);
+        assert_eq!(ed.windows.active_window().buffer, b1);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            2
+        );
+
+        send_keys(&mut ed, &[alt('o')]).await;
         assert_eq!(ed.active_buffer, b1);
         assert_eq!(
             ed.active()
@@ -17654,7 +17776,7 @@ mod tests {
             last_line
         );
 
-        send_keys(&mut ed, &[ctrl('o')]).await;
+        send_keys(&mut ed, &[alt('o')]).await;
         assert_eq!(ed.active_buffer, b1);
         assert_eq!(
             ed.active()
@@ -17663,8 +17785,8 @@ mod tests {
             0
         );
 
-        // Ctrl+i jumps forward to last_line, then to line 2
-        send_keys(&mut ed, &[ctrl('i')]).await;
+        // Alt+i jumps forward: b1:line0 -> b1:last_line -> b1:line2 -> b2:(3,2) -> b2:(1,1)
+        send_keys(&mut ed, &[alt('i')]).await;
         assert_eq!(ed.active_buffer, b1);
         assert_eq!(
             ed.active()
@@ -17673,7 +17795,7 @@ mod tests {
             last_line
         );
 
-        send_keys(&mut ed, &[ctrl('i')]).await;
+        send_keys(&mut ed, &[alt('i')]).await;
         assert_eq!(ed.active_buffer, b1);
         assert_eq!(
             ed.active()
@@ -17681,6 +17803,79 @@ mod tests {
                 .0,
             2
         );
+
+        send_keys(&mut ed, &[alt('i')]).await;
+        assert_eq!(ed.active_buffer, b2);
+        assert_eq!(ed.windows.active_window().buffer, b2);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (3, 2)
+        );
+
+        send_keys(&mut ed, &[alt('i')]).await;
+        assert_eq!(ed.active_buffer, b2);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 1)
+        );
+
+        // Buffer deletion purges the buffer from both jumplist and buffer_history
+        ed.execute_ex_command("bd").await;
+        assert!(!ed.buffers.contains_key(&b2));
+        assert!(ed.jumplist.iter().all(|&(bid, _)| bid != b2));
+        assert!(ed.buffer_history.iter().all(|&bid| bid != b2));
+        // Alt+o still jumps cleanly within remaining buffers without panicking or revisiting b2
+        send_keys(&mut ed, &[alt('o')]).await;
+        assert_ne!(ed.active_buffer, b2);
+    }
+
+    #[tokio::test]
+    async fn e2e_jump_stack_gm_and_buffer_stack_independence() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("alpha.rs");
+        let f2 = dir.path().join("beta.rs");
+        std::fs::write(&f1, "fn foo() {\n    let x = 1;\n    let y = 2;\n}\n").unwrap();
+        std::fs::write(&f2, "fn bar() {\n    let z = 3;\n}\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let b1 = ed.open_path(&f1).await.unwrap();
+        let b2 = ed.open_path(&f2).await.unwrap();
+        assert_eq!(ed.active_buffer, b2);
+
+        // Switch back to b1 via Ctrl+o (buffer stack)
+        let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        send_keys(&mut ed, &[ctrl('o')]).await;
+        assert_eq!(ed.active_buffer, b1);
+
+        // Move to `{` on line 0 and press `gm` -> jumps to `}` on line 3
+        send_keys(&mut ed, &[key('f'), key('{'), key('g'), key('m')]).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            3
+        );
+        // Alt+o jumps back to `{` on line 0
+        send_keys(&mut ed, &[alt('o')]).await;
+        assert_eq!(ed.active_buffer, b1);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            0
+        );
+        // Ctrl+i (buffer stack) was NOT corrupted by Alt+o; it still steps forward to b2
+        send_keys(&mut ed, &[ctrl('i')]).await;
+        assert_eq!(ed.active_buffer, b2);
     }
 
     #[tokio::test]
@@ -19683,59 +19878,31 @@ show_line_numbers = false
         let undo_id = ed.open_undotree();
         let git_id = ed.open_git_status().unwrap();
 
-        // Open finder on top, press Alt+o -> closes finder, back on GitStatus
+        // Open finder on top, press Ctrl+o -> closes finder, back on GitStatus
         ed.open_finder(PickerKind::Buffers);
         assert!(ed.finder.is_some());
-        send_keys(
-            &mut ed,
-            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
-        )
-        .await;
+        send_keys(&mut ed, &[ctrl('o')]).await;
         assert!(ed.finder.is_none());
         assert_eq!(ed.active_buffer, git_id);
 
-        // Press Alt+o from GitStatus -> UndoTree -> Oil -> File
-        send_keys(
-            &mut ed,
-            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
-        )
-        .await;
+        // Press Ctrl+o from GitStatus -> UndoTree -> Oil -> File
+        send_keys(&mut ed, &[ctrl('o')]).await;
         assert_eq!(ed.active_buffer, undo_id);
 
-        send_keys(
-            &mut ed,
-            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
-        )
-        .await;
+        send_keys(&mut ed, &[ctrl('o')]).await;
         assert_eq!(ed.active_buffer, oil_id);
 
-        send_keys(
-            &mut ed,
-            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
-        )
-        .await;
+        send_keys(&mut ed, &[ctrl('o')]).await;
         assert_eq!(ed.active_buffer, file_id);
 
-        // Press Alt+i forward: File -> Oil -> UndoTree -> GitStatus
-        send_keys(
-            &mut ed,
-            &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)],
-        )
-        .await;
+        // Press Ctrl+i forward: File -> Oil -> UndoTree -> GitStatus
+        send_keys(&mut ed, &[ctrl('i')]).await;
         assert_eq!(ed.active_buffer, oil_id);
 
-        send_keys(
-            &mut ed,
-            &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)],
-        )
-        .await;
+        send_keys(&mut ed, &[ctrl('i')]).await;
         assert_eq!(ed.active_buffer, undo_id);
 
-        send_keys(
-            &mut ed,
-            &[KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)],
-        )
-        .await;
+        send_keys(&mut ed, &[ctrl('i')]).await;
         assert_eq!(ed.active_buffer, git_id);
     }
 
