@@ -482,6 +482,9 @@ pub struct Editor {
     syntax_ready_rx: mpsc::UnboundedReceiver<(BufferId, SyntaxState)>,
     /// Tracks `(buffer_version, scroll_line, viewport_height)` of the last viewport highlight pass.
     highlight_cache: HashMap<BufferId, (u64, usize, usize)>,
+    /// Tracks whether the last visual operation selected a tag text object (`vit`/`vat`),
+    /// allowing repeated `it`/`at` to expand outward even from a 1-char tag body.
+    visual_tag_selected: bool,
     pub notifications: Vec<EditorNotification>,
     pub ts_catalog: Option<Vec<ParserSpec>>,
     ts_catalog_loading: bool,
@@ -666,6 +669,7 @@ impl Editor {
             syntax_ready_tx,
             syntax_ready_rx,
             highlight_cache: HashMap::new(),
+            visual_tag_selected: false,
             notifications: Vec::new(),
             ts_catalog: None,
             ts_catalog_loading: false,
@@ -5866,6 +5870,7 @@ impl Editor {
                         self.jump_diagnostic(true, Some(DiagnosticSeverity::Warning))
                     }
                     KeyCode::Char('h') => self.grapple_cycle(true).await,
+                    KeyCode::Char('t') => self.jump_tag(true, false),
                     KeyCode::Char('s') => self.multicursor_add_occurrence(true),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
                     KeyCode::Char(' ') => self.insert_blank_lines(true),
@@ -5885,6 +5890,7 @@ impl Editor {
                         self.jump_diagnostic(false, Some(DiagnosticSeverity::Warning))
                     }
                     KeyCode::Char('h') => self.grapple_cycle(false).await,
+                    KeyCode::Char('t') => self.jump_tag(false, false),
                     KeyCode::Char('s') => self.multicursor_add_occurrence(false),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
                     KeyCode::Char(' ') => self.insert_blank_lines(false),
@@ -7485,15 +7491,19 @@ impl Editor {
                 self.pending = Pending::None;
                 if let KeyCode::Char(obj) = key.code {
                     self.select_visual_text_object(inner, obj);
+                } else {
+                    self.visual_tag_selected = false;
                 }
                 return;
             }
             Pending::BracketNext => {
                 self.pending = Pending::None;
+                self.visual_tag_selected = false;
                 match key.code {
                     KeyCode::Char('s') => self.multicursor_add_occurrence(true),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
                     KeyCode::Char('c') => self.jump_git_hunk(true),
+                    KeyCode::Char('t') => self.jump_tag(true, true),
                     KeyCode::Char('d') => self.jump_diagnostic(true, None),
                     KeyCode::Char('e') => {
                         self.jump_diagnostic(true, Some(DiagnosticSeverity::Error))
@@ -7507,10 +7517,12 @@ impl Editor {
             }
             Pending::BracketPrev => {
                 self.pending = Pending::None;
+                self.visual_tag_selected = false;
                 match key.code {
                     KeyCode::Char('s') => self.multicursor_add_occurrence(false),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
                     KeyCode::Char('c') => self.jump_git_hunk(false),
+                    KeyCode::Char('t') => self.jump_tag(false, true),
                     KeyCode::Char('d') => self.jump_diagnostic(false, None),
                     KeyCode::Char('e') => {
                         self.jump_diagnostic(false, Some(DiagnosticSeverity::Error))
@@ -7767,6 +7779,10 @@ impl Editor {
 
         let has_explicit_count = self.count.is_some();
         let count = self.take_count();
+
+        if !matches!(key.code, KeyCode::Char('i' | 'a')) {
+            self.visual_tag_selected = false;
+        }
 
         match key.code {
             KeyCode::Esc => {
@@ -8707,6 +8723,100 @@ impl Editor {
         self.apply_operator_ranges(op, ranges, false);
     }
 
+    /// Resolves a text object (`iw`, `i"`, `af`, `it`/`at`, etc.) into a char-offset range.
+    /// Tag text objects (`'t'`) are strictly Tree-sitter AST based.
+    fn resolve_text_object_range(
+        &mut self,
+        id: BufferId,
+        head: usize,
+        inner: bool,
+        obj: char,
+        expand_from: Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        let buf = self.buffers.get(&id)?;
+        let len = buf.rope.len_chars();
+        if obj == 't' {
+            let st = self.syntax_states.get(&id)?;
+            let byte_pos = buf.rope.char_to_byte(head.min(len));
+            let byte_expand = expand_from.map(|(s, e)| {
+                (
+                    buf.rope.char_to_byte(s.min(len)),
+                    buf.rope.char_to_byte(e.min(len)),
+                )
+            });
+            let (sb, eb) = st.tag_text_object_at(&buf.rope, byte_pos, inner, byte_expand)?;
+            return Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)));
+        }
+
+        // Tree-sitter text objects: `af`/`if` (function), `ac`/`ic` (class/struct), `aa`/`ia` (parameter)
+        let ts_capture = match (obj, inner) {
+            ('f', false) => Some("function.outer"),
+            ('f', true) => Some("function.inner"),
+            ('c', false) => Some("class.outer"),
+            ('c', true) => Some("class.inner"),
+            ('a', false) => Some("parameter.outer"),
+            ('a', true) => Some("parameter.inner"),
+            _ => None,
+        };
+
+        if let Some(cap) = ts_capture {
+            let byte_pos = buf.rope.char_to_byte(head.min(len));
+            let (sb, eb) = self
+                .syntax_states
+                .get_mut(&id)?
+                .text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
+            let buf = self.buffers.get(&id)?;
+            Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
+        } else {
+            motion::text_object_range(&buf.rope, head, inner, obj)
+        }
+    }
+
+    /// Jumps to the end (`]t`, `forward = true`) or start (`[t`, `forward = false`) of the
+    /// enclosing or adjacent Tree-sitter tag element.
+    fn jump_tag(&mut self, forward: bool, visual: bool) {
+        let id = self.active_buffer;
+        let targets: Vec<Option<usize>> = {
+            let Some(buf) = self.buffers.get(&id) else {
+                return;
+            };
+            let Some(st) = self.syntax_states.get(&id) else {
+                return;
+            };
+            let len = buf.rope.len_chars();
+            buf.cursors
+                .cursors()
+                .iter()
+                .map(|c| {
+                    let byte_pos = buf.rope.char_to_byte(c.head.min(len));
+                    st.tag_jump_target(&buf.rope, byte_pos, forward)
+                        .map(|b| buf.rope.byte_to_char(b))
+                })
+                .collect()
+        };
+        if targets.iter().all(Option::is_none) {
+            return;
+        }
+        if !visual {
+            let origin = self.active().cursors.primary().head;
+            self.record_jump(id, origin);
+        }
+        let buf = self.active_mut();
+        for (c, target) in buf.cursors.cursors_mut().iter_mut().zip(targets) {
+            if let Some(pos) = target {
+                c.head = pos;
+                if !visual {
+                    c.anchor = pos;
+                }
+                c.sticky_col = None;
+            }
+        }
+        if !visual {
+            let p = *buf.cursors.primary();
+            buf.cursors.normalize(p);
+        }
+    }
+
     fn apply_operator_text_object(&mut self, op: Operator, inner: bool, obj: char) {
         if obj == 'p' {
             let buf = self.active();
@@ -8721,38 +8831,35 @@ impl Editor {
         }
 
         let id = self.active_buffer;
-        let buf = &self.buffers[&id];
+        let heads: Vec<usize> = self.buffers[&id]
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| c.head)
+            .collect();
         let mut ranges = Vec::new();
+        let mut empty_positions = Vec::new();
 
-        for c in buf.cursors.cursors() {
-            // Tree-sitter text objects: `af`/`if` (function), `ac`/`ic` (class/struct), `aa`/`ia` (parameter)
-            let ts_capture = match (obj, inner) {
-                ('f', false) => Some("function.outer"),
-                ('f', true) => Some("function.inner"),
-                ('c', false) => Some("class.outer"),
-                ('c', true) => Some("class.inner"),
-                ('a', false) => Some("parameter.outer"),
-                ('a', true) => Some("parameter.inner"),
-                _ => None,
-            };
-
-            let range = if let Some(cap) = ts_capture {
-                self.syntax_states.get_mut(&id).and_then(|st| {
-                    let byte_pos = buf.rope.char_to_byte(c.head.min(buf.rope.len_chars()));
-                    let (sb, eb) =
-                        st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
-                    Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
-                })
-            } else {
-                motion::text_object_range(&buf.rope, c.head, inner, obj)
-            };
-
-            if let Some((s, e)) = range {
-                ranges.push((s, e));
+        for head in heads {
+            if let Some((s, e)) = self.resolve_text_object_range(id, head, inner, obj, None) {
+                if s < e {
+                    ranges.push((s, e));
+                } else {
+                    empty_positions.push(s);
+                }
             }
         }
 
-        self.apply_operator_ranges(op, ranges, false);
+        if !ranges.is_empty() {
+            self.apply_operator_ranges(op, ranges, false);
+        } else if op == Operator::Change && !empty_positions.is_empty() {
+            // Empty paired tag (e.g. `cit` on `<div></div>`): move cursor inside and enter Insert mode.
+            let cursors = empty_positions.into_iter().map(Cursor::point).collect();
+            let buf = self.active_mut();
+            buf.cursors = CursorSet::from_cursors(cursors, 0);
+            buf.begin_undo_group();
+            self.mode = Mode::Insert;
+        }
     }
 
     fn apply_operator_to_eol(&mut self, op: Operator, count: usize) {
@@ -8782,29 +8889,15 @@ impl Editor {
 
     fn compute_text_object_ranges(&mut self, inner: bool, obj: char) -> Vec<(usize, usize)> {
         let id = self.active_buffer;
-        let buf = &self.buffers[&id];
+        let heads: Vec<usize> = self.buffers[&id]
+            .cursors
+            .cursors()
+            .iter()
+            .map(|c| c.head)
+            .collect();
         let mut ranges = Vec::new();
-        for c in buf.cursors.cursors() {
-            let ts_capture = match (obj, inner) {
-                ('f', false) => Some("function.outer"),
-                ('f', true) => Some("function.inner"),
-                ('c', false) => Some("class.outer"),
-                ('c', true) => Some("class.inner"),
-                ('a', false) => Some("parameter.outer"),
-                ('a', true) => Some("parameter.inner"),
-                _ => None,
-            };
-            let range = if let Some(cap) = ts_capture {
-                self.syntax_states.get_mut(&id).and_then(|st| {
-                    let byte_pos = buf.rope.char_to_byte(c.head.min(buf.rope.len_chars()));
-                    let (sb, eb) =
-                        st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
-                    Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
-                })
-            } else {
-                motion::text_object_range(&buf.rope, c.head, inner, obj)
-            };
-            if let Some((s, e)) = range
+        for head in heads {
+            if let Some((s, e)) = self.resolve_text_object_range(id, head, inner, obj, None)
                 && s < e
             {
                 ranges.push((s, e));
@@ -14347,41 +14440,45 @@ impl Editor {
 
     fn select_visual_text_object(&mut self, inner: bool, obj: char) {
         let id = self.active_buffer;
-        let buf = &self.buffers[&id];
+        let len = self.buffers[&id].rope.len_chars();
+        let cursors: Vec<Cursor> = self.buffers[&id].cursors.cursors().to_vec();
         let mut new_cursors = Vec::new();
-        for c in buf.cursors.cursors() {
-            let ts_capture = match (obj, inner) {
-                ('f', false) => Some("function.outer"),
-                ('f', true) => Some("function.inner"),
-                ('c', false) => Some("class.outer"),
-                ('c', true) => Some("class.inner"),
-                ('a', false) => Some("parameter.outer"),
-                ('a', true) => Some("parameter.inner"),
-                _ => None,
-            };
-            let range = if let Some(cap) = ts_capture {
-                self.syntax_states.get_mut(&id).and_then(|st| {
-                    let byte_pos = buf.rope.char_to_byte(c.head.min(buf.rope.len_chars()));
-                    let (sb, eb) =
-                        st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
-                    Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
-                })
+        let mut did_select_tag = false;
+        let mut collapsed_empty_tag = false;
+        for c in cursors {
+            let expand_from = if obj == 't' && (c.anchor != c.head || self.visual_tag_selected) {
+                let (sel_s, sel_e_incl) = c.range();
+                Some((sel_s, (sel_e_incl + 1).min(len)))
             } else {
-                motion::text_object_range(&buf.rope, c.head, inner, obj)
+                None
             };
+            let range = self.resolve_text_object_range(id, c.head, inner, obj, expand_from);
             if let Some((s, e)) = range {
                 if e > s {
                     new_cursors.push(Cursor::selection(s, e - 1));
+                    if obj == 't' {
+                        did_select_tag = true;
+                    }
+                } else if obj == 't' {
+                    // Empty paired tag (e.g. `vit` on `<div></div>`): collapse cursor inside and
+                    // select nothing (exit Visual mode).
+                    new_cursors.push(Cursor::point(s));
+                    collapsed_empty_tag = true;
                 } else {
-                    new_cursors.push(*c);
+                    new_cursors.push(c);
                 }
             } else {
-                new_cursors.push(*c);
+                new_cursors.push(c);
             }
         }
+        self.visual_tag_selected = did_select_tag && !collapsed_empty_tag;
         if !new_cursors.is_empty() {
             let primary = self.active().cursors.primary_index();
             self.active_mut().cursors = CursorSet::from_cursors(new_cursors, primary);
+        }
+        if collapsed_empty_tag && !did_select_tag {
+            self.mode = Mode::Normal;
+            self.clamp_normal_cursors();
         }
     }
 
@@ -18447,6 +18544,169 @@ mod tests {
         ed.execute_ex_command("e!").await;
         assert_eq!(ed.active().text(), "updated_v2\n");
         assert!(!ed.active().dirty);
+    }
+
+    #[tokio::test]
+    async fn e2e_treesitter_tag_textobjects_and_jumps() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        if let Some(home) = crate::config::home_dir() {
+            let nvim_parsers = home.join(".local/share/nvim/site/parser");
+            if nvim_parsers.is_dir() {
+                cfg.treesitter.parser_dirs.push(nvim_parsers);
+            }
+        }
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // 1. Plain buffer with no Tree-sitter parser -> `vat`/`vit` is a no-op (Tree-sitter only)
+        let plain_file = dir.path().join("plain.txt");
+        std::fs::write(&plain_file, "<div>hello</div>\n").unwrap();
+        ed.open_path(&plain_file).await.unwrap();
+        let h_pos = ed.active().text().find("hello").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(h_pos));
+        send_keys(&mut ed, &[key('d'), key('i'), key('t')]).await;
+        assert_eq!(ed.active().text(), "<div>hello</div>\n");
+
+        // 2. HTML buffer (skip if html parser isn't installed in test environment)
+        let html_file = dir.path().join("index.html");
+        let html_src = "<section><div><span>x</span><br><p></p></div></section>\n";
+        std::fs::write(&html_file, html_src).unwrap();
+        let html_id = ed.open_path(&html_file).await.unwrap();
+        if !ed.syntax_states.contains_key(&html_id) {
+            return;
+        }
+
+        // 2a. Repeated `vit` expansion from a 1-char tag body `<span>x</span>`
+        let x_pos = html_src.find('x').unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(x_pos));
+        send_keys(&mut ed, &[key('v'), key('i'), key('t')]).await;
+        assert_eq!(ed.mode, Mode::Visual);
+        assert_eq!(ed.visual_primary_selection_text(), "x");
+        send_keys(&mut ed, &[key('i'), key('t')]).await;
+        assert_eq!(ed.visual_primary_selection_text(), "<span>x</span><br><p></p>");
+        send_keys(&mut ed, &[key('i'), key('t')]).await;
+        assert_eq!(
+            ed.visual_primary_selection_text(),
+            "<div><span>x</span><br><p></p></div>"
+        );
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // 2b. Repeated `vat` expansion: `<span>x</span>` -> `<div>...</div>` -> `<section>...</section>`
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(x_pos));
+        send_keys(&mut ed, &[key('v'), key('a'), key('t')]).await;
+        assert_eq!(ed.visual_primary_selection_text(), "<span>x</span>");
+        send_keys(&mut ed, &[key('a'), key('t')]).await;
+        assert_eq!(
+            ed.visual_primary_selection_text(),
+            "<div><span>x</span><br><p></p></div>"
+        );
+        send_keys(&mut ed, &[key('a'), key('t')]).await;
+        assert_eq!(
+            ed.visual_primary_selection_text(),
+            "<section><div><span>x</span><br><p></p></div></section>"
+        );
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // 2c. HTML void element `<br>`: `vat` selects `<br>`, `vit` expands to enclosing `<div>`
+        let br_pos = html_src.find("<br>").unwrap() + 1;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(br_pos));
+        send_keys(&mut ed, &[key('v'), key('a'), key('t')]).await;
+        assert_eq!(ed.visual_primary_selection_text(), "<br>");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(br_pos));
+        send_keys(&mut ed, &[key('v'), key('i'), key('t')]).await;
+        assert_eq!(ed.visual_primary_selection_text(), "<span>x</span><br><p></p>");
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+        // 2d. `]t` / `[t` tag navigation
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(x_pos));
+        send_keys(&mut ed, &[key(']'), key('t')]).await;
+        assert_eq!(
+            ed.active().cursors.primary().head,
+            html_src.find("</span>").unwrap() + "</span>".len() - 1
+        );
+        send_keys(&mut ed, &[key('['), key('t')]).await;
+        assert_eq!(
+            ed.active().cursors.primary().head,
+            html_src.find("<span>").unwrap()
+        );
+        send_keys(&mut ed, &[key('['), key('t')]).await;
+        assert_eq!(
+            ed.active().cursors.primary().head,
+            html_src.find("<div>").unwrap()
+        );
+
+        // 2e. Empty tag `<p></p>`: `vit` collapses inside and exits Visual; `cit` enters Insert mode inside
+        let p_pos = html_src.find("<p></p>").unwrap() + 1;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p_pos));
+        send_keys(&mut ed, &[key('v'), key('i'), key('t')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(
+            ed.active().cursors.primary().head,
+            html_src.find("</p>").unwrap()
+        );
+
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p_pos));
+        send_keys(
+            &mut ed,
+            &[
+                key('c'),
+                key('i'),
+                key('t'),
+                key('o'),
+                key('k'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(
+            ed.active().text(),
+            "<section><div><span>x</span><br><p>ok</p></div></section>\n"
+        );
+
+        // 2f. `yit`, `dit`, `dat`, `cat`
+        let ok_pos = ed.active().text().find("ok").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(ok_pos));
+        send_keys(&mut ed, &[key('y'), key('i'), key('t')]).await;
+        assert_eq!(ed.registers.get(None).unwrap().text, "ok");
+
+        send_keys(&mut ed, &[key('d'), key('i'), key('t')]).await;
+        assert_eq!(
+            ed.active().text(),
+            "<section><div><span>x</span><br><p></p></div></section>\n"
+        );
+
+        let p2_pos = ed.active().text().find("<p></p>").unwrap() + 1;
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p2_pos));
+        send_keys(&mut ed, &[key('d'), key('a'), key('t')]).await;
+        assert_eq!(
+            ed.active().text(),
+            "<section><div><span>x</span><br></div></section>\n"
+        );
+
+        // 3. TSX JSX fragment `<>...</>` and self-closing `<Icon />`
+        let tsx_file = dir.path().join("App.tsx");
+        let tsx_src = "const App = () => <><span><Icon />hi</span></>;\n";
+        std::fs::write(&tsx_file, tsx_src).unwrap();
+        let tsx_id = ed.open_path(&tsx_file).await.unwrap();
+        if ed.syntax_states.contains_key(&tsx_id) {
+            let hi_pos = tsx_src.find("hi").unwrap();
+            ed.active_mut().cursors = CursorSet::single(Cursor::point(hi_pos));
+            send_keys(&mut ed, &[key('v'), key('a'), key('t')]).await;
+            assert_eq!(ed.visual_primary_selection_text(), "<span><Icon />hi</span>");
+            send_keys(&mut ed, &[key('a'), key('t')]).await;
+            assert_eq!(
+                ed.visual_primary_selection_text(),
+                "<><span><Icon />hi</span></>"
+            );
+            send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        }
     }
 
     #[tokio::test]

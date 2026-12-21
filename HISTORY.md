@@ -130,3 +130,4 @@
 - [x] feat: support `display_name` in `lsp.toml` and fix `:LspInfo` (`:lsp info`) to render a floating popup overlay.
 - [x] fix: don't show gitsigns in gitignored directories/files.
 - [x] fix: prevent oil going to the top from `/` (root). When I press `h` I don't want to land on the `.` after `/` is reached, I just want to stop at `/`.
+- [x] fix: `vat` and `vit` (tag motions) does not seem to work. grill-me

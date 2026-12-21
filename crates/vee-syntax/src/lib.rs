@@ -1788,6 +1788,279 @@ impl SyntaxState {
         }
         best
     }
+
+    /// Resolves Tree-sitter tag text objects (`it` / `at`) at `byte_pos` using the parsed AST.
+    /// Returns `None` when no Tree-sitter tree is loaded.
+    ///
+    /// When `expand_from` is `Some((sel_s, sel_e))`, returns the smallest enclosing tag range
+    /// strictly larger than `sel_s..sel_e` (supporting repeated `vat` / `vit` in Visual mode).
+    pub fn tag_text_object_at(
+        &self,
+        rope: &Rope,
+        byte_pos: usize,
+        inner: bool,
+        expand_from: Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        let tree = self.tree.as_ref()?;
+        let total_bytes = rope.len_bytes();
+        if total_bytes == 0 {
+            return None;
+        }
+        let clamped_pos = byte_pos.min(total_bytes.saturating_sub(1));
+        let root = tree.root_node();
+
+        let start_node = match expand_from {
+            Some((es, ee)) => {
+                let s = es.min(total_bytes.saturating_sub(1));
+                let e = ee.saturating_sub(1).max(s).min(total_bytes.saturating_sub(1));
+                root.descendant_for_byte_range(s, e)
+            }
+            None => root.descendant_for_byte_range(clamped_pos, clamped_pos),
+        }?;
+
+        let mut cur = Some(start_node);
+        while let Some(node) = cur {
+            if let Some(bounds) = extract_tag_element_bounds(node) {
+                let cand = if inner {
+                    bounds.inner
+                } else {
+                    Some(bounds.outer)
+                };
+                if let Some((cs, ce)) = cand {
+                    if let Some((es, ee)) = expand_from {
+                        if cs <= es && ce >= ee && (cs < es || ce > ee) {
+                            return Some((cs, ce));
+                        }
+                    } else {
+                        return Some((cs, ce));
+                    }
+                }
+            }
+            cur = node.parent();
+        }
+
+        if expand_from.is_some() {
+            return None;
+        }
+
+        // Vim-style fallback: if cursor is before a tag on the same line, select the first
+        // matching tag element starting on that line at or after `clamped_pos`.
+        let line_idx = rope.byte_to_line(clamped_pos);
+        let line_end_byte = if line_idx + 1 < rope.len_lines() {
+            rope.line_to_byte(line_idx + 1)
+        } else {
+            total_bytes
+        };
+        find_first_tag_in_byte_range(root, clamped_pos, line_end_byte, inner)
+    }
+
+    /// Computes the target byte offset for `]t` (`forward = true`, tag end `>`) or
+    /// `[t` (`forward = false`, tag start `<`) using the parsed Tree-sitter AST.
+    pub fn tag_jump_target(&self, rope: &Rope, byte_pos: usize, forward: bool) -> Option<usize> {
+        let tree = self.tree.as_ref()?;
+        let total_bytes = rope.len_bytes();
+        if total_bytes == 0 {
+            return None;
+        }
+        let clamped_pos = byte_pos.min(total_bytes.saturating_sub(1));
+        let root = tree.root_node();
+
+        // 1. If cursor is inside an enclosing tag and not already at its target boundary,
+        //    jump to that tag's end (`]t` == `vat<esc>`) or start (`[t` == `vato<esc>`).
+        let mut cur = root.descendant_for_byte_range(clamped_pos, clamped_pos);
+        while let Some(node) = cur {
+            if let Some(bounds) = extract_tag_element_bounds(node) {
+                if forward {
+                    let end_byte = last_char_byte_before(rope, bounds.outer.1);
+                    if end_byte > clamped_pos {
+                        return Some(end_byte);
+                    }
+                } else if bounds.outer.0 < clamped_pos {
+                    return Some(bounds.outer.0);
+                }
+                break;
+            }
+            cur = node.parent();
+        }
+
+        // 2. Otherwise step to the nearest tag end strictly after (for `]t`) or tag start
+        //    strictly before (for `[t`) across the tree.
+        let mut best: Option<usize> = None;
+        collect_nearest_tag_boundary(root, rope, clamped_pos, forward, &mut best);
+        best
+    }
+}
+
+/// Byte bounds of a Tree-sitter markup/JSX tag element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagElementBounds {
+    /// Full outer byte range (`<tag>...</tag>`, `<br>`, `<Foo />`, `<>...</>`).
+    pub outer: (usize, usize),
+    /// Inner byte range between opening tag's `>` and closing tag's `<`, if paired.
+    /// `None` for void/self-closing tags; `Some((p, p))` for empty paired tags (`<div></div>`).
+    pub inner: Option<(usize, usize)>,
+}
+
+/// Extracts outer and optional inner byte ranges from a Tree-sitter tag element node.
+pub fn extract_tag_element_bounds(node: Node<'_>) -> Option<TagElementBounds> {
+    match node.kind() {
+        "element"
+        | "script_element"
+        | "style_element"
+        | "template_element"
+        | "jsx_element"
+        | "tag"
+        | "component"
+        | "slot" => {
+            let mut open = None;
+            let mut close = None;
+            let mut has_self_closing = false;
+            let mut cur = node.walk();
+            for child in node.children(&mut cur) {
+                match child.kind() {
+                    "start_tag"
+                    | "STag"
+                    | "jsx_opening_element"
+                    | "start_component"
+                    | "start_slot" => {
+                        if open.is_none() {
+                            open = Some(child);
+                        }
+                    }
+                    "end_tag" | "ETag" | "jsx_closing_element" | "end_component" | "end_slot" => {
+                        close = Some(child);
+                    }
+                    "self_closing_tag"
+                    | "EmptyElemTag"
+                    | "self_closing_component"
+                    | "self_closing_slot" => {
+                        has_self_closing = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(o), Some(c)) = (open, close)
+                && o.end_byte() <= c.start_byte()
+            {
+                return Some(TagElementBounds {
+                    outer: (node.start_byte(), node.end_byte()),
+                    inner: Some((o.end_byte(), c.start_byte())),
+                });
+            }
+            if has_self_closing || open.is_some() {
+                return Some(TagElementBounds {
+                    outer: (node.start_byte(), node.end_byte()),
+                    inner: None,
+                });
+            }
+            extract_jsx_fragment_bounds(node)
+        }
+        "jsx_fragment" => extract_jsx_fragment_bounds(node),
+        "jsx_self_closing_element"
+        | "self_closing_tag"
+        | "EmptyElemTag"
+        | "self_closing_component"
+        | "self_closing_slot" => Some(TagElementBounds {
+            outer: (node.start_byte(), node.end_byte()),
+            inner: None,
+        }),
+        _ => None,
+    }
+}
+
+fn extract_jsx_fragment_bounds(node: Node<'_>) -> Option<TagElementBounds> {
+    let mut open_end: Option<usize> = None;
+    let mut close_start: Option<usize> = None;
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        match child.kind() {
+            "jsx_opening_fragment" => open_end = Some(child.end_byte()),
+            "jsx_closing_fragment" => close_start = Some(child.start_byte()),
+            ">" if open_end.is_none() => open_end = Some(child.end_byte()),
+            "</" => close_start = Some(child.start_byte()),
+            _ => {}
+        }
+    }
+    let (os, cs) = (open_end?, close_start?);
+    if os <= cs {
+        Some(TagElementBounds {
+            outer: (node.start_byte(), node.end_byte()),
+            inner: Some((os, cs)),
+        })
+    } else {
+        None
+    }
+}
+
+fn find_first_tag_in_byte_range(
+    node: Node<'_>,
+    start_byte: usize,
+    end_byte: usize,
+    inner: bool,
+) -> Option<(usize, usize)> {
+    if node.end_byte() <= start_byte || node.start_byte() >= end_byte {
+        return None;
+    }
+    if node.start_byte() >= start_byte
+        && let Some(bounds) = extract_tag_element_bounds(node)
+    {
+        let cand = if inner {
+            bounds.inner
+        } else {
+            Some(bounds.outer)
+        };
+        if let Some(range) = cand {
+            return Some(range);
+        }
+    }
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        if let Some(found) = find_first_tag_in_byte_range(child, start_byte, end_byte, inner) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn last_char_byte_before(rope: &Rope, end_byte: usize) -> usize {
+    let clamped = end_byte.min(rope.len_bytes());
+    if clamped == 0 {
+        return 0;
+    }
+    let end_char = rope.byte_to_char(clamped);
+    rope.char_to_byte(end_char.saturating_sub(1))
+}
+
+fn collect_nearest_tag_boundary(
+    node: Node<'_>,
+    rope: &Rope,
+    byte_pos: usize,
+    forward: bool,
+    best: &mut Option<usize>,
+) {
+    if forward && node.end_byte() <= byte_pos {
+        return;
+    }
+    if !forward && node.start_byte() >= byte_pos {
+        return;
+    }
+    if let Some(bounds) = extract_tag_element_bounds(node) {
+        if forward {
+            let end_byte = last_char_byte_before(rope, bounds.outer.1);
+            if end_byte > byte_pos && best.is_none_or(|b| end_byte < b) {
+                *best = Some(end_byte);
+            }
+        } else {
+            let start_byte = bounds.outer.0;
+            if start_byte < byte_pos && best.is_none_or(|b| start_byte > b) {
+                *best = Some(start_byte);
+            }
+        }
+    }
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        collect_nearest_tag_boundary(child, rope, byte_pos, forward, best);
+    }
 }
 
 fn is_bracket_char(ch: char) -> bool {
@@ -2375,5 +2648,132 @@ mod tests {
         );
         // Round-trip back from `mod tests {` lands on the last `}`.
         assert_eq!(st.match_bracket(&rope, matched_open), Some(last_brace_char));
+    }
+
+    #[test]
+    fn tag_text_object_html_nested_void_empty_and_jumps() {
+        let reg = test_syntax_registry();
+        let Ok(mut st) = SyntaxState::new("html", &reg) else {
+            return;
+        };
+        let src = "<section><div><span>hi</span><br><p></p></div></section>";
+        let rope = Rope::from_str(src);
+        st.parse_full(&rope);
+
+        // Inside <span>hi</span>
+        let hi_pos = src.find("hi").unwrap();
+        let inner = st.tag_text_object_at(&rope, hi_pos, true, None).unwrap();
+        assert_eq!(&src[inner.0..inner.1], "hi");
+        let outer = st.tag_text_object_at(&rope, hi_pos, false, None).unwrap();
+        assert_eq!(&src[outer.0..outer.1], "<span>hi</span>");
+
+        // Repeated vit expansion: hi -> <span>hi</span><br><p></p> -> <div>...</div>
+        let exp1 = st
+            .tag_text_object_at(&rope, hi_pos, true, Some(inner))
+            .unwrap();
+        assert_eq!(&src[exp1.0..exp1.1], "<span>hi</span><br><p></p>");
+        let exp2 = st
+            .tag_text_object_at(&rope, hi_pos, true, Some(exp1))
+            .unwrap();
+        assert_eq!(
+            &src[exp2.0..exp2.1],
+            "<div><span>hi</span><br><p></p></div>"
+        );
+
+        // Repeated vat expansion: <span>hi</span> -> <div>...</div> -> <section>...</section>
+        let oexp1 = st
+            .tag_text_object_at(&rope, hi_pos, false, Some(outer))
+            .unwrap();
+        assert_eq!(
+            &src[oexp1.0..oexp1.1],
+            "<div><span>hi</span><br><p></p></div>"
+        );
+        let oexp2 = st
+            .tag_text_object_at(&rope, hi_pos, false, Some(oexp1))
+            .unwrap();
+        assert_eq!(&src[oexp2.0..oexp2.1], src);
+
+        // HTML void tag <br>: `at` selects `<br>`, `it` walks up to enclosing `<div>`
+        let br_pos = src.find("<br>").unwrap() + 1;
+        let br_outer = st.tag_text_object_at(&rope, br_pos, false, None).unwrap();
+        assert_eq!(&src[br_outer.0..br_outer.1], "<br>");
+        let br_inner = st.tag_text_object_at(&rope, br_pos, true, None).unwrap();
+        assert_eq!(&src[br_inner.0..br_inner.1], "<span>hi</span><br><p></p>");
+
+        // Empty tag <p></p>: `it` returns zero-width range between `>` and `<`
+        let p_pos = src.find("<p></p>").unwrap() + 1;
+        let p_inner = st.tag_text_object_at(&rope, p_pos, true, None).unwrap();
+        assert_eq!(p_inner.0, p_inner.1);
+        assert_eq!(&src[p_inner.0..p_inner.0 + 4], "</p>");
+
+        // ]t and [t jumps
+        let span_end = st.tag_jump_target(&rope, hi_pos, true).unwrap();
+        assert_eq!(span_end, src.find("</span>").unwrap() + "</span>".len() - 1);
+        let span_start = st.tag_jump_target(&rope, hi_pos, false).unwrap();
+        assert_eq!(span_start, src.find("<span>").unwrap());
+        // Pressing [t again at `<span>` steps to parent `<div>`
+        let div_start = st.tag_jump_target(&rope, span_start, false).unwrap();
+        assert_eq!(div_start, src.find("<div>").unwrap());
+    }
+
+    #[test]
+    fn tag_text_object_tsx_fragments_and_self_closing_and_xml() {
+        let reg = test_syntax_registry();
+        if let Ok(mut st) = SyntaxState::new("tsx", &reg) {
+            let src = "const C = () => (<><div><Icon />hello</div></>);\n";
+            let rope = Rope::from_str(src);
+            st.parse_full(&rope);
+
+            let hello_pos = src.find("hello").unwrap();
+            let inner = st.tag_text_object_at(&rope, hello_pos, true, None).unwrap();
+            assert_eq!(&src[inner.0..inner.1], "<Icon />hello");
+            let div_outer = st
+                .tag_text_object_at(&rope, hello_pos, false, None)
+                .unwrap();
+            assert_eq!(&src[div_outer.0..div_outer.1], "<div><Icon />hello</div>");
+
+            // Expand outward from <div>...</div> to JSX fragment <>...</>
+            let frag_inner = st
+                .tag_text_object_at(&rope, hello_pos, true, Some(inner))
+                .unwrap();
+            assert_eq!(&src[frag_inner.0..frag_inner.1], "<div><Icon />hello</div>");
+            let frag_outer = st
+                .tag_text_object_at(&rope, hello_pos, false, Some(div_outer))
+                .unwrap();
+            assert_eq!(
+                &src[frag_outer.0..frag_outer.1],
+                "<><div><Icon />hello</div></>"
+            );
+
+            // Self-closing <Icon />: `at` selects `<Icon />`, `it` skips to enclosing `<div>`
+            let icon_pos = src.find("Icon").unwrap();
+            let icon_outer = st.tag_text_object_at(&rope, icon_pos, false, None).unwrap();
+            assert_eq!(&src[icon_outer.0..icon_outer.1], "<Icon />");
+            let icon_inner = st.tag_text_object_at(&rope, icon_pos, true, None).unwrap();
+            assert_eq!(&src[icon_inner.0..icon_inner.1], "<Icon />hello");
+
+            // Forward-on-line lookup from `const` selects the fragment on that line
+            let line_outer = st.tag_text_object_at(&rope, 0, false, None).unwrap();
+            assert_eq!(
+                &src[line_outer.0..line_outer.1],
+                "<><div><Icon />hello</div></>"
+            );
+        }
+
+        if let Ok(mut st) = SyntaxState::new("xml", &reg) {
+            let src = "<svg><g><rect width=\"10\"/></g></svg>";
+            let rope = Rope::from_str(src);
+            st.parse_full(&rope);
+
+            let rect_pos = src.find("rect").unwrap();
+            let rect_outer = st.tag_text_object_at(&rope, rect_pos, false, None).unwrap();
+            assert_eq!(&src[rect_outer.0..rect_outer.1], "<rect width=\"10\"/>");
+            let g_inner = st.tag_text_object_at(&rope, rect_pos, true, None).unwrap();
+            assert_eq!(&src[g_inner.0..g_inner.1], "<rect width=\"10\"/>");
+            let g_outer = st
+                .tag_text_object_at(&rope, rect_pos, false, Some(rect_outer))
+                .unwrap();
+            assert_eq!(&src[g_outer.0..g_outer.1], "<g><rect width=\"10\"/></g>");
+        }
     }
 }
