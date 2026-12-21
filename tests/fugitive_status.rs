@@ -49,7 +49,7 @@ async fn g_alias_status_staging_visual_inline_diff_and_gg_fallthrough() {
     ed.open_path(&a).await.unwrap();
 
     // `:Git` opens fugitive status buffer
-    ed.execute_ex_command("Git").await;
+    ed.execute_ex_command("git").await;
     assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
     assert!(ed.active().text().contains("Untracked (1)"));
     assert!(ed.active().text().contains("Unstaged (2)"));
@@ -106,7 +106,7 @@ async fn user_fugitive_keymaps_override_special_buffer_defaults() {
 
     let mut ed = Editor::new(PathBuf::from(root), cfg, LanguagesConfig::default(), false);
     ed.open_path(&f).await.unwrap();
-    ed.execute_ex_command("Git").await;
+    ed.execute_ex_command("git").await;
     assert!(ed.active().text().contains("Untracked (1)"));
 
     // User `[keys.fugitive]` bound `s = "no_op"`, overriding built-in stage
@@ -133,7 +133,7 @@ async fn non_modifiable_fugitive_and_undotree_buffers_block_paste_and_edits() {
     send_keys(&mut ed, &[key('y'), key('y')]).await;
 
     // 1. GitStatus buffer must reject paste (`p<Esc>`, `p` + unbound), `x`, `dd`, `i`, `a`, `R`
-    ed.execute_ex_command("Git").await;
+    ed.execute_ex_command("git").await;
     assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
     assert!(!ed.active().is_modifiable());
     let before_git = ed.active().text();

@@ -46,7 +46,7 @@ async fn diffsplit_blame_log_grep_write_and_read_workflows() {
 
     // 1. `:Git diffsplit` opens `:0:%` side-by-side in a split
     assert_eq!(ed.windows.window_count(), 1);
-    ed.execute_ex_command("Git diffsplit").await;
+    ed.execute_ex_command("git diffsplit").await;
     assert_eq!(ed.windows.window_count(), 2);
     assert!(matches!(ed.active().kind, BufferKind::GitObject { .. }));
     assert!(ed.active().text().contains("two_updated"));
@@ -54,14 +54,14 @@ async fn diffsplit_blame_log_grep_write_and_read_workflows() {
     assert_eq!(ed.windows.window_count(), 1);
 
     // 2. `:Git read` restores index content, `:Git write` stages current buffer
-    ed.execute_ex_command("Git read").await;
+    ed.execute_ex_command("git read").await;
     assert!(ed.active().text().contains("two_updated"));
-    ed.execute_ex_command("Git write").await;
+    ed.execute_ex_command("git write").await;
     assert!(ed.status_message.contains("Git write: staged"));
 
     // 3. `:Git blame` opens left vertical split synced to cursor line; `~` re-blames parent; `<CR>` shows commit
     send_keys(&mut ed, &[key('j')]).await; // line 1 (blamed to commit two)
-    ed.execute_ex_command("Git blame").await;
+    ed.execute_ex_command("git blame").await;
     assert_eq!(ed.windows.window_count(), 2);
     assert!(matches!(ed.active().kind, BufferKind::GitBlame { .. }));
     assert_eq!(
@@ -85,7 +85,7 @@ async fn diffsplit_blame_log_grep_write_and_read_workflows() {
     send_keys(&mut ed, &[key('q')]).await;
 
     // 4. `:Git grep two_updated` opens GitGrep and `<CR>` jumps to file:line
-    ed.execute_ex_command("Git grep two_updated").await;
+    ed.execute_ex_command("git grep two_updated").await;
     assert!(matches!(ed.active().kind, BufferKind::GitGrep { .. }));
     send_keys(
         &mut ed,
@@ -129,7 +129,7 @@ async fn git_mergetool_opens_three_way_conflict_splits() {
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
     let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
-    ed.execute_ex_command("Git mergetool").await;
+    ed.execute_ex_command("git mergetool").await;
 
     assert_eq!(ed.windows.window_count(), 3, "expected 3-way merge split");
     let has_ours = ed.buffers.values().any(|b| {

@@ -42,7 +42,7 @@ async fn interactive_commit_opens_regular_file_buffer_and_commits_on_x() {
 
     let mut ed = new_test_editor(root.to_path_buf());
     ed.open_path(&file).await.unwrap();
-    ed.execute_ex_command("Git").await;
+    ed.execute_ex_command("git").await;
     assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
 
     // Stage file with `s` and start interactive commit with `cc`
@@ -104,7 +104,7 @@ async fn interactive_commit_q_aborts_empty_and_cq_aborts_amend() {
 
     let mut ed = new_test_editor(root.to_path_buf());
     ed.open_path(&file).await.unwrap();
-    ed.execute_ex_command("Git").await;
+    ed.execute_ex_command("git").await;
 
     // 1. Modify & stage, open commit, close unmodified with `:q` -> git aborts empty commit & keeps error output split open
     std::fs::write(&file, "v2\n").unwrap();
@@ -155,7 +155,7 @@ async fn readonly_git_command_keeps_output_split_open_and_unfocused() {
     ed.open_path(&file).await.unwrap();
     let orig_buf = ed.active_buffer;
 
-    ed.execute_ex_command("Git branch").await;
+    ed.execute_ex_command("git branch").await;
     // Focus must stay in the original buffer while output streams
     assert_eq!(ed.active_buffer, orig_buf);
 
@@ -198,7 +198,7 @@ async fn interactive_rebase_opens_git_rebase_todo_via_shim_and_completes_on_x() 
 
     let mut ed = new_test_editor(root.to_path_buf());
     ed.open_path(&f).await.unwrap();
-    ed.execute_ex_command("Git rebase -i HEAD~2").await;
+    ed.execute_ex_command("git rebase -i HEAD~2").await;
 
     // Wait for `git rebase -i` to invoke `GIT_SEQUENCE_EDITOR` -> `git-rebase-todo`
     assert!(ed.wait_for_git_editor_request().await);
@@ -232,14 +232,14 @@ async fn subdirectory_staging_and_detached_head_status_and_error_output() {
 
     let mut ed = new_test_editor(root.to_path_buf());
     ed.open_path(&nested).await.unwrap();
-    ed.execute_ex_command("Git").await;
+    ed.execute_ex_command("git").await;
     assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
     assert!(ed.active().text().contains("src/nested/mod.rs"));
 
     // Stage nested file and commit via `-m`
     send_keys(&mut ed, &[key('s')]).await;
     assert!(ed.active().text().contains("Staged (1)"));
-    ed.execute_ex_command("Git commit -m \"nested update\"")
+    ed.execute_ex_command("git commit -m \"nested update\"")
         .await;
     ed.wait_for_git_jobs().await;
 
@@ -251,7 +251,7 @@ async fn subdirectory_staging_and_detached_head_status_and_error_output() {
 
     // Non-zero command keeps output split open (unfocused)
     let status_buf = ed.active_buffer;
-    ed.execute_ex_command("Git checkout nonexistent-ref-xyz")
+    ed.execute_ex_command("git checkout nonexistent-ref-xyz")
         .await;
     ed.wait_for_git_jobs().await;
     assert_eq!(ed.active_buffer, status_buf);
