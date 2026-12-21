@@ -11360,40 +11360,10 @@ impl Editor {
                 self.execute_treesitter_ex_command(cmd, arg);
             }
             "LspInfo" => {
-                let mut active_lsps: Vec<String> = self.lsp_clients.keys().cloned().collect();
-                active_lsps.sort();
-                let resolved = self.resolved_servers_for_buffer(self.active_buffer);
-                let lang_label = self.active().language.as_deref().unwrap_or("plaintext");
-                let buf_info = if !resolved.is_empty() {
-                    let parts: Vec<String> = resolved
-                        .iter()
-                        .map(|s| {
-                            if self.lsp_clients.contains_key(&s.id) {
-                                format!("{} ({} [active])", s.id, s.command.display())
-                            } else if let Some(err) = self.lsp_spawn_errors.get(&s.id) {
-                                format!("{} ({} [failed: {err}])", s.id, s.command.display())
-                            } else if self.lsp_spawning.contains(&s.id) {
-                                format!("{} ({} [starting])", s.id, s.command.display())
-                            } else {
-                                format!("{} ({})", s.id, s.command.display())
-                            }
-                        })
-                        .collect();
-                    Some(format!("{lang_label} -> {}", parts.join(", ")))
-                } else {
-                    self.active()
-                        .language
-                        .as_deref()
-                        .map(|l| format!("{l} -> (none)"))
-                };
-                self.status_message = match (active_lsps.is_empty(), buf_info) {
-                    (true, Some(info)) => format!("LSP inactive ({info})"),
-                    (true, None) => "LSP: no active servers".into(),
-                    (false, Some(info)) => {
-                        format!("LSP active: {} | {info}", active_lsps.join(", "))
-                    }
-                    (false, None) => format!("LSP active: {}", active_lsps.join(", ")),
-                };
+                self.show_lsp_info();
+            }
+            "lsp" if arg == "info" => {
+                self.show_lsp_info();
             }
             "LspRestart" => {
                 self.restart_lsp_for_active_buffer();
@@ -14952,21 +14922,150 @@ impl Editor {
         }
     }
 
+    fn lsp_display_name(&self, server_id: &str) -> String {
+        self.lsp_server_display_names
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| server_id.to_string())
+    }
+
+    /// Displays active and configured LSP servers in a centered floating popup (`:LspInfo` / `:lsp info`)
+    /// and updates `status_message` with a one-line summary.
+    fn show_lsp_info(&mut self) {
+        let resolved = self.resolved_servers_for_buffer(self.active_buffer);
+        let mut active_lsps: Vec<String> = self
+            .lsp_clients
+            .keys()
+            .map(|sid| {
+                resolved
+                    .iter()
+                    .find(|s| s.id == *sid)
+                    .map(|s| s.display_name.clone())
+                    .unwrap_or_else(|| self.lsp_display_name(sid))
+            })
+            .collect();
+        active_lsps.sort();
+
+        let attached_clients = self.clients_for_buffer(self.active_buffer);
+        let lang_label = self.active().language.as_deref().unwrap_or("plaintext");
+        let buf_label = self.active().kind.display_name();
+        let lsp_enabled = self.config.enable_lsp && self.config.lsp.enabled;
+
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(format!("Buffer:   {buf_label}"));
+        lines.push(format!("Filetype: {lang_label}"));
+        lines.push(format!("Root:     {}", self.workspace_root.display()));
+        if !lsp_enabled {
+            lines.push("Status:   disabled in config".into());
+        }
+        lines.push(String::new());
+        lines.push("Configured / attached servers for this buffer:".into());
+
+        let mut summary_parts: Vec<String> = Vec::new();
+        let mut shown_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for s in &resolved {
+            shown_ids.insert(s.id.clone());
+            let state = if self.lsp_clients.contains_key(&s.id) {
+                "active".to_string()
+            } else if let Some(err) = self.lsp_spawn_errors.get(&s.id) {
+                format!("failed: {err}")
+            } else if self.lsp_spawning.contains(&s.id) {
+                "starting".to_string()
+            } else {
+                "inactive".to_string()
+            };
+            let cmd_line = if s.args.is_empty() {
+                s.command.display().to_string()
+            } else {
+                format!("{} {}", s.command.display(), s.args.join(" "))
+            };
+            lines.push(format!("  • {} [{state}]", s.display_name));
+            lines.push(format!("      cmd: {cmd_line}"));
+            if s.id != s.display_name {
+                lines.push(format!("      id:  {}", s.id));
+            }
+            let is_custom_id = s.id != s.display_name
+                && s.command.file_name().and_then(|n| n.to_str()) != Some(s.id.as_str());
+            if is_custom_id {
+                summary_parts.push(format!(
+                    "{} [{}] ({} [{state}])",
+                    s.display_name,
+                    s.id,
+                    s.command.display()
+                ));
+            } else {
+                summary_parts.push(format!(
+                    "{} ({} [{state}])",
+                    s.display_name,
+                    s.command.display()
+                ));
+            }
+        }
+
+        for (sid, _) in &attached_clients {
+            if shown_ids.insert(sid.clone()) {
+                let label = self.lsp_display_name(sid);
+                lines.push(format!("  • {label} [active]"));
+                summary_parts.push(format!("{label} [active]"));
+            }
+        }
+
+        if summary_parts.is_empty() {
+            lines.push("  (none)".into());
+        }
+
+        lines.push(String::new());
+        if active_lsps.is_empty() {
+            lines.push("Active workspace servers: (none)".into());
+        } else {
+            lines.push(format!(
+                "Active workspace servers: {}",
+                active_lsps.join(", ")
+            ));
+        }
+        lines.push(String::new());
+        lines.push("Esc/q: close · :LspRestart: restart buffer LSPs".into());
+
+        let buf_info = if !summary_parts.is_empty() {
+            Some(format!("{lang_label} -> {}", summary_parts.join(", ")))
+        } else {
+            self.active()
+                .language
+                .as_deref()
+                .map(|l| format!("{l} -> (none)"))
+        };
+        self.status_message = match (active_lsps.is_empty(), buf_info) {
+            (true, Some(info)) => format!("LSP inactive ({info})"),
+            (true, None) => "LSP: no active servers".into(),
+            (false, Some(info)) => format!("LSP active: {} | {info}", active_lsps.join(", ")),
+            (false, None) => format!("LSP active: {}", active_lsps.join(", ")),
+        };
+        self.overlay = Some(Overlay::Popup {
+            title: "LSP Info".into(),
+            lines,
+        });
+    }
+
     fn restart_lsp_for_active_buffer(&mut self) {
         let id = self.active_buffer;
-        let resolved_ids: Vec<String> = self
-            .resolved_servers_for_buffer(id)
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
+        let resolved = self.resolved_servers_for_buffer(id);
         let active_ids: Vec<String> = self
             .clients_for_buffer(id)
             .into_iter()
             .map(|(sid, _)| sid)
             .collect();
-        let mut server_ids = resolved_ids;
+        let mut server_ids: Vec<String> = Vec::new();
+        let mut restart_labels: Vec<String> = Vec::new();
+        for s in &resolved {
+            if !server_ids.contains(&s.id) {
+                server_ids.push(s.id.clone());
+                restart_labels.push(s.display_name.clone());
+            }
+        }
         for sid in active_ids {
             if !server_ids.contains(&sid) {
+                restart_labels.push(self.lsp_display_name(&sid));
                 server_ids.push(sid);
             }
         }
@@ -14978,6 +15077,7 @@ impl Editor {
             self.lsp_clients.remove(sid);
             self.lsp_spawning.remove(sid);
             self.lsp_spawn_errors.remove(sid);
+            self.lsp_server_display_names.remove(sid);
             self.lsp_opened_docs.retain(|(s, _)| s != sid);
             self.lsp_diagnostics.retain(|(_, s), _| s != sid);
         }
@@ -14986,7 +15086,7 @@ impl Editor {
             self.rebuild_buffer_diagnostics(bid);
         }
         self.ensure_lsp_for_buffer(id);
-        self.status_message = format!("LSP restarting: {}", server_ids.join(", "));
+        self.status_message = format!("LSP restarting: {}", restart_labels.join(", "));
     }
 
     fn start_edit_recording(&mut self, first_key: KeyEvent) {
@@ -15256,19 +15356,16 @@ impl Editor {
             }),
             _ => None,
         };
+        let resolved_active_servers = self.resolved_servers_for_buffer(self.active_buffer);
         let lsp_clients: Vec<String> = self
             .clients_for_buffer(self.active_buffer)
             .into_iter()
             .map(|(sid, _)| {
-                self.lsp_server_display_names
-                    .get(&sid)
-                    .cloned()
-                    .or_else(|| {
-                        self.resolved_servers_for_buffer(self.active_buffer)
-                            .into_iter()
-                            .find(|s| s.id == sid)
-                            .map(|s| s.display_name)
-                    })
+                resolved_active_servers
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.display_name.clone())
+                    .or_else(|| self.lsp_server_display_names.get(&sid).cloned())
                     .unwrap_or(sid)
             })
             .collect();
@@ -26506,5 +26603,127 @@ args = ["--stdio"]
         assert!(saved_b.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(ed.active().diagnostics.len(), 1);
         assert_eq!(ed.active().diagnostics[0].message, "emmet-ls warning");
+    }
+
+    #[tokio::test]
+    async fn e2e_lsp_display_name_and_lsp_info_popup() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("index.html");
+        std::fs::write(&file, "<div>hello</div>\n").unwrap();
+
+        let toml_src = r#"
+hide_cmdline = true
+
+[[lsp.servers.html]]
+command = "vscode-html-language-server"
+args = ["--stdio"]
+display_name = "html-ls"
+
+[[lsp.servers.html]]
+command = "emmet-language-server"
+args = ["--stdio"]
+display_name = "emmet"
+"#;
+        let cfg = EditorConfig::from_toml_str(toml_src).unwrap();
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+        assert!(ed.config.hide_cmdline);
+
+        // Attach mock clients keyed by their resolved server ids (binary basenames).
+        let (ac_w, _as_r) = tokio::io::duplex(4096);
+        let (_as_w, ac_r) = tokio::io::duplex(4096);
+        let client_a = Arc::new(LspClient::from_streams_named(
+            "vscode-html-language-server",
+            "html",
+            ac_w,
+            ac_r,
+            ed.lsp_events_tx.clone(),
+        ));
+        let (bc_w, _bs_r) = tokio::io::duplex(4096);
+        let (_bs_w, bc_r) = tokio::io::duplex(4096);
+        let client_b = Arc::new(LspClient::from_streams_named(
+            "emmet-language-server",
+            "html",
+            bc_w,
+            bc_r,
+            ed.lsp_events_tx.clone(),
+        ));
+        ed.lsp_clients
+            .insert("vscode-html-language-server".into(), client_a);
+        ed.lsp_clients
+            .insert("emmet-language-server".into(), client_b);
+
+        // 1. Lualine renders custom display_names ("html-ls" and "emmet") instead of binary names.
+        let mut surface = Surface::new(100, 20);
+        let _ = ed.render(&mut surface);
+        let bottom_row: String = (0..100)
+            .map(|x| surface.cell_at(x, 19).unwrap().ch)
+            .collect();
+        assert!(
+            bottom_row.contains("html-ls") && bottom_row.contains("emmet"),
+            "expected custom display_name in lualine, got: {bottom_row:?}"
+        );
+        assert!(
+            !bottom_row.contains("vscode-html-language-server"),
+            "did not expect raw binary name in lualine, got: {bottom_row:?}"
+        );
+
+        // 2. `:LspInfo` opens a visible centered popup even when `hide_cmdline = true`,
+        //    displaying custom display names, active state, and command paths.
+        ed.execute_ex_command("LspInfo").await;
+        assert!(
+            matches!(ed.overlay, Some(Overlay::Popup { ref title, .. }) if title == "LSP Info"),
+            "expected LSP Info popup overlay, got: {:?}",
+            ed.overlay
+        );
+        let mut popup_surface = Surface::new(100, 20);
+        let _ = ed.render(&mut popup_surface);
+        let screen: String = (0..20)
+            .map(|y| {
+                (0..100)
+                    .map(|x| popup_surface.cell_at(x, y).unwrap().ch)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("LSP Info"),
+            "popup title missing:\n{screen}"
+        );
+        assert!(screen.contains("html-ls"), "html-ls missing:\n{screen}");
+        assert!(screen.contains("emmet"), "emmet missing:\n{screen}");
+        assert!(
+            screen.contains("[active]"),
+            "active status missing:\n{screen}"
+        );
+        assert!(
+            screen.contains("vscode-html-language-server"),
+            "command path missing:\n{screen}"
+        );
+
+        // 3. Pressing `q` dismisses the `:LspInfo` popup.
+        send_keys(&mut ed, &[key('q')]).await;
+        assert!(ed.overlay.is_none());
+
+        // 4. `:lsp info` alias also opens the popup and `Esc` dismisses it.
+        ed.execute_ex_command("lsp info").await;
+        assert!(
+            matches!(ed.overlay, Some(Overlay::Popup { ref title, .. }) if title == "LSP Info")
+        );
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.overlay.is_none());
+
+        // 5. `:LspRestart` reports custom display_names in status_message.
+        ed.execute_ex_command("LspRestart").await;
+        assert!(
+            ed.status_message.contains("html-ls") && ed.status_message.contains("emmet"),
+            "expected display names in restart message, got: {}",
+            ed.status_message
+        );
     }
 }

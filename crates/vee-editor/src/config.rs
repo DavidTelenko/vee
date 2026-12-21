@@ -714,6 +714,9 @@ pub struct LspServerConfig {
     /// Optional explicit server identifier (defaults to named table key or binary basename).
     #[serde(default)]
     pub name: Option<String>,
+    /// Optional display label shown in lualine, `:LspInfo`, and `:LspRestart` (defaults to binary basename).
+    #[serde(default)]
+    pub display_name: Option<String>,
     /// Binary name (resolved via `lsp.bin_dirs` then `PATH`) or explicit path (supports `~/...`).
     pub command: String,
     #[serde(default)]
@@ -753,7 +756,7 @@ pub struct ResolvedLspServer {
     pub id: String,
     /// Resolved executable path (from explicit path, `bin_dirs` such as Mason, or bare command for `PATH`).
     pub command: PathBuf,
-    /// Display name (basename of the binary, e.g. `rust-analyzer`).
+    /// Display name (configured `display_name`, or basename of the binary, e.g. `rust-analyzer`).
     pub display_name: String,
     pub args: Vec<String>,
     pub root_markers: Vec<String>,
@@ -850,6 +853,7 @@ impl LspConfig {
                 lang.to_string(),
                 LspServerConfig {
                     name: None,
+                    display_name: None,
                     command: cmd.to_string(),
                     args: args.iter().map(|a| (*a).to_string()).collect(),
                     enabled: true,
@@ -891,11 +895,18 @@ impl LspConfig {
 
     fn build_resolved(&self, spec: &LspServerConfig, named_key: Option<&str>) -> ResolvedLspServer {
         let resolved_cmd = self.resolve_binary(&spec.command);
-        let display_name = resolved_cmd
+        let binary_name = resolved_cmd
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&spec.command)
             .to_string();
+        let display_name = spec
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| binary_name.clone());
         let id = spec
             .name
             .as_deref()
@@ -903,7 +914,7 @@ impl LspConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| named_key.map(str::to_string))
-            .unwrap_or_else(|| display_name.clone());
+            .unwrap_or(binary_name);
         ResolvedLspServer {
             id,
             command: resolved_cmd,
@@ -975,6 +986,7 @@ impl LspConfig {
             {
                 let spec = LspServerConfig {
                     name: None,
+                    display_name: None,
                     command: cmd.clone(),
                     args: entry.lsp_args.clone(),
                     enabled: true,
@@ -2190,6 +2202,62 @@ enabled = false
         let plain_servers = cfg.lsp.resolve_servers_for_buffer(None, &langs);
         assert_eq!(plain_servers.len(), 1);
         assert_eq!(plain_servers[0].id, "cspell");
+    }
+
+    #[test]
+    fn lsp_config_custom_display_name_preserves_server_id() {
+        let toml_src = r#"
+[lsp.servers.rust]
+command = "rust-analyzer"
+display_name = "  ra  "
+
+[lsp.servers.lua]
+command = "lua-language-server"
+display_name = "   "
+
+[[lsp.servers.html]]
+command = "vscode-html-language-server"
+args = ["--stdio"]
+display_name = "html-ls"
+
+[[lsp.servers.html]]
+command = "emmet-language-server"
+args = ["--stdio"]
+display_name = "emmet"
+
+[lsp.servers.cspell]
+command = "cspell-lsp"
+args = ["--stdio"]
+filetypes = ["*"]
+display_name = "spell"
+"#;
+        let cfg = EditorConfig::from_toml_str(toml_src).unwrap();
+        let langs = LanguagesConfig::default();
+
+        // Single server: trimmed custom display_name, id stays binary basename
+        let rust = cfg.lsp.resolve_server("rust", &langs).unwrap();
+        assert_eq!(rust.display_name, "ra");
+        assert_eq!(rust.id, "rust-analyzer");
+
+        // Blank/whitespace display_name falls back to binary basename
+        let lua = cfg.lsp.resolve_server("lua", &langs).unwrap();
+        assert_eq!(lua.display_name, "lua-language-server");
+        assert_eq!(lua.id, "lua-language-server");
+
+        // Multi-server array + named wildcard server
+        let html_servers = cfg.lsp.resolve_servers("html", &langs);
+        let pairs: Vec<(&str, &str)> = html_servers
+            .iter()
+            .map(|s| (s.id.as_str(), s.display_name.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("vscode-html-language-server", "html-ls"),
+                ("emmet-language-server", "emmet"),
+                ("cspell", "spell"),
+            ]
+        );
     }
 
     #[cfg(windows)]

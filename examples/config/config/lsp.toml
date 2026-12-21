@@ -1,18 +1,22 @@
 # Language Server Protocol configuration.
-# Override any server's `command` (name or explicit path, supports `~/...`), `args`, or `enabled`.
+# Override any server's `command` (name or explicit path, supports `~/...`), `args`,
+# `display_name` (shown in lualine and `:LspInfo`), or `enabled`.
 # Multiple concurrent servers per language are supported in two ways:
 #   1. Array of tables under the same language:
 #        [[lsp.servers.html]]
 #        command = "vscode-html-language-server"
 #        args = ["--stdio"]
+#        display_name = "html-ls"
 #
 #        [[lsp.servers.html]]
 #        command = "emmet-language-server"
 #        args = ["--stdio"]
+#        display_name = "emmet"
 #   2. Named server with explicit `filetypes` (supports "*" to attach to all buffers):
 #        [lsp.servers.emmet]
 #        command = "emmet-language-server"
 #        args = ["--stdio"]
+#        display_name = "emmet"
 #        filetypes = ["html", "css", "tsx", "svelte"]
 [lsp]
 enabled = true

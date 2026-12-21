@@ -127,3 +127,4 @@
 - [x] fix: fuzzy finder in large (e.g `~`) directories freak out (that does not happen in nvim). It shows mojibake (don't try to preview binaries) and loads really slow.
 - [x] fix: ensure that buffers of removed oil entries are removed as well, I should not be able to `alt+o` into the buffer of a dead directory or file.
 - [x] feat: let multiple lsp servers be configured and run at the same time.
+- [x] feat: support `display_name` in `lsp.toml` and fix `:LspInfo` (`:lsp info`) to render a floating popup overlay.

@@ -3438,7 +3438,10 @@ const GRAPPLE_SUBCOMMANDS: &[(&str, &str)] = &[
     ("prune", "Remove tags pointing to deleted files"),
 ];
 
-const LSP_SUBCOMMANDS: &[(&str, &str)] = &[("restart", "Restart LSP server for current buffer")];
+const LSP_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("info", "Show active LSP servers"),
+    ("restart", "Restart LSP server for current buffer"),
+];
 
 fn complete_fs_paths(
     workspace_root: &Path,
