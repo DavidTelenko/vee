@@ -1325,27 +1325,15 @@ impl Editor {
         }
     }
 
-    /// Initializes `FffEngine` for `root`, returning a friendly error message when refused
-    /// (e.g. filesystem root `/` or home directory `~`, matching `fff.nvim`).
+    /// Initializes `FffEngine` for `root` (including `~` and `/` with broad-root optimizations).
     fn init_fff_engine(root: &Path) -> (Option<FffEngine>, Option<String>) {
         let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
         match FffEngine::new(root, db_dir.as_deref()) {
             Ok(engine) => (Some(engine), None),
-            Err(err) => {
-                let raw = err.to_string();
-                let friendly = if raw.contains("FilesystemRoot")
-                    || raw.contains("home directory")
-                    || raw.contains("filesystem root")
-                {
-                    format!(
-                        "Refusing to index {} (too large, matching fff.nvim). Open a subdirectory or press `~` in Oil to cd.",
-                        root.display()
-                    )
-                } else {
-                    format!("Finder unavailable for {}: {raw}", root.display())
-                };
-                (None, Some(friendly))
-            }
+            Err(err) => (
+                None,
+                Some(format!("Finder unavailable for {}: {err}", root.display())),
+            ),
         }
     }
 
@@ -26891,25 +26879,48 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         assert!(ed.finder.is_none());
         assert_eq!(ed.buffers.len(), buf_count_before);
 
-        // 2. Home directory refuses cleanly with notification and recovers on `set_workspace_root`
+        // 2. Home directory (`~`) and filesystem root (`/`) both initialize cleanly without refusal
         if let Some(home) = crate::config::home_dir() {
-            let mut home_ed = Editor::new(home, cfg, LanguagesConfig::default(), true);
-            assert!(home_ed.fff.is_none());
-            assert!(home_ed.fff_init_error.is_some());
+            let mut home_ed = Editor::new(home, cfg.clone(), LanguagesConfig::default(), true);
+            assert!(
+                home_ed.fff.is_some(),
+                "home directory ~ must be supported by finder: {:?}",
+                home_ed.fff_init_error
+            );
+            assert!(home_ed.fff_init_error.is_none());
             home_ed.open_finder(PickerKind::FindFiles);
             assert!(
-                home_ed.finder.is_none(),
-                "finder should not open empty when root was refused"
+                home_ed.finder.is_some(),
+                "finder must open cleanly in home directory ~"
             );
-            assert!(
-                !home_ed.active_notification_toasts().is_empty(),
-                "refusal should notify the user"
-            );
+            send_keys(&mut home_ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
 
-            // Moving workspace root to a project directory re-enables fff
+            // Moving workspace root to a project directory keeps fff active
             home_ed.set_workspace_root(dir.path().to_path_buf());
             assert!(home_ed.fff.is_some());
             assert!(home_ed.fff_init_error.is_none());
+        }
+
+        #[cfg(unix)]
+        {
+            let mut root_ed = Editor::new(
+                PathBuf::from("/"),
+                cfg,
+                LanguagesConfig::default(),
+                true,
+            );
+            assert!(
+                root_ed.fff.is_some(),
+                "filesystem root / must be supported by finder: {:?}",
+                root_ed.fff_init_error
+            );
+            assert!(root_ed.fff_init_error.is_none());
+            root_ed.open_finder(PickerKind::FindFiles);
+            assert!(
+                root_ed.finder.is_some(),
+                "finder must open cleanly in filesystem root /"
+            );
+            send_keys(&mut root_ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         }
     }
 

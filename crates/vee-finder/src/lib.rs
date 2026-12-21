@@ -1,11 +1,16 @@
+use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use fff_search::file_picker::FilePicker;
 use fff_search::frecency::FrecencyTracker;
 use fff_search::grep::{GrepMode, GrepSearchOptions};
 use fff_search::query_tracker::QueryTracker;
+use fff_search::types::ContentCacheBudget;
 use fff_search::{
     FFFMode, FilePickerOptions, FuzzySearchOptions, PaginationArgs, QueryParser, SharedFilePicker,
     SharedFrecency, SharedQueryTracker,
@@ -118,12 +123,486 @@ fn compute_frecency(
     }
 }
 
-/// Persistent pre-indexed finder engine built directly on `fff-search`.
+const MAX_BROAD_ROOT_FILES: usize = 250_000;
+const BROAD_ROOT_BATCH_SIZE: usize = 512;
+const BROAD_ROOT_GREP_BUDGET_MS: u64 = 80;
+const BROAD_ROOT_MAX_GREP_FILE_SIZE: u64 = 2 * 1024 * 1024;
+const BROAD_ROOT_MAX_MATCHES_PER_FILE: usize = 50;
+
+/// Returns `true` when `path` is a filesystem root (`/` or `C:\`).
+fn is_fs_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// Returns `true` when `path` matches the current user's home directory (`~`).
+fn is_home_dir(path: &Path) -> bool {
+    let home_os = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let Some(home) = home_os.map(PathBuf::from) else {
+        return false;
+    };
+    let canon_home = home.canonicalize().unwrap_or(home);
+    path == canon_home
+}
+
+#[derive(Debug, Clone)]
+struct BroadEntry {
+    rel: String,
+    rel_lower: String,
+    basename_start: usize,
+    is_binary: bool,
+}
+
+/// Lightweight, virtual-FS-safe background BFS index used for filesystem roots (`/`, `C:\`)
+/// where walking `/proc`, `/sys`, `/dev`, or registering recursive OS watchers would stall.
+struct BroadRootIndex {
+    root: PathBuf,
+    entries: Arc<RwLock<Vec<BroadEntry>>>,
+    is_scanning: Arc<AtomicBool>,
+    scanned_count: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    done_signal: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for BroadRootIndex {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn should_prune_broad_dir(rel: &str, name: &str, depth: usize) -> bool {
+    // Top-level virtual/kernel/mount filesystems
+    if depth == 1
+        && matches!(
+            name,
+            "proc"
+                | "sys"
+                | "dev"
+                | "run"
+                | "lost+found"
+                | "mnt"
+                | "media"
+                | "snap"
+                | "Volumes"
+                | "System"
+                | "$Recycle.Bin"
+                | "System Volume Information"
+        )
+    {
+        return true;
+    }
+
+    // Heavy VCS / cache / build / container directories anywhere
+    if matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+            | ".cache"
+            | ".cargo"
+            | ".rustup"
+            | ".gradle"
+            | ".m2"
+            | ".npm"
+            | ".pub-cache"
+            | "WinSxS"
+    ) {
+        return true;
+    }
+
+    // Skip deeper hidden directories (keeping top-level dot-config dirs like `~/.config` reachable)
+    if depth > 2 && name.starts_with('.') {
+        return true;
+    }
+
+    let rel_norm = rel.trim_matches('/');
+    matches!(
+        rel_norm,
+        "var/cache"
+            | "var/lib/docker"
+            | "var/lib/containerd"
+            | "var/log"
+            | "var/tmp"
+            | "tmp"
+            | "target/debug"
+            | "target/release"
+            | "target/rust-analyzer"
+            | "target/criterion"
+    ) || rel_norm.ends_with("/target/debug")
+        || rel_norm.ends_with("/target/release")
+        || rel_norm.ends_with("/go/pkg/mod")
+        || rel_norm.ends_with("/.local/state")
+        || rel_norm.ends_with("/.local/share/Trash")
+}
+
+impl BroadRootIndex {
+    fn spawn(root: PathBuf) -> Self {
+        let entries = Arc::new(RwLock::new(Vec::new()));
+        let is_scanning = Arc::new(AtomicBool::new(true));
+        let scanned_count = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let t_root = root.clone();
+        let t_entries = Arc::clone(&entries);
+        let t_scanning = Arc::clone(&is_scanning);
+        let t_count = Arc::clone(&scanned_count);
+        let t_cancel = Arc::clone(&cancel);
+        let t_done = Arc::clone(&done_signal);
+
+        let _ = std::thread::Builder::new()
+            .name("vee-broad-finder".into())
+            .spawn(move || {
+                Self::walk_bfs(
+                    &t_root,
+                    &t_entries,
+                    &t_count,
+                    &t_cancel,
+                    MAX_BROAD_ROOT_FILES,
+                );
+                t_scanning.store(false, Ordering::Release);
+                let (lock, cvar) = &*t_done;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
+            });
+
+        Self {
+            root,
+            entries,
+            is_scanning,
+            scanned_count,
+            cancel,
+            done_signal,
+        }
+    }
+
+    fn walk_bfs(
+        root: &Path,
+        entries: &Arc<RwLock<Vec<BroadEntry>>>,
+        scanned_count: &Arc<AtomicUsize>,
+        cancel: &Arc<AtomicBool>,
+        max_files: usize,
+    ) {
+        let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+        queue.push_back((root.to_path_buf(), String::new(), 0));
+        let mut batch: Vec<BroadEntry> = Vec::with_capacity(BROAD_ROOT_BATCH_SIZE);
+        let mut total = 0usize;
+
+        while let Some((dir, rel_prefix, depth)) = queue.pop_front() {
+            if cancel.load(Ordering::Relaxed) || total >= max_files {
+                break;
+            }
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for dirent in read_dir.flatten() {
+                if cancel.load(Ordering::Relaxed) || total >= max_files {
+                    break;
+                }
+                let Ok(ft) = dirent.file_type() else {
+                    continue;
+                };
+                // Never follow symlinks to avoid cycles across system mounts.
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name_os = dirent.file_name();
+                let name = name_os.to_string_lossy();
+                let rel = if rel_prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+
+                if ft.is_dir() {
+                    if !should_prune_broad_dir(&rel, &name, depth + 1) {
+                        queue.push_back((dirent.path(), rel, depth + 1));
+                    }
+                } else if ft.is_file() {
+                    let path = dirent.path();
+                    let is_binary = is_known_binary_path(&path);
+                    let rel_lower = rel.to_ascii_lowercase();
+                    let basename_start = rel_lower.rfind('/').map_or(0, |i| i + 1);
+                    batch.push(BroadEntry {
+                        rel,
+                        rel_lower,
+                        basename_start,
+                        is_binary,
+                    });
+                    total += 1;
+                    scanned_count.store(total, Ordering::Relaxed);
+                    if batch.len() >= BROAD_ROOT_BATCH_SIZE {
+                        if let Ok(mut guard) = entries.write() {
+                            guard.append(&mut batch);
+                        } else {
+                            batch.clear();
+                        }
+                    }
+                }
+            }
+        }
+        if !batch.is_empty()
+            && let Ok(mut guard) = entries.write()
+        {
+            guard.append(&mut batch);
+        }
+    }
+
+    fn wait_for_initial_scan(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.done_signal;
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        if *guard {
+            return true;
+        }
+        cvar.wait_timeout_while(guard, timeout, |done| !*done)
+            .map(|(g, _)| *g)
+            .unwrap_or(false)
+    }
+
+    fn scan_progress(&self) -> (bool, usize) {
+        (
+            self.is_scanning.load(Ordering::Acquire),
+            self.scanned_count.load(Ordering::Relaxed),
+        )
+    }
+
+    fn find_files(&self, query_str: &str, limit: usize) -> Vec<PickerItem> {
+        let Ok(guard) = self.entries.read() else {
+            return Vec::new();
+        };
+        let q = query_str.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return guard
+                .iter()
+                .take(limit)
+                .map(|e| self.entry_to_picker_item(e))
+                .collect();
+        }
+        let needle: Vec<u8> = q.bytes().collect();
+        let mut scored: Vec<(i64, usize)> = Vec::new();
+        for (idx, e) in guard.iter().enumerate() {
+            if let Some(score) = fuzzy_path_score(&e.rel_lower, e.basename_start, &needle) {
+                scored.push((score, idx));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, idx)| self.entry_to_picker_item(&guard[idx]))
+            .collect()
+    }
+
+    fn entry_to_picker_item(&self, e: &BroadEntry) -> PickerItem {
+        PickerItem {
+            display: e.rel.clone(),
+            path: Some(self.root.join(&e.rel)),
+            relative_path: Some(e.rel.clone()),
+            line: None,
+            col: None,
+            line_content: None,
+            match_ranges: Vec::new(),
+            buffer_id: None,
+            preview_override: None,
+            git_status: None,
+            frecency: None,
+            is_binary: e.is_binary,
+        }
+    }
+
+    fn live_grep_with_mode(
+        &self,
+        query_str: &str,
+        mode: FinderGrepMode,
+        limit: usize,
+    ) -> (Vec<PickerItem>, Option<String>) {
+        let trimmed = query_str.trim();
+        if trimmed.is_empty() {
+            return (Vec::new(), None);
+        }
+        let mut fallback_err = None;
+        let compiled_regex = if mode == FinderGrepMode::Regex {
+            match regex::RegexBuilder::new(trimmed)
+                .case_insensitive(!trimmed.chars().any(char::is_uppercase))
+                .build()
+            {
+                Ok(re) => Some(re),
+                Err(e) => {
+                    fallback_err = Some(e.to_string());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let query_lower = trimmed.to_ascii_lowercase();
+        let fuzzy_needle: Vec<char> = query_lower.chars().collect();
+        let deadline = Instant::now() + Duration::from_millis(BROAD_ROOT_GREP_BUDGET_MS);
+
+        // Snapshot non-binary candidate relative paths quickly so we don't hold the read lock during I/O.
+        let candidates: Vec<String> = {
+            let Ok(guard) = self.entries.read() else {
+                return (Vec::new(), fallback_err);
+            };
+            guard
+                .iter()
+                .filter(|e| !e.is_binary)
+                .map(|e| e.rel.clone())
+                .collect()
+        };
+
+        let mut results = Vec::new();
+        let mut sniff = vec![0u8; MAX_SNIFF_BYTES];
+        for rel in candidates {
+            if results.len() >= limit || Instant::now() >= deadline {
+                break;
+            }
+            let full = self.root.join(&rel);
+            let Ok(meta) = std::fs::metadata(&full) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > BROAD_ROOT_MAX_GREP_FILE_SIZE {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&full) else {
+                continue;
+            };
+            let Ok(n) = file.read(&mut sniff) else {
+                continue;
+            };
+            if n == 0 || is_binary_bytes(&sniff[..n]) {
+                continue;
+            }
+            let mut content_bytes = Vec::with_capacity(meta.len() as usize);
+            content_bytes.extend_from_slice(&sniff[..n]);
+            if (n as u64) < meta.len() && file.read_to_end(&mut content_bytes).is_err() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&content_bytes) else {
+                continue;
+            };
+
+            let mut file_matches = 0usize;
+            for (line_idx, line) in text.lines().enumerate() {
+                if results.len() >= limit
+                    || file_matches >= BROAD_ROOT_MAX_MATCHES_PER_FILE
+                    || Instant::now() >= deadline
+                {
+                    break;
+                }
+                let ranges = if let Some(re) = &compiled_regex {
+                    re.find_iter(line)
+                        .map(|m| (m.start(), m.end()))
+                        .collect::<Vec<_>>()
+                } else if mode == FinderGrepMode::Fuzzy {
+                    fuzzy_line_match_ranges(line, &fuzzy_needle)
+                } else {
+                    plain_line_match_ranges(line, &query_lower)
+                };
+                if ranges.is_empty() {
+                    continue;
+                }
+                let col = ranges[0].0;
+                let snippet = line.trim();
+                results.push(PickerItem {
+                    display: format!("{rel}:{}: {snippet}", line_idx + 1),
+                    path: Some(full.clone()),
+                    relative_path: Some(rel.clone()),
+                    line: Some(line_idx),
+                    col: Some(col),
+                    line_content: Some(line.to_string()),
+                    match_ranges: ranges,
+                    buffer_id: None,
+                    preview_override: None,
+                    git_status: None,
+                    frecency: None,
+                    is_binary: false,
+                });
+                file_matches += 1;
+            }
+        }
+        (results, fallback_err)
+    }
+}
+
+fn fuzzy_path_score(rel_lower: &str, basename_start: usize, needle: &[u8]) -> Option<i64> {
+    let hay = rel_lower.as_bytes();
+    let mut ni = 0usize;
+    let mut score = 0i64;
+    let mut consecutive = 0i64;
+    let mut prev_matched = false;
+    for (hi, &b) in hay.iter().enumerate() {
+        if ni < needle.len() && b == needle[ni] {
+            ni += 1;
+            consecutive = if prev_matched { consecutive + 1 } else { 1 };
+            prev_matched = true;
+            score += 10 + consecutive * 6;
+            if hi >= basename_start {
+                score += 8;
+            }
+            if hi == 0 || hi == basename_start || matches!(hay[hi - 1], b'/' | b'_' | b'-' | b'.') {
+                score += 12;
+            }
+        } else {
+            prev_matched = false;
+        }
+    }
+    if ni == needle.len() {
+        Some(score - hay.len() as i64)
+    } else {
+        None
+    }
+}
+
+fn plain_line_match_ranges(line: &str, query_lower: &str) -> Vec<(usize, usize)> {
+    let lower = line.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(query_lower) {
+        let s = start + rel;
+        let e = s + query_lower.len();
+        if e <= line.len() && line.is_char_boundary(s) && line.is_char_boundary(e) {
+            out.push((s, e));
+        }
+        start = e.max(start + 1);
+        if start >= lower.len() {
+            break;
+        }
+    }
+    out
+}
+
+fn fuzzy_line_match_ranges(line: &str, needle: &[char]) -> Vec<(usize, usize)> {
+    let mut ni = 0usize;
+    let mut out = Vec::new();
+    for (byte_idx, ch) in line.char_indices() {
+        if ni < needle.len() && ch.to_ascii_lowercase() == needle[ni] {
+            out.push((byte_idx, byte_idx + ch.len_utf8()));
+            ni += 1;
+        }
+    }
+    if ni == needle.len() { out } else { Vec::new() }
+}
+
+enum EngineBackend {
+    Fff {
+        shared_picker: SharedFilePicker,
+        shared_frecency: SharedFrecency,
+        shared_query_tracker: SharedQueryTracker,
+    },
+    BroadRoot(BroadRootIndex),
+}
+
+/// Persistent pre-indexed finder engine built on `fff-search` (with optimized settings
+/// for home directory `~` and a virtual-FS-safe BFS index for filesystem roots `/`).
 pub struct FffEngine {
     pub root: PathBuf,
-    shared_picker: SharedFilePicker,
-    shared_frecency: SharedFrecency,
-    shared_query_tracker: SharedQueryTracker,
+    backend: EngineBackend,
 }
 
 impl FffEngine {
@@ -132,6 +611,20 @@ impl FffEngine {
             .as_ref()
             .canonicalize()
             .unwrap_or_else(|_| root.as_ref().to_path_buf());
+        if !root.exists() {
+            return Err(anyhow!("Finder root does not exist: {}", root.display()));
+        }
+
+        // Filesystem root (`/` or `C:\`): use bounded virtual-FS-safe BFS index so `/proc`, `/sys`,
+        // `/dev`, and recursive OS watchers never stall or exhaust inotify limits.
+        if is_fs_root(&root) {
+            return Ok(Self {
+                root: root.clone(),
+                backend: EngineBackend::BroadRoot(BroadRootIndex::spawn(root)),
+            });
+        }
+
+        let broad_home = is_home_dir(&root);
         let shared_picker = SharedFilePicker::default();
         let shared_frecency = SharedFrecency::default();
         let shared_query_tracker = SharedQueryTracker::default();
@@ -152,6 +645,13 @@ impl FffEngine {
             FilePickerOptions {
                 base_path: root.to_string_lossy().into_owned(),
                 mode: FFFMode::Neovim,
+                enable_home_dir_scanning: true,
+                enable_fs_root_scanning: true,
+                watch: !broad_home,
+                follow_symlinks: false,
+                enable_mmap_cache: false,
+                enable_content_indexing: false,
+                cache_budget: broad_home.then(|| ContentCacheBudget::with_max_files(0)),
                 ..Default::default()
             },
         )
@@ -159,46 +659,70 @@ impl FffEngine {
 
         Ok(Self {
             root,
-            shared_picker,
-            shared_frecency,
-            shared_query_tracker,
+            backend: EngineBackend::Fff {
+                shared_picker,
+                shared_frecency,
+                shared_query_tracker,
+            },
         })
     }
 
     pub fn wait_for_initial_scan(&self, timeout: Duration) -> bool {
-        self.shared_picker.wait_for_scan(timeout)
+        match &self.backend {
+            EngineBackend::Fff { shared_picker, .. } => shared_picker.wait_for_scan(timeout),
+            EngineBackend::BroadRoot(idx) => idx.wait_for_initial_scan(timeout),
+        }
     }
 
     pub fn wait_for_git_status(&self, timeout: Duration) -> bool {
-        self.shared_picker.wait_for_git_status(timeout)
+        match &self.backend {
+            EngineBackend::Fff { shared_picker, .. } => shared_picker.wait_for_git_status(timeout),
+            EngineBackend::BroadRoot(_) => true,
+        }
     }
 
     /// Returns `(is_scanning, scanned_files_count)` for live scan-progress feedback.
     pub fn scan_progress(&self) -> (bool, usize) {
-        let Ok(picker_guard) = self.shared_picker.read() else {
-            return (false, 0);
-        };
-        let Some(picker) = picker_guard.as_ref() else {
-            return (false, 0);
-        };
-        let p = picker.get_scan_progress();
-        (p.is_scanning, p.scanned_files_count)
+        match &self.backend {
+            EngineBackend::Fff { shared_picker, .. } => {
+                let Ok(picker_guard) = shared_picker.read() else {
+                    return (false, 0);
+                };
+                let Some(picker) = picker_guard.as_ref() else {
+                    return (false, 0);
+                };
+                let p = picker.get_scan_progress();
+                (p.is_scanning, p.scanned_files_count)
+            }
+            EngineBackend::BroadRoot(idx) => idx.scan_progress(),
+        }
     }
 
-    /// Performs fuzzy + frecency + git-status-boosted file search via `fff-search`.
+    /// Performs fuzzy + frecency + git-status-boosted file search.
     pub fn find_files(
         &self,
         query_str: &str,
         current_file: Option<&str>,
         limit: usize,
     ) -> Vec<PickerItem> {
-        let Ok(picker_guard) = self.shared_picker.read() else {
+        let EngineBackend::Fff {
+            shared_picker,
+            shared_query_tracker,
+            ..
+        } = &self.backend
+        else {
+            return match &self.backend {
+                EngineBackend::BroadRoot(idx) => idx.find_files(query_str, limit),
+                EngineBackend::Fff { .. } => unreachable!(),
+            };
+        };
+        let Ok(picker_guard) = shared_picker.read() else {
             return Vec::new();
         };
         let Some(picker) = picker_guard.as_ref() else {
             return Vec::new();
         };
-        let qt_guard = self.shared_query_tracker.read().ok();
+        let qt_guard = shared_query_tracker.read().ok();
 
         let parser = QueryParser::default();
         let query = parser.parse(query_str);
@@ -246,9 +770,8 @@ impl FffEngine {
             .collect()
     }
 
-    /// Performs SIMD-accelerated live grep across indexed files via `fff-search`
-    /// using the selected [`FinderGrepMode`] (`Plain`, `Regex`, or `Fuzzy`).
-    /// Returns `(matches, regex_fallback_error)`.
+    /// Performs live grep across indexed files using the selected [`FinderGrepMode`]
+    /// (`Plain`, `Regex`, or `Fuzzy`). Returns `(matches, regex_fallback_error)`.
     pub fn live_grep_with_mode(
         &self,
         query_str: &str,
@@ -258,7 +781,13 @@ impl FffEngine {
         if query_str.trim().is_empty() {
             return (Vec::new(), None);
         }
-        let Ok(picker_guard) = self.shared_picker.read() else {
+        let EngineBackend::Fff { shared_picker, .. } = &self.backend else {
+            return match &self.backend {
+                EngineBackend::BroadRoot(idx) => idx.live_grep_with_mode(query_str, mode, limit),
+                EngineBackend::Fff { .. } => unreachable!(),
+            };
+        };
+        let Ok(picker_guard) = shared_picker.read() else {
             return (Vec::new(), None);
         };
         let Some(picker) = picker_guard.as_ref() else {
@@ -321,7 +850,7 @@ impl FffEngine {
         (items, fallback_err)
     }
 
-    /// Performs SIMD-accelerated plain-text live grep across indexed files via `fff-search`.
+    /// Performs plain-text live grep across indexed files.
     pub fn live_grep(&self, query_str: &str, limit: usize) -> Vec<PickerItem> {
         self.live_grep_with_mode(query_str, FinderGrepMode::Plain, limit)
             .0
@@ -329,10 +858,13 @@ impl FffEngine {
 
     /// Records file access into LMDB frecency tracker so frequently opened files rank higher.
     pub fn record_file_open(&self, path: &Path) {
-        if let Ok(guard) = self.shared_frecency.read() {
-            if let Some(frec) = guard.as_ref() {
-                let _ = frec.track_access(path);
-            }
+        if let EngineBackend::Fff {
+            shared_frecency, ..
+        } = &self.backend
+            && let Ok(guard) = shared_frecency.read()
+            && let Some(frec) = guard.as_ref()
+        {
+            let _ = frec.track_access(path);
         }
     }
 }
@@ -895,5 +1427,79 @@ mod tests {
         let data = load_preview_data(&make_item(log, false), 50);
         assert_eq!(data.start_line, Some(0));
         assert_eq!(data.lines, vec!["ERROR: boom"]);
+    }
+
+    #[test]
+    fn broad_root_index_prunes_virtual_fs_and_supports_find_and_grep() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // Simulated virtual / heavy dirs that must be pruned
+        std::fs::create_dir_all(root.join("proc/123")).unwrap();
+        std::fs::write(root.join("proc/123/cmdline"), "should_be_pruned\n").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "should_be_pruned\n").unwrap();
+
+        // Real files that must be indexed and searchable
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(root.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
+        std::fs::create_dir_all(root.join("opt/app")).unwrap();
+        std::fs::write(root.join("opt/app/config.toml"), "needle = \"found_123\"\n").unwrap();
+        std::fs::write(root.join("opt/app/blob.png"), b"\x89PNG\r\n\x1a\n\x00\x00").unwrap();
+
+        let idx = BroadRootIndex::spawn(root.to_path_buf());
+        assert!(idx.wait_for_initial_scan(Duration::from_secs(5)));
+
+        let all = idx.find_files("", 50);
+        assert!(all.iter().any(|i| i.display == "etc/hosts"));
+        assert!(all.iter().any(|i| i.display == "opt/app/config.toml"));
+        assert!(!all.iter().any(|i| i.display.starts_with("proc/")));
+        assert!(!all.iter().any(|i| i.display.starts_with("node_modules/")));
+
+        // Fuzzy search ranks matching basename
+        let hits = idx.find_files("cfg", 10);
+        assert_eq!(
+            hits.first().map(|i| i.display.as_str()),
+            Some("opt/app/config.toml")
+        );
+
+        // Live grep plain, regex, and invalid-regex fallback; skips binaries
+        let (plain, err) = idx.live_grep_with_mode("found_123", FinderGrepMode::Plain, 10);
+        assert!(err.is_none());
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].relative_path.as_deref(), Some("opt/app/config.toml"));
+
+        let (rx, err) = idx.live_grep_with_mode(r"found_\d+", FinderGrepMode::Regex, 10);
+        assert!(err.is_none());
+        assert_eq!(rx.len(), 1);
+
+        let (_, bad_err) = idx.live_grep_with_mode("[invalid", FinderGrepMode::Regex, 10);
+        assert!(bad_err.is_some());
+    }
+
+    #[test]
+    fn fff_engine_accepts_home_and_filesystem_root_without_refusal() {
+        // Home directory initializes cleanly without error
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && home.is_dir()
+        {
+            let eng = FffEngine::new(&home, None);
+            assert!(
+                eng.is_ok(),
+                "FffEngine must accept home directory ~, got: {:?}",
+                eng.err()
+            );
+        }
+
+        // Filesystem root `/` initializes cleanly using BroadRootIndex and drops cleanly
+        #[cfg(unix)]
+        {
+            let eng = FffEngine::new("/", None);
+            assert!(
+                eng.is_ok(),
+                "FffEngine must accept filesystem root /, got: {:?}",
+                eng.err()
+            );
+        }
     }
 }

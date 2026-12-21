@@ -2,8 +2,6 @@
 
 ## High
 
-- [ ] feat: remove the hard limitation of `~` and `/` directories for fuzzy finder. It works fine if optimized.
-
 ## Medium
 
 - [ ] fix: tsc lsp does not work properly, ensure LSP works for all supported languages.

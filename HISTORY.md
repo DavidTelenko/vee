@@ -136,3 +136,4 @@
 - [x] feat: implement `:sort` command.
 - [x] feat: ensure `:sort` and `:s` work in visual mode. grill-me.
 - [x] feat: implement autotag feature toggleable in settings, when it's active it'll automatically close tags for me in languages with tags (html, xml, svg, tsx, jsx).
+- [x] feat: remove the hard limitation of `~` and `/` directories for fuzzy finder. It works fine if optimized.
