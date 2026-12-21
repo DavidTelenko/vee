@@ -1,6 +1,5 @@
 # TODO
 
-- [ ] fix: ensure that buffers of removed oil entries are removed as well, I should not be able to `alt+o` into the buffer of a dead directory or file.
 - [ ] feat: let multiple lsp servers be configured and run at the same time.
 
 - [ ] refactor: ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults.

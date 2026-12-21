@@ -1640,6 +1640,65 @@ impl Editor {
         }
     }
 
+    /// Returns `true` if `candidate` matches `target` or (when `include_descendants` is true)
+    /// lies underneath `target`, checking both raw and lexically normalized forms.
+    fn path_matches_deleted(
+        candidate: &Path,
+        deleted_forms: &[PathBuf],
+        include_descendants: bool,
+    ) -> bool {
+        let cand_norm = normalize_lexical_path(candidate);
+        deleted_forms.iter().any(|del| {
+            candidate == del
+                || cand_norm == *del
+                || (include_descendants
+                    && (candidate.strip_prefix(del).is_ok() || cand_norm.strip_prefix(del).is_ok()))
+        })
+    }
+
+    /// Closes and purges open file, directory Oil, and archive Oil buffers for entries
+    /// deleted by `FsOp::Delete` so `Alt+o`/`Ctrl+o` can never revisit dead buffers.
+    fn remove_deleted_buffers(&mut self, ops: &[FsOp]) {
+        let mut to_remove: Vec<BufferId> = Vec::new();
+        for op in ops {
+            let FsOp::Delete { path, is_dir } = op else {
+                continue;
+            };
+            let mut deleted_forms = vec![path.clone(), normalize_lexical_path(path)];
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                && let Ok(canon_parent) = parent.canonicalize()
+            {
+                let via_canon = canon_parent.join(name);
+                deleted_forms.push(normalize_lexical_path(&via_canon));
+                deleted_forms.push(via_canon);
+            }
+            for (&bid, buf) in &self.buffers {
+                if to_remove.contains(&bid) {
+                    continue;
+                }
+                let matched = match &buf.kind {
+                    BufferKind::File(p) => Self::path_matches_deleted(p, &deleted_forms, *is_dir),
+                    BufferKind::Oil(dir) => {
+                        if let Some(av) = self.archive_views.get(&bid) {
+                            Self::path_matches_deleted(&av.archive_path, &deleted_forms, *is_dir)
+                        } else {
+                            Self::path_matches_deleted(dir, &deleted_forms, *is_dir)
+                        }
+                    }
+                    _ => false,
+                };
+                if matched {
+                    to_remove.push(bid);
+                }
+            }
+        }
+        for bid in to_remove {
+            if self.buffers.contains_key(&bid) {
+                self.close_and_purge_buffer(bid);
+            }
+        }
+    }
+
     /// Refreshes all open oil buffers from disk and marks them clean (mirrors `rerender_all_oil_buffers`).
     fn refresh_all_oil_buffers(&mut self) {
         let oil_ids: Vec<BufferId> = self
@@ -3929,6 +3988,7 @@ impl Editor {
                             self.status_message =
                                 format!("oil: applied {} filesystem operation(s)", ops.len());
                             self.update_moved_buffers(&ops);
+                            self.remove_deleted_buffers(&ops);
                             self.refresh_all_oil_buffers();
                         }
                         Err(e) => {
@@ -14533,50 +14593,9 @@ impl Editor {
         })
     }
 
-    /// Deletes (closes) the active buffer or the buffer specified by `arg` (`:bd` / `:bdelete`).
-    pub fn delete_buffer(&mut self, arg: &str, force: bool) {
-        let trimmed = arg.trim();
-        let target_id = if trimmed.is_empty() {
-            self.active_buffer
-        } else if let Ok(num) = trimmed.parse::<usize>() {
-            let candidate = BufferId(num);
-            if self.buffers.contains_key(&candidate) {
-                candidate
-            } else {
-                self.status_message = format!("E94: No matching buffer for {trimmed}");
-                return;
-            }
-        } else {
-            let found = self.buffer_order.iter().copied().find(|&id| {
-                self.buffers.get(&id).is_some_and(|b| match &b.kind {
-                    BufferKind::File(p) => {
-                        let s = p.to_string_lossy();
-                        s == trimmed
-                            || p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n == trimmed)
-                            || s.ends_with(trimmed)
-                    }
-                    _ => b.kind.display_name() == trimmed,
-                })
-            });
-            match found {
-                Some(id) => id,
-                None => {
-                    self.status_message = format!("E94: No matching buffer for {trimmed}");
-                    return;
-                }
-            }
-        };
-
-        if !force && self.buffers.get(&target_id).is_some_and(|b| b.dirty) {
-            self.status_message = format!(
-                "E89: No write since last change for buffer {} (add ! to override)",
-                target_id.0
-            );
-            return;
-        }
-
+    /// Closes/replaces any windows showing `target_id` and purges all buffer state,
+    /// including `jumplist` and `buffer_history`.
+    fn close_and_purge_buffer(&mut self, target_id: BufferId) {
         if self.git_editor_sessions.contains_key(&target_id) {
             self.notify_git_editor_session(target_id, 0);
         }
@@ -14635,6 +14654,53 @@ impl Editor {
         self.active_buffer = self.windows.active_window().buffer;
         self.purge_buffer_metadata(target_id);
         self.check_git_index_changed();
+    }
+
+    /// Deletes (closes) the active buffer or the buffer specified by `arg` (`:bd` / `:bdelete`).
+    pub fn delete_buffer(&mut self, arg: &str, force: bool) {
+        let trimmed = arg.trim();
+        let target_id = if trimmed.is_empty() {
+            self.active_buffer
+        } else if let Ok(num) = trimmed.parse::<usize>() {
+            let candidate = BufferId(num);
+            if self.buffers.contains_key(&candidate) {
+                candidate
+            } else {
+                self.status_message = format!("E94: No matching buffer for {trimmed}");
+                return;
+            }
+        } else {
+            let found = self.buffer_order.iter().copied().find(|&id| {
+                self.buffers.get(&id).is_some_and(|b| match &b.kind {
+                    BufferKind::File(p) => {
+                        let s = p.to_string_lossy();
+                        s == trimmed
+                            || p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n == trimmed)
+                            || s.ends_with(trimmed)
+                    }
+                    _ => b.kind.display_name() == trimmed,
+                })
+            });
+            match found {
+                Some(id) => id,
+                None => {
+                    self.status_message = format!("E94: No matching buffer for {trimmed}");
+                    return;
+                }
+            }
+        };
+
+        if !force && self.buffers.get(&target_id).is_some_and(|b| b.dirty) {
+            self.status_message = format!(
+                "E89: No write since last change for buffer {} (add ! to override)",
+                target_id.0
+            );
+            return;
+        }
+
+        self.close_and_purge_buffer(target_id);
         self.status_message = format!("Deleted buffer {}", target_id.0);
     }
 
@@ -25748,6 +25814,96 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             home_ed.set_workspace_root(dir.path().to_path_buf());
             assert!(home_ed.fff.is_some());
             assert!(home_ed.fff_init_error.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_oil_delete_removes_file_dir_nested_buffers_from_history_and_jumplist() {
+        let dir = tempdir().unwrap();
+        let keep_file = dir.path().join("keep.txt");
+        let dead_file = dir.path().join("dead.txt");
+        let dead_dir = dir.path().join("dead_dir");
+        let nested_sub = dead_dir.join("sub");
+        let nested_file = nested_sub.join("deep.txt");
+        std::fs::create_dir_all(&nested_sub).unwrap();
+        std::fs::write(&keep_file, "keep\n").unwrap();
+        std::fs::write(&dead_file, "dead\n").unwrap();
+        std::fs::write(&nested_file, "deep\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        let keep_id = ed.open_path(&keep_file).await.unwrap();
+        let dead_file_id = ed.open_path(&dead_file).await.unwrap();
+        let dead_dir_id = ed.open_oil(&dead_dir, true).unwrap();
+        let nested_sub_id = ed.open_oil(&nested_sub, true).unwrap();
+        let nested_file_id = ed.open_path(&nested_file).await.unwrap();
+        // Also display `dead_file` in a split window to verify split cleanup
+        ed.window_split(
+            SplitDirection::Vertical,
+            SplitPlacement::After,
+            Some(dead_file_id),
+        );
+        let root_oil_id = ed.open_oil(dir.path(), true).unwrap();
+
+        // Remove `dead.txt` and `dead_dir/` lines from the root Oil buffer
+        let filtered: Vec<String> = ed
+            .active()
+            .text()
+            .lines()
+            .filter(|l| !l.contains("dead.txt") && !l.contains("dead_dir"))
+            .map(String::from)
+            .collect();
+        ed.active_mut().set_virtual_content(&filtered.join("\n"));
+        ed.active_mut().dirty = true;
+
+        ed.execute_ex_command("w").await;
+        assert!(ed.pending_oil_ops.is_some());
+        send_keys(&mut ed, &[key('y')]).await;
+
+        assert!(!dead_file.exists());
+        assert!(!dead_dir.exists());
+        assert!(keep_file.exists());
+
+        // All buffers for deleted entries (file, dir, nested dir, nested file) must be purged
+        let dead_ids = [dead_file_id, dead_dir_id, nested_sub_id, nested_file_id];
+        for id in dead_ids {
+            assert!(
+                !ed.buffers.contains_key(&id),
+                "dead buffer {id:?} still exists"
+            );
+            assert!(!ed.oil_views.contains_key(&id));
+            assert!(ed.jumplist.iter().all(|&(b, _)| b != id));
+            assert!(ed.buffer_history.iter().all(|&b| b != id));
+            assert!(!ed.windows.is_buffer_visible(id));
+        }
+        assert!(ed.buffers.contains_key(&keep_id));
+        assert!(ed.buffers.contains_key(&root_oil_id));
+
+        // Navigating back/forward via both Alt+o/i (jump stack) and Ctrl+o/i (buffer stack)
+        // must never revisit any dead buffer.
+        let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        for _ in 0..6 {
+            send_keys(&mut ed, &[alt('o')]).await;
+            assert!(!dead_ids.contains(&ed.active_buffer));
+        }
+        for _ in 0..6 {
+            send_keys(&mut ed, &[alt('i')]).await;
+            assert!(!dead_ids.contains(&ed.active_buffer));
+        }
+        for _ in 0..6 {
+            send_keys(&mut ed, &[ctrl('o')]).await;
+            assert!(!dead_ids.contains(&ed.active_buffer));
+        }
+        for _ in 0..6 {
+            send_keys(&mut ed, &[ctrl('i')]).await;
+            assert!(!dead_ids.contains(&ed.active_buffer));
         }
     }
 }
