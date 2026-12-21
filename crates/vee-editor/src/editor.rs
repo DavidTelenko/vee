@@ -11205,7 +11205,23 @@ impl Editor {
         }
     }
 
-    /// Executes Neovim Ex commands (`:w`, `:q`, `:Oil`, `:Undotree`, `:Git`, `:Format`, `:theme`, etc.).
+    /// Jumps to 1-based line `one_based` (clamped to `1..=line_count`), placing cursors at
+    /// first non-blank (or past Oil's concealed prefix) and recording the origin in the jumplist.
+    fn goto_line_number(&mut self, one_based: usize) {
+        self.record_current_jump();
+        let last_line = self.active().line_count().saturating_sub(1);
+        let target_line = one_based.saturating_sub(1).min(last_line);
+        let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
+        self.move_all_cursors(|rope, _| {
+            if is_oil {
+                rope.line_to_char(target_line) + Self::oil_line_prefix_len(rope, target_line)
+            } else {
+                motion::line_first_non_blank(rope, target_line)
+            }
+        });
+    }
+
+    /// Executes Neovim Ex commands (`:w`, `:q`, `:oil`, `:undotree`, `:git`, `:format`, `:theme`, etc.).
     pub async fn execute_ex_command(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -11217,6 +11233,16 @@ impl Editor {
         // Handle `:!<command>` shell command execution (and `:!!` to repeat last)
         if let Some(shell_raw) = trimmed.strip_prefix('!') {
             self.execute_shell_command(shell_raw).await;
+            return;
+        }
+        // Handle `:<number>` and `:$` go-to-line Ex commands
+        if trimmed == "$" {
+            self.goto_line_number(usize::MAX);
+            return;
+        }
+        if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            let line_num = trimmed.parse::<usize>().unwrap_or(usize::MAX);
+            self.goto_line_number(line_num);
             return;
         }
         // Handle `:%s/pat/rep/g` and `:s/pat/rep/g` regex substitution (used by `<leader>rr`)
@@ -27170,5 +27196,80 @@ display_name = "emmet"
         assert!(ed.cmd_suggestions.iter().any(|s| s.label == "grep"));
         assert!(ed.cmd_suggestions.iter().any(|s| s.label == "buffers"));
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    }
+
+    #[tokio::test]
+    async fn e2e_ex_goto_line_number_and_dollar_with_jumplist() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("lines.txt");
+        std::fs::write(&file, "line1\n  line2\n    line3\nline4\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // `:3` jumps to line 3 (0-based 2) at first non-blank column (col 4)
+        ed.execute_ex_command("3").await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (2, 4)
+        );
+
+        // `Alt+o` jumps back to origin (line 1, col 0)
+        ed.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT))
+            .await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 0)
+        );
+
+        // Out-of-bounds `:9999` clamps to last line (line 4, 0-based 3)
+        ed.execute_ex_command("9999").await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (3, 0)
+        );
+
+        // `:0` clamps to line 1
+        ed.execute_ex_command("0").await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (0, 0)
+        );
+
+        // `:$` jumps to last line
+        ed.execute_ex_command("$").await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (3, 0)
+        );
+
+        // Interactive `:2<CR>` lands on line 2 first non-blank (col 2)
+        send_keys(
+            &mut ed,
+            &[
+                key(':'),
+                key('2'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head),
+            (1, 2)
+        );
     }
 }

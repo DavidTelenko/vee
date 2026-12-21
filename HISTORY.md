@@ -132,3 +132,4 @@
 - [x] fix: prevent oil going to the top from `/` (root). When I press `h` I don't want to land on the `.` after `/` is reached, I just want to stop at `/`.
 - [x] fix: `vat` and `vit` (tag motions) does not seem to work. grill-me
 - [x] refactor: remove capitalized and multiword commands (e.g LspInfo), every command should follow (<command> or <category> <command> or if applicable <category> <command> <subcommand...>)
+- [x] feat: implement `:<number>` command which goes to the line number `<number>`.
