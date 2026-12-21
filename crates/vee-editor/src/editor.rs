@@ -5340,10 +5340,7 @@ impl Editor {
             Pending::Q => {
                 self.pending = Pending::None;
                 if key.code == KeyCode::Char(':') {
-                    self.record_visual_marks();
-                    self.mode = Mode::Normal;
-                    self.active_mut().cursors.collapse_selections();
-                    self.open_command_window(Some("'<,'>"));
+                    self.open_command_window(None);
                 }
                 return;
             }
