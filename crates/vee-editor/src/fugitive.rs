@@ -3417,6 +3417,7 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
     ("quickfix", "Quickfix list commands (open, close, next, prev, ...)"),
     ("qf", "Quickfix list commands (shorthand)"),
     ("trim", "Trim trailing whitespace"),
+    ("sort", "Sort lines (:sort[!] [i][n][u])"),
     ("git", "Open Fugitive status or run git command"),
 ];
 

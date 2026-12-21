@@ -1380,6 +1380,103 @@ pub fn substitute_regex(
     Ok((replaced, count))
 }
 
+/// Options for Vim-style `:sort[!] [i][n][u]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SortOptions {
+    pub reverse: bool,
+    pub ignore_case: bool,
+    pub numeric: bool,
+    pub unique: bool,
+}
+
+/// Extracts the first signed decimal integer (`-?\d+`) from a line for `:sort n`.
+fn extract_first_decimal(s: &str) -> Option<i128> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let neg = bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+        if neg || bytes[i].is_ascii_digit() {
+            let start = i;
+            if neg {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if let Ok(val) = s[start..i].parse::<i128>() {
+                return Some(val);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Sorts `lines` according to Vim `:sort[!] [i][n][u]` rules (stable sort).
+pub fn sort_lines(lines: &[&str], opts: SortOptions) -> Vec<String> {
+    struct Entry<'a> {
+        raw: &'a str,
+        folded: Option<String>,
+        num: Option<i128>,
+    }
+    impl<'a> Entry<'a> {
+        fn key_str(&self) -> &str {
+            self.folded.as_deref().unwrap_or(self.raw)
+        }
+    }
+
+    let mut entries: Vec<Entry<'_>> = lines
+        .iter()
+        .map(|&raw| Entry {
+            raw,
+            folded: opts.ignore_case.then(|| raw.to_lowercase()),
+            num: if opts.numeric {
+                extract_first_decimal(raw)
+            } else {
+                None
+            },
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        let ord = if opts.numeric {
+            match (a.num, b.num) {
+                (Some(na), Some(nb)) => na.cmp(&nb),
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, None) => a.key_str().cmp(b.key_str()),
+            }
+        } else {
+            a.key_str().cmp(b.key_str())
+        };
+        if opts.reverse { ord.reverse() } else { ord }
+    });
+
+    if opts.unique {
+        let mut deduped: Vec<Entry<'_>> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let is_dup = deduped.last().is_some_and(|prev| {
+                if opts.numeric {
+                    match (prev.num, entry.num) {
+                        (Some(na), Some(nb)) => na == nb,
+                        (None, None) => prev.key_str() == entry.key_str(),
+                        _ => false,
+                    }
+                } else {
+                    prev.key_str() == entry.key_str()
+                }
+            });
+            if !is_dup {
+                deduped.push(entry);
+            }
+        }
+        deduped.into_iter().map(|e| e.raw.to_string()).collect()
+    } else {
+        entries.into_iter().map(|e| e.raw.to_string()).collect()
+    }
+}
+
 /// Case transformation operation for `u`/`gu` (lowercase), `U`/`gU` (uppercase),
 /// and `~`/`g~` (toggle/switch case).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2155,5 +2252,66 @@ mod tests {
         assert_eq!(transform_case("Café Привет ß", CaseOp::Upper), "CAFÉ ПРИВЕТ SS");
         assert_eq!(transform_case("CAFÉ ПРИВЕТ", CaseOp::Lower), "café привет");
         assert_eq!(transform_case("Café Привет", CaseOp::Toggle), "cAFÉ пРИВЕТ");
+    }
+
+    #[test]
+    fn sort_lines_supports_basic_reverse_ignore_case_numeric_and_unique() {
+        let basic = ["banana", "apple", "cherry"];
+        assert_eq!(
+            sort_lines(&basic, SortOptions::default()),
+            vec!["apple", "banana", "cherry"]
+        );
+        assert_eq!(
+            sort_lines(
+                &basic,
+                SortOptions {
+                    reverse: true,
+                    ..Default::default()
+                }
+            ),
+            vec!["cherry", "banana", "apple"]
+        );
+
+        // Ignore case + unique keeps first representative in sorted order
+        let mixed = ["b", "A", "a", "B"];
+        assert_eq!(
+            sort_lines(
+                &mixed,
+                SortOptions {
+                    ignore_case: true,
+                    unique: true,
+                    ..Default::default()
+                }
+            ),
+            vec!["A", "b"]
+        );
+
+        // Numeric handles negatives, embedded digits, hyphenated words, and non-numeric lines
+        let nums = ["item 10", "item -2", "no-num", "item 2", "foo-bar 5"];
+        assert_eq!(
+            sort_lines(
+                &nums,
+                SortOptions {
+                    numeric: true,
+                    ..Default::default()
+                }
+            ),
+            vec!["no-num", "item -2", "item 2", "foo-bar 5", "item 10"]
+        );
+
+        // Numeric + reverse + unique
+        let num_dups = ["a 2", "b 10", "c 2", "d -1"];
+        assert_eq!(
+            sort_lines(
+                &num_dups,
+                SortOptions {
+                    reverse: true,
+                    numeric: true,
+                    unique: true,
+                    ..Default::default()
+                }
+            ),
+            vec!["b 10", "a 2", "d -1"]
+        );
     }
 }

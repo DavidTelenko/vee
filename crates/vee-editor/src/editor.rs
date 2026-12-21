@@ -11609,6 +11609,16 @@ impl Editor {
                 let removed = self.trim_trailing_whitespace_in_active_buffer();
                 self.status_message = format!("Trimmed trailing whitespace on {removed} line(s)");
             }
+            "sort" | "sort!" => {
+                let reverse = cmd.ends_with('!');
+                match parse_sort_flags(arg, reverse) {
+                    Ok(opts) => {
+                        let last = self.active().line_count().saturating_sub(1);
+                        self.execute_sort_lines(0, last, opts);
+                    }
+                    Err(msg) => self.status_message = msg,
+                }
+            }
             _ => {
                 if !self.execute_fugitive_ex_command(cmd, arg).await {
                     let msg = format!("Not an editor command: {cmd}");
@@ -11782,6 +11792,90 @@ impl Editor {
         self.restart_args = target_arg.into_iter().collect();
         self.should_restart = true;
         self.should_quit = true;
+    }
+
+    /// Sorts inclusive 0-based lines `start_line..=end_line` in the active buffer using `opts`
+    /// as a single undoable transaction, preserving line endings and trailing newline.
+    fn execute_sort_lines(&mut self, start_line: usize, end_line: usize, opts: motion::SortOptions) {
+        if self.active().readonly {
+            self.status_message = "Buffer is read-only".into();
+            return;
+        }
+        let total = self.active().line_count();
+        if total == 0 {
+            return;
+        }
+        let s_line = start_line.min(end_line).min(total.saturating_sub(1));
+        let e_line = start_line.max(end_line).min(total.saturating_sub(1));
+
+        let (range_start_char, range_end_char, replacement, before_count, after_count, unchanged) = {
+            let buf = self.active();
+            let range_start_char = buf.rope.line_to_char(s_line);
+            let range_end_char = if e_line + 1 < buf.rope.len_lines() {
+                buf.rope.line_to_char(e_line + 1)
+            } else {
+                buf.rope.len_chars()
+            };
+
+            let mut owned_lines: Vec<String> = Vec::with_capacity(e_line - s_line + 1);
+            let mut has_crlf = false;
+            let mut last_had_newline = false;
+            for l in s_line..=e_line {
+                let slice = buf.rope.line(l).to_string();
+                let line_crlf = slice.ends_with("\r\n");
+                let line_nl = slice.ends_with('\n');
+                if line_crlf {
+                    has_crlf = true;
+                }
+                if l == e_line {
+                    last_had_newline = line_nl;
+                }
+                let stripped = if line_crlf {
+                    &slice[..slice.len() - 2]
+                } else if line_nl {
+                    &slice[..slice.len() - 1]
+                } else {
+                    slice.as_str()
+                };
+                owned_lines.push(stripped.to_string());
+            }
+
+            let refs: Vec<&str> = owned_lines.iter().map(String::as_str).collect();
+            let sorted = motion::sort_lines(&refs, opts);
+            let eol = if has_crlf { "\r\n" } else { "\n" };
+            let mut replacement = sorted.join(eol);
+            if last_had_newline {
+                replacement.push_str(eol);
+            }
+            let unchanged = buf.rope.slice(range_start_char..range_end_char) == replacement;
+            (
+                range_start_char,
+                range_end_char,
+                replacement,
+                owned_lines.len(),
+                sorted.len(),
+                unchanged,
+            )
+        };
+
+        if !unchanged {
+            let tx = Transaction::from_changes(vec![Change::new(
+                range_start_char,
+                range_end_char,
+                replacement,
+            )]);
+            self.apply_tx(tx, "sort", Assoc::Before);
+            let buf = self.active_mut();
+            let target_line = s_line.min(buf.line_count().saturating_sub(1));
+            let pos = motion::line_first_non_blank(&buf.rope, target_line);
+            buf.cursors = CursorSet::single(Cursor::point(pos));
+            self.clamp_normal_cursors();
+        }
+        self.status_message = if after_count < before_count {
+            format!("Sorted {before_count} -> {after_count} unique line(s)")
+        } else {
+            format!("Sorted {after_count} line(s)")
+        };
     }
 
     /// Removes trailing spaces and tabs from every line in the active buffer as one undoable transaction.
@@ -17270,6 +17364,28 @@ fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
         replacement,
         flags,
     })
+}
+
+fn parse_sort_flags(flags: &str, reverse: bool) -> Result<motion::SortOptions, String> {
+    let mut opts = motion::SortOptions {
+        reverse,
+        ..Default::default()
+    };
+    for ch in flags.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match ch {
+            '!' => opts.reverse = true,
+            'i' => opts.ignore_case = true,
+            'n' => opts.numeric = true,
+            'u' => opts.unique = true,
+            other => {
+                return Err(format!("Invalid sort flag '{other}' (supported: !, i, n, u)"));
+            }
+        }
+    }
+    Ok(opts)
 }
 
 fn normalize_filetype(raw: &str) -> String {
@@ -27271,5 +27387,46 @@ display_name = "emmet"
                 .cursor_line_col(ed.active().cursors.primary().head),
             (1, 2)
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_ex_sort_command_flags_and_undo() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("items.txt");
+        std::fs::write(&file, "banana\nApple\ncherry\napple\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // 1. Default `:sort` (case-sensitive ascending)
+        ed.execute_ex_command("sort").await;
+        assert_eq!(ed.active().text(), "Apple\napple\nbanana\ncherry\n");
+
+        // Single undo restores exact original buffer
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), "banana\nApple\ncherry\napple\n");
+
+        // 2. `:sort! iu` (reverse, ignore case, unique)
+        ed.execute_ex_command("sort! iu").await;
+        assert_eq!(ed.active().text(), "cherry\nbanana\nApple\n");
+
+        // 3. `:sort n` (numeric sort with negative numbers)
+        let num_file = dir.path().join("nums.txt");
+        std::fs::write(&num_file, "v10\nv-3\nv2\nheader\n").unwrap();
+        ed.open_path(&num_file).await.unwrap();
+        ed.execute_ex_command("sort n").await;
+        assert_eq!(ed.active().text(), "header\nv-3\nv2\nv10\n");
+
+        // 4. Invalid flag reports clear error without modifying buffer
+        ed.execute_ex_command("sort z").await;
+        assert!(ed.status_message.contains("Invalid sort flag"));
+        assert_eq!(ed.active().text(), "header\nv-3\nv2\nv10\n");
     }
 }
