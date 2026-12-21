@@ -1812,7 +1812,10 @@ impl SyntaxState {
         let start_node = match expand_from {
             Some((es, ee)) => {
                 let s = es.min(total_bytes.saturating_sub(1));
-                let e = ee.saturating_sub(1).max(s).min(total_bytes.saturating_sub(1));
+                let e = ee
+                    .saturating_sub(1)
+                    .max(s)
+                    .min(total_bytes.saturating_sub(1));
                 root.descendant_for_byte_range(s, e)
             }
             None => root.descendant_for_byte_range(clamped_pos, clamped_pos),
@@ -1904,14 +1907,8 @@ pub struct TagElementBounds {
 /// Extracts outer and optional inner byte ranges from a Tree-sitter tag element node.
 pub fn extract_tag_element_bounds(node: Node<'_>) -> Option<TagElementBounds> {
     match node.kind() {
-        "element"
-        | "script_element"
-        | "style_element"
-        | "template_element"
-        | "jsx_element"
-        | "tag"
-        | "component"
-        | "slot" => {
+        "element" | "script_element" | "style_element" | "template_element" | "jsx_element"
+        | "tag" | "component" | "slot" => {
             let mut open = None;
             let mut close = None;
             let mut has_self_closing = false;

@@ -397,15 +397,13 @@ impl OilView {
             };
 
             let clean_name = name.trim_end_matches('/');
-            let orig_is_dir =
-                orig.kind == EntryKind::Dir || (orig.kind == EntryKind::Symlink && orig.link_is_dir);
-            let orig_target = orig
-                .link_target
-                .as_deref()
-                .map(|t| t.trim_end_matches('/'));
+            let orig_is_dir = orig.kind == EntryKind::Dir
+                || (orig.kind == EntryKind::Symlink && orig.link_is_dir);
+            let orig_target = orig.link_target.as_deref().map(|t| t.trim_end_matches('/'));
             let cur_target = link_target.map(|t| t.trim_end_matches('/'));
-            let matches_orig =
-                clean_name == orig.name && is_dir_syntax == orig_is_dir && cur_target == orig_target;
+            let matches_orig = clean_name == orig.name
+                && is_dir_syntax == orig_is_dir
+                && cur_target == orig_target;
 
             if !matches_orig {
                 // In-place rename or renamed copy target
@@ -919,9 +917,6 @@ brand_new_link -> target.rs
             unsaved.contains(&5),
             "cross-dir pasted /999 moved.rs must be unsaved"
         );
-        assert!(
-            unsaved.contains(&6),
-            "brand-new fresh.rs must be unsaved"
-        );
+        assert!(unsaved.contains(&6), "brand-new fresh.rs must be unsaved");
     }
 }

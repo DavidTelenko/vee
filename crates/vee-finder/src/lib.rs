@@ -1467,7 +1467,10 @@ mod tests {
         let (plain, err) = idx.live_grep_with_mode("found_123", FinderGrepMode::Plain, 10);
         assert!(err.is_none());
         assert_eq!(plain.len(), 1);
-        assert_eq!(plain[0].relative_path.as_deref(), Some("opt/app/config.toml"));
+        assert_eq!(
+            plain[0].relative_path.as_deref(),
+            Some("opt/app/config.toml")
+        );
 
         let (rx, err) = idx.live_grep_with_mode(r"found_\d+", FinderGrepMode::Regex, 10);
         assert!(err.is_none());

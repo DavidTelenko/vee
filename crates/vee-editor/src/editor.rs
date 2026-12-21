@@ -7410,17 +7410,16 @@ impl Editor {
                     let rope = buf.rope.clone();
                     let cursors: Vec<Cursor> = buf.cursors.cursors().to_vec();
                     let is_html = buf.language.as_deref() == Some("html");
-                    let allow_jsx_fragment = matches!(
-                        buf.language.as_deref(),
-                        Some("tsx" | "jsx" | "javascript")
-                    ) || buf
-                        .kind
-                        .file_path()
-                        .and_then(|p| p.extension())
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| {
-                            e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx")
-                        });
+                    let allow_jsx_fragment =
+                        matches!(buf.language.as_deref(), Some("tsx" | "jsx" | "javascript"))
+                            || buf
+                                .kind
+                                .file_path()
+                                .and_then(|p| p.extension())
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| {
+                                    e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx")
+                                });
                     crate::autopairs::plan_autotag_close(
                         &rope,
                         &cursors,
@@ -8800,10 +8799,12 @@ impl Editor {
 
         if let Some(cap) = ts_capture {
             let byte_pos = buf.rope.char_to_byte(head.min(len));
-            let (sb, eb) = self
-                .syntax_states
-                .get_mut(&id)?
-                .text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap)?;
+            let (sb, eb) = self.syntax_states.get_mut(&id)?.text_object_at(
+                &buf.rope,
+                &self.syntax_registry,
+                byte_pos,
+                cap,
+            )?;
             let buf = self.buffers.get(&id)?;
             Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
         } else {
@@ -11868,7 +11869,12 @@ impl Editor {
 
     /// Sorts inclusive 0-based lines `start_line..=end_line` in the active buffer using `opts`
     /// as a single undoable transaction, preserving line endings and trailing newline.
-    fn execute_sort_lines(&mut self, start_line: usize, end_line: usize, opts: motion::SortOptions) {
+    fn execute_sort_lines(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+        opts: motion::SortOptions,
+    ) {
         if self.active().readonly {
             self.status_message = "Buffer is read-only".into();
             return;
@@ -14749,7 +14755,10 @@ impl Editor {
             .rope
             .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()))
             .min(last_line);
-        let marks = self.last_visual_line_range.get(&self.active_buffer).copied();
+        let marks = self
+            .last_visual_line_range
+            .get(&self.active_buffer)
+            .copied();
 
         let resolve_addr = |addr: ExLineAddrSpec| -> Result<usize, String> {
             let base = match addr.base {
@@ -17639,7 +17648,9 @@ fn parse_sort_flags(flags: &str, reverse: bool) -> Result<motion::SortOptions, S
             'n' => opts.numeric = true,
             'u' => opts.unique = true,
             other => {
-                return Err(format!("Invalid sort flag '{other}' (supported: !, i, n, u)"));
+                return Err(format!(
+                    "Invalid sort flag '{other}' (supported: !, i, n, u)"
+                ));
             }
         }
     }
@@ -18979,7 +18990,10 @@ mod tests {
         assert_eq!(ed.mode, Mode::Visual);
         assert_eq!(ed.visual_primary_selection_text(), "x");
         send_keys(&mut ed, &[key('i'), key('t')]).await;
-        assert_eq!(ed.visual_primary_selection_text(), "<span>x</span><br><p></p>");
+        assert_eq!(
+            ed.visual_primary_selection_text(),
+            "<span>x</span><br><p></p>"
+        );
         send_keys(&mut ed, &[key('i'), key('t')]).await;
         assert_eq!(
             ed.visual_primary_selection_text(),
@@ -19011,7 +19025,10 @@ mod tests {
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
         ed.active_mut().cursors = CursorSet::single(Cursor::point(br_pos));
         send_keys(&mut ed, &[key('v'), key('i'), key('t')]).await;
-        assert_eq!(ed.visual_primary_selection_text(), "<span>x</span><br><p></p>");
+        assert_eq!(
+            ed.visual_primary_selection_text(),
+            "<span>x</span><br><p></p>"
+        );
         send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
 
         // 2d. `]t` / `[t` tag navigation
@@ -19089,7 +19106,10 @@ mod tests {
             let hi_pos = tsx_src.find("hi").unwrap();
             ed.active_mut().cursors = CursorSet::single(Cursor::point(hi_pos));
             send_keys(&mut ed, &[key('v'), key('a'), key('t')]).await;
-            assert_eq!(ed.visual_primary_selection_text(), "<span><Icon />hi</span>");
+            assert_eq!(
+                ed.visual_primary_selection_text(),
+                "<span><Icon />hi</span>"
+            );
             send_keys(&mut ed, &[key('a'), key('t')]).await;
             assert_eq!(
                 ed.visual_primary_selection_text(),
@@ -26890,7 +26910,11 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
                 home_ed.finder.is_some(),
                 "finder must open cleanly in home directory ~"
             );
-            send_keys(&mut home_ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+            send_keys(
+                &mut home_ed,
+                &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
+            )
+            .await;
 
             // Moving workspace root to a project directory keeps fff active
             home_ed.set_workspace_root(dir.path().to_path_buf());
@@ -26900,12 +26924,8 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
 
         #[cfg(unix)]
         {
-            let mut root_ed = Editor::new(
-                PathBuf::from("/"),
-                cfg,
-                LanguagesConfig::default(),
-                true,
-            );
+            let mut root_ed =
+                Editor::new(PathBuf::from("/"), cfg, LanguagesConfig::default(), true);
             assert!(
                 root_ed.fff.is_some(),
                 "filesystem root / must be supported by finder: {:?}",
@@ -26917,7 +26937,11 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
                 root_ed.finder.is_some(),
                 "finder must open cleanly in filesystem root /"
             );
-            send_keys(&mut root_ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+            send_keys(
+                &mut root_ed,
+                &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
+            )
+            .await;
         }
     }
 
@@ -27741,9 +27765,21 @@ display_name = "emmet"
         assert_eq!(ed.cmd_input, "'<,'>");
 
         // Tab-complete `'<,'>so<Tab>` -> `'<,'>sort` and press Enter
-        send_keys(&mut ed, &[key('s'), key('o'), KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[
+                key('s'),
+                key('o'),
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            ],
+        )
+        .await;
         assert_eq!(ed.cmd_input, "'<,'>sort");
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
         assert_eq!(ed.mode, Mode::Normal);
         assert_eq!(
             ed.active().text(),
@@ -27764,7 +27800,11 @@ display_name = "emmet"
             "live preview must only highlight matches within visual range, got {:?}",
             ed.incsearch_matches
         );
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
         assert_eq!(
             ed.active().text(),
             "header foo\nalpha BAR\nbeta BAR\ncharlie foo\ndelta foo\nfooter foo\n"
@@ -27785,7 +27825,11 @@ display_name = "emmet"
         for ch in "s/foo/BAZ/g".chars() {
             ed.handle_key(key(ch)).await;
         }
-        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)]).await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
         assert_eq!(
             ed.active().text(),
             "header foo\nalpha BAR\nbeta BAR\ncharlie BAZ\ndelta BAZ\nfooter foo\n"

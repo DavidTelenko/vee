@@ -7,7 +7,6 @@
 - [ ] fix: tsc lsp does not work properly, ensure LSP works for all supported languages.
 - [ ] refactor: ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults.
 - [ ] refactor: editor.rs file is extremely large, refactor it with modular architecture in mind.
-- [ ] chore: ensure git pre-commit hook is used.
 - [ ] feat: add `.env` special handling it should receive same highlighting as `sh` files.
 - [ ] perf: on really large one liner files performance is poor. We should treat one line as buffer with virtual wrapping for rendering and highlighting.
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.

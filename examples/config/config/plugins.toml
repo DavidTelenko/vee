@@ -125,7 +125,18 @@ disable_in_oil = true
 # Automatic closing tags when typing `>` in markup/JSX languages (`:set [no]autotag`)
 [autotag]
 enabled = true
-filetypes = ["html", "xml", "svg", "tsx", "jsx", "svelte", "vue", "astro", "heex", "php"]
+filetypes = [
+  "html",
+  "xml",
+  "svg",
+  "tsx",
+  "jsx",
+  "svelte",
+  "vue",
+  "astro",
+  "heex",
+  "php",
+]
 
 # Built-in `snacks.indent`-style vertical indent guides & focused scope highlight
 [indent]

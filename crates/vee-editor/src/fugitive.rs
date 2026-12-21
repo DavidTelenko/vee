@@ -3419,7 +3419,10 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
     ("colo", "Switch colorscheme"),
     ("reload", "Reload config.toml and keymaps"),
     ("config", "Configuration commands (reload)"),
-    ("oil", "Open oil.nvim directory buffer or run oil subcommand"),
+    (
+        "oil",
+        "Open oil.nvim directory buffer or run oil subcommand",
+    ),
     ("undotree", "Open interactive non-linear undotree"),
     ("format", "Format current buffer"),
     ("grapple", "Manage per-branch Grapple quick list"),
@@ -3429,7 +3432,10 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
         "Manage Tree-sitter parsers + queries (install, uninstall, update)",
     ),
     ("lsp", "LSP control commands (info, restart)"),
-    ("quickfix", "Quickfix list commands (open, close, next, prev, ...)"),
+    (
+        "quickfix",
+        "Quickfix list commands (open, close, next, prev, ...)",
+    ),
     ("qf", "Quickfix list commands (shorthand)"),
     ("trim", "Trim trailing whitespace"),
     ("sort", "Sort lines (:sort[!] [i][n][u])"),

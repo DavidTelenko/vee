@@ -4605,7 +4605,8 @@ mod tests {
         assert_eq!(surface.cell_at(6, 0).unwrap().style, theme.cursor_secondary);
 
         // Empty-line primary cursor also preserves normal bg/fg
-        buf.cursors = vee_core::CursorSet::single(vee_core::Cursor::point(buf.rope.line_to_char(1)));
+        buf.cursors =
+            vee_core::CursorSet::single(vee_core::Cursor::point(buf.rope.line_to_char(1)));
         surface.clear(theme.normal);
         let eol_pos = render_buffer(&mut surface, &buf, &theme, &opts)
             .expect("empty-line cursor position must be reported");

@@ -462,12 +462,18 @@ mod tests {
 
         // Frame 2: idle frame writes zero bytes
         let mut out2 = Vec::new();
-        assert!(!s.flush_with_cursor(&mut out2, Some((3, 0)), None, false).unwrap());
+        assert!(
+            !s.flush_with_cursor(&mut out2, Some((3, 0)), None, false)
+                .unwrap()
+        );
         assert!(out2.is_empty());
 
         // Frame 3: cursor-only move without cell diff
         let mut out3 = Vec::new();
-        assert!(s.flush_with_cursor(&mut out3, Some((5, 0)), None, true).unwrap());
+        assert!(
+            s.flush_with_cursor(&mut out3, Some((5, 0)), None, true)
+                .unwrap()
+        );
         let ansi3 = String::from_utf8_lossy(&out3);
         assert!(ansi3.starts_with("\x1b[?2026h"), "got: {ansi3:?}");
         assert!(ansi3.contains("\x1b[1;6H\x1b[?25h"), "got: {ansi3:?}");

@@ -152,8 +152,8 @@ async fn main() -> Result<()> {
             editor.poll_lsp_events();
             let cursor_pos = editor.render(&mut surface);
             let desired_shape = editor.desired_cursor_shape();
-            let shape_update = (last_cursor_shape != Some(desired_shape))
-                .then(|| desired_shape.to_crossterm());
+            let shape_update =
+                (last_cursor_shape != Some(desired_shape)).then(|| desired_shape.to_crossterm());
             let pos_changed = last_cursor_pos != Some(cursor_pos);
             surface.flush_with_cursor(&mut out, cursor_pos, shape_update, pos_changed)?;
             last_cursor_shape = Some(desired_shape);

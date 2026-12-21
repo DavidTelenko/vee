@@ -2234,8 +2234,7 @@ mod tests {
         assert_eq!(rope.slice(lit[1].0..lit[1].1).to_string(), "foo");
 
         // Zero-width `^` matches start of each line in range
-        let anchors =
-            search_rope_in_ranges(&rope, &[(0, line1_end)], "^", opts).unwrap();
+        let anchors = search_rope_in_ranges(&rope, &[(0, line1_end)], "^", opts).unwrap();
         assert_eq!(anchors, vec![(0, 0), (line1_start, line1_start)]);
 
         // Invalid regex returns Err
@@ -2244,12 +2243,24 @@ mod tests {
 
     #[test]
     fn transform_case_handles_ascii_unicode_and_punctuation() {
-        assert_eq!(transform_case("Hello, World! 123", CaseOp::Lower), "hello, world! 123");
-        assert_eq!(transform_case("Hello, World! 123", CaseOp::Upper), "HELLO, WORLD! 123");
-        assert_eq!(transform_case("Hello, World! 123", CaseOp::Toggle), "hELLO, wORLD! 123");
+        assert_eq!(
+            transform_case("Hello, World! 123", CaseOp::Lower),
+            "hello, world! 123"
+        );
+        assert_eq!(
+            transform_case("Hello, World! 123", CaseOp::Upper),
+            "HELLO, WORLD! 123"
+        );
+        assert_eq!(
+            transform_case("Hello, World! 123", CaseOp::Toggle),
+            "hELLO, wORLD! 123"
+        );
 
         // Unicode (Latin accented, Cyrillic, German ß -> SS)
-        assert_eq!(transform_case("Café Привет ß", CaseOp::Upper), "CAFÉ ПРИВЕТ SS");
+        assert_eq!(
+            transform_case("Café Привет ß", CaseOp::Upper),
+            "CAFÉ ПРИВЕТ SS"
+        );
         assert_eq!(transform_case("CAFÉ ПРИВЕТ", CaseOp::Lower), "café привет");
         assert_eq!(transform_case("Café Привет", CaseOp::Toggle), "cAFÉ пРИВЕТ");
     }

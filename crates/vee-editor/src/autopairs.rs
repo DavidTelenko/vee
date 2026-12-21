@@ -498,11 +498,9 @@ pub fn plan_enter(
         let next = char_at(rope, pos);
 
         // Case 1: Between matching brackets (`(|)`, `[|]`, `{|}`) or empty tag (`<div>|</div>`)
-        let between_empty_tag = prev == Some('>')
-            && next == Some('<')
-            && char_at(rope, pos + 1) == Some('/');
-        if between_empty_tag
-            || matches!((prev, next), (Some(a), Some(b)) if is_bracket_pair(a, b))
+        let between_empty_tag =
+            prev == Some('>') && next == Some('<') && char_at(rope, pos + 1) == Some('/');
+        if between_empty_tag || matches!((prev, next), (Some(a), Some(b)) if is_bracket_pair(a, b))
         {
             let middle_indent = format!("{base_indent}{indent_unit}");
             let inserted = format!("\n{middle_indent}\n{base_indent}");
@@ -694,10 +692,7 @@ mod tests {
         // TSX / JSX component, member tag, and fragment `<>`
         let (out, _, ok) = apply("return (<Menu.Item onClick={() => 1}", false, true);
         assert!(ok);
-        assert_eq!(
-            out,
-            "return (<Menu.Item onClick={() => 1}></Menu.Item>"
-        );
+        assert_eq!(out, "return (<Menu.Item onClick={() => 1}></Menu.Item>");
         let (out, cur, ok) = apply("return (<", false, true);
         assert!(ok);
         assert_eq!(out, "return (<></>");
