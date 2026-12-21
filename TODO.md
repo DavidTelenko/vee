@@ -2,7 +2,6 @@
 
 ## High
 
-- [ ] fix: tsc lsp does not work properly, ensure LSP works for all supported languages.
 - [ ] refactor: remove capitalized and multiword commands (e.g LspInfo), every command should follow (<command> or <category> <command> or if applicable <category> <command> <subcommand...>)
 
 - [ ] feat: implement `:<number>` command which goes to the line number `<number>`.
@@ -17,11 +16,12 @@
 
 ## Medium
 
+- [ ] fix: tsc lsp does not work properly, ensure LSP works for all supported languages.
 - [ ] refactor: ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults.
 - [ ] refactor: editor.rs file is extremely large, refactor it with modular architecture in mind.
 - [ ] chore: ensure git pre-commit hook is used.
 - [ ] feat: add `.env` special handling it should receive same highlighting as `sh` files.
-- [ ] perf: on really large one liner files performance is kind of poor. We should treat one line as buffer with virtual wrapping for rendering and highlighting.
+- [ ] perf: on really large one liner files performance is poor. We should treat one line as buffer with virtual wrapping for rendering and highlighting.
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.
 - [ ] feat: ensure that we can list treesitter parsers to install in config, change the semantics of `languages` in treesitter.toml config file from "allowlist" to this rules: if the language is present in the list and not present in directory it will be installed automatically upon `vee` load, if the language is not listed in `languages` and is present in the directory it should be used. Document this in the config and modify my `~/.configs/configs/vee/config/treesitter.toml` to include all languages from my `nvim` treesitter config.
 - [ ] feat: configure lsp server for cspell, it should be runnable in all buffers.

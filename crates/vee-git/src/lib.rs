@@ -272,6 +272,26 @@ pub fn load_git_index_base(repo_root: &Path, file_path: &Path) -> Option<String>
     run_git(repo_root, &["show", &spec]).ok()
 }
 
+/// Returns `true` if `file_path` (or any of its parent directories inside `repo_root`) is ignored
+/// by git (`.gitignore`, `.git/info/exclude`, global excludes) or lives inside `.git/`.
+pub fn is_git_ignored(repo_root: &Path, file_path: &Path) -> bool {
+    let resolved = resolve_symlink_path(file_path);
+    let Some(rel) = repo_rel_path(repo_root, &resolved) else {
+        return false;
+    };
+    if rel == ".git" || rel.starts_with(".git/") {
+        return true;
+    }
+    Command::new("git")
+        .current_dir(repo_root)
+        .args(["check-ignore", "-q", "--", &rel])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Computes `gitsigns.nvim`-style signcolumn markers and hunks for a buffer against git index.
 pub fn compute_git_signs(
     repo_root: &Path,
@@ -285,7 +305,10 @@ pub fn compute_git_signs(
     match load_git_index_base(repo_root, &resolved) {
         Some(base_text) => compute_diff_signs(&base_text, current_text),
         None => {
-            // Untracked file: mark all lines as Added
+            if is_git_ignored(repo_root, &resolved) {
+                return (HashMap::new(), Vec::new());
+            }
+            // Untracked non-ignored file: mark all lines as Added
             let mut signs = HashMap::new();
             let line_count = current_text.lines().count();
             for i in 0..line_count {
@@ -717,5 +740,62 @@ mod tests {
             compute_git_signs(&discovered_root, &outside_link, "outside\n");
         assert!(ext_signs.is_empty());
         assert!(ext_hunks.is_empty());
+    }
+
+    #[test]
+    fn gitsigns_suppressed_for_gitignored_files_and_dirs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+        std::fs::write(root.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        run_git(root, &["add", ".gitignore"]).unwrap();
+        git_commit(root, "add gitignore", false).unwrap();
+
+        let discovered_root = find_repo_root(&root.join(".gitignore")).unwrap();
+
+        // Ignored file matching pattern -> no gitsigns
+        let ignored_file = root.join("debug.log");
+        std::fs::write(&ignored_file, "line1\nline2\n").unwrap();
+        assert!(is_git_ignored(&discovered_root, &ignored_file));
+        let (signs, hunks) = compute_git_signs(&discovered_root, &ignored_file, "line1\nline2\n");
+        assert!(signs.is_empty());
+        assert!(hunks.is_empty());
+
+        // File nested inside ignored directory -> no gitsigns
+        let nested_dir = root.join("ignored_dir").join("sub");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join("data.txt");
+        std::fs::write(&nested_file, "secret\n").unwrap();
+        assert!(is_git_ignored(&discovered_root, &nested_file));
+        let (signs, hunks) = compute_git_signs(&discovered_root, &nested_file, "secret\n");
+        assert!(signs.is_empty());
+        assert!(hunks.is_empty());
+
+        // File inside .git/ -> no gitsigns
+        let git_cfg = root.join(".git").join("config");
+        assert!(is_git_ignored(&discovered_root, &git_cfg));
+        let (signs, hunks) = compute_git_signs(&discovered_root, &git_cfg, "[core]\n");
+        assert!(signs.is_empty());
+        assert!(hunks.is_empty());
+
+        // Regular untracked file -> still shows Added signs
+        let untracked = root.join("new.txt");
+        std::fs::write(&untracked, "hello\nworld\n").unwrap();
+        assert!(!is_git_ignored(&discovered_root, &untracked));
+        let (signs, _) = compute_git_signs(&discovered_root, &untracked, "hello\nworld\n");
+        assert_eq!(signs.get(&0), Some(&GitSignKind::Added));
+        assert_eq!(signs.get(&1), Some(&GitSignKind::Added));
+
+        // Force-added tracked file matching .gitignore -> still diffs against index
+        let forced = root.join("tracked.log");
+        std::fs::write(&forced, "v1\n").unwrap();
+        run_git(&discovered_root, &["add", "-f", "tracked.log"]).unwrap();
+        let (signs, _) = compute_git_signs(&discovered_root, &forced, "v1\nv2\n");
+        assert_eq!(signs.get(&0), None);
+        assert_eq!(signs.get(&1), Some(&GitSignKind::Added));
     }
 }

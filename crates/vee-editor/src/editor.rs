@@ -3146,6 +3146,14 @@ impl Editor {
             return;
         }
         let base = vee_git::load_git_index_base(&root, &resolved);
+        if base.is_none() && vee_git::is_git_ignored(&root, &resolved) {
+            self.git_base_cache.remove(&id);
+            self.git_hunks.remove(&id);
+            if let Some(buf) = self.buffers.get_mut(&id) {
+                buf.git_signs.clear();
+            }
+            return;
+        }
         self.git_base_cache.insert(id, base);
         self.refresh_git_signs(id);
     }
@@ -18973,6 +18981,66 @@ mod tests {
             ed.buffers[&id].git_signs.is_empty(),
             "stale gitsigns linger after commit + switch_buffer: {:?}",
             ed.buffers[&id].git_signs
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_gitsigns_hidden_in_gitignored_files_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vee_git::run_git(root, &["init"]).unwrap();
+        vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\nbuild/\n").unwrap();
+        vee_git::run_git(root, &["add", ".gitignore"]).unwrap();
+        vee_git::run_git(root, &["commit", "-m", "init"]).unwrap();
+
+        let ignored_file = root.join("app.log");
+        std::fs::write(&ignored_file, "log1\nlog2\n").unwrap();
+        let ignored_dir_file = root.join("build").join("out.txt");
+        std::fs::create_dir_all(ignored_dir_file.parent().unwrap()).unwrap();
+        std::fs::write(&ignored_dir_file, "artifact\n").unwrap();
+        let untracked_file = root.join("notes.txt");
+        std::fs::write(&untracked_file, "hello\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+
+        let log_id = ed.open_path(&ignored_file).await.unwrap();
+        assert!(
+            ed.buffers[&log_id].git_signs.is_empty(),
+            "gitignored file must not show gitsigns: {:?}",
+            ed.buffers[&log_id].git_signs
+        );
+
+        let dir_id = ed.open_path(&ignored_dir_file).await.unwrap();
+        assert!(
+            ed.buffers[&dir_id].git_signs.is_empty(),
+            "file in gitignored directory must not show gitsigns: {:?}",
+            ed.buffers[&dir_id].git_signs
+        );
+
+        // Editing the ignored buffer must also keep gitsigns empty.
+        send_keys(
+            &mut ed,
+            &[
+                key('i'),
+                key('x'),
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert!(
+            ed.buffers[&dir_id].git_signs.is_empty(),
+            "editing ignored buffer must not create gitsigns"
+        );
+
+        // Normal untracked file still displays Added gitsigns.
+        let untracked_id = ed.open_path(&untracked_file).await.unwrap();
+        assert_eq!(
+            ed.buffers[&untracked_id].git_signs.get(&0),
+            Some(&vee_core::GitSignKind::Added)
         );
     }
 
