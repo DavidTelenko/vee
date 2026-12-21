@@ -2,6 +2,8 @@
 
 ## High
 
+- [ ] perf: when entering into the search in fuzzy finder files in directory with a lot of files input field is laggy, make sure the input field is not tied to results, and you can enter quickly, make sure the search is debounced.
+
 ## Medium
 
 - [ ] fix: tsc lsp does not work properly, ensure LSP works for all supported languages.
