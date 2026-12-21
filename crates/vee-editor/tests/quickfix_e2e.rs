@@ -257,6 +257,7 @@ async fn finder_ctrl_q_sends_all_entries_and_is_configurable() {
                 preview_override: None,
                 git_status: None,
                 frecency: None,
+                is_binary: false,
             },
             PickerItem {
                 display: "two.rs:1: fn two() {}".into(),
@@ -270,6 +271,7 @@ async fn finder_ctrl_q_sends_all_entries_and_is_configurable() {
                 preview_override: None,
                 git_status: None,
                 frecency: None,
+                is_binary: false,
             },
         ];
     }
@@ -305,6 +307,7 @@ async fn finder_ctrl_q_sends_all_entries_and_is_configurable() {
             preview_override: None,
             git_status: None,
             frecency: None,
+            is_binary: false,
         }];
     }
     ed2.handle_key(ctrl('q')).await;

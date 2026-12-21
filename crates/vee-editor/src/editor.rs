@@ -491,6 +491,10 @@ pub struct Editor {
     ts_event_rx: mpsc::UnboundedReceiver<TreeSitterAsyncEvent>,
 
     pub fff: Option<FffEngine>,
+    fff_enabled: bool,
+    pub fff_init_error: Option<String>,
+    fff_last_scan_refresh: std::time::Instant,
+    fff_was_scanning: bool,
     pub finder: Option<FinderSession>,
     pub hop: Option<HopSession>,
     pub grapple_menu: Option<GrappleSession>,
@@ -549,11 +553,10 @@ impl Editor {
         let git_root = vee_git::find_repo_root(&workspace_root);
         let git_branch = git_root.as_deref().and_then(vee_git::current_branch);
 
-        let fff = if init_fff {
-            let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
-            FffEngine::new(&workspace_root, db_dir.as_deref()).ok()
+        let (fff, fff_init_error) = if init_fff {
+            Self::init_fff_engine(&workspace_root)
         } else {
-            None
+            (None, None)
         };
 
         let theme = crate::config::load_theme(&config.theme);
@@ -669,6 +672,10 @@ impl Editor {
             ts_event_tx,
             ts_event_rx,
             fff,
+            fff_enabled: init_fff,
+            fff_init_error,
+            fff_last_scan_refresh: std::time::Instant::now(),
+            fff_was_scanning: false,
             finder: None,
             hop: None,
             grapple_menu: None,
@@ -1311,6 +1318,30 @@ impl Editor {
         }
     }
 
+    /// Initializes `FffEngine` for `root`, returning a friendly error message when refused
+    /// (e.g. filesystem root `/` or home directory `~`, matching `fff.nvim`).
+    fn init_fff_engine(root: &Path) -> (Option<FffEngine>, Option<String>) {
+        let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
+        match FffEngine::new(root, db_dir.as_deref()) {
+            Ok(engine) => (Some(engine), None),
+            Err(err) => {
+                let raw = err.to_string();
+                let friendly = if raw.contains("FilesystemRoot")
+                    || raw.contains("home directory")
+                    || raw.contains("filesystem root")
+                {
+                    format!(
+                        "Refusing to index {} (too large, matching fff.nvim). Open a subdirectory or press `~` in Oil to cd.",
+                        root.display()
+                    )
+                } else {
+                    format!("Finder unavailable for {}: {raw}", root.display())
+                };
+                (None, Some(friendly))
+            }
+        }
+    }
+
     /// Updates the editor's workspace root directory (and refreshes git/fff context).
     pub fn set_workspace_root(&mut self, dir: PathBuf) {
         let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
@@ -1318,9 +1349,11 @@ impl Editor {
         self.git_root = vee_git::find_repo_root(&self.workspace_root);
         self.git_index_stamp = self.git_root.as_deref().map(read_git_index_stamp);
         self.git_branch = self.git_root.as_deref().and_then(vee_git::current_branch);
-        if self.fff.is_some() {
-            let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
-            self.fff = FffEngine::new(&self.workspace_root, db_dir.as_deref()).ok();
+        if self.fff_enabled {
+            let (fff, err) = Self::init_fff_engine(&self.workspace_root);
+            self.fff = fff;
+            self.fff_init_error = err;
+            self.fff_was_scanning = false;
         }
         self.status_message = format!("root: {}", self.workspace_root.display());
     }
@@ -1884,12 +1917,21 @@ impl Editor {
         );
     }
 
+    /// Closes the active finder session and purges its temporary prompt/results/preview buffers.
+    fn close_finder(&mut self) -> Option<FinderSession> {
+        let session = self.finder.take()?;
+        self.overlay = None;
+        self.purge_buffer_metadata(session.prompt_buf);
+        self.purge_buffer_metadata(session.results_buf);
+        self.purge_buffer_metadata(session.preview_buf);
+        Some(session)
+    }
+
     /// Sends all currently filtered Finder results into the quickfix list (`<C-q>` by default).
     pub fn finder_send_to_quickfix(&mut self) {
-        let Some(session) = self.finder.take() else {
+        let Some(session) = self.close_finder() else {
             return;
         };
-        self.overlay = None;
 
         if session.filtered.is_empty() {
             self.status_message = "Quickfix: no finder results to add".into();
@@ -2462,6 +2504,22 @@ impl Editor {
     }
 
     pub fn open_finder_with_query(&mut self, kind: PickerKind, initial_query: &str) {
+        if matches!(kind, PickerKind::FindFiles | PickerKind::LiveGrep)
+            && self.fff.is_none()
+            && let Some(msg) = self.fff_init_error.clone()
+        {
+            self.status_message = msg.clone();
+            self.upsert_notification(
+                Some("finder-root-refusal".to_string()),
+                "Finder",
+                msg,
+                NotificationLevel::Error,
+                Some(std::time::Duration::from_secs(6)),
+            );
+            return;
+        }
+        self.close_finder();
+
         let prompt_buf = self.create_buffer(BufferKind::FinderPrompt, initial_query);
         let results_buf = self.create_buffer(BufferKind::FinderResults, "");
         let preview_buf = self.create_buffer(BufferKind::FinderPreview, "");
@@ -2500,6 +2558,7 @@ impl Editor {
                         preview_override: None,
                         git_status: None,
                         frecency: None,
+                        is_binary: false,
                     })
                 })
                 .collect(),
@@ -2529,6 +2588,7 @@ impl Editor {
                             preview_override: None,
                             git_status: None,
                             frecency: None,
+                            is_binary: false,
                         });
                     }
                 }
@@ -2558,6 +2618,7 @@ impl Editor {
                         preview_override: None,
                         git_status: None,
                         frecency: None,
+                        is_binary: false,
                     })
                     .collect()
             }
@@ -2582,6 +2643,7 @@ impl Editor {
                                 preview_override: Some(show.lines().map(String::from).collect()),
                                 git_status: None,
                                 frecency: None,
+                                is_binary: false,
                             }
                         })
                         .collect()
@@ -2630,23 +2692,24 @@ impl Editor {
         }
         let data = load_preview_data(item, 50);
         let preview_text = data.lines.join("\n");
-        let highlights = if let Some(path) = &item.path {
-            if let Some(lang) = vee_core::buffer::detect_language_from_path(path) {
-                let rope = ropey::Rope::from_str(&preview_text);
-                let state = match session.preview_syntax_states.entry(lang.to_string()) {
-                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        SyntaxState::new(lang, syntax_registry)
-                            .ok()
-                            .map(|st| e.insert(st))
-                    }
-                };
-                if let Some(st) = state {
-                    st.parse_full(&rope);
-                    st.highlights_in_range(&rope, syntax_registry, 0..rope.len_bytes())
-                } else {
-                    Vec::new()
+        // Skip Tree-sitter highlighting for binary/non-file previews or oversized text payloads.
+        let highlights = if data.start_line.is_some()
+            && preview_text.len() <= 64 * 1024
+            && let Some(path) = &item.path
+            && let Some(lang) = vee_core::buffer::detect_language_from_path(path)
+        {
+            let rope = ropey::Rope::from_str(&preview_text);
+            let state = match session.preview_syntax_states.entry(lang.to_string()) {
+                std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    SyntaxState::new(lang, syntax_registry)
+                        .ok()
+                        .map(|st| e.insert(st))
                 }
+            };
+            if let Some(st) = state {
+                st.parse_full(&rope);
+                st.highlights_in_range(&rope, syntax_registry, 0..rope.len_bytes())
             } else {
                 Vec::new()
             }
@@ -2731,6 +2794,10 @@ impl Editor {
                 let Some(line) = items[idx].line_content.as_deref() else {
                     continue;
                 };
+                // Skip giant minified lines and cap total bytes parsed per language to keep grep snappy.
+                if line.len() > 1024 || combined.len() + line.len() > 32 * 1024 {
+                    continue;
+                }
                 if !combined.is_empty() {
                     combined.push('\n');
                 }
@@ -2829,15 +2896,28 @@ impl Editor {
             Self::resolve_selected_preview(session, &self.syntax_registry);
         let preview_text = preview_lines.join("\n");
 
+        let scan_progress = if matches!(session.kind, PickerKind::FindFiles | PickerKind::LiveGrep)
+        {
+            self.fff.as_ref().map(|f| f.scan_progress())
+        } else {
+            None
+        };
         let is_live_grep = session.kind == PickerKind::LiveGrep;
         let (title, prompt_hint) = if is_live_grep {
             let t = if let Some(err) = &session.grep_regex_error {
                 format!("Grep [fallback: {}]", err)
+            } else if let Some((true, count)) = scan_progress {
+                format!("Grep (scanning {count} files...)")
             } else {
                 "Grep".to_string()
             };
             let hint = format!("<S-Tab> {}", session.grep_mode.label());
             (t, Some(hint))
+        } else if let Some((true, count)) = scan_progress {
+            (
+                format!("{} (scanning {count} files...)", session.kind.title()),
+                None,
+            )
         } else {
             (session.kind.title().to_string(), None)
         };
@@ -3412,12 +3492,45 @@ impl Editor {
     /// Returns `true` when any background async task (hover, formatting, git job) is in flight
     /// so the main event loop can use a tighter poll interval for near-instant display.
     pub fn has_pending_async_work(&self) -> bool {
+        let fff_scanning_open_finder = self
+            .finder
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind, PickerKind::FindFiles | PickerKind::LiveGrep))
+            && self.fff.as_ref().is_some_and(|f| f.scan_progress().0);
         self.hover_in_flight.is_some()
             || !self.format_in_flight.is_empty()
             || !self.git_active_jobs.is_empty()
             || self.cmp_lsp_pending.is_some()
             || self.ts_catalog_loading
             || !self.ts_installing.is_empty()
+            || fff_scanning_open_finder
+    }
+
+    /// Refreshes an open `FindFiles`/`LiveGrep` finder while `fff-search` is scanning a large
+    /// directory and once immediately upon scan completion.
+    fn poll_fff_scan_progress(&mut self) {
+        let finder_uses_fff = self
+            .finder
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind, PickerKind::FindFiles | PickerKind::LiveGrep));
+        let Some(fff) = &self.fff else {
+            self.fff_was_scanning = false;
+            return;
+        };
+        let (is_scanning, _) = fff.scan_progress();
+        if !finder_uses_fff {
+            self.fff_was_scanning = is_scanning;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let finished = self.fff_was_scanning && !is_scanning;
+        let throttled_tick =
+            is_scanning && now.duration_since(self.fff_last_scan_refresh).as_millis() >= 120;
+        self.fff_was_scanning = is_scanning;
+        if finished || throttled_tick {
+            self.fff_last_scan_refresh = now;
+            self.update_finder_results();
+        }
     }
 
     /// Waits for any in-flight background formatting job for `id` to complete and applies it.
@@ -3551,6 +3664,7 @@ impl Editor {
         self.check_external_modifications(false);
         self.poll_autosave();
         self.poll_treesitter_events();
+        self.poll_fff_scan_progress();
         self.prune_expired_notifications();
         while let Ok(req) = self.git_shim_rx.try_recv() {
             self.handle_git_shim_request(req);
@@ -4837,8 +4951,7 @@ impl Editor {
             | (KeyModifiers::CONTROL, KeyCode::Char('c'))
             | (KeyModifiers::CONTROL, KeyCode::Char('o'))
             | (KeyModifiers::ALT, KeyCode::Char('o')) => {
-                self.finder = None;
-                self.overlay = None;
+                self.close_finder();
             }
             // `<S-Tab>` (and `<A-r>`) cycles grep mode: plain -> regex -> fuzzy (fff.nvim `cycle_grep_modes`)
             (_, KeyCode::BackTab) | (KeyModifiers::ALT, KeyCode::Char('r')) => {
@@ -4912,8 +5025,7 @@ impl Editor {
                     .finder
                     .as_ref()
                     .and_then(|s| s.filtered.get(s.selected).cloned());
-                self.finder = None;
-                self.overlay = None;
+                self.close_finder();
                 if let Some(item) = chosen {
                     if picker_kind == Some(PickerKind::TreeSitter) {
                         if let Some(lang) = item.relative_path {
@@ -12861,6 +12973,7 @@ impl Editor {
                         preview_override: None,
                         git_status: None,
                         frecency: None,
+                        is_binary: false,
                     })
                     .collect();
             }
@@ -12895,6 +13008,7 @@ impl Editor {
                         preview_override: None,
                         git_status: None,
                         frecency: None,
+                        is_binary: false,
                     })
                     .collect();
             }
@@ -15228,6 +15342,7 @@ impl Editor {
                     preview_override: Some(preview),
                     git_status: None,
                     frecency: None,
+                    is_binary: false,
                 }
             })
             .collect()
@@ -25564,5 +25679,75 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             ed.buffers[&oil_id].text().contains("eee_from_vee.txt"),
             "clean oil buffer should refresh immediately when a new file is saved in its dir"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_finder_skips_binary_previews_handles_home_refusal_and_cleans_temp_buffers() {
+        let dir = tempdir().unwrap();
+        let bin_file = dir.path().join("blob.bin");
+        let extless_png = dir.path().join(".face");
+        let text_file = dir.path().join("hello.rs");
+        std::fs::write(&bin_file, b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00").unwrap();
+        std::fs::write(&extless_png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        std::fs::write(&text_file, "fn main() {}\n").unwrap();
+
+        // 1. Binary files in finder preview show clean notice with zero mojibake / syntax highlights
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg.clone(),
+            LanguagesConfig::default(),
+            true,
+        );
+        if let Some(fff) = &ed.fff {
+            assert!(fff.wait_for_initial_scan(std::time::Duration::from_secs(5)));
+        }
+
+        let buf_count_before = ed.buffers.len();
+        ed.open_finder_with_query(PickerKind::FindFiles, "blob.bin");
+        assert!(ed.finder.is_some());
+        if let Some(Overlay::Finder {
+            preview_lines,
+            preview_highlights,
+            ..
+        }) = &ed.overlay
+        {
+            assert!(
+                preview_lines
+                    .first()
+                    .is_some_and(|l| l.contains("Binary file")),
+                "expected binary preview notice, got: {preview_lines:?}"
+            );
+            assert!(preview_highlights.is_empty());
+        } else {
+            panic!("expected Finder overlay");
+        }
+
+        // Closing finder purges temporary prompt/results/preview buffers
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+        assert!(ed.finder.is_none());
+        assert_eq!(ed.buffers.len(), buf_count_before);
+
+        // 2. Home directory refuses cleanly with notification and recovers on `set_workspace_root`
+        if let Some(home) = crate::config::home_dir() {
+            let mut home_ed = Editor::new(home, cfg, LanguagesConfig::default(), true);
+            assert!(home_ed.fff.is_none());
+            assert!(home_ed.fff_init_error.is_some());
+            home_ed.open_finder(PickerKind::FindFiles);
+            assert!(
+                home_ed.finder.is_none(),
+                "finder should not open empty when root was refused"
+            );
+            assert!(
+                !home_ed.active_notification_toasts().is_empty(),
+                "refusal should notify the user"
+            );
+
+            // Moving workspace root to a project directory re-enables fff
+            home_ed.set_workspace_root(dir.path().to_path_buf());
+            assert!(home_ed.fff.is_some());
+            assert!(home_ed.fff_init_error.is_none());
+        }
     }
 }

@@ -124,3 +124,4 @@
 - [x] feat: expand file paths for `gf` motion. When there's `~` symbol it should expand to home directory, same for windows env var interpolation.
 - [x] fix(oil): when new file created in the cwd oil buffer is not updated even with `:e`.
 - [x] fix: ^o and ^i does not properly jump to previous jump location (for example when I got to definition of some variable when I press ^o I don't land to the place from where I jumped). Implement proper jump stack for this, so we have a buffer stack iterable with ^o/i and jump stack iterable with alt+o/i, jump stack should span multiple buffers where necessary.
+- [x] fix: fuzzy finder in large (e.g `~`) directories freak out (that does not happen in nvim). It shows mojibake (don't try to preview binaries) and loads really slow.
