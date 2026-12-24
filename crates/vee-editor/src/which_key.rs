@@ -339,6 +339,7 @@ impl Editor {
                     Operator::Yank => ("y", "Yank"),
                     Operator::Indent => (">", "Indent"),
                     Operator::Outdent => ("<", "Outdent"),
+                    Operator::AutoIndent => ("=", "Auto-indent"),
                     Operator::Comment => ("gc", "Comment"),
                     Operator::Case(vee_core::motion::CaseOp::Lower) => ("gu", "Lowercase"),
                     Operator::Case(vee_core::motion::CaseOp::Upper) => ("gU", "Uppercase"),
@@ -363,6 +364,7 @@ impl Editor {
                         Operator::Change => v.push(item("s", "Change surround")),
                         Operator::Indent
                         | Operator::Outdent
+                        | Operator::AutoIndent
                         | Operator::Comment
                         | Operator::Case(_) => {}
                     }

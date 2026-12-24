@@ -141,6 +141,7 @@ pub enum Operator {
     Yank,
     Indent,
     Outdent,
+    AutoIndent,
     Comment,
     Case(motion::CaseOp),
 }
@@ -6166,6 +6167,14 @@ impl Editor {
                     };
                     return;
                 }
+                KeyCode::Char('=') => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::AutoIndent,
+                        op_count,
+                    };
+                    return;
+                }
                 _ => {}
             }
         }
@@ -8252,6 +8261,9 @@ impl Editor {
             KeyCode::Char('<') => {
                 self.apply_visual_indent(false, count);
             }
+            KeyCode::Char('=') => {
+                self.apply_visual_operator(Operator::AutoIndent);
+            }
             KeyCode::Char('u') => {
                 self.apply_visual_case(motion::CaseOp::Lower);
             }
@@ -8362,6 +8374,11 @@ impl Editor {
             self.apply_visual_indent(op == Operator::Indent, 1);
             return;
         }
+        if op == Operator::AutoIndent {
+            let line_ranges = self.visual_selected_line_ranges();
+            self.apply_auto_indent_line_ranges(line_ranges);
+            return;
+        }
         let is_line = self.mode == Mode::VisualLine;
         let buf = self.active();
         let len = buf.rope.len_chars();
@@ -8431,18 +8448,21 @@ impl Editor {
                 };
                 self.clamp_normal_cursors();
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+            Operator::Indent
+            | Operator::Outdent
+            | Operator::AutoIndent
+            | Operator::Comment
+            | Operator::Case(_) => {
                 unreachable!()
             }
         }
     }
 
-    fn apply_visual_indent(&mut self, indent: bool, shifts: usize) {
+    fn visual_selected_line_ranges(&self) -> Vec<(usize, usize)> {
         let buf = self.active();
         let len = buf.rope.len_chars();
         let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
-        let line_ranges: Vec<(usize, usize)> = buf
-            .cursors
+        buf.cursors
             .cursors()
             .iter()
             .map(|c| {
@@ -8451,7 +8471,11 @@ impl Editor {
                 let el = buf.rope.char_to_line(e.min(len)).min(max_line);
                 (sl, el.max(sl))
             })
-            .collect();
+            .collect()
+    }
+
+    fn apply_visual_indent(&mut self, indent: bool, shifts: usize) {
+        let line_ranges = self.visual_selected_line_ranges();
         self.apply_indent_line_ranges(indent, line_ranges, shifts);
     }
 
@@ -8495,6 +8519,7 @@ impl Editor {
                     }
                     Operator::Indent
                     | Operator::Outdent
+                    | Operator::AutoIndent
                     | Operator::Comment
                     | Operator::Case(_) => unreachable!(),
                 }
@@ -8514,6 +8539,7 @@ impl Editor {
                     Operator::Delete
                     | Operator::Indent
                     | Operator::Outdent
+                    | Operator::AutoIndent
                     | Operator::Comment
                     | Operator::Case(_) => {
                         unreachable!()
@@ -8608,6 +8634,11 @@ impl Editor {
             KeyCode::Char('<') if op == Operator::Outdent => {
                 self.pending = Pending::None;
                 self.apply_linewise_operator(Operator::Outdent, count);
+                return;
+            }
+            KeyCode::Char('=') if op == Operator::AutoIndent => {
+                self.pending = Pending::None;
+                self.apply_linewise_operator(Operator::AutoIndent, count);
                 return;
             }
             KeyCode::Char('u') if op == Operator::Case(motion::CaseOp::Lower) => {
@@ -9625,6 +9656,10 @@ impl Editor {
             self.apply_indent_line_ranges(op == Operator::Indent, line_ranges, 1);
             return;
         }
+        if op == Operator::AutoIndent {
+            self.apply_auto_indent_line_ranges(line_ranges);
+            return;
+        }
         if op == Operator::Comment {
             self.apply_comment_line_ranges(line_ranges);
             return;
@@ -9684,7 +9719,11 @@ impl Editor {
                         delete_ranges.push((line_start, slice_end));
                     }
                 }
-                Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+                Operator::Indent
+                | Operator::Outdent
+                | Operator::AutoIndent
+                | Operator::Comment
+                | Operator::Case(_) => {
                     unreachable!()
                 }
             }
@@ -9731,7 +9770,11 @@ impl Editor {
                 }
                 self.mode = Mode::Insert;
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+            Operator::Indent
+            | Operator::Outdent
+            | Operator::AutoIndent
+            | Operator::Comment
+            | Operator::Case(_) => {
                 unreachable!()
             }
         }
@@ -10002,6 +10045,121 @@ impl Editor {
         }
     }
 
+    /// Auto-indents each `(start_line, end_line)` range (`=` motion / `==` / Visual `=`).
+    fn apply_auto_indent_line_ranges(&mut self, line_ranges: Vec<(usize, usize)>) {
+        if line_ranges.is_empty() {
+            return;
+        }
+        let buf = self.active();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        let tab_size = self.config.tab_size.max(1);
+        let detected = crate::autopairs::detect_indent_unit(&buf.rope, tab_size);
+        let indent_unit = if detected == "\t" {
+            "\t".to_string()
+        } else {
+            " ".repeat(tab_size)
+        };
+        let step_cols = if indent_unit == "\t" {
+            tab_size
+        } else {
+            indent_unit.len().max(1)
+        };
+        let lang = buf.language.as_deref().unwrap_or("");
+
+        // Merge overlapping/adjacent line ranges in ascending order
+        let first_lines: Vec<usize> = line_ranges
+            .iter()
+            .map(|&(sl, _)| sl.min(max_line))
+            .collect();
+        let mut sorted: Vec<(usize, usize)> = line_ranges
+            .into_iter()
+            .map(|(s, e)| (s.min(max_line), e.min(max_line).max(s.min(max_line))))
+            .collect();
+        sorted.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        for (s, e) in sorted {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1 + 1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+
+        let mut changes = Vec::new();
+        for (start_line, end_line) in merged {
+            // Establish baseline indent level from the nearest non-empty line before `start_line`.
+            let mut level: isize = 0;
+            if start_line > 0 {
+                let mut prev = start_line;
+                while prev > 0 {
+                    prev -= 1;
+                    let raw = buf.rope.line(prev).to_string();
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        let lead_cols = leading_indent_cols(&raw, tab_size);
+                        level = (lead_cols / step_cols) as isize;
+                        let (_, after_delta) = line_indent_deltas(trimmed, lang);
+                        level = (level + after_delta).max(0);
+                        break;
+                    }
+                }
+            }
+
+            for line_idx in start_line..=end_line {
+                let raw = buf.rope.line(line_idx).to_string();
+                let line_no_nl = raw.trim_end_matches(&['\r', '\n'][..]);
+                let trimmed = line_no_nl.trim();
+                let line_start = buf.rope.line_to_char(line_idx);
+                let lead_chars = line_no_nl
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count();
+
+                if trimmed.is_empty() {
+                    if lead_chars > 0 {
+                        changes.push(Change::delete(line_start, line_start + lead_chars));
+                    }
+                    continue;
+                }
+
+                let (before_delta, after_delta) = line_indent_deltas(trimmed, lang);
+                let this_level = (level + before_delta).max(0) as usize;
+                let desired = indent_unit.repeat(this_level);
+                let existing: String = line_no_nl.chars().take(lead_chars).collect();
+                if existing != desired {
+                    changes.push(Change::new(line_start, line_start + lead_chars, desired));
+                }
+                level = (this_level as isize + after_delta).max(0);
+            }
+        }
+
+        if !changes.is_empty() {
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                "auto-indent",
+                Assoc::After,
+            );
+        }
+
+        self.mode = Mode::Normal;
+        let buf = self.active_mut();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        for (idx, c) in buf.cursors.cursors_mut().iter_mut().enumerate() {
+            let target_line = first_lines
+                .get(idx)
+                .copied()
+                .or_else(|| first_lines.first().copied())
+                .unwrap_or(0)
+                .min(max_line);
+            let pos = motion::line_first_non_blank(&buf.rope, target_line);
+            c.head = pos;
+            c.anchor = pos;
+            c.sticky_col = None;
+        }
+    }
+
     fn trigger_yank_highlight(&mut self, ranges: Vec<(usize, usize)>) {
         if !self.config.highlight_yank || ranges.is_empty() {
             return;
@@ -10036,7 +10194,10 @@ impl Editor {
             self.apply_case_ranges(case_op, ranges);
             return;
         }
-        if matches!(op, Operator::Indent | Operator::Outdent | Operator::Comment) {
+        if matches!(
+            op,
+            Operator::Indent | Operator::Outdent | Operator::AutoIndent | Operator::Comment
+        ) {
             let rope = &self.active().rope;
             let len = rope.len_chars();
             let max_line = motion::effective_line_count(rope).saturating_sub(1);
@@ -10055,6 +10216,8 @@ impl Editor {
                 .collect();
             if op == Operator::Comment {
                 self.apply_comment_line_ranges(line_ranges);
+            } else if op == Operator::AutoIndent {
+                self.apply_auto_indent_line_ranges(line_ranges);
             } else {
                 self.apply_indent_line_ranges(op == Operator::Indent, line_ranges, 1);
             }
@@ -10098,7 +10261,11 @@ impl Editor {
                 self.apply_tx(Transaction::from_changes(changes), "change", Assoc::Before);
                 self.mode = Mode::Insert;
             }
-            Operator::Indent | Operator::Outdent | Operator::Comment | Operator::Case(_) => {
+            Operator::Indent
+            | Operator::Outdent
+            | Operator::AutoIndent
+            | Operator::Comment
+            | Operator::Case(_) => {
                 unreachable!()
             }
         }
@@ -17946,6 +18113,155 @@ struct SubstituteSpec {
 
 /// Parses `:[range]s<delim>pat[<delim>rep[<delim>flags]]` (e.g. `:s/a/b/g`, `:%s/a/b/g`,
 /// `:'<,'>s/a/b/g`, `:3,10s/a/b/g`), including partial input while typing for live highlighting.
+fn leading_indent_cols(line: &str, tab_size: usize) -> usize {
+    let mut cols = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += tab_size,
+            _ => break,
+        }
+    }
+    cols
+}
+
+/// Computes `(before_delta, after_delta)` in indent steps for a trimmed non-empty line.
+/// `before_delta` is applied to this line (e.g. `-1` for leading `}`/`end`/`else`),
+/// and `after_delta` is applied to subsequent lines (e.g. `+1` for trailing `{`/`then`/`do`/`:`).
+fn line_indent_deltas(trimmed: &str, lang: &str) -> (isize, isize) {
+    // Strip trailing single-line comment outside strings so `{` or `}` in comments don't skew indent.
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+    let bytes = trimmed.as_bytes();
+    let mut code_end = trimmed.len();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if (in_single || in_double || in_backtick) && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && !in_backtick && b == b'\'' {
+            in_single = !in_single;
+        } else if !in_single && !in_backtick && b == b'"' {
+            in_double = !in_double;
+        } else if !in_single && !in_double && b == b'`' {
+            in_backtick = !in_backtick;
+        } else if !in_single && !in_double && !in_backtick {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                code_end = i;
+                break;
+            }
+            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' && lang == "lua" {
+                code_end = i;
+                break;
+            }
+            if b == b'#' && matches!(lang, "python" | "bash" | "sh" | "yaml" | "toml" | "ruby") {
+                code_end = i;
+                break;
+            }
+        }
+        i += 1;
+    }
+    let code = trimmed[..code_end].trim();
+    if code.is_empty() {
+        return (0, 0);
+    }
+
+    // Count leading closing brackets and overall bracket delta outside string literals.
+    let mut leading_closes: isize = 0;
+    for ch in code.chars() {
+        if matches!(ch, '}' | ')' | ']') {
+            leading_closes += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut balance: isize = 0;
+    in_single = false;
+    in_double = false;
+    in_backtick = false;
+    escaped = false;
+    for ch in code.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if (in_single || in_double || in_backtick) && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double && !in_backtick => in_single = !in_single,
+            '"' if !in_single && !in_backtick => in_double = !in_double,
+            '`' if !in_single && !in_double => in_backtick = !in_backtick,
+            '{' | '(' | '[' if !in_single && !in_double && !in_backtick => balance += 1,
+            '}' | ')' | ']' if !in_single && !in_double && !in_backtick => balance -= 1,
+            _ => {}
+        }
+    }
+
+    let first_word = code
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    let last_word = code
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .find(|w| !w.is_empty())
+        .unwrap_or("");
+
+    let mut before = -leading_closes;
+    let mut after = balance + leading_closes;
+
+    if leading_closes == 0
+        && matches!(
+            first_word,
+            "end"
+                | "else"
+                | "elseif"
+                | "elif"
+                | "elsif"
+                | "until"
+                | "except"
+                | "finally"
+                | "catch"
+                | "fi"
+                | "done"
+                | "esac"
+        )
+    {
+        before -= 1;
+        if matches!(
+            first_word,
+            "else" | "elseif" | "elif" | "elsif" | "except" | "finally" | "catch"
+        ) {
+            after += 1;
+        }
+    }
+
+    if balance == 0 {
+        if matches!(lang, "python" | "yaml") && code.ends_with(':') {
+            after += 1;
+        } else if matches!(lang, "lua" | "bash" | "sh" | "ruby" | "elixir")
+            && matches!(last_word, "then" | "do")
+            && !matches!(first_word, "end" | "fi" | "done")
+        {
+            after += 1;
+        }
+    }
+
+    (before, after)
+}
+
 /// Maps a canonical Vee/Tree-sitter language ID + file path to the LSP `languageId`
 /// expected by language servers (e.g. `tsx` -> `typescriptreact`, `jsx` -> `javascriptreact`,
 /// `bash`/`sh` -> `shellscript`).
@@ -28813,5 +29129,48 @@ display_name = "emmet"
             "expected fn beta deleted after daf, got: {}",
             ed.active().text()
         );
+    }
+
+    #[tokio::test]
+    async fn equal_motion_auto_indents_line_file_and_visual_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messy.rs");
+        let messy = "fn main() {\nlet x = 1;\nif x > 0 {\n  println!(\"ok\");\n   }\n  }\n";
+        std::fs::write(&path, messy).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.tab_size = 4;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&path).await.unwrap();
+
+        // 1. `gg=G` auto-indents the entire file cleanly
+        send_keys(&mut ed, &[key('g'), key('g'), key('='), key('G')]).await;
+        assert_eq!(
+            ed.active().text(),
+            "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"ok\");\n    }\n}\n"
+        );
+
+        // 2. Undo restores original, then `j==` indents only line 1
+        send_keys(&mut ed, &[key('u')]).await;
+        assert_eq!(ed.active().text(), messy);
+        send_keys(&mut ed, &[key('j'), key('='), key('=')]).await;
+        assert_eq!(ed.active().rope.line(1).to_string(), "    let x = 1;\n");
+
+        // 3. Visual line `ggjVj=` indents lines 1..=2
+        send_keys(&mut ed, &[key('u')]).await;
+        send_keys(
+            &mut ed,
+            &[key('g'), key('g'), key('j'), key('V'), key('j'), key('=')],
+        )
+        .await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.active().rope.line(1).to_string(), "    let x = 1;\n");
+        assert_eq!(ed.active().rope.line(2).to_string(), "    if x > 0 {\n");
     }
 }

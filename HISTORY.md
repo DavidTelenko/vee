@@ -77,6 +77,7 @@
 - [x] feat: ensure `:sort` and `:s` work in visual mode. grill-me.
 - [x] feat: implement autotag feature toggleable in settings, when it's active it'll automatically close tags for me in languages with tags (html, xml, svg, tsx, jsx).
 - [x] fix: when the buffer has overflowing lines alt+u and alt+d scroll past them normally and we can get to the end of the file, j k on the other hand cannot get to the end of the file, we just scroll invisibly in the end and only cursor position index in lualine updates.
+- [x] feat(editor): implement `=` motion (same as in neovim).
 
 ## LSP
 
