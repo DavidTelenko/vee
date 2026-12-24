@@ -100,6 +100,7 @@
 - [x] Remove current treesitter hand maintained queries and use nvim-treesitter queries. Compile parsers and use them. I want support for all languages that are supported in my neovim config. Add config entry for treesitter languages.
 - [x] Not all hightlights for markdown seem to work.
 - [x] fix: `gm` motion can match a matching character inside string, ensure that we can leverage treesitter for such use cases (e.g when I select `{` on the last line of the editor.rs, it jumps to string `}`)
+- [x] feat(treesitter): implement treesitter text objects: `daf` (delete around function), `dif` (delete inside function), `dsf` (delete surround function), and others from my config (please see treesitter setup for neovim).
 
 ## Completions
 

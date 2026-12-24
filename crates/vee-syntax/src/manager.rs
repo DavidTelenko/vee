@@ -700,10 +700,16 @@ fn download_queries_recursive(
         );
         let mut fetched = http_get_bytes(&url)?;
         if fetched.is_none() && *file == "textobjects.scm" {
-            let textobj_url = format!(
-                "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter-textobjects/master/queries/{lang}/textobjects.scm"
+            let main_url = format!(
+                "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter-textobjects/main/runtime/queries/{lang}/textobjects.scm"
             );
-            fetched = http_get_bytes(&textobj_url)?;
+            fetched = http_get_bytes(&main_url)?;
+            if fetched.is_none() {
+                let legacy_url = format!(
+                    "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter-textobjects/master/queries/{lang}/textobjects.scm"
+                );
+                fetched = http_get_bytes(&legacy_url)?;
+            }
         }
         if let Some(bytes) = fetched {
             fs::create_dir_all(&lang_dir)?;

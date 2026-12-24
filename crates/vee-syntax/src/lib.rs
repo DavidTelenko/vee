@@ -1746,47 +1746,176 @@ impl SyntaxState {
         self.highlights_in_range(rope, registry, 0..rope.len_bytes())
     }
 
-    /// Evaluates Tree-sitter text objects (`af`/`if`, `ac`/`ic`, `aa`/`ia`) around `byte_pos`.
-    /// Constrained to `byte_pos..byte_pos+1` for sub-millisecond lookup even on huge files.
+    /// Collects all byte ranges matching `capture_name` (e.g. `"function.outer"`, `"function.inner"`,
+    /// `"class.outer"`, `"parameter.inner"`, `"block.outer"`) using `textobjects.scm` when available,
+    /// falling back to a language-agnostic AST node matcher when no query is installed.
+    pub fn collect_text_object_ranges(
+        &mut self,
+        rope: &Rope,
+        registry: &SyntaxRegistry,
+        capture_name: &str,
+    ) -> Vec<(usize, usize)> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        if let Some(grammar) = registry.get(&self.lang)
+            && let Some(query) = grammar.textobjects_query()
+        {
+            self.query_cursor.set_byte_range(0..rope.len_bytes());
+            let provider = RopeTextProvider(rope);
+            let capture_names = query.capture_names();
+            let mut captures = self
+                .query_cursor
+                .captures(query, tree.root_node(), provider);
+            while let Some((mat, cap_idx)) = captures.next() {
+                if !eval_general_predicates(query, mat, rope) {
+                    continue;
+                }
+                let cap = mat.captures[*cap_idx];
+                if capture_names[cap.index as usize] != capture_name {
+                    continue;
+                }
+                let s = cap.node.start_byte();
+                let e = cap.node.end_byte();
+                if s < e {
+                    ranges.push((s, e));
+                }
+            }
+        }
+
+        if ranges.is_empty() {
+            collect_ast_text_object_ranges(tree.root_node(), capture_name, &mut ranges);
+        }
+
+        ranges.sort_unstable();
+        ranges.dedup();
+        ranges
+    }
+
+    /// Evaluates Tree-sitter text objects (`af`/`if`, `ac`/`ic`, `aa`/`ia`, `ab`/`ib`) around `byte_pos`.
+    /// Supports `lookahead = true` (matching `nvim-treesitter-textobjects`) and optional visual expansion.
     pub fn text_object_at(
         &mut self,
         rope: &Rope,
         registry: &SyntaxRegistry,
         byte_pos: usize,
         capture_name: &str,
+        expand_from: Option<(usize, usize)>,
     ) -> Option<(usize, usize)> {
-        let tree = self.tree.as_ref()?;
-        let grammar = registry.get(&self.lang)?;
-        let query = grammar.textobjects_query()?;
+        let ranges = self.collect_text_object_ranges(rope, registry, capture_name);
+        if ranges.is_empty() {
+            return None;
+        }
 
-        let end_probe = (byte_pos + 1).min(rope.len_bytes());
-        self.query_cursor.set_byte_range(byte_pos..end_probe);
-        let provider = RopeTextProvider(rope);
-        let capture_names = query.capture_names();
-
-        let mut best: Option<(usize, usize)> = None;
-        let mut captures = self
-            .query_cursor
-            .captures(query, tree.root_node(), provider);
-        while let Some((mat, cap_idx)) = captures.next() {
-            if !eval_general_predicates(query, mat, rope) {
-                continue;
-            }
-            let cap = mat.captures[*cap_idx];
-            if capture_names[cap.index as usize] != capture_name {
-                continue;
-            }
-            let s = cap.node.start_byte();
-            let e = cap.node.end_byte();
-            if byte_pos >= s && byte_pos <= e {
-                match best {
-                    None => best = Some((s, e)),
-                    Some((bs, be)) if (e - s) < (be - bs) => best = Some((s, e)),
+        // 1. Smallest enclosing range containing `byte_pos` (and strictly larger than `expand_from` if set)
+        let mut best_enclosing: Option<(usize, usize)> = None;
+        for &(s, e) in &ranges {
+            let contains = if let Some((es, ee)) = expand_from {
+                s <= es && e >= ee && (s < es || e > ee)
+            } else {
+                byte_pos >= s && byte_pos <= e
+            };
+            if contains {
+                match best_enclosing {
+                    None => best_enclosing = Some((s, e)),
+                    Some((bs, be)) if (e - s) < (be - bs) => best_enclosing = Some((s, e)),
                     _ => {}
                 }
             }
         }
-        best
+        if best_enclosing.is_some() {
+            return best_enclosing;
+        }
+
+        // 2. Lookahead: nearest range starting after `byte_pos` (smallest start, then smallest span)
+        if expand_from.is_none() {
+            let mut best_ahead: Option<(usize, usize)> = None;
+            for &(s, e) in &ranges {
+                if s > byte_pos {
+                    match best_ahead {
+                        None => best_ahead = Some((s, e)),
+                        Some((bs, be)) if s < bs || (s == bs && (e - s) < (be - bs)) => {
+                            best_ahead = Some((s, e));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return best_ahead;
+        }
+
+        None
+    }
+
+    /// Finds the next (`forward = true`) or previous (`forward = false`) start (`goto_end = false`)
+    /// or end (`goto_end = true`) byte offset of a Tree-sitter text object.
+    pub fn text_object_jump_target(
+        &mut self,
+        rope: &Rope,
+        registry: &SyntaxRegistry,
+        byte_pos: usize,
+        capture_name: &str,
+        forward: bool,
+        goto_end: bool,
+    ) -> Option<usize> {
+        let ranges = self.collect_text_object_ranges(rope, registry, capture_name);
+        if ranges.is_empty() {
+            return None;
+        }
+        let mut points: Vec<usize> = ranges
+            .into_iter()
+            .map(|(s, e)| {
+                if goto_end {
+                    e.saturating_sub(1).max(s)
+                } else {
+                    s
+                }
+            })
+            .collect();
+        points.sort_unstable();
+        points.dedup();
+
+        if forward {
+            points.into_iter().find(|&p| p > byte_pos)
+        } else {
+            points.into_iter().rev().find(|&p| p < byte_pos)
+        }
+    }
+
+    /// Finds `(current, neighbor)` non-overlapping byte ranges to swap for `<leader>S{a,f,c,b}` /
+    /// `<leader>S{A,F,C,B}`.
+    pub fn text_object_swap_pair(
+        &mut self,
+        rope: &Rope,
+        registry: &SyntaxRegistry,
+        byte_pos: usize,
+        capture_name: &str,
+        forward: bool,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        let ranges = self.collect_text_object_ranges(rope, registry, capture_name);
+        let cur = ranges
+            .iter()
+            .copied()
+            .filter(|&(s, e)| byte_pos >= s && byte_pos <= e)
+            .min_by_key(|&(s, e)| e - s)?;
+
+        if forward {
+            let next = ranges
+                .iter()
+                .copied()
+                .filter(|&(s, _)| s >= cur.1)
+                .min_by_key(|&(s, e)| (s, e - s))?;
+            Some((cur, next))
+        } else {
+            let prev = ranges
+                .iter()
+                .copied()
+                .filter(|&(_, e)| e <= cur.0)
+                .max_by_key(|&(s, e)| (e, usize::MAX - (e - s)))?;
+            Some((prev, cur))
+        }
     }
 
     /// Resolves Tree-sitter tag text objects (`it` / `at`) at `byte_pos` using the parsed AST.
@@ -1905,6 +2034,164 @@ pub struct TagElementBounds {
 }
 
 /// Extracts outer and optional inner byte ranges from a Tree-sitter tag element node.
+/// Strips `{` and `}` delimiters from a block/body node when present.
+fn inner_body_range(body: Node<'_>) -> Option<(usize, usize)> {
+    let s = body.start_byte();
+    let e = body.end_byte();
+    if s >= e {
+        return None;
+    }
+    let child_count = body.child_count();
+    if child_count >= 2 {
+        let first = body.child(0)?;
+        let last = body.child(child_count - 1)?;
+        if matches!(first.kind(), "{" | "(" | "[") && matches!(last.kind(), "}" | ")" | "]") {
+            let inner_s = first.end_byte();
+            let inner_e = last.start_byte();
+            if inner_s < inner_e {
+                return Some((inner_s, inner_e));
+            }
+            return None;
+        }
+    }
+    Some((s, e))
+}
+
+fn find_body_node(node: Node<'_>) -> Option<Node<'_>> {
+    if let Some(body) = node.child_by_field_name("body") {
+        return Some(body);
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "block"
+                | "statement_block"
+                | "compound_statement"
+                | "declaration_list"
+                | "field_declaration_list"
+                | "class_body"
+                | "interface_body"
+                | "suite"
+                | "do_block"
+        ) {
+            return Some(child);
+        }
+    }
+    None
+}
+
+/// Language-agnostic AST fallback for Treesitter text objects (`function`, `class`, `parameter`,
+/// `block`) when `textobjects.scm` is unavailable for the current language.
+fn collect_ast_text_object_ranges(
+    root: Node<'_>,
+    capture_name: &str,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        match capture_name {
+            "function.outer" | "function.inner" => {
+                if matches!(
+                    kind,
+                    "function_item"
+                        | "function_declaration"
+                        | "function_definition"
+                        | "method_definition"
+                        | "method_declaration"
+                        | "arrow_function"
+                        | "function_expression"
+                        | "closure_expression"
+                        | "function_statement"
+                        | "local_function"
+                        | "fn_decl"
+                        | "func_literal"
+                ) {
+                    if capture_name == "function.outer" {
+                        if node.start_byte() < node.end_byte() {
+                            out.push((node.start_byte(), node.end_byte()));
+                        }
+                    } else if let Some(body) = find_body_node(node)
+                        && let Some(r) = inner_body_range(body)
+                    {
+                        out.push(r);
+                    }
+                }
+            }
+            "class.outer" | "class.inner" => {
+                if matches!(
+                    kind,
+                    "class_declaration"
+                        | "class_definition"
+                        | "class_specifier"
+                        | "struct_item"
+                        | "struct_specifier"
+                        | "enum_item"
+                        | "trait_item"
+                        | "impl_item"
+                        | "interface_declaration"
+                        | "type_declaration"
+                ) {
+                    if capture_name == "class.outer" {
+                        if node.start_byte() < node.end_byte() {
+                            out.push((node.start_byte(), node.end_byte()));
+                        }
+                    } else if let Some(body) = find_body_node(node)
+                        && let Some(r) = inner_body_range(body)
+                    {
+                        out.push(r);
+                    }
+                }
+            }
+            "block.outer" | "block.inner" => {
+                if matches!(
+                    kind,
+                    "block" | "statement_block" | "compound_statement" | "do_block"
+                ) {
+                    if capture_name == "block.outer" {
+                        if node.start_byte() < node.end_byte() {
+                            out.push((node.start_byte(), node.end_byte()));
+                        }
+                    } else if let Some(r) = inner_body_range(node) {
+                        out.push(r);
+                    }
+                }
+            }
+            "parameter.outer" | "parameter.inner" => {
+                if matches!(
+                    kind,
+                    "parameters"
+                        | "formal_parameters"
+                        | "parameter_list"
+                        | "arguments"
+                        | "argument_list"
+                        | "type_parameters"
+                        | "type_arguments"
+                ) {
+                    let mut c = node.walk();
+                    for child in node.named_children(&mut c) {
+                        if child.kind() == "line_comment" || child.kind() == "block_comment" {
+                            continue;
+                        }
+                        if child.start_byte() < child.end_byte() {
+                            out.push((child.start_byte(), child.end_byte()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let count = node.child_count();
+        for i in (0..count).rev() {
+            if let Some(child) = node.child(i) {
+                stack.push(child);
+            }
+        }
+    }
+}
+
 pub fn extract_tag_element_bounds(node: Node<'_>) -> Option<TagElementBounds> {
     match node.kind() {
         "element" | "script_element" | "style_element" | "template_element" | "jsx_element"
@@ -2290,6 +2577,7 @@ mod tests {
             &reg,
             rope.to_string().find("println").unwrap(),
             "function.outer",
+            None,
         ) {
             assert_eq!(s, 0);
             assert!(rope.to_string()[s..e].starts_with("fn greet"));

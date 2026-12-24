@@ -468,6 +468,10 @@ pub enum KeyAction {
     SurroundVisualLine,
     SurroundInsert,
     SurroundInsertLine,
+
+    // Treesitter text objects swap
+    SwapTextObjectNext(String),
+    SwapTextObjectPrev(String),
 }
 
 impl KeyAction {
@@ -643,6 +647,14 @@ impl KeyAction {
             "surround_visual_line" => Self::SurroundVisualLine,
             "surround_insert" => Self::SurroundInsert,
             "surround_insert_line" => Self::SurroundInsertLine,
+            "swap_parameter_next" => Self::SwapTextObjectNext("parameter.inner".into()),
+            "swap_parameter_prev" => Self::SwapTextObjectPrev("parameter.inner".into()),
+            "swap_function_next" => Self::SwapTextObjectNext("function.inner".into()),
+            "swap_function_prev" => Self::SwapTextObjectPrev("function.inner".into()),
+            "swap_class_next" => Self::SwapTextObjectNext("class.inner".into()),
+            "swap_class_prev" => Self::SwapTextObjectPrev("class.inner".into()),
+            "swap_block_next" => Self::SwapTextObjectNext("block.inner".into()),
+            "swap_block_prev" => Self::SwapTextObjectPrev("block.inner".into()),
             _ => return Err(anyhow!("unknown keymap action '{raw}'")),
         };
         Ok(action)
@@ -827,6 +839,8 @@ impl KeyAction {
             Self::SurroundVisualLine => "Surround selection (newline)".into(),
             Self::SurroundInsert => "Surround insert".into(),
             Self::SurroundInsertLine => "Surround insert (newline)".into(),
+            Self::SwapTextObjectNext(cap) => format!("Swap next {cap}"),
+            Self::SwapTextObjectPrev(cap) => format!("Swap previous {cap}"),
             Self::Fugitive(f) => f.description().into(),
             other => format!("{other:?}"),
         }
@@ -1166,6 +1180,47 @@ impl KeysConfig {
             .bind("<leader>Ql", leader, KeyAction::QuickfixImport);
         km.finder
             .bind("<C-q>", leader, KeyAction::FinderSendToQuickfix);
+        // Treesitter text object swaps (matching nvim-treesitter-textobjects config)
+        km.normal.bind(
+            "<leader>Sa",
+            leader,
+            KeyAction::SwapTextObjectNext("parameter.inner".into()),
+        );
+        km.normal.bind(
+            "<leader>SA",
+            leader,
+            KeyAction::SwapTextObjectPrev("parameter.inner".into()),
+        );
+        km.normal.bind(
+            "<leader>Sf",
+            leader,
+            KeyAction::SwapTextObjectNext("function.inner".into()),
+        );
+        km.normal.bind(
+            "<leader>SF",
+            leader,
+            KeyAction::SwapTextObjectPrev("function.inner".into()),
+        );
+        km.normal.bind(
+            "<leader>Sc",
+            leader,
+            KeyAction::SwapTextObjectNext("class.inner".into()),
+        );
+        km.normal.bind(
+            "<leader>SC",
+            leader,
+            KeyAction::SwapTextObjectPrev("class.inner".into()),
+        );
+        km.normal.bind(
+            "<leader>Sb",
+            leader,
+            KeyAction::SwapTextObjectNext("block.inner".into()),
+        );
+        km.normal.bind(
+            "<leader>SB",
+            leader,
+            KeyAction::SwapTextObjectPrev("block.inner".into()),
+        );
 
         km.normal.load_toml_table(&self.normal, leader);
         km.insert.load_toml_table(&self.insert, leader);

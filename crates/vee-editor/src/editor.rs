@@ -5015,8 +5015,12 @@ impl Editor {
                 KeyAction::GitResetHunk => self.git_reset_current_hunk(),
                 KeyAction::GitBlameLine => self.git_blame_current_line(),
                 KeyAction::GitBlameFile => self.execute_ex_command("git blame").await,
-                KeyAction::NextGitHunk => self.jump_git_hunk(true),
-                KeyAction::PrevGitHunk => self.jump_git_hunk(false),
+                KeyAction::NextGitHunk => {
+                    self.jump_git_hunk(true);
+                }
+                KeyAction::PrevGitHunk => {
+                    self.jump_git_hunk(false);
+                }
                 KeyAction::InsertBlankLineBelow => self.insert_blank_lines(true),
                 KeyAction::InsertBlankLineAbove => self.insert_blank_lines(false),
                 KeyAction::LspGotoDefinition => self.lsp_goto_definition().await,
@@ -5162,6 +5166,12 @@ impl Editor {
                 }
                 KeyAction::SurroundDelete => {
                     self.pending = Pending::SurroundDelete;
+                }
+                KeyAction::SwapTextObjectNext(cap) => {
+                    self.swap_ts_text_object(&cap, true);
+                }
+                KeyAction::SwapTextObjectPrev(cap) => {
+                    self.swap_ts_text_object(&cap, false);
                 }
                 KeyAction::SurroundChange => {
                     self.pending = Pending::SurroundChangeTarget { linewise: false };
@@ -5907,7 +5917,32 @@ impl Editor {
             Pending::BracketNext => {
                 self.pending = Pending::None;
                 match key.code {
-                    KeyCode::Char('c') => self.jump_git_hunk(true),
+                    KeyCode::Char('c') => {
+                        if !self.jump_git_hunk(true) {
+                            self.jump_ts_text_object("class.outer", true, false, false);
+                        }
+                    }
+                    KeyCode::Char('C') => {
+                        self.jump_ts_text_object("class.outer", true, true, false);
+                    }
+                    KeyCode::Char('f') => {
+                        self.jump_ts_text_object("function.outer", true, false, false);
+                    }
+                    KeyCode::Char('F') => {
+                        self.jump_ts_text_object("function.outer", true, true, false);
+                    }
+                    KeyCode::Char('a') => {
+                        self.jump_ts_text_object("parameter.outer", true, false, false);
+                    }
+                    KeyCode::Char('A') => {
+                        self.jump_ts_text_object("parameter.outer", true, true, false);
+                    }
+                    KeyCode::Char('b') => {
+                        self.jump_ts_text_object("block.outer", true, false, false);
+                    }
+                    KeyCode::Char('B') => {
+                        self.jump_ts_text_object("block.outer", true, true, false);
+                    }
                     KeyCode::Char('d') => self.jump_diagnostic(true, None),
                     KeyCode::Char('e') => {
                         self.jump_diagnostic(true, Some(DiagnosticSeverity::Error))
@@ -5927,7 +5962,32 @@ impl Editor {
             Pending::BracketPrev => {
                 self.pending = Pending::None;
                 match key.code {
-                    KeyCode::Char('c') => self.jump_git_hunk(false),
+                    KeyCode::Char('c') => {
+                        if !self.jump_git_hunk(false) {
+                            self.jump_ts_text_object("class.outer", false, false, false);
+                        }
+                    }
+                    KeyCode::Char('C') => {
+                        self.jump_ts_text_object("class.outer", false, true, false);
+                    }
+                    KeyCode::Char('f') => {
+                        self.jump_ts_text_object("function.outer", false, false, false);
+                    }
+                    KeyCode::Char('F') => {
+                        self.jump_ts_text_object("function.outer", false, true, false);
+                    }
+                    KeyCode::Char('a') => {
+                        self.jump_ts_text_object("parameter.outer", false, false, false);
+                    }
+                    KeyCode::Char('A') => {
+                        self.jump_ts_text_object("parameter.outer", false, true, false);
+                    }
+                    KeyCode::Char('b') => {
+                        self.jump_ts_text_object("block.outer", false, false, false);
+                    }
+                    KeyCode::Char('B') => {
+                        self.jump_ts_text_object("block.outer", false, true, false);
+                    }
                     KeyCode::Char('d') => self.jump_diagnostic(false, None),
                     KeyCode::Char('e') => {
                         self.jump_diagnostic(false, Some(DiagnosticSeverity::Error))
@@ -7582,7 +7642,32 @@ impl Editor {
                 match key.code {
                     KeyCode::Char('s') => self.multicursor_add_occurrence(true),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(true),
-                    KeyCode::Char('c') => self.jump_git_hunk(true),
+                    KeyCode::Char('c') => {
+                        if !self.jump_git_hunk(true) {
+                            self.jump_ts_text_object("class.outer", true, false, true);
+                        }
+                    }
+                    KeyCode::Char('C') => {
+                        self.jump_ts_text_object("class.outer", true, true, true);
+                    }
+                    KeyCode::Char('f') => {
+                        self.jump_ts_text_object("function.outer", true, false, true);
+                    }
+                    KeyCode::Char('F') => {
+                        self.jump_ts_text_object("function.outer", true, true, true);
+                    }
+                    KeyCode::Char('a') => {
+                        self.jump_ts_text_object("parameter.outer", true, false, true);
+                    }
+                    KeyCode::Char('A') => {
+                        self.jump_ts_text_object("parameter.outer", true, true, true);
+                    }
+                    KeyCode::Char('b') => {
+                        self.jump_ts_text_object("block.outer", true, false, true);
+                    }
+                    KeyCode::Char('B') => {
+                        self.jump_ts_text_object("block.outer", true, true, true);
+                    }
                     KeyCode::Char('t') => self.jump_tag(true, true),
                     KeyCode::Char('d') => self.jump_diagnostic(true, None),
                     KeyCode::Char('e') => {
@@ -7601,7 +7686,32 @@ impl Editor {
                 match key.code {
                     KeyCode::Char('s') => self.multicursor_add_occurrence(false),
                     KeyCode::Char('n') => self.multicursor_skip_occurrence(false),
-                    KeyCode::Char('c') => self.jump_git_hunk(false),
+                    KeyCode::Char('c') => {
+                        if !self.jump_git_hunk(false) {
+                            self.jump_ts_text_object("class.outer", false, false, true);
+                        }
+                    }
+                    KeyCode::Char('C') => {
+                        self.jump_ts_text_object("class.outer", false, true, true);
+                    }
+                    KeyCode::Char('f') => {
+                        self.jump_ts_text_object("function.outer", false, false, true);
+                    }
+                    KeyCode::Char('F') => {
+                        self.jump_ts_text_object("function.outer", false, true, true);
+                    }
+                    KeyCode::Char('a') => {
+                        self.jump_ts_text_object("parameter.outer", false, false, true);
+                    }
+                    KeyCode::Char('A') => {
+                        self.jump_ts_text_object("parameter.outer", false, true, true);
+                    }
+                    KeyCode::Char('b') => {
+                        self.jump_ts_text_object("block.outer", false, false, true);
+                    }
+                    KeyCode::Char('B') => {
+                        self.jump_ts_text_object("block.outer", false, true, true);
+                    }
                     KeyCode::Char('t') => self.jump_tag(false, true),
                     KeyCode::Char('d') => self.jump_diagnostic(false, None),
                     KeyCode::Char('e') => {
@@ -8840,7 +8950,8 @@ impl Editor {
             return Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)));
         }
 
-        // Tree-sitter text objects: `af`/`if` (function), `ac`/`ic` (class/struct), `aa`/`ia` (parameter)
+        // Tree-sitter text objects: `af`/`if` (function), `ac`/`ic` (class/struct),
+        // `aa`/`ia` (parameter), `ab`/`ib` (block, with paren fallback when no TS block).
         let ts_capture = match (obj, inner) {
             ('f', false) => Some("function.outer"),
             ('f', true) => Some("function.inner"),
@@ -8848,22 +8959,134 @@ impl Editor {
             ('c', true) => Some("class.inner"),
             ('a', false) => Some("parameter.outer"),
             ('a', true) => Some("parameter.inner"),
+            ('b', false) => Some("block.outer"),
+            ('b', true) => Some("block.inner"),
             _ => None,
         };
 
         if let Some(cap) = ts_capture {
             let byte_pos = buf.rope.char_to_byte(head.min(len));
-            let (sb, eb) = self.syntax_states.get_mut(&id)?.text_object_at(
-                &buf.rope,
-                &self.syntax_registry,
-                byte_pos,
-                cap,
-            )?;
-            let buf = self.buffers.get(&id)?;
-            Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)))
+            let byte_expand = expand_from.map(|(s, e)| {
+                (
+                    buf.rope.char_to_byte(s.min(len)),
+                    buf.rope.char_to_byte(e.min(len)),
+                )
+            });
+            if let Some(st) = self.syntax_states.get_mut(&id)
+                && let Some((sb, eb)) =
+                    st.text_object_at(&buf.rope, &self.syntax_registry, byte_pos, cap, byte_expand)
+            {
+                let buf = self.buffers.get(&id)?;
+                return Some((buf.rope.byte_to_char(sb), buf.rope.byte_to_char(eb)));
+            }
+            if obj == 'b' {
+                let buf = self.buffers.get(&id)?;
+                return motion::text_object_range(&buf.rope, head, inner, obj);
+            }
+            None
         } else {
             motion::text_object_range(&buf.rope, head, inner, obj)
         }
+    }
+
+    /// Jumps to the next/previous start or end of a Tree-sitter text object (`]f`/`[f`/`]F`/`[F`,
+    /// `]c`/`[c`/`]C`/`[C`, `]a`/`[a`/`]A`/`[A`, `]b`/`[b`/`]B`/`[B`), recording a jump.
+    fn jump_ts_text_object(&mut self, capture: &str, forward: bool, goto_end: bool, visual: bool) {
+        let id = self.active_buffer;
+        let targets: Vec<Option<usize>> = {
+            let Some(buf) = self.buffers.get(&id) else {
+                return;
+            };
+            let Some(st) = self.syntax_states.get_mut(&id) else {
+                return;
+            };
+            let len = buf.rope.len_chars();
+            buf.cursors
+                .cursors()
+                .iter()
+                .map(|c| {
+                    let byte_pos = buf.rope.char_to_byte(c.head.min(len));
+                    st.text_object_jump_target(
+                        &buf.rope,
+                        &self.syntax_registry,
+                        byte_pos,
+                        capture,
+                        forward,
+                        goto_end,
+                    )
+                    .map(|b| buf.rope.byte_to_char(b))
+                })
+                .collect()
+        };
+        if targets.iter().all(Option::is_none) {
+            return;
+        }
+        if !visual {
+            let origin = self.active().cursors.primary().head;
+            self.record_jump(id, origin);
+        }
+        let buf = self.active_mut();
+        for (c, target) in buf.cursors.cursors_mut().iter_mut().zip(targets) {
+            if let Some(pos) = target {
+                c.head = pos;
+                if !visual {
+                    c.anchor = pos;
+                }
+                c.sticky_col = None;
+            }
+        }
+    }
+
+    /// Swaps the Tree-sitter text object under the cursor with its next (`forward = true`)
+    /// or previous (`forward = false`) sibling (`<leader>S{a,f,c,b}` / `<leader>S{A,F,C,B}`).
+    fn swap_ts_text_object(&mut self, capture: &str, forward: bool) {
+        let id = self.active_buffer;
+        let pair = {
+            let Some(buf) = self.buffers.get(&id) else {
+                return;
+            };
+            let Some(st) = self.syntax_states.get_mut(&id) else {
+                return;
+            };
+            let len = buf.rope.len_chars();
+            let head = buf.cursors.primary().head.min(len);
+            let byte_pos = buf.rope.char_to_byte(head);
+            st.text_object_swap_pair(&buf.rope, &self.syntax_registry, byte_pos, capture, forward)
+                .map(|((a_s, a_e), (b_s, b_e))| {
+                    (
+                        (buf.rope.byte_to_char(a_s), buf.rope.byte_to_char(a_e)),
+                        (buf.rope.byte_to_char(b_s), buf.rope.byte_to_char(b_e)),
+                    )
+                })
+        };
+        let Some(((a_s, a_e), (b_s, b_e))) = pair else {
+            return;
+        };
+        if a_e > b_s {
+            return;
+        }
+        let (a_text, b_text) = {
+            let buf = self.active();
+            (
+                buf.rope.slice(a_s..a_e).to_string(),
+                buf.rope.slice(b_s..b_e).to_string(),
+            )
+        };
+        let new_head = if forward {
+            b_s + b_text.chars().count() - a_text.chars().count()
+        } else {
+            a_s
+        };
+        let tx = Transaction::from_changes(vec![
+            Change::new(a_s, a_e, b_text),
+            Change::new(b_s, b_e, a_text),
+        ]);
+        self.apply_tx(tx, "swap textobject", Assoc::Before);
+        let len = self.active().rope.len_chars();
+        let p = new_head.min(len.saturating_sub(1));
+        self.active_mut().cursors.primary_mut().head = p;
+        self.active_mut().cursors.primary_mut().anchor = p;
+        self.active_mut().cursors.primary_mut().sticky_col = None;
     }
 
     /// Jumps to the end (`]t`, `forward = true`) or start (`[t`, `forward = false`) of the
@@ -12561,7 +12784,7 @@ impl Editor {
     // Git Hunks & LSP Features
     // ========================================================================
 
-    fn jump_git_hunk(&mut self, forward: bool) {
+    fn jump_git_hunk(&mut self, forward: bool) -> bool {
         let cur_line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
@@ -12577,6 +12800,9 @@ impl Editor {
             self.record_current_jump();
             let pos = motion::line_start_char(&self.active().rope, line);
             self.active_mut().cursors = CursorSet::single(Cursor::point(pos));
+            true
+        } else {
+            false
         }
     }
 
@@ -28494,5 +28720,98 @@ display_name = "emmet"
             "must not fall back to LSP formatting when configured external formatter fails"
         );
         assert_eq!(ed.active().text(), original);
+    }
+
+    #[tokio::test]
+    async fn surround_dsf_deletes_surrounding_function_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("call.rs");
+        std::fs::write(&path, "let y = compute(a + b);\n").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&path).await.unwrap();
+        // Place cursor inside `a + b`
+        let pos = ed.active().text().find("a + b").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(pos));
+        send_keys(&mut ed, &[key('d'), key('s'), key('f')]).await;
+        assert_eq!(ed.active().text(), "let y = a + b;\n");
+    }
+
+    #[tokio::test]
+    async fn treesitter_textobjects_select_move_and_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.rs");
+        let src = "fn alpha(first: i32, second: i32) -> i32 {\n    let x = first + second;\n    x\n}\n\nfn beta() {\n    println!(\"hi\");\n}\n";
+        std::fs::write(&path, src).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&path).await.unwrap();
+
+        // Only assert Tree-sitter AST operations when the Rust parser is installed locally
+        if !ed.syntax_states.contains_key(&ed.active_buffer) {
+            return;
+        }
+
+        // 1. ]f jumps to next function start (`fn beta`), [f jumps back to `fn alpha`
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(0));
+        send_keys(&mut ed, &[key(']'), key('f')]).await;
+        let beta_pos = src.find("fn beta").unwrap();
+        assert_eq!(ed.active().cursors.primary().head, beta_pos);
+        send_keys(&mut ed, &[key('['), key('f')]).await;
+        assert_eq!(ed.active().cursors.primary().head, 0);
+
+        // 2. ]F jumps to end of `fn alpha`
+        send_keys(&mut ed, &[key(']'), key('F')]).await;
+        let alpha_end = src.find("}\n\nfn beta").unwrap();
+        assert_eq!(ed.active().cursors.primary().head, alpha_end);
+
+        // 3. <leader>Sa swaps `first: i32` and `second: i32`
+        let first_pos = src.find("first: i32").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(first_pos));
+        send_keys(&mut ed, &[key(' '), key('S'), key('a')]).await;
+        assert!(
+            ed.active()
+                .text()
+                .starts_with("fn alpha(second: i32, first: i32)"),
+            "expected swapped parameters, got: {}",
+            ed.active().text()
+        );
+        // Undo swap
+        send_keys(&mut ed, &[key('u')]).await;
+
+        // 4. `dif` deletes inside function body of `alpha`
+        let body_pos = ed.active().text().find("let x").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(body_pos));
+        send_keys(&mut ed, &[key('d'), key('i'), key('f')]).await;
+        assert!(
+            ed.active()
+                .text()
+                .starts_with("fn alpha(first: i32, second: i32) -> i32 {}"),
+            "expected empty function body after dif, got: {}",
+            ed.active().text()
+        );
+
+        // 5. `daf` deletes around function `beta`
+        let beta_now = ed.active().text().find("fn beta").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(beta_now));
+        send_keys(&mut ed, &[key('d'), key('a'), key('f')]).await;
+        assert!(
+            !ed.active().text().contains("fn beta"),
+            "expected fn beta deleted after daf, got: {}",
+            ed.active().text()
+        );
     }
 }

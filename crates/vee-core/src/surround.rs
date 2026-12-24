@@ -51,6 +51,7 @@ pub fn find_surrounding_pair(
         'q' => find_closest_of(rope, pos, &['"', '\'', '`']),
         's' => find_closest_of(rope, pos, &['}', ']', ')', '>', '"', '\'', '`']),
         't' => find_tag_pair(rope, pos),
+        'f' => find_function_call_pair(rope, pos),
         other => find_single(rope, pos, other),
     }
 }
@@ -139,6 +140,56 @@ fn find_symmetric_on_line(rope: &Rope, pos: usize, sym: char) -> Option<Surround
         }
     }
     None
+}
+
+fn is_func_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '$' | '!')
+}
+
+/// Finds the innermost surrounding function call `ident(...)` around `pos`
+/// (matching `nvim-surround`'s built-in `f` surround for `dsf` / `csf`).
+fn find_function_call_pair(rope: &Rope, pos: usize) -> Option<SurroundSpan> {
+    let len = rope.len_chars();
+    if len < 3 {
+        return None;
+    }
+    let clamped = pos.min(len.saturating_sub(1));
+
+    // Walk enclosing `(...)` pairs from innermost outward until we find one preceded by a
+    // function/method name (e.g. `foo(bar)`, `a.b::c(x)`, `println!(x)`).
+    let mut probe = clamped;
+    loop {
+        let (open_paren, close_end) = motion::text_object_range(rope, probe, false, ')')?;
+        if close_end < open_paren + 2 {
+            return None;
+        }
+        // Check if immediately preceded by a function name (skipping optional spaces? No,
+        // function calls in Rust/JS/TS/Py/Go/C attach directly to `(`).
+        if open_paren > 0 && is_func_name_char(rope.char(open_paren - 1)) {
+            let mut name_start = open_paren;
+            while name_start > 0 && is_func_name_char(rope.char(name_start - 1)) {
+                name_start -= 1;
+            }
+            // Must contain at least one identifier char (alphanumeric or `_`)
+            let has_ident = (name_start..open_paren).any(|i| {
+                let ch = rope.char(i);
+                ch.is_alphanumeric() || ch == '_'
+            });
+            if has_ident {
+                return Some(SurroundSpan {
+                    open_start: name_start,
+                    open_end: open_paren + 1,
+                    close_start: close_end - 1,
+                    close_end,
+                });
+            }
+        }
+        // Try an enclosing outer `(...)` if this one wasn't a function call
+        if open_paren == 0 {
+            return None;
+        }
+        probe = open_paren - 1;
+    }
 }
 
 fn find_tag_pair(rope: &Rope, pos: usize) -> Option<SurroundSpan> {
@@ -233,5 +284,17 @@ mod tests {
             "<div class=\"a\">"
         );
         assert_eq!(rope.slice(t.close_start..t.close_end).to_string(), "</div>");
+    }
+
+    #[test]
+    fn find_function_call_for_dsf() {
+        let rope = Rope::from_str("let x = foo::bar(a + (b * c));\n");
+        let pos = rope.to_string().find("b * c").unwrap();
+        let f = find_surrounding_pair(&rope, pos, 'f', &HashMap::new()).unwrap();
+        assert_eq!(
+            rope.slice(f.open_start..f.open_end).to_string(),
+            "foo::bar("
+        );
+        assert_eq!(rope.slice(f.close_start..f.close_end).to_string(), ")");
     }
 }
