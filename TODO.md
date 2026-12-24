@@ -2,10 +2,6 @@
 
 ## High
 
-### Platform health
-
-- [!] feat: refactor HISTORY to match new topic based separation, don't worry about the order, we're still in alpha.
-
 ### LSP
 
 - [ ] feat(lsp): add automcompletable parameter for `:lsp restart <lsp>`. Since we can have multiple lsps for a buffer we should be able to select which to restart.

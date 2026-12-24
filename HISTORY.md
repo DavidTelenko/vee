@@ -1,143 +1,164 @@
-# TODO
+# History
 
-## Requirements
+## Platform health
 
-- Add yourself as coauthor to all commits
-- For each of these tasks implement small local PLAN.md, after you've finished commit the change.
-- Go methodically from one to another, don't try to mix and match tasks.
-- Benchmark changes and measure performance against helix.
-- My configs for neovim are in ~/.configs/configs/nvim/ all plugins that I reference have configs there.
-- Source code for plugins is in /home/david/.local/share/nvim/lazy/ don't modify but feel free to peruse anything there as reference.
+- [x] fix: build takes a lot of time on 315/317 (fff-search)
+- [x] chore: ensure git pre-commit hook is used.
+- [x] feat: refactor HISTORY to match new topic based separation, don't worry about the order, we're still in alpha.
 
-## Tasks
+## Core
 
-- [x] In finder results display filenames with devicons. Also modify "pointer symbol" to neat circle.
-- [x] Display finder results bottom to top (configurable).
-- [x] Show git status in finder results.
-- [x] Hide line numbers in finder results (configurable).
+- [x] All buffers should follow same logic if they open you can press alt+o to get to the previous one, so maintain a history for all of them and let switch between all of them like this - remember the first rule "Everything is a buffer"
+- [x] Implement window splits. Use same keybindings as in my config and default vim keys. Open undotree in vertical split on the left, open git fugitive window on top split.
+- [x] Implement system clipboard and add it as an option to config.toml. In my config set to use system clipboard so I can `p` from and `y` to it right away.
+- [x] Preserve history (compress if possible).
+- [x] Add restart command.
+- [x] Live config reload does not seem to properly reinitialize editor. Same can be said about :restart.
+- [x] Add ability to run terminal commands with `!<command>` command.
+- [x] Add support for direct keycode inputs instead of char based. The idea is to be able to use editor on any language layout and never have to map keys from one language to antother. For commands just interpret the keycode and use whatever english letter would've been.
+- [x] when in non-english keyboard layout, echo english keys by keycode in the command line
+- [x] fix: Don't let user close the editor before modified buffers are saved.
+- [x] feat: Add auto-save option, add configuration for it.
+- [x] feat: Add ability to delete (close) buffer (`:bd`).
+- [x] feat: add ability to set filetype (vim's `set ft=`) to a file.
+- [x] feat: Implement `:wa` (write all) command. If lsp or user changed a lot of files we need to be able to save all of them.
+- [x] feat: when `:<command>` does not exist, notify user about it.
+- [x] fix: In foot terminal the cursor in normal mode is invisible.
+- [x] refactor: remove capitalized and multiword commands (e.g LspInfo), every command should follow (<command> or <category> <command> or if applicable <category> <command> <subcommand...>)
+
+## Editor
+
 - [x] Newline in the end of the file seems to be displayed incorrectly, it's absent, however is still displayed.
 - [x] When lines are wrapped, let hjkl navigate in wrapped lines as if I go to the next wrapped line, not to the next real line.
-- [x] Add treesitter queries as submodule from nvim-treesitter. https://github.com/nvim-treesitter/nvim-treesitter/tree/main/runtime/queries.
-- [x] Treesitter highlights is not complete, in neovim it's way better (way more colors).
 - [x] Add support to show invisible symbols replicate, my config, and add toml config for symbols.
 - [x] Add option to clear empty symbols at the end of the line (configurable).
 - [x] Add highlight on yank (configurable).
 - [x] Display search results as you type not only on enter.
 - [x] Add option to hide command line and when `:` is pressed just replace lualine.
-- [x] All buffers should follow same logic if they open you can press alt+o to get to the previous one, so maintain a history for all of them and let switch between all of them like this - remember the first rule "Everything is a buffer"
 - [x] After dap (delete around paragraph) the cursor is invisible sometimes.
 - [x] In zen mode hide invisible symbol highlight. Show only when it's off.
-- [x] Remove current treesitter hand maintained queries and use nvim-treesitter queries. Compile parsers and use them. I want support for all languages that are supported in my neovim config. Add config entry for treesitter languages.
 - [x] Fix jk movement the cursor must stay in the same column instead of resetting to 0.
 - [x] Count motion action is broken. It does not work properly for all actions for example I cannot `10p` to paste 10 times.
-- [x] Implement nvim-surround functionality, add keybindings configuration and follow my neovim configs to setup for me.
-- [x] Add highlight for cs binding for nvim-surround implementation.
-- [x] `hop` stopped working after nvim-surround was implemented I guess it's keybinding conflict.
-- [x] Display folders with green gruvbox theme color (use theme colors for it).
 - [x] fix hide_cmdline, it does not seem to work.
-- [x] Not all hightlights for markdown seem to work.
-- [x] Display hidden directories and hidden files in grey. (Similar to oil)
-- [x] Implement lsp configuration in config.toml. Let user provide the path to lsp binary. In my case piggy back off of mason plugin.
-- [x] Implement window splits. Use same keybindings as in my config and default vim keys. Open undotree in vertical split on the left, open git fugitive window on top split.
-- [x] Implement which key functionality, show guides for each key as they are typed https://github.com/folke/which-key.nvim/tree/main.
-- [x] Implement system clipboard and add it as an option to config.toml. In my config set to use system clipboard so I can `p` from and `y` to it right away.
-- [x] Ensure that fugitive buffer is reloaded after I push, also optimize the UX, benchmark the speed and add push indicator. When I open file from fugitive it should replace the buffer below, not add new one.
-- [x] Improve undotree UI, right now it displays everything as new branch, it should display history linearly and only when there's a branch show it like this.
-- [x] Add a small delay for which-key window to open.
-- [x] Report errors over git status in sign column. Also make sure signs and code have at least one empty column between (currently I think it's enough to left align all signs).
 - [x] Implement `J` action from base vim.
 - [x] Ensure that wrapped content is always a full word when possible, don't split in the middle of the word.
-- [x] Fix error reporting for lsp, when I save the file and the error is fixed it should not continue reporting it.
-- [x] Preserve history (compress if possible).
 - [x] Implement proper format on save and provide configuration for formatters per language similar to how lsp right now is configured.
-- [x] Implement quick list (https://github.com/cbochs/grapple.nvim plugin). Save this list per branch, check out local plugin code before implementing.
-- [x] Add custom keybinding support for fugitive screen to run custom commands. Add templating system there, for example if I press `X` it should paste `Git reset <commit>^` into the command. Also implement the fugitive git command passthrough with auto-suggestions. I have custom aliases which I want to invoke from :Git, for example `:Git auto-commit` or `:Git stack`.
-- [x] Implement special type of popups "on cursor". For example preview hunk, and LSP hover should be displayed on cursor and if I move it the buffer should be gone. Also add syntax highlighting for lsp hover. If I press `K` binding twice it should get inside the lsp hover buffer so I can use regular vim motions to navigate.
-- [x] Assign git icon to fugitive buffer
-- [x] Measure performance of LSP hover, optimize to tens of millisecond / nanosecond response times.
 - [x] Optimize formatting logic, let buffer be response while formatting is happening.
 - [x] Implement case insensitive and regex search.
-- [x] Add restart command.
 - [x] Add command autocompletion.
 - [x] Sometimes text from buffers lingers (one semicolor). It's rare.
-- [x] Implement oil support for symlinks `->` see reference implementation.
 - [x] Add delay for : command completions.
-- [x] Live config reload does not seem to properly reinitialize editor. Same can be said about :restart.
-- [x] Remove `G<commands>` commands, use only `Git <command>` commands.
-- [x] cmp: Implement support for inline code completions replicate https://github.com/hrsh7th/nvim-cmp plugin. Implement similar completion source based config. There should be built-in sources - lsp, paths (real path completions), local buffer words. Sources should be ranked based on buffer the completion is currently showed in and where it is relevant.
-- [x] oil: Ensure that oil does not create any files, directories and symlinks that already exist and not tries to create duplicate files and reports it right away.
-- [x] oil: Ensure that you cannot enter buffer of a file which is not yet created.
-- [x] oil: When in multicursor or visual mode disable h and l as open close and fallback to default motions.
-- [x] oil: Add built-in support for archive perusal and actions. We need to be able to open archive to look inside, unpack and archive.
-- [x] fugitive: `X` does not reset commit under cursor in fugitive view.
 - [x] editor: Last line in file displays ~ even though there's text.
 - [x] multicursor: Implement multicursor motion - g^A. When on line with number each next line gets incremented by one.
-- [x] Add ability to run terminal commands with `!<command>` command.
-- [x] Add support for direct keycode inputs instead of char based. The idea is to be able to use editor on any language layout and never have to map keys from one language to antother. For commands just interpret the keycode and use whatever english letter would've been.
-- [x] oil: ensure that if the file that is being created has the same name you report the error on `:w` in the same window where file opartions are displayed and abort the whole operation until the issue is resolved.
-- [x] fugitive: discard file on `X` does not work. I think it collides with reset mapping in config.toml.
-- [x] hop: it offsets all symbols in the browser.
-- [x] implement autopairs plugin like in neovim, add additional feature, when you press enter in brackets or in treesitter block context automatically insert relevant spacer (spaces or tabs depending on the current file formatting)
-- [x] when in non-english keyboard layout, echo english keys by keycode in the command line
 - [x] ctrl + backspace should remove only characters on one line
 - [x] Add > and < motions.
 - [x] When window is not focused show cursor as empty square, same as nvim.
 - [x] Make `o` motion adhere to same rules as enter in insert mode (insert same "tab" space heuristically)
-- [x] fix: If the buffer was closed, then git push of the file opened in buffer, git sign still lingers until I manually reload the buffer with `:w` or `:e`.
-- [x] fix: Implement W12: Warning: File "<file>" has changed and the buffer was changed in Vim as well
-      See ":help W12" for more info.
-- [x] fix: When git status is "changed" on the last line of the file it shows `~` instead of git sign.
-- [x] fix: Don't let user close the editor before modified buffers are saved.
+- [x] fix: Implement W12: Warning: File "<file>" has changed and the buffer was changed in Vim as well See ":help W12" for more info.
 - [x] fix: In markdown when I press enter after `:` it should not add tab.
-- [x] feat: implement refactor features for lsps that support it, rename, extract, inline.
 - [x] feat: Ensure backspace in insert mode removes the whole block of spaces if they're treated as "tab".
 - [x] feat: Add `]o` and `[o` motions, to add empty line below the current line from normal mode.
-- [x] feat: Add action and keybinding for showing detailed error in floating popup (`<leader>e` in nvim).
 - [x] feat: Add extended command mode, when you press `q:` it opens new split buffer below where you can enter your command using the full force of motions, then run it by saving the buffer.
 - [x] feat: Add simple navigation in regular command buffer similar to insert mode navigation.
-- [x] feat: Add auto-save option, add configuration for it.
 - [x] feat: undo is really cumbersome, every time I enter one letter it is a single operation, so to undo an insert operation I need to hold undo keybind for every letter entered. I think better approach would be to follow neovim's example and record each insert operation as single "get-in" "get-out" cycle, please review nvim's `:help` to get more info about it.
 - [x] feat: add `zz` motion and add option to center when scrolling with `half_page_up` / `half_page_down`
 - [x] feat: add `gcc` motion to comment current line
-- [x] feat: For rename feature, change the input field to be buffer query not command one
 - [x] feat: Instead of ]o use ]space, for motion that inserts space below
-- [x] feat: Improve git signs, check my nvim config, instead of lines, use + - ~ symbols.
 - [x] feat: Add ^w support for insert buffer.
 - [x] feat: Add subword visual motions (vis, vas)
-- [x] fix: When rename buffer is focused the word `focused` is cut, make sure it can fit the prompt no matter what.
-- [x] cmp: add colorization, set type of suggestion before the suggestion not after (<type> <suggestion>), add icons, each lsp entity should get it's own and other "sources" should get it too. Review how nvim-cmp works.
-- [x] cmp: change the behavior of selection, if on cmp completion window I press <arrow-down> it should insert the completion i land on right away, if I press tab it should insert first completion.
-- [x] fugitive: After COMMIT_EDITMSG is closed and commit is successful delete this buffer.
-- [x] oil: Ensure that new file (copy or move target) is always highlighted as a "new" entry. I would suggest editing the icon style and similar style to what you did when creating new directory, grill-me.
 - [x] feat: Add highlight to regex find and replace (%s/foo/bar).
-- [x] feat: Add ability to delete (close) buffer (`:bd`).
-- [x] feat: Ensure that search by buffer aligns icons and numbers properly.
-- [x] feat: add ability to set filetype (vim's `set ft=`) to a file.
-- [x] fix: build takes a lot of time on 315/317 (fff-search)
-- [x] feat: Implement `:wa` (write all) command. If lsp or user changed a lot of files we need to be able to save all of them.
-- [x] fix: In oil buffer I cannot delete empty lines in insert mode with backspace.
-- [x] feat: when `:<command>` does not exist, notify user about it.
-- [x] fix: `gm` motion can match a matching character inside string, ensure that we can leverage treesitter for such use cases (e.g when I select `{` on the last line of the editor.rs, it jumps to string `}`)
 - [x] feat: Add `M` motion for multicursor in visual mode. When pressed it asks for regex and then adds multicursor on each occurance that matched an expression.
 - [x] feat: Implement case manipulation motions `u` lowercase `U` uppercase and `~` switch case.
-- [x] fix: In foot terminal the cursor in normal mode is invisible.
 - [x] feat: expand file paths for `gf` motion. When there's `~` symbol it should expand to home directory, same for windows env var interpolation.
-- [x] fix(oil): when new file created in the cwd oil buffer is not updated even with `:e`.
 - [x] fix: ^o and ^i does not properly jump to previous jump location (for example when I got to definition of some variable when I press ^o I don't land to the place from where I jumped). Implement proper jump stack for this, so we have a buffer stack iterable with ^o/i and jump stack iterable with alt+o/i, jump stack should span multiple buffers where necessary.
-- [x] fix: fuzzy finder in large (e.g `~`) directories freak out (that does not happen in nvim). It shows mojibake (don't try to preview binaries) and loads really slow.
-- [x] fix: ensure that buffers of removed oil entries are removed as well, I should not be able to `alt+o` into the buffer of a dead directory or file.
-- [x] feat: let multiple lsp servers be configured and run at the same time.
-- [x] feat: support `display_name` in `lsp.toml` and fix `:LspInfo` (`:lsp info`) to render a floating popup overlay.
-- [x] fix: don't show gitsigns in gitignored directories/files.
-- [x] fix: prevent oil going to the top from `/` (root). When I press `h` I don't want to land on the `.` after `/` is reached, I just want to stop at `/`.
 - [x] fix: `vat` and `vit` (tag motions) does not seem to work. grill-me
-- [x] refactor: remove capitalized and multiword commands (e.g LspInfo), every command should follow (<command> or <category> <command> or if applicable <category> <command> <subcommand...>)
 - [x] feat: implement `:<number>` command which goes to the line number `<number>`.
 - [x] feat: implement `:sort` command.
 - [x] feat: ensure `:sort` and `:s` work in visual mode. grill-me.
 - [x] feat: implement autotag feature toggleable in settings, when it's active it'll automatically close tags for me in languages with tags (html, xml, svg, tsx, jsx).
-- [x] feat: remove the hard limitation of `~` and `/` directories for fuzzy finder. It works fine if optimized.
-- [x] chore: ensure git pre-commit hook is used.
 - [x] fix: when the buffer has overflowing lines alt+u and alt+d scroll past them normally and we can get to the end of the file, j k on the other hand cannot get to the end of the file, we just scroll invisibly in the end and only cursor position index in lualine updates.
+
+## LSP
+
+- [x] Implement lsp configuration in config.toml. Let user provide the path to lsp binary. In my case piggy back off of mason plugin.
+- [x] Report errors over git status in sign column. Also make sure signs and code have at least one empty column between (currently I think it's enough to left align all signs).
+- [x] Fix error reporting for lsp, when I save the file and the error is fixed it should not continue reporting it.
+- [x] Implement special type of popups "on cursor". For example preview hunk, and LSP hover should be displayed on cursor and if I move it the buffer should be gone. Also add syntax highlighting for lsp hover. If I press `K` binding twice it should get inside the lsp hover buffer so I can use regular vim motions to navigate.
+- [x] Measure performance of LSP hover, optimize to tens of millisecond / nanosecond response times.
+- [x] feat: implement refactor features for lsps that support it, rename, extract, inline.
+- [x] feat: Add action and keybinding for showing detailed error in floating popup (`<leader>e` in nvim).
+- [x] feat: For rename feature, change the input field to be buffer query not command one
+- [x] fix: When rename buffer is focused the word `focused` is cut, make sure it can fit the prompt no matter what.
+- [x] feat: let multiple lsp servers be configured and run at the same time.
+- [x] feat: support `display_name` in `lsp.toml` and fix `:LspInfo` (`:lsp info`) to render a floating popup overlay.
 - [x] fix(lsp): tsc does not work properly, ensure LSP works for all supported languages. The errors are not reported for tsc, and instead when I hit save with autoformat and blatant issue it reformats the whole file incorrectly.
+
+## Treesitter
+
+- [x] Add treesitter queries as submodule from nvim-treesitter. https://github.com/nvim-treesitter/nvim-treesitter/tree/main/runtime/queries.
+- [x] Treesitter highlights is not complete, in neovim it's way better (way more colors).
+- [x] Remove current treesitter hand maintained queries and use nvim-treesitter queries. Compile parsers and use them. I want support for all languages that are supported in my neovim config. Add config entry for treesitter languages.
+- [x] Not all hightlights for markdown seem to work.
+- [x] fix: `gm` motion can match a matching character inside string, ensure that we can leverage treesitter for such use cases (e.g when I select `{` on the last line of the editor.rs, it jumps to string `}`)
+
+## Completions
+
+- [x] cmp: Implement support for inline code completions replicate https://github.com/hrsh7th/nvim-cmp plugin. Implement similar completion source based config. There should be built-in sources - lsp, paths (real path completions), local buffer words. Sources should be ranked based on buffer the completion is currently showed in and where it is relevant.
+- [x] cmp: add colorization, set type of suggestion before the suggestion not after (<type> <suggestion>), add icons, each lsp entity should get it's own and other "sources" should get it too. Review how nvim-cmp works.
+- [x] cmp: change the behavior of selection, if on cmp completion window I press <arrow-down> it should insert the completion i land on right away, if I press tab it should insert first completion.
+
+## Fuzzy finder
+
+- [x] In finder results display filenames with devicons. Also modify "pointer symbol" to neat circle.
+- [x] Display finder results bottom to top (configurable).
+- [x] Show git status in finder results.
+- [x] Hide line numbers in finder results (configurable).
+- [x] feat: Ensure that search by buffer aligns icons and numbers properly.
+- [x] fix: fuzzy finder in large (e.g `~`) directories freak out (that does not happen in nvim). It shows mojibake (don't try to preview binaries) and loads really slow.
+- [x] feat: remove the hard limitation of `~` and `/` directories for fuzzy finder. It works fine if optimized.
+
+## Statusline
+
 - [x] fix(lualine): trim long filenames to ensure that all the widgets are visible at all times.
+
+## Git integration
+
+- [x] Ensure that fugitive buffer is reloaded after I push, also optimize the UX, benchmark the speed and add push indicator. When I open file from fugitive it should replace the buffer below, not add new one.
+- [x] Add custom keybinding support for fugitive screen to run custom commands. Add templating system there, for example if I press `X` it should paste `Git reset <commit>^` into the command. Also implement the fugitive git command passthrough with auto-suggestions. I have custom aliases which I want to invoke from :Git, for example `:Git auto-commit` or `:Git stack`.
+- [x] Assign git icon to fugitive buffer
+- [x] Remove `G<commands>` commands, use only `Git <command>` commands.
+- [x] fugitive: `X` does not reset commit under cursor in fugitive view.
+- [x] fugitive: discard file on `X` does not work. I think it collides with reset mapping in config.toml.
+- [x] fix: If the buffer was closed, then git push of the file opened in buffer, git sign still lingers until I manually reload the buffer with `:w` or `:e`.
+- [x] fix: When git status is "changed" on the last line of the file it shows `~` instead of git sign.
+- [x] feat: Improve git signs, check my nvim config, instead of lines, use + - ~ symbols.
+- [x] fugitive: After COMMIT_EDITMSG is closed and commit is successful delete this buffer.
+- [x] fix: don't show gitsigns in gitignored directories/files.
+
+## Oil
+
+- [x] Display folders with green gruvbox theme color (use theme colors for it).
+- [x] Display hidden directories and hidden files in grey. (Similar to oil)
+- [x] Implement oil support for symlinks `->` see reference implementation.
+- [x] oil: Ensure that oil does not create any files, directories and symlinks that already exist and not tries to create duplicate files and reports it right away.
+- [x] oil: Ensure that you cannot enter buffer of a file which is not yet created.
+- [x] oil: When in multicursor or visual mode disable h and l as open close and fallback to default motions.
+- [x] oil: Add built-in support for archive perusal and actions. We need to be able to open archive to look inside, unpack and archive.
+- [x] oil: ensure that if the file that is being created has the same name you report the error on `:w` in the same window where file opartions are displayed and abort the whole operation until the issue is resolved.
+- [x] oil: Ensure that new file (copy or move target) is always highlighted as a "new" entry. I would suggest editing the icon style and similar style to what you did when creating new directory, grill-me.
+- [x] fix: In oil buffer I cannot delete empty lines in insert mode with backspace.
+- [x] fix(oil): when new file created in the cwd oil buffer is not updated even with `:e`.
+- [x] fix: ensure that buffers of removed oil entries are removed as well, I should not be able to `alt+o` into the buffer of a dead directory or file.
+- [x] fix: prevent oil going to the top from `/` (root). When I press `h` I don't want to land on the `.` after `/` is reached, I just want to stop at `/`.
+
+## Plugins & UI
+
+- [x] Implement nvim-surround functionality, add keybindings configuration and follow my neovim configs to setup for me.
+- [x] Add highlight for cs binding for nvim-surround implementation.
+- [x] `hop` stopped working after nvim-surround was implemented I guess it's keybinding conflict.
+- [x] Implement which key functionality, show guides for each key as they are typed https://github.com/folke/which-key.nvim/tree/main.
+- [x] Improve undotree UI, right now it displays everything as new branch, it should display history linearly and only when there's a branch show it like this.
+- [x] Add a small delay for which-key window to open.
+- [x] Implement quick list (https://github.com/cbochs/grapple.nvim plugin). Save this list per branch, check out local plugin code before implementing.
+- [x] hop: it offsets all symbols in the browser.
+- [x] implement autopairs plugin like in neovim, add additional feature, when you press enter in brackets or in treesitter block context automatically insert relevant spacer (spaces or tabs depending on the current file formatting)
