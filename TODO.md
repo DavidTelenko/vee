@@ -36,10 +36,6 @@
 
 - [!] feat(cmp): add visible scrollbar for completions. Use thicker acscii table symbol and color it differently for highlight. Ensure it appears when results does not fit the completion popup.
 
-### Statusline
-
-- [!] fix(lualine): trim long filenames to ensure that all the widgets are visible at all times.
-
 ### Git integration
 
 - [ ] feat(fugitive): when I peruse git diff (unstaged changes), I want to be able to visually select and stage the hunk.

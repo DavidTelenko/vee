@@ -1,5 +1,5 @@
 use crossterm::style::Color;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind};
 
 use crate::icons;
@@ -148,6 +148,78 @@ fn section_width(spans: &[Span]) -> u16 {
         .sum()
 }
 
+/// Trims a filename or relative path to fit within `max_width` display columns,
+/// preferring to preserve trailing path components (basename) with a leading `…`.
+fn trim_filename_to_width(name: &str, max_width: u16) -> String {
+    let max_w = max_width as usize;
+    if max_w == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(name) <= max_w {
+        return name.to_string();
+    }
+    const ELLIPSIS: &str = "\u{2026}"; // …
+    const ELLIPSIS_W: usize = 1;
+    if max_w <= ELLIPSIS_W {
+        return ELLIPSIS.to_string();
+    }
+
+    // Prefer keeping as many trailing path segments as fit with `…/` prefix.
+    if let Some(sep) = if name.contains('/') {
+        Some('/')
+    } else if name.contains('\\') {
+        Some('\\')
+    } else {
+        None
+    } {
+        let parts: Vec<&str> = name.split(sep).filter(|p| !p.is_empty()).collect();
+        if !parts.is_empty() {
+            let mut kept: Vec<&str> = Vec::new();
+            let mut used = ELLIPSIS_W; // leading `…`
+            for part in parts.iter().rev() {
+                let part_w = UnicodeWidthStr::width(*part);
+                let needed = 1 + part_w; // sep + part
+                if used + needed <= max_w {
+                    kept.push(part);
+                    used += needed;
+                } else {
+                    break;
+                }
+            }
+            if !kept.is_empty() {
+                kept.reverse();
+                let mut out = String::with_capacity(used + 2);
+                out.push_str(ELLIPSIS);
+                for p in kept {
+                    out.push(sep);
+                    out.push_str(p);
+                }
+                return out;
+            }
+        }
+    }
+
+    // Fallback: keep trailing characters that fit after `…`.
+    let avail = max_w - ELLIPSIS_W;
+    let mut chars: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in name.chars().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > avail {
+            break;
+        }
+        used += cw;
+        chars.push(ch);
+    }
+    chars.reverse();
+    let mut out = String::with_capacity(avail + 3);
+    out.push_str(ELLIPSIS);
+    for ch in chars {
+        out.push(ch);
+    }
+    out
+}
+
 fn build_component(
     name: &str,
     buf: &Buffer,
@@ -156,6 +228,7 @@ fn build_component(
     base: Style,
     line: usize,
     col: usize,
+    max_filename_width: Option<u16>,
 ) -> Vec<Span> {
     let ll = &opts.lualine;
     let use_icons = ll.icons_enabled && opts.nerd_font;
@@ -299,8 +372,18 @@ fn build_component(
                 }
             }
 
+            let fixed_w: u16 =
+                section_width(&out) + UnicodeWidthStr::width(suffix.as_str()) as u16 + 1; // trailing space
+            let display_name = match max_filename_width {
+                Some(budget) => {
+                    let name_budget = budget.saturating_sub(fixed_w);
+                    trim_filename_to_width(&raw_name, name_budget)
+                }
+                None => raw_name,
+            };
+
             out.push(Span {
-                text: format!("{raw_name}{suffix} "),
+                text: format!("{display_name}{suffix} "),
                 style: base,
             });
             out
@@ -438,6 +521,7 @@ fn build_component(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_section(
     components: &[String],
     sep: &str,
@@ -447,11 +531,41 @@ fn build_section(
     base: Style,
     line: usize,
     col: usize,
+    max_width: Option<u16>,
 ) -> Vec<Span> {
+    // If a width budget is provided and the section contains `"filename"`, measure non-filename
+    // components first so `"filename"` gets the exact remaining width budget.
+    let filename_budget = max_width.and_then(|budget| {
+        if !components.iter().any(|c| c == "filename") {
+            return None;
+        }
+        let sep_w = UnicodeWidthStr::width(sep) as u16;
+        let mut other_w = 0u16;
+        let mut active_count = 0u16;
+        for comp in components {
+            if comp == "filename" {
+                active_count += 1;
+                continue;
+            }
+            let spans = build_component(comp, buf, theme, opts, base, line, col, None);
+            if !spans.is_empty() {
+                other_w = other_w.saturating_add(section_width(&spans));
+                active_count += 1;
+            }
+        }
+        let total_sep_w = active_count.saturating_sub(1).saturating_mul(sep_w);
+        Some(budget.saturating_sub(other_w.saturating_add(total_sep_w)))
+    });
+
     let mut out = Vec::new();
     let mut first = true;
     for comp in components {
-        let spans = build_component(comp, buf, theme, opts, base, line, col);
+        let comp_budget = if comp == "filename" {
+            filename_budget
+        } else {
+            None
+        };
+        let spans = build_component(comp, buf, theme, opts, base, line, col, comp_budget);
         if spans.is_empty() {
             continue;
         }
@@ -500,7 +614,8 @@ pub fn render_lualine(
         surface.set(x, y, ' ', styles.c);
     }
 
-    // Build left sections: a, b, c
+    // Build fixed-priority left sections (a, b) and right sections (x, y, z) first
+    // so section_c (filename) can be trimmed to fit the exact remaining width.
     let sec_a = build_section(
         &ll.section_a,
         &ll.component_sep_left,
@@ -510,6 +625,7 @@ pub fn render_lualine(
         styles.a,
         line,
         col,
+        None,
     );
     let sec_b = build_section(
         &ll.section_b,
@@ -520,19 +636,8 @@ pub fn render_lualine(
         styles.b,
         line,
         col,
+        None,
     );
-    let sec_c = build_section(
-        &ll.section_c,
-        &ll.component_sep_left,
-        buf,
-        theme,
-        opts,
-        styles.c,
-        line,
-        col,
-    );
-
-    // Build right sections: x, y, z (z uses style a, y uses style b, x uses style c)
     let sec_x = build_section(
         &ll.section_x,
         &ll.component_sep_right,
@@ -542,6 +647,7 @@ pub fn render_lualine(
         styles.c,
         line,
         col,
+        None,
     );
     let sec_y = build_section(
         &ll.section_y,
@@ -552,6 +658,7 @@ pub fn render_lualine(
         styles.b,
         line,
         col,
+        None,
     );
     let sec_z = build_section(
         &ll.section_z,
@@ -562,35 +669,8 @@ pub fn render_lualine(
         styles.a,
         line,
         col,
+        None,
     );
-
-    // Collect active left sections with their background color for separator transitions.
-    let mut left_active: Vec<(Vec<Span>, Color)> = Vec::with_capacity(3);
-    if !sec_a.is_empty() {
-        left_active.push((sec_a, styles.a.bg));
-    }
-    if !sec_b.is_empty() {
-        left_active.push((sec_b, styles.b.bg));
-    }
-    if !sec_c.is_empty() {
-        left_active.push((sec_c, styles.c.bg));
-    }
-
-    // Render left sections with powerline `sep_left` transitions.
-    let mut x: u16 = 0;
-    for (idx, (spans, bg)) in left_active.iter().enumerate() {
-        for span in spans {
-            x = surface.put_str(x, y, &span.text, span.style, w);
-        }
-        let next_bg = left_active
-            .get(idx + 1)
-            .map(|(_, b)| *b)
-            .unwrap_or(styles.c.bg);
-        if !sep_left.is_empty() && *bg != next_bg {
-            let sep_style = style(*bg, next_bg);
-            x = surface.put_str(x, y, sep_left, sep_style, w);
-        }
-    }
 
     // Collect active right sections with their background color.
     let mut right_active: Vec<(Vec<Span>, Color)> = Vec::with_capacity(3);
@@ -604,7 +684,7 @@ pub fn render_lualine(
         right_active.push((sec_z, styles.a.bg));
     }
 
-    // Assemble right-side spans (with leading `sep_right` transitions) so we can right-align cleanly.
+    // Assemble right-side spans (with leading `sep_right` transitions) so we can measure exact width.
     let mut right_spans: Vec<Span> = Vec::new();
     let mut prev_bg = styles.c.bg;
     for (spans, bg) in right_active {
@@ -619,10 +699,72 @@ pub fn render_lualine(
     }
 
     let right_w = section_width(&right_spans);
+    let right_start = w.saturating_sub(right_w);
+
+    // Measure width of left sections a & b plus their powerline transitions.
+    let sep_left_w = UnicodeWidthStr::width(sep_left) as u16;
+    let mut ab_w: u16 = 0;
+    let mut ab_bgs: Vec<Color> = Vec::with_capacity(2);
+    if !sec_a.is_empty() {
+        ab_w = ab_w.saturating_add(section_width(&sec_a));
+        ab_bgs.push(styles.a.bg);
+    }
+    if !sec_b.is_empty() {
+        ab_w = ab_w.saturating_add(section_width(&sec_b));
+        ab_bgs.push(styles.b.bg);
+    }
+    for (idx, bg) in ab_bgs.iter().enumerate() {
+        let next_bg = ab_bgs.get(idx + 1).copied().unwrap_or(styles.c.bg);
+        if sep_left_w > 0 && *bg != next_bg {
+            ab_w = ab_w.saturating_add(sep_left_w);
+        }
+    }
+
+    let sec_c_budget = right_start.saturating_sub(ab_w);
+    let sec_c = build_section(
+        &ll.section_c,
+        &ll.component_sep_left,
+        buf,
+        theme,
+        opts,
+        styles.c,
+        line,
+        col,
+        Some(sec_c_budget),
+    );
+
+    // Collect active left sections with their background color for separator transitions.
+    let mut left_active: Vec<(Vec<Span>, Color, bool)> = Vec::with_capacity(3);
+    if !sec_a.is_empty() {
+        left_active.push((sec_a, styles.a.bg, false));
+    }
+    if !sec_b.is_empty() {
+        left_active.push((sec_b, styles.b.bg, false));
+    }
+    if !sec_c.is_empty() {
+        left_active.push((sec_c, styles.c.bg, true));
+    }
+
+    // Render left sections with powerline `sep_left` transitions.
+    // Clamp section_c to `right_start` so right-side widgets are never pushed off-screen.
+    let mut x: u16 = 0;
+    for (idx, (spans, bg, is_c)) in left_active.iter().enumerate() {
+        let max_x = if *is_c { right_start } else { w };
+        for span in spans {
+            x = surface.put_str(x, y, &span.text, span.style, max_x);
+        }
+        let next_bg = left_active
+            .get(idx + 1)
+            .map(|(_, b, _)| *b)
+            .unwrap_or(styles.c.bg);
+        if !sep_left.is_empty() && *bg != next_bg {
+            let sep_style = style(*bg, next_bg);
+            x = surface.put_str(x, y, sep_left, sep_style, w);
+        }
+    }
+
     if right_w > 0 && right_w <= w {
-        let start_x = w - right_w;
-        // Avoid overwriting left mode/filename if terminal is very narrow
-        let mut rx = start_x.max(x);
+        let mut rx = right_start.max(x);
         for span in &right_spans {
             rx = surface.put_str(rx, y, &span.text, span.style, w);
         }
@@ -738,5 +880,75 @@ mod tests {
             let cell = icon_cell.expect("missing git icon for fugitive buffer");
             assert_eq!(cell.style.fg, icons::GIT_ICON.color);
         }
+    }
+
+    #[test]
+    fn trim_filename_preserves_tail_segments_and_fits_budget() {
+        assert_eq!(trim_filename_to_width("src/main.rs", 20), "src/main.rs");
+        assert_eq!(
+            trim_filename_to_width("very/deep/nested/directory/structure/main.rs", 20),
+            "…/structure/main.rs"
+        );
+        assert_eq!(
+            trim_filename_to_width("very/deep/nested/directory/structure/main.rs", 10),
+            "…/main.rs"
+        );
+        // Single long filename with no fitting segment falls back to tail truncation
+        assert_eq!(
+            trim_filename_to_width("super_duper_extremely_long_filename.rs", 12),
+            "…filename.rs"
+        );
+        assert_eq!(trim_filename_to_width("abc.rs", 1), "…");
+        assert_eq!(trim_filename_to_width("abc.rs", 0), "");
+    }
+
+    #[test]
+    fn lualine_trims_long_filename_so_all_widgets_stay_visible() {
+        let mut buf = Buffer::new(
+            BufferId(3),
+            BufferKind::File(PathBuf::from(
+                "/repo/packages/frontend/components/workspace/editor/statusline/very_long_component_name.tsx",
+            )),
+            "export const x = 1;\n",
+        );
+        buf.dirty = true;
+        buf.diagnostics.push(Diagnostic {
+            line: 0,
+            col: 0,
+            end_line: 0,
+            end_col: 5,
+            severity: DiagnosticSeverity::Error,
+            message: "err".into(),
+            source: None,
+            code: None,
+        });
+        buf.git_signs.insert(0, GitSignKind::Added);
+
+        let mut opts = ViewportOptions::default();
+        opts.nerd_font = false;
+        opts.relative_path = Some(
+            "packages/frontend/components/workspace/editor/statusline/very_long_component_name.tsx"
+                .into(),
+        );
+        opts.lsp_clients = vec!["tsc".into()];
+
+        let mut surface = Surface::new(60, 3);
+        let y = 1;
+        render_lualine(&mut surface, &buf, &Theme::gruvbox(), &opts, 11, 4, y);
+        let row: String = (0..60)
+            .filter_map(|x| surface.cell_at(x, y).map(|c| c.ch))
+            .collect();
+
+        // All widgets must remain completely visible despite 84-char filename on 60-col terminal
+        assert!(row.contains(" N "), "missing mode widget in {row:?}");
+        assert!(row.contains("E:1"), "missing diagnostics widget in {row:?}");
+        assert!(
+            row.contains("…"),
+            "expected trimmed filename with ellipsis in {row:?}"
+        );
+        assert!(row.contains("[+]"), "missing modified indicator in {row:?}");
+        assert!(row.contains("tsc"), "missing lsp_status widget in {row:?}");
+        assert!(row.contains("+1"), "missing git diff widget in {row:?}");
+        assert!(row.contains("12:5"), "missing location widget in {row:?}");
     }
 }
