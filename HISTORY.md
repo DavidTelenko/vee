@@ -139,3 +139,4 @@
 - [x] feat: remove the hard limitation of `~` and `/` directories for fuzzy finder. It works fine if optimized.
 - [x] chore: ensure git pre-commit hook is used.
 - [x] fix: when the buffer has overflowing lines alt+u and alt+d scroll past them normally and we can get to the end of the file, j k on the other hand cannot get to the end of the file, we just scroll invisibly in the end and only cursor position index in lualine updates.
+- [x] fix(lsp): tsc does not work properly, ensure LSP works for all supported languages. The errors are not reported for tsc, and instead when I hit save with autoformat and blatant issue it reformats the whole file incorrectly.

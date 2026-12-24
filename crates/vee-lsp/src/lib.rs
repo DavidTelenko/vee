@@ -201,6 +201,18 @@ pub struct CodeActionItem {
     pub raw: Value,
 }
 
+/// Result of an LSP 3.17 `textDocument/diagnostic` pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullDiagnosticsResult {
+    Full {
+        items: Vec<Diagnostic>,
+        result_id: Option<String>,
+    },
+    Unchanged {
+        result_id: Option<String>,
+    },
+}
+
 /// Server-initiated events delivered to the editor's async event loop.
 pub enum LspEvent {
     Diagnostics {
@@ -208,6 +220,9 @@ pub enum LspEvent {
         path: PathBuf,
         version: Option<i64>,
         diagnostics: Vec<Diagnostic>,
+    },
+    DiagnosticRefresh {
+        server: String,
     },
     ApplyEdit {
         label: Option<String>,
@@ -235,6 +250,7 @@ pub struct LspClient {
     next_id: AtomicI64,
     save_include_text: AtomicBool,
     document_formatting_provider: AtomicBool,
+    diagnostic_provider: AtomicBool,
     rename_provider: AtomicBool,
     rename_prepare_provider: AtomicBool,
     code_action_provider: AtomicBool,
@@ -396,6 +412,12 @@ impl LspClient {
                                 });
                             json!({ "applied": applied })
                         }
+                        "workspace/diagnostic/refresh" => {
+                            let _ = events_tx.send(LspEvent::DiagnosticRefresh {
+                                server: reader_server_id.clone(),
+                            });
+                            Value::Null
+                        }
                         _ => Value::Null,
                     };
                     let reply = json!({
@@ -418,6 +440,7 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             save_include_text: AtomicBool::new(false),
             document_formatting_provider: AtomicBool::new(false),
+            diagnostic_provider: AtomicBool::new(false),
             rename_provider: AtomicBool::new(false),
             rename_prepare_provider: AtomicBool::new(false),
             code_action_provider: AtomicBool::new(false),
@@ -498,7 +521,8 @@ impl LspClient {
                                 "documentChanges": true,
                                 "resourceOperations": ["create", "rename", "delete"]
                             },
-                            "didChangeWatchedFiles": { "dynamicRegistration": true }
+                            "didChangeWatchedFiles": { "dynamicRegistration": true },
+                            "diagnostic": { "refreshSupport": true }
                         },
                         "textDocument": {
                             "synchronization": {
@@ -510,6 +534,10 @@ impl LspClient {
                             "hover": { "contentFormat": ["markdown", "plaintext"] },
                             "completion": { "completionItem": { "snippetSupport": false } },
                             "publishDiagnostics": { "versionSupport": true },
+                            "diagnostic": {
+                                "dynamicRegistration": false,
+                                "relatedDocumentSupport": false
+                            },
                             "rename": {
                                 "dynamicRegistration": false,
                                 "prepareSupport": true
@@ -552,6 +580,11 @@ impl LspClient {
             .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
         self.document_formatting_provider
             .store(fmt_provider, Ordering::Relaxed);
+        let diag_provider = caps
+            .and_then(|c| c.get("diagnosticProvider"))
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        self.diagnostic_provider
+            .store(diag_provider, Ordering::Relaxed);
         let rename_cap = caps.and_then(|c| c.get("renameProvider"));
         let rename_provider =
             rename_cap.is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
@@ -580,6 +613,40 @@ impl LspClient {
     /// Returns whether the server advertised `documentFormattingProvider` during `initialize`.
     pub fn supports_formatting(&self) -> bool {
         self.document_formatting_provider.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether the server advertised LSP 3.17 `diagnosticProvider` (pull diagnostics).
+    pub fn supports_pull_diagnostics(&self) -> bool {
+        self.diagnostic_provider.load(Ordering::Relaxed)
+    }
+
+    /// Sends LSP 3.17 `textDocument/diagnostic` (pull diagnostics) for `path`.
+    pub async fn pull_diagnostics(
+        &self,
+        path: &Path,
+        previous_result_id: Option<&str>,
+    ) -> Result<PullDiagnosticsResult> {
+        let uri = self.cached_uri(path)?;
+        let mut params = json!({
+            "textDocument": { "uri": uri.as_ref() }
+        });
+        if let Some(prev) = previous_result_id {
+            params["previousResultId"] = json!(prev);
+        }
+        let res = self.request("textDocument/diagnostic", params).await?;
+        let result_id = res
+            .get("resultId")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        if res.get("kind").and_then(|v| v.as_str()) == Some("unchanged") {
+            return Ok(PullDiagnosticsResult::Unchanged { result_id });
+        }
+        let items = res
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(|arr| parse_lsp_diagnostics(arr))
+            .unwrap_or_default();
+        Ok(PullDiagnosticsResult::Full { items, result_id })
     }
 
     pub fn supports_rename(&self) -> bool {
@@ -1203,6 +1270,35 @@ fn extract_locations(val: &Value) -> Vec<(PathBuf, usize, usize)> {
     out
 }
 
+fn parse_lsp_diagnostics(arr: &[Value]) -> Vec<Diagnostic> {
+    let mut diags = Vec::with_capacity(arr.len());
+    for d in arr {
+        let severity = match d.get("severity").and_then(|v| v.as_u64()) {
+            Some(1) => DiagnosticSeverity::Error,
+            Some(2) => DiagnosticSeverity::Warning,
+            Some(3) => DiagnosticSeverity::Info,
+            _ => DiagnosticSeverity::Hint,
+        };
+        let range = &d["range"];
+        let code = d.get("code").and_then(|v| {
+            v.as_str()
+                .map(String::from)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+        diags.push(Diagnostic {
+            line: range["start"]["line"].as_u64().unwrap_or(0) as usize,
+            col: range["start"]["character"].as_u64().unwrap_or(0) as usize,
+            end_line: range["end"]["line"].as_u64().unwrap_or(0) as usize,
+            end_col: range["end"]["character"].as_u64().unwrap_or(0) as usize,
+            severity,
+            message: d["message"].as_str().unwrap_or("").to_string(),
+            source: d.get("source").and_then(|v| v.as_str()).map(String::from),
+            code,
+        });
+    }
+    diags
+}
+
 fn handle_notification(
     server: &str,
     method: &str,
@@ -1217,33 +1313,11 @@ fn handle_notification(
             let Some(path) = uri_to_path(uri) else {
                 return;
             };
-            let mut diags = Vec::new();
-            if let Some(arr) = p.get("diagnostics").and_then(|v| v.as_array()) {
-                for d in arr {
-                    let severity = match d.get("severity").and_then(|v| v.as_u64()) {
-                        Some(1) => DiagnosticSeverity::Error,
-                        Some(2) => DiagnosticSeverity::Warning,
-                        Some(3) => DiagnosticSeverity::Info,
-                        _ => DiagnosticSeverity::Hint,
-                    };
-                    let range = &d["range"];
-                    let code = d.get("code").and_then(|v| {
-                        v.as_str()
-                            .map(String::from)
-                            .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    });
-                    diags.push(Diagnostic {
-                        line: range["start"]["line"].as_u64().unwrap_or(0) as usize,
-                        col: range["start"]["character"].as_u64().unwrap_or(0) as usize,
-                        end_line: range["end"]["line"].as_u64().unwrap_or(0) as usize,
-                        end_col: range["end"]["character"].as_u64().unwrap_or(0) as usize,
-                        severity,
-                        message: d["message"].as_str().unwrap_or("").to_string(),
-                        source: d.get("source").and_then(|v| v.as_str()).map(String::from),
-                        code,
-                    });
-                }
-            }
+            let diags = p
+                .get("diagnostics")
+                .and_then(|v| v.as_array())
+                .map(|arr| parse_lsp_diagnostics(arr))
+                .unwrap_or_default();
             let version = p.get("version").and_then(|v| v.as_i64());
             let _ = events_tx.send(LspEvent::Diagnostics {
                 server: server.to_string(),
@@ -1252,7 +1326,7 @@ fn handle_notification(
                 diagnostics: diags,
             });
         }
-    } else if method == "window/logMessage" || method == "window/showMessage" {
+    } else if method == "window/showMessage" {
         if let Some(msg) = params
             .and_then(|p| p.get("message"))
             .and_then(|v| v.as_str())
@@ -1619,5 +1693,137 @@ mod tests {
         assert_eq!(parsed[1].kind, Some(LspCompletionKind::Struct));
         assert_eq!(parsed[1].insert_text, None);
         assert_eq!(parsed[2].kind, None);
+    }
+
+    #[tokio::test]
+    async fn pull_diagnostics_and_diagnostic_refresh_work() {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+
+        let root_dir = std::env::temp_dir();
+        let test_file = root_dir.join("vee_lsp_pull_diag.ts");
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            let mut pull_count = 0u32;
+            while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").and_then(|v| v.as_i64());
+                match method {
+                    "initialize" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "capabilities": {
+                                    "diagnosticProvider": {
+                                        "identifier": "typescript",
+                                        "interFileDependencies": true,
+                                        "workspaceDiagnostics": false
+                                    }
+                                }
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "initialized" => {
+                        // Send noisy logMessage (ignored) and a diagnostic/refresh request
+                        let log_msg = json!({
+                            "jsonrpc": "2.0",
+                            "method": "window/logMessage",
+                            "params": { "type": 3, "message": "internal debug log" }
+                        })
+                        .to_string();
+                        let framed =
+                            format!("Content-Length: {}\r\n\r\n{}", log_msg.len(), log_msg);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+
+                        let refresh = json!({
+                            "jsonrpc": "2.0",
+                            "id": "ts-refresh-1",
+                            "method": "workspace/diagnostic/refresh",
+                            "params": null
+                        })
+                        .to_string();
+                        let framed =
+                            format!("Content-Length: {}\r\n\r\n{}", refresh.len(), refresh);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "textDocument/diagnostic" => {
+                        pull_count += 1;
+                        let result = if pull_count == 1 {
+                            json!({
+                                "kind": "full",
+                                "resultId": "r1",
+                                "items": [{
+                                    "range": {
+                                        "start": { "line": 0, "character": 6 },
+                                        "end": { "line": 0, "character": 7 }
+                                    },
+                                    "severity": 1,
+                                    "code": 2322,
+                                    "source": "ts",
+                                    "message": "Type 'string' is not assignable to type 'number'."
+                                }]
+                            })
+                        } else {
+                            json!({
+                                "kind": "unchanged",
+                                "resultId": "r1"
+                            })
+                        };
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": result
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = LspClient::from_streams_named("tsc", "typescript", c_write, c_read, tx);
+        client.initialize(&root_dir).await.unwrap();
+        assert!(client.supports_pull_diagnostics());
+
+        let first = client.pull_diagnostics(&test_file, None).await.unwrap();
+        match first {
+            PullDiagnosticsResult::Full { items, result_id } => {
+                assert_eq!(result_id.as_deref(), Some("r1"));
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].severity, DiagnosticSeverity::Error);
+                assert_eq!(items[0].code.as_deref(), Some("2322"));
+                assert_eq!(items[0].source.as_deref(), Some("ts"));
+            }
+            other => panic!("expected Full diagnostics, got {other:?}"),
+        }
+
+        let second = client
+            .pull_diagnostics(&test_file, Some("r1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            second,
+            PullDiagnosticsResult::Unchanged {
+                result_id: Some("r1".into())
+            }
+        );
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ev, LspEvent::DiagnosticRefresh { ref server } if server == "tsc"),
+            "expected DiagnosticRefresh event (and no LogMessage from window/logMessage)"
+        );
     }
 }

@@ -15,7 +15,7 @@ use vee_finder::{
 };
 use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_path};
 use vee_git::{GitHunk, GitStatusView, StatusLineInfo};
-use vee_lsp::{LspClient, LspEvent};
+use vee_lsp::{LspClient, LspEvent, PullDiagnosticsResult};
 use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
 use vee_syntax::{InstallEvent, ParserSpec, SyntaxRegistry, SyntaxState};
 use vee_ui::{
@@ -3264,11 +3264,36 @@ impl Editor {
         }
     }
 
-    /// Broadcasts `didSave` and `didChangeWatchedFiles` to all LSP clients attached to `id`.
+    /// Spawns a non-blocking `textDocument/diagnostic` pull request for servers advertising
+    /// LSP 3.17 `diagnosticProvider` (such as `tsc --lsp --stdio`).
+    fn spawn_pull_diagnostics(&self, client: Arc<LspClient>, path: PathBuf, version: i64) {
+        if !client.supports_pull_diagnostics() {
+            return;
+        }
+        let tx = self.lsp_events_tx.clone();
+        let server = client.server_id.clone();
+        tokio::spawn(async move {
+            if let Ok(PullDiagnosticsResult::Full { items, .. }) =
+                client.pull_diagnostics(&path, None).await
+            {
+                let _ = tx.send(LspEvent::Diagnostics {
+                    server,
+                    path,
+                    version: Some(version),
+                    diagnostics: items,
+                });
+            }
+        });
+    }
+
+    /// Broadcasts `didSave` and `didChangeWatchedFiles` to all LSP clients attached to `id`,
+    /// and pulls diagnostics for servers using LSP 3.17 pull diagnostics.
     fn notify_lsp_did_save(&self, id: BufferId, path: &Path, text: &str) {
+        let ver = self.buffers.get(&id).map_or(0, |b| b.version as i64);
         for (_, client) in self.clients_for_buffer(id) {
             let _ = client.did_save(path, Some(text));
             let _ = client.did_change_watched_files(path, 2);
+            self.spawn_pull_diagnostics(client, path.to_path_buf(), ver);
         }
     }
 
@@ -3284,8 +3309,9 @@ impl Editor {
             return;
         };
         let lang_opt = buf.language.clone();
-        let lsp_lang_id = lang_opt.clone().unwrap_or_else(|| "plaintext".to_string());
+        let lsp_lang_id = lsp_language_id(lang_opt.as_deref(), &path);
         let version = buf.version as i32;
+        let version_i64 = buf.version as i64;
         let text = buf.text();
 
         let servers = self
@@ -3296,12 +3322,13 @@ impl Editor {
             self.lsp_server_display_names
                 .insert(resolved.id.clone(), resolved.display_name.clone());
 
-            if let Some(client) = self.lsp_clients.get(&resolved.id) {
+            if let Some(client) = self.lsp_clients.get(&resolved.id).cloned() {
                 if self
                     .lsp_opened_docs
                     .insert((resolved.id.clone(), path.clone()))
                 {
                     let _ = client.did_open(&path, &lsp_lang_id, version, &text);
+                    self.spawn_pull_diagnostics(client, path.clone(), version_i64);
                 }
                 continue;
             }
@@ -3960,6 +3987,28 @@ impl Editor {
                         self.rebuild_buffer_diagnostics(bid);
                     }
                 }
+                LspEvent::DiagnosticRefresh { server } => {
+                    if let Some(client) = self.lsp_clients.get(&server).cloned() {
+                        let targets: Vec<(PathBuf, i64)> = self
+                            .buffers
+                            .values()
+                            .filter_map(|b| {
+                                let path = b.kind.file_path()?;
+                                if self
+                                    .lsp_opened_docs
+                                    .contains(&(server.clone(), path.to_path_buf()))
+                                {
+                                    Some((path.to_path_buf(), b.version as i64))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        for (path, ver) in targets {
+                            self.spawn_pull_diagnostics(client.clone(), path, ver);
+                        }
+                    }
+                }
                 LspEvent::ApplyEdit { label, edit } => {
                     let lbl = label.as_deref().unwrap_or("lsp applyEdit");
                     self.apply_workspace_edit(edit, lbl);
@@ -3972,7 +4021,7 @@ impl Editor {
                     self.lsp_spawning.remove(&server);
                     self.lsp_spawn_errors.remove(&server);
                     // Send didOpen once for every open file buffer this server attaches to.
-                    let open_targets: Vec<(PathBuf, String, i32, String)> = self
+                    let open_targets: Vec<(PathBuf, String, i32, i64, String)> = self
                         .buffers
                         .values()
                         .filter_map(|b| {
@@ -3988,16 +4037,20 @@ impl Editor {
                             if !matches_config && !matches_lang {
                                 return None;
                             }
-                            let lang_id = b
-                                .language
-                                .clone()
-                                .unwrap_or_else(|| "plaintext".to_string());
-                            Some((path.to_path_buf(), lang_id, b.version as i32, b.text()))
+                            let lang_id = lsp_language_id(b.language.as_deref(), path);
+                            Some((
+                                path.to_path_buf(),
+                                lang_id,
+                                b.version as i32,
+                                b.version as i64,
+                                b.text(),
+                            ))
                         })
                         .collect();
-                    for (path, lang_id, ver, text) in open_targets {
+                    for (path, lang_id, ver, ver_i64, text) in open_targets {
                         if self.lsp_opened_docs.insert((server.clone(), path.clone())) {
                             let _ = client.did_open(&path, &lang_id, ver, &text);
+                            self.spawn_pull_diagnostics(client.clone(), path, ver_i64);
                         }
                     }
                     self.lsp_clients.insert(server, client);
@@ -12414,6 +12467,7 @@ impl Editor {
 
         tokio::spawn(async move {
             let mut ext_err: Option<String> = None;
+            let mut allow_lsp_fallback = true;
             if let Some((spec, display_name)) = resolved {
                 match run_external_formatter_for_path(&spec, &original, file_path.as_deref()).await
                 {
@@ -12437,12 +12491,22 @@ impl Editor {
                         return;
                     }
                     Err(e) => {
+                        // Only fall back to LSP formatting when the external formatter binary
+                        // itself is not installed; never fall back when it ran and rejected
+                        // the file (e.g. syntax errors), which would let LSP mangle broken code.
+                        let binary_missing = e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                        });
+                        allow_lsp_fallback = binary_missing;
                         ext_err = Some(format!("Formatter `{display_name}` failed: {e}"));
                     }
                 }
             }
 
-            if let (Some(client), Some(path)) = (lsp_client, file_path)
+            if allow_lsp_fallback
+                && let (Some(client), Some(path)) = (lsp_client, file_path)
                 && let Ok(Ok(edits)) = tokio::time::timeout(
                     std::time::Duration::from_millis(lsp_timeout_ms),
                     client.formatting(&path, tab_size),
@@ -15382,9 +15446,11 @@ impl Editor {
             && let Some(path) = buf.kind.file_path()
         {
             let ver = buf.version as i32;
+            let ver_i64 = buf.version as i64;
             let text = buf.text();
             for (_, client) in self.clients_for_buffer(id) {
                 let _ = client.did_change(path, ver, &text);
+                self.spawn_pull_diagnostics(client, path.to_path_buf(), ver_i64);
             }
         }
     }
@@ -17654,6 +17720,25 @@ struct SubstituteSpec {
 
 /// Parses `:[range]s<delim>pat[<delim>rep[<delim>flags]]` (e.g. `:s/a/b/g`, `:%s/a/b/g`,
 /// `:'<,'>s/a/b/g`, `:3,10s/a/b/g`), including partial input while typing for live highlighting.
+/// Maps a canonical Vee/Tree-sitter language ID + file path to the LSP `languageId`
+/// expected by language servers (e.g. `tsx` -> `typescriptreact`, `jsx` -> `javascriptreact`,
+/// `bash`/`sh` -> `shellscript`).
+fn lsp_language_id(lang: Option<&str>, path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match lang {
+        Some("tsx") => "typescriptreact".to_string(),
+        Some("jsx") => "javascriptreact".to_string(),
+        Some("javascript") if ext.as_deref() == Some("jsx") => "javascriptreact".to_string(),
+        Some("typescript") if ext.as_deref() == Some("tsx") => "typescriptreact".to_string(),
+        Some("bash" | "sh") => "shellscript".to_string(),
+        Some(other) => other.to_string(),
+        None => "plaintext".to_string(),
+    }
+}
+
 fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
     let (range, after_range) = split_ex_range(input);
     let rest = after_range.strip_prefix('s')?;
@@ -28208,5 +28293,206 @@ display_name = "emmet"
         ed.open_path(&html3).await.unwrap();
         send_keys(&mut ed, &type_insert("<span>")).await;
         assert_eq!(ed.active().text(), "<span></span>");
+    }
+
+    #[test]
+    fn lsp_language_id_maps_react_and_shell_languages() {
+        assert_eq!(
+            lsp_language_id(Some("tsx"), Path::new("App.tsx")),
+            "typescriptreact"
+        );
+        assert_eq!(
+            lsp_language_id(Some("jsx"), Path::new("App.jsx")),
+            "javascriptreact"
+        );
+        assert_eq!(
+            lsp_language_id(Some("javascript"), Path::new("App.jsx")),
+            "javascriptreact"
+        );
+        assert_eq!(
+            lsp_language_id(Some("typescript"), Path::new("index.ts")),
+            "typescript"
+        );
+        assert_eq!(
+            lsp_language_id(Some("bash"), Path::new("run.sh")),
+            "shellscript"
+        );
+        assert_eq!(lsp_language_id(Some("rust"), Path::new("main.rs")), "rust");
+        assert_eq!(lsp_language_id(None, Path::new("notes")), "plaintext");
+    }
+
+    #[tokio::test]
+    async fn lsp_pull_diagnostics_populate_buffer_and_external_format_error_skips_lsp_fallback() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ts_path = dir.path().join("broken.ts");
+        let original = "const x: number = \"hello\";\nfunction foo( { broken\n";
+        std::fs::write(&ts_path, original).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+
+        let format_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let format_called_srv = format_called.clone();
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            loop {
+                let mut header = String::new();
+                let mut len = None;
+                loop {
+                    header.clear();
+                    let n = reader.read_line(&mut header).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let t = header.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = t.strip_prefix("Content-Length:") {
+                        len = rest.trim().parse::<usize>().ok();
+                    }
+                }
+                let Some(n) = len else {
+                    return;
+                };
+                let mut body = vec![0u8; n];
+                if reader.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let msg: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").and_then(|v| v.as_i64());
+                match method {
+                    "initialize" => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "capabilities": {
+                                    "documentFormattingProvider": true,
+                                    "diagnosticProvider": {
+                                        "identifier": "typescript",
+                                        "interFileDependencies": true,
+                                        "workspaceDiagnostics": false
+                                    }
+                                }
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        let _ = s_write.write_all(framed.as_bytes()).await;
+                    }
+                    "textDocument/diagnostic" => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "kind": "full",
+                                "items": [{
+                                    "range": {
+                                        "start": { "line": 0, "character": 6 },
+                                        "end": { "line": 0, "character": 7 }
+                                    },
+                                    "severity": 1,
+                                    "code": 2322,
+                                    "source": "ts",
+                                    "message": "Type 'string' is not assignable to type 'number'."
+                                }]
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        let _ = s_write.write_all(framed.as_bytes()).await;
+                    }
+                    "textDocument/formatting" => {
+                        format_called_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": [{
+                                "range": {
+                                    "start": { "line": 0, "character": 0 },
+                                    "end": { "line": 2, "character": 0 }
+                                },
+                                "newText": "MANGLED_BY_LSP\n"
+                            }]
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        let _ = s_write.write_all(framed.as_bytes()).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.format.enabled = true;
+        cfg.format.lsp_fallback = true;
+        // Configure an external formatter that exits non-zero (simulating oxfmt syntax error)
+        cfg.format.formatters.insert(
+            "typescript".to_string(),
+            crate::config::FormatterEntryConfig {
+                command: "false".to_string(),
+                args: Vec::new(),
+                enabled: true,
+                on_save: Some(true),
+                timeout_ms: Some(2000),
+            },
+        );
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&ts_path).await.unwrap();
+
+        let client = Arc::new(LspClient::from_streams_named(
+            "tsc",
+            "typescript",
+            c_write,
+            c_read,
+            ed.lsp_events_tx.clone(),
+        ));
+        client.initialize(dir.path()).await.unwrap();
+        assert!(client.supports_pull_diagnostics());
+        assert!(client.supports_formatting());
+
+        // Deliver ClientReady and poll until pull diagnostics arrive
+        let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+            server: "tsc".to_string(),
+            language: "typescript".to_string(),
+            client,
+        });
+        for _ in 0..40 {
+            ed.poll_lsp_events();
+            if !ed.active().diagnostics.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(ed.active().diagnostics.len(), 1);
+        assert_eq!(ed.active().diagnostics[0].code.as_deref(), Some("2322"));
+
+        // Run format: external formatter (`false`) fails, must NOT fall back to LSP formatting!
+        assert!(ed.format_active_buffer(false).await);
+        for _ in 0..40 {
+            ed.poll_lsp_events();
+            if !ed.format_in_flight.contains_key(&ed.active_buffer) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(
+            !format_called.load(std::sync::atomic::Ordering::SeqCst),
+            "must not fall back to LSP formatting when configured external formatter fails"
+        );
+        assert_eq!(ed.active().text(), original);
     }
 }

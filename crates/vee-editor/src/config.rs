@@ -876,6 +876,7 @@ impl LspConfig {
         add("typescript", "tsgo", &["--lsp", "--stdio"]);
         add("tsx", "tsgo", &["--lsp", "--stdio"]);
         add("javascript", "tsgo", &["--lsp", "--stdio"]);
+        add("jsx", "tsgo", &["--lsp", "--stdio"]);
         add("svelte", "svelteserver", &["--stdio"]);
         add("odin", "ols", &[]);
         add("elixir", "expert", &[]);
