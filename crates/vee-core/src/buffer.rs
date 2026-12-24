@@ -263,6 +263,7 @@ pub struct Buffer {
     pub git_signs: HashMap<usize, GitSignKind>,
     pub highlights: Vec<HighlightSpan>,
     pub scroll_line: usize,
+    pub scroll_sub_row: usize,
     pub scroll_col: usize,
 }
 
@@ -287,6 +288,7 @@ impl Buffer {
             git_signs: HashMap::new(),
             highlights: Vec::new(),
             scroll_line: 0,
+            scroll_sub_row: 0,
             scroll_col: 0,
         }
     }

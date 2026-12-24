@@ -11,6 +11,7 @@ pub struct Window {
     pub id: WindowId,
     pub buffer: BufferId,
     pub scroll_line: usize,
+    pub scroll_sub_row: usize,
     pub scroll_col: usize,
 }
 
@@ -77,6 +78,7 @@ impl WindowTree {
                 id,
                 buffer: initial_buffer,
                 scroll_line: 0,
+                scroll_sub_row: 0,
                 scroll_col: 0,
             },
         );
@@ -104,6 +106,7 @@ impl WindowTree {
         &mut self,
         buffer: BufferId,
         scroll_line: usize,
+        scroll_sub_row: usize,
         scroll_col: usize,
     ) -> WindowId {
         let id = WindowId(self.next_id);
@@ -114,6 +117,7 @@ impl WindowTree {
                 id,
                 buffer,
                 scroll_line,
+                scroll_sub_row,
                 scroll_col,
             },
         );
@@ -128,12 +132,12 @@ impl WindowTree {
         buffer: BufferId,
         ratio: f32,
     ) -> WindowId {
-        let (sl, sc) = self
+        let (sl, ssub, sc) = self
             .windows
             .get(&self.active)
-            .map(|w| (w.scroll_line, w.scroll_col))
-            .unwrap_or((0, 0));
-        let new_id = self.alloc_window(buffer, sl, sc);
+            .map(|w| (w.scroll_line, w.scroll_sub_row, w.scroll_col))
+            .unwrap_or((0, 0, 0));
+        let new_id = self.alloc_window(buffer, sl, ssub, sc);
         let target = self.active;
         let clamped_ratio = ratio.clamp(0.1, 0.9);
         split_leaf(
@@ -157,7 +161,7 @@ impl WindowTree {
         buffer: BufferId,
         ratio: f32,
     ) -> WindowId {
-        let new_id = self.alloc_window(buffer, 0, 0);
+        let new_id = self.alloc_window(buffer, 0, 0, 0);
         let clamped_ratio = ratio.clamp(0.1, 0.9);
         let old_root = std::mem::replace(&mut self.root, LayoutNode::Leaf(new_id));
         let (first, second, final_ratio) = match placement {
@@ -230,19 +234,23 @@ impl WindowTree {
         let next_id = order[(idx + 1) % order.len()];
         let cur_buf = self.windows[&self.active].buffer;
         let cur_sl = self.windows[&self.active].scroll_line;
+        let cur_ssub = self.windows[&self.active].scroll_sub_row;
         let cur_sc = self.windows[&self.active].scroll_col;
         let nxt_buf = self.windows[&next_id].buffer;
         let nxt_sl = self.windows[&next_id].scroll_line;
+        let nxt_ssub = self.windows[&next_id].scroll_sub_row;
         let nxt_sc = self.windows[&next_id].scroll_col;
 
         if let Some(w) = self.windows.get_mut(&self.active) {
             w.buffer = nxt_buf;
             w.scroll_line = nxt_sl;
+            w.scroll_sub_row = nxt_ssub;
             w.scroll_col = nxt_sc;
         }
         if let Some(w) = self.windows.get_mut(&next_id) {
             w.buffer = cur_buf;
             w.scroll_line = cur_sl;
+            w.scroll_sub_row = cur_ssub;
             w.scroll_col = cur_sc;
         }
         true

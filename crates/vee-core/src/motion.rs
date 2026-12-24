@@ -149,43 +149,80 @@ pub fn move_down(
     (start + target_col).min(end)
 }
 
-/// Number of non-newline characters on `line_idx`.
-fn line_visible_len(rope: &Rope, line_idx: usize) -> usize {
-    let slice = rope.line(line_idx);
-    let mut n = slice.len_chars();
-    if n > 0 && slice.char(n - 1) == '\n' {
+/// Terminal display column width of a buffer character (matching `viewport.rs`).
+#[inline]
+pub fn char_display_width(ch: char) -> usize {
+    if ch == '\t' {
+        1
+    } else {
+        unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+    }
+}
+
+/// Number of non-newline characters on a `RopeSlice` line.
+#[inline]
+pub fn line_slice_visible_len(line: ropey::RopeSlice<'_>) -> usize {
+    let mut n = line.len_chars();
+    if n > 0 && line.char(n - 1) == '\n' {
         n -= 1;
     }
-    if n > 0 && slice.char(n - 1) == '\r' {
+    if n > 0 && line.char(n - 1) == '\r' {
         n -= 1;
     }
     n
 }
 
+#[inline]
+fn row_display_width(line: ropey::RopeSlice<'_>, start: usize, end: usize) -> usize {
+    if start >= end {
+        return 0;
+    }
+    line.chars_at(start)
+        .take(end - start)
+        .map(char_display_width)
+        .sum()
+}
+
 /// Computes the char-offset starts of continuation visual rows for `line` wrapped to
-/// `wrap_width` columns, breaking after whitespace so words are kept intact whenever possible.
+/// `wrap_width` terminal display columns, breaking after whitespace so words are kept
+/// intact whenever possible.
 ///
-/// Returns an empty `Vec` when the line fits on a single row (`vis_len <= wrap_width`).
+/// Returns an empty `Vec` when the line fits on a single visual row.
 pub fn wrap_line_row_starts(line: ropey::RopeSlice<'_>, wrap_width: usize) -> Vec<usize> {
     if wrap_width == 0 {
         return Vec::new();
     }
-    let mut vis_len = line.len_chars();
-    if vis_len > 0 && line.char(vis_len - 1) == '\n' {
-        vis_len -= 1;
-    }
-    if vis_len > 0 && line.char(vis_len - 1) == '\r' {
-        vis_len -= 1;
-    }
-    if vis_len <= wrap_width {
+    let vis_len = line_slice_visible_len(line);
+    // O(1) fast path: pure-ASCII lines with `vis_len <= wrap_width` (all chars width <= 1)
+    // and any line with `vis_len * 2 <= wrap_width` (max unicode char width is 2) never wrap.
+    if (line.len_bytes() == line.len_chars() && vis_len <= wrap_width)
+        || vis_len.saturating_mul(2) <= wrap_width
+    {
         return Vec::new();
     }
 
     let mut breaks = Vec::new();
     let mut row_start = 0usize;
 
-    while row_start + wrap_width < vis_len {
-        let hard_end = row_start + wrap_width;
+    while row_start < vis_len {
+        let mut row_cols = 0usize;
+        let mut i = row_start;
+        let mut hard_end = None;
+
+        for ch in line.chars_at(row_start).take(vis_len - row_start) {
+            let cw = char_display_width(ch);
+            if row_cols + cw > wrap_width && i > row_start {
+                hard_end = Some(i);
+                break;
+            }
+            row_cols += cw;
+            i += 1;
+        }
+
+        let Some(hard_end) = hard_end else {
+            break;
+        };
+
         // Scan backward from `hard_end` to find the latest whitespace boundary `b`
         // (where `line.char(b - 1)` is whitespace) so we don't split a word mid-word.
         let mut chosen_break = None;
@@ -193,16 +230,25 @@ pub fn wrap_line_row_starts(line: ropey::RopeSlice<'_>, wrap_width: usize) -> Ve
             if line.char(b - 1).is_whitespace() {
                 // Avoid creating a whitespace-only row if the following word still exceeds
                 // `wrap_width` anyway (in that case hard-breaking is cleaner).
-                let has_non_ws_before = (row_start..b).any(|i| !line.char(i).is_whitespace());
+                let has_non_ws_before = line
+                    .chars_at(row_start)
+                    .take(b - row_start)
+                    .any(|c| !c.is_whitespace());
                 if has_non_ws_before {
                     chosen_break = Some(b);
                     break;
                 }
-                let mut next_word_end = b;
-                while next_word_end < vis_len && !line.char(next_word_end).is_whitespace() {
-                    next_word_end += 1;
+                let mut next_word_cols = 0usize;
+                for c in line.chars_at(b).take(vis_len - b) {
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    next_word_cols += char_display_width(c);
+                    if next_word_cols > wrap_width {
+                        break;
+                    }
                 }
-                if next_word_end - b <= wrap_width {
+                if next_word_cols <= wrap_width {
                     chosen_break = Some(b);
                     break;
                 }
@@ -216,6 +262,91 @@ pub fn wrap_line_row_starts(line: ropey::RopeSlice<'_>, wrap_width: usize) -> Ve
     breaks
 }
 
+/// Returns the 0-based wrapped visual sub-row index of `col` on `line`.
+/// Includes the extra Insert-mode EOL row when `col == vis_len` on a full-width last row.
+pub fn wrapped_cursor_row(
+    line: ropey::RopeSlice<'_>,
+    col: usize,
+    breaks: &[usize],
+    wrap_width: usize,
+) -> usize {
+    if wrap_width == 0 {
+        return 0;
+    }
+    let vis_len = line_slice_visible_len(line);
+    let clamped_col = col.min(vis_len);
+    let mut vrow = breaks.partition_point(|&b| b <= clamped_col);
+    let row_start = if vrow == 0 { 0 } else { breaks[vrow - 1] };
+    if clamped_col == vis_len
+        && vis_len > 0
+        && row_display_width(line, row_start, vis_len) >= wrap_width
+    {
+        vrow += 1;
+    }
+    vrow
+}
+
+/// Steps `(line, sub_row)` backward by `steps` visual wrapped rows, clamping at `(0, 0)`.
+pub fn step_visual_back(
+    rope: &Rope,
+    mut line: usize,
+    mut sub_row: usize,
+    mut steps: usize,
+    wrap_width: usize,
+) -> (usize, usize) {
+    if wrap_width == 0 {
+        return (line.saturating_sub(steps), 0);
+    }
+    while steps > 0 {
+        if steps <= sub_row {
+            sub_row -= steps;
+            break;
+        }
+        steps -= sub_row + 1;
+        if line == 0 {
+            return (0, 0);
+        }
+        line -= 1;
+        let breaks = wrap_line_row_starts(rope.line(line), wrap_width);
+        sub_row = breaks.len();
+    }
+    (line, sub_row)
+}
+
+/// Counts visual rows from `(from_line, from_sub)` to `(to_line, to_sub)`,
+/// short-circuiting as soon as the count exceeds `limit` (keeping cost `O(limit)`).
+pub fn visual_rows_between(
+    rope: &Rope,
+    from_line: usize,
+    from_sub: usize,
+    to_line: usize,
+    to_sub: usize,
+    wrap_width: usize,
+    limit: usize,
+) -> usize {
+    if wrap_width == 0 {
+        return to_line.saturating_sub(from_line).min(limit + 1);
+    }
+    if from_line == to_line {
+        return to_sub.saturating_sub(from_sub);
+    }
+    if from_line > to_line {
+        return 0;
+    }
+    let first_rows = wrap_line_row_starts(rope.line(from_line), wrap_width).len() + 1;
+    let mut dist = first_rows.saturating_sub(from_sub);
+    if dist > limit {
+        return dist;
+    }
+    for l in (from_line + 1)..to_line {
+        dist += wrap_line_row_starts(rope.line(l), wrap_width).len() + 1;
+        if dist > limit {
+            return dist;
+        }
+    }
+    dist + to_sub
+}
+
 fn wrapped_row_bounds(vis_len: usize, breaks: &[usize], row: usize) -> (usize, usize) {
     let start = if row == 0 { 0 } else { breaks[row - 1] };
     let end = if row < breaks.len() {
@@ -227,6 +358,7 @@ fn wrapped_row_bounds(vis_len: usize, breaks: &[usize], row: usize) -> (usize, u
 }
 
 fn wrapped_row_count(
+    line: ropey::RopeSlice<'_>,
     vis_len: usize,
     breaks: &[usize],
     wrap_width: usize,
@@ -235,11 +367,38 @@ fn wrapped_row_count(
     let base = breaks.len() + 1;
     if allow_past_end && vis_len > 0 {
         let last_start = breaks.last().copied().unwrap_or(0);
-        if vis_len.saturating_sub(last_start) >= wrap_width {
+        if row_display_width(line, last_start, vis_len) >= wrap_width {
             return base + 1;
         }
     }
     base
+}
+
+fn char_offset_for_display_col(
+    line: ropey::RopeSlice<'_>,
+    r_start: usize,
+    r_end: usize,
+    target_vis_col: usize,
+    allow_at_r_end: bool,
+) -> usize {
+    let mut cols = 0usize;
+    let mut best = r_start;
+    for (idx, ch) in line.chars_at(r_start).take(r_end - r_start).enumerate() {
+        let c_pos = r_start + idx;
+        if cols > target_vis_col {
+            return best;
+        }
+        best = c_pos;
+        if cols == target_vis_col {
+            return c_pos;
+        }
+        cols += char_display_width(ch);
+    }
+    if allow_at_r_end && cols <= target_vis_col {
+        r_end
+    } else {
+        best
+    }
 }
 
 /// Move down by visual wrapped display lines (width `wrap_width`), preserving sticky visual column.
@@ -260,23 +419,39 @@ pub fn move_down_wrapped(
         .min(total_lines.saturating_sub(1));
     let cur_col = pos.saturating_sub(rope.line_to_char(cur_line));
 
-    let mut breaks = wrap_line_row_starts(rope.line(cur_line), wrap_width);
-    let mut vis_len = line_visible_len(rope, cur_line);
-    let mut sub_row = breaks.partition_point(|&b| b <= cur_col);
-    let (cur_r_start, _) = wrapped_row_bounds(vis_len, &breaks, sub_row.min(breaks.len()));
-    let vis_col = cur_col.saturating_sub(cur_r_start);
+    let cur_slice = rope.line(cur_line);
+    let mut breaks = wrap_line_row_starts(cur_slice, wrap_width);
+    let mut vis_len = line_slice_visible_len(cur_slice);
+    let mut sub_row = if allow_past_end {
+        wrapped_cursor_row(cur_slice, cur_col, &breaks, wrap_width)
+    } else {
+        breaks.partition_point(|&b| b <= cur_col.min(vis_len))
+    };
+    let vis_col = if sub_row > breaks.len() {
+        0
+    } else {
+        let (cur_r_start, _) = wrapped_row_bounds(vis_len, &breaks, sub_row);
+        row_display_width(cur_slice, cur_r_start, cur_col.min(vis_len))
+    };
     let target_vis_col = *sticky_col.get_or_insert(vis_col);
     let max_line = total_lines.saturating_sub(1);
 
     for _ in 0..count {
-        let num_rows = wrapped_row_count(vis_len, &breaks, wrap_width, allow_past_end);
+        let num_rows = wrapped_row_count(
+            rope.line(cur_line),
+            vis_len,
+            &breaks,
+            wrap_width,
+            allow_past_end,
+        );
         if sub_row + 1 < num_rows {
             sub_row += 1;
         } else if cur_line < max_line {
             cur_line += 1;
             sub_row = 0;
-            breaks = wrap_line_row_starts(rope.line(cur_line), wrap_width);
-            vis_len = line_visible_len(rope, cur_line);
+            let next_slice = rope.line(cur_line);
+            breaks = wrap_line_row_starts(next_slice, wrap_width);
+            vis_len = line_slice_visible_len(next_slice);
         } else {
             break;
         }
@@ -289,11 +464,14 @@ pub fn move_down_wrapped(
         return end;
     }
     let (r_start, r_end) = wrapped_row_bounds(vis_len, &breaks, sub_row);
-    let desired_col = if sub_row < breaks.len() {
-        (r_start + target_vis_col).min(r_end.saturating_sub(1))
-    } else {
-        r_start + target_vis_col
-    };
+    let allow_at_r_end = allow_past_end && sub_row == breaks.len();
+    let desired_col = char_offset_for_display_col(
+        rope.line(cur_line),
+        r_start,
+        r_end,
+        target_vis_col,
+        allow_at_r_end,
+    );
     (start + desired_col).min(end)
 }
 
@@ -315,11 +493,20 @@ pub fn move_up_wrapped(
         .min(total_lines.saturating_sub(1));
     let cur_col = pos.saturating_sub(rope.line_to_char(cur_line));
 
-    let mut breaks = wrap_line_row_starts(rope.line(cur_line), wrap_width);
-    let mut vis_len = line_visible_len(rope, cur_line);
-    let mut sub_row = breaks.partition_point(|&b| b <= cur_col);
-    let (cur_r_start, _) = wrapped_row_bounds(vis_len, &breaks, sub_row.min(breaks.len()));
-    let vis_col = cur_col.saturating_sub(cur_r_start);
+    let cur_slice = rope.line(cur_line);
+    let mut breaks = wrap_line_row_starts(cur_slice, wrap_width);
+    let mut vis_len = line_slice_visible_len(cur_slice);
+    let mut sub_row = if allow_past_end {
+        wrapped_cursor_row(cur_slice, cur_col, &breaks, wrap_width)
+    } else {
+        breaks.partition_point(|&b| b <= cur_col.min(vis_len))
+    };
+    let vis_col = if sub_row > breaks.len() {
+        0
+    } else {
+        let (cur_r_start, _) = wrapped_row_bounds(vis_len, &breaks, sub_row);
+        row_display_width(cur_slice, cur_r_start, cur_col.min(vis_len))
+    };
     let target_vis_col = *sticky_col.get_or_insert(vis_col);
 
     for _ in 0..count {
@@ -327,9 +514,11 @@ pub fn move_up_wrapped(
             sub_row -= 1;
         } else if cur_line > 0 {
             cur_line -= 1;
-            breaks = wrap_line_row_starts(rope.line(cur_line), wrap_width);
-            vis_len = line_visible_len(rope, cur_line);
-            let num_rows = wrapped_row_count(vis_len, &breaks, wrap_width, allow_past_end);
+            let prev_slice = rope.line(cur_line);
+            breaks = wrap_line_row_starts(prev_slice, wrap_width);
+            vis_len = line_slice_visible_len(prev_slice);
+            let num_rows =
+                wrapped_row_count(prev_slice, vis_len, &breaks, wrap_width, allow_past_end);
             sub_row = num_rows.saturating_sub(1);
         } else {
             break;
@@ -342,11 +531,14 @@ pub fn move_up_wrapped(
         return end;
     }
     let (r_start, r_end) = wrapped_row_bounds(vis_len, &breaks, sub_row);
-    let desired_col = if sub_row < breaks.len() {
-        (r_start + target_vis_col).min(r_end.saturating_sub(1))
-    } else {
-        r_start + target_vis_col
-    };
+    let allow_at_r_end = allow_past_end && sub_row == breaks.len();
+    let desired_col = char_offset_for_display_col(
+        rope.line(cur_line),
+        r_start,
+        r_end,
+        target_vis_col,
+        allow_at_r_end,
+    );
     (start + desired_col).min(end)
 }
 
@@ -2016,6 +2208,39 @@ mod tests {
         // Up -> back to char 2 ('l' in "hello")
         let p4 = move_up_wrapped(&rope, p3, 1, &mut sticky, 10, false);
         assert_eq!(p4, 2);
+    }
+
+    #[test]
+    fn wide_char_wrapping_and_visual_row_helpers() {
+        // 6 wide emojis (12 display cols) on width 10 -> wraps after 5th emoji (char index 5)
+        // Line 1: 9 ASCII + 1 wide emoji (11 display cols) on width 10 -> emoji wraps to row 1 (index 9)
+        // Line 2: short ASCII
+        let rope = Rope::from_str("🔥🔥🔥🔥🔥🔥\n123456789🔥\nend\n");
+        assert_eq!(wrap_line_row_starts(rope.line(0), 10), vec![5]);
+        assert_eq!(wrap_line_row_starts(rope.line(1), 10), vec![9]);
+        assert_eq!(wrap_line_row_starts(rope.line(2), 10), Vec::<usize>::new());
+
+        // `visual_rows_between`: line 0 has 2 rows, line 1 has 2 rows, line 2 has 1 row (5 total)
+        assert_eq!(visual_rows_between(&rope, 0, 0, 2, 0, 10, 10), 4);
+        assert_eq!(visual_rows_between(&rope, 0, 1, 1, 1, 10, 10), 2);
+        assert_eq!(visual_rows_between(&rope, 0, 0, 2, 0, 10, 2), 4); // short-circuits once > limit
+
+        // `step_visual_back` walks cleanly across wrapped sub-rows and clamps at (0, 0)
+        assert_eq!(step_visual_back(&rope, 2, 0, 1, 10), (1, 1));
+        assert_eq!(step_visual_back(&rope, 2, 0, 2, 10), (1, 0));
+        assert_eq!(step_visual_back(&rope, 2, 0, 3, 10), (0, 1));
+        assert_eq!(step_visual_back(&rope, 2, 0, 4, 10), (0, 0));
+        assert_eq!(step_visual_back(&rope, 2, 0, 99, 10), (0, 0));
+
+        // `wrapped_cursor_row` includes Insert-mode EOL extra row when last row fills wrap_width
+        let full_wide = Rope::from_str("🔥🔥🔥🔥🔥\n"); // 10 display cols == width 10
+        let b = wrap_line_row_starts(full_wide.line(0), 10);
+        assert!(b.is_empty());
+        assert_eq!(wrapped_cursor_row(full_wide.line(0), 4, &b, 10), 0);
+        assert_eq!(wrapped_cursor_row(full_wide.line(0), 5, &b, 10), 1);
+
+        // `wrap_width = 1` with wide chars must still terminate cleanly
+        assert_eq!(wrap_line_row_starts(rope.line(0), 1), vec![1, 2, 3, 4, 5]);
     }
 
     #[test]

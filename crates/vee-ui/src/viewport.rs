@@ -786,6 +786,17 @@ pub fn render_buffer_in_rect(
         let line_start_char = buf.rope.line_to_char(line_idx);
         let line_start_byte = buf.rope.line_to_byte(line_idx);
         let line_slice = buf.rope.line(line_idx);
+        let text_w = w.saturating_sub(gutter_w) as usize;
+        let wrap_breaks = if wrap && text_w > 0 {
+            vee_core::motion::wrap_line_row_starts(line_slice, text_w)
+        } else {
+            Vec::new()
+        };
+        let skip_rows = if wrap && line_idx == buf.scroll_line && buf.scroll_sub_row > 0 {
+            buf.scroll_sub_row.min(wrap_breaks.len() + 1)
+        } else {
+            0
+        };
 
         let oil_line_cow: Option<Cow<'_, str>> = if is_oil || is_qf {
             Some(match line_slice.as_str() {
@@ -817,7 +828,7 @@ pub fn render_buffer_in_rect(
         };
 
         // 1. Signcolumn: col 0 = diagnostic (priority), oil unsaved-entry state, or git sign; col 1 = padding
-        if show_signcolumn && w >= 2 {
+        if skip_rows == 0 && show_signcolumn && w >= 2 {
             let diag = if !buf.diagnostics.is_empty() {
                 buf.diagnostics
                     .iter()
@@ -851,7 +862,7 @@ pub fn render_buffer_in_rect(
         }
 
         // 2. Line numbers
-        if show_line_numbers && sign_w < w {
+        if skip_rows == 0 && show_line_numbers && sign_w < w {
             let num = if !is_qf && opts.relative_line_numbers && line_idx != primary_line {
                 line_idx.abs_diff(primary_line)
             } else {
@@ -944,10 +955,17 @@ pub fn render_buffer_in_rect(
             }
         }
 
+        let start_char_in_line = if skip_rows == 0 {
+            0
+        } else if skip_rows <= wrap_breaks.len() {
+            wrap_breaks[skip_rows - 1]
+        } else {
+            vee_core::motion::line_slice_visible_len(line_slice)
+        };
         let mut x = gutter_w;
-        let mut byte_offset = line_start_byte;
-        let mut char_offset = 0usize;
-        let mut visible_col = 0usize;
+        let mut byte_offset = line_start_byte + line_slice.char_to_byte(start_char_in_line);
+        let mut char_offset = start_char_in_line;
+        let mut visible_col = start_char_in_line;
         let conceal_chars = oil_info
             .as_ref()
             .map(|info| info.id_prefix_bytes)
@@ -1013,14 +1031,8 @@ pub fn render_buffer_in_rect(
         } else {
             usize::MAX
         };
-        let text_w = w.saturating_sub(gutter_w) as usize;
-        let wrap_breaks = if wrap && text_w > 0 && line_slice.len_chars() > text_w {
-            vee_core::motion::wrap_line_row_starts(line_slice, text_w)
-        } else {
-            Vec::new()
-        };
-        let mut next_wrap_idx = 0usize;
-        for ch in line_slice.chars() {
+        let mut next_wrap_idx = skip_rows;
+        for ch in line_slice.chars_at(start_char_in_line) {
             if ch == '\n' || ch == '\r' {
                 break;
             }
@@ -1046,10 +1058,8 @@ pub fn render_buffer_in_rect(
             let at_word_break = wrap
                 && next_wrap_idx < wrap_breaks.len()
                 && visible_col == wrap_breaks[next_wrap_idx];
-            if wrap && (x >= w || at_word_break) {
-                if at_word_break {
-                    next_wrap_idx += 1;
-                }
+            if at_word_break {
+                next_wrap_idx += 1;
                 screen_row += 1;
                 if screen_row >= text_height {
                     line_clipped_bottom = true;
@@ -4294,6 +4304,56 @@ mod tests {
         // Single 20-char word falls back to hard-wrap at width 10
         assert_eq!(row_str(2), "supercalif");
         assert_eq!(row_str(3), "ragilistic");
+    }
+
+    #[test]
+    fn render_buffer_supports_scroll_sub_row_and_wide_char_wrapping() {
+        use vee_core::{Buffer, BufferId, BufferKind, Cursor, CursorSet};
+        // Line 0 wraps into 5 rows of 10 ASCII chars each; line 1 is "END"
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Scratch("subrow".into()),
+            "00000000001111111111222222222233333333334444444444\nEND\n",
+        );
+        buf.scroll_line = 0;
+        buf.scroll_sub_row = 3; // start on "3333333333"
+        // Place cursor at '4' on sub-row 4 (char 42)
+        buf.cursors = CursorSet::single(Cursor::point(42));
+
+        let mut surface = Surface::new(12, 5); // text_height = 3 (with cmdline), gutter_w = 2, text_w = 10
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = true;
+        opts.wrap = true;
+        opts.list_chars.enabled = false;
+
+        let cursor_pos = render_buffer(&mut surface, &buf, &theme, &opts);
+        let row_str = |y: u16| -> String {
+            (2..12)
+                .map(|x| surface.cell_at(x, y).unwrap().ch)
+                .collect::<String>()
+        };
+        assert_eq!(row_str(0), "3333333333");
+        assert_eq!(row_str(1), "4444444444");
+        assert_eq!(row_str(2).trim_end(), "END");
+        // Cursor at char 42 is on sub-row 4 -> screen row 1, x = gutter_w (2) + 2 = 4
+        assert_eq!(cursor_pos, Some((4, 1)));
+
+        // Wide-char line (6 emojis = 12 cols > text_w 10) wraps cleanly at 5 emojis
+        let mut wide_buf = Buffer::new(
+            BufferId(2),
+            BufferKind::Scratch("wide".into()),
+            "🔥🔥🔥🔥🔥🔥\nOK\n",
+        );
+        // Cursor on 'O' of line 1 (char index 7)
+        wide_buf.cursors = CursorSet::single(Cursor::point(7));
+        let mut surface2 = Surface::new(12, 5);
+        let pos2 = render_buffer(&mut surface2, &wide_buf, &theme, &opts);
+        // Row 0: 5 emojis, Row 1: 1 emoji, Row 2: "OK" -> cursor at (2, 2)
+        assert_eq!(pos2, Some((2, 2)));
+        assert_eq!(surface2.cell_at(2, 1).unwrap().ch, '🔥');
+        assert_eq!(surface2.cell_at(2, 2).unwrap().ch, 'O');
     }
 
     #[test]

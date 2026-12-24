@@ -2,14 +2,26 @@
 
 ## High
 
+- [ ] fix: tsc lsp does not work properly, ensure LSP works for all supported languages. The errors are not reported for tsc, and instead when I hit save with autoformat and blatant issue it reformats the whole file incorrectly.
+- [ ] fix: in lualine trim long filenames to ensure that all the widgets are visible at all times.
+
+- [ ] fix: pasting into fuzzy finder buffer is not instant.
 - [ ] perf: when entering into the search in fuzzy finder files in directory with a lot of files input field is laggy, make sure the input field is not tied to results, and you can enter quickly, make sure the search is debounced.
+
+- [ ] feat: add special file handling, files with special names should receive highlighting of specified languages. For example `.env` file should receive same highlighting as `sh` files.
+
+- [ ] refactor: editor.rs file is extremely large, refactor it with modular architecture in mind.
+- [ ] refactor: ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults.
+
+- [ ] feat: implement treesitter text objects: `daf` (delete around function), `dif` (delete inside function), `dsf` (delete surround function), and others from my config (please see treesitter setup for neovim)
+
+- [ ] feat: implement `gx` motion which opens url under cursor. If run on a file this motion should open it as `start` command does. If run on path of a directory it should open default file explorer (just as `start`).
 
 ## Medium
 
-- [ ] fix: tsc lsp does not work properly, ensure LSP works for all supported languages.
-- [ ] refactor: ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults.
-- [ ] refactor: editor.rs file is extremely large, refactor it with modular architecture in mind.
-- [ ] feat: add `.env` special handling it should receive same highlighting as `sh` files.
+- [ ] feat: implement `:new` command which creates new empty buffer.
+- [ ] feat: implement folds (z=), fold based on indentation.
+
 - [ ] perf: on really large one liner files performance is poor. We should treat one line as buffer with virtual wrapping for rendering and highlighting.
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.
 - [ ] feat: ensure that we can list treesitter parsers to install in config, change the semantics of `languages` in treesitter.toml config file from "allowlist" to this rules: if the language is present in the list and not present in directory it will be installed automatically upon `vee` load, if the language is not listed in `languages` and is present in the directory it should be used. Document this in the config and modify my `~/.configs/configs/vee/config/treesitter.toml` to include all languages from my `nvim` treesitter config.

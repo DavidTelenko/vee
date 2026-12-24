@@ -436,7 +436,7 @@ pub struct Editor {
     /// Temporary highlight-on-yank overlay: `(buffer_id, char_ranges, expires_at)`.
     pub yank_highlight: Option<(BufferId, Vec<(usize, usize)>, std::time::Instant)>,
     /// Saved cursor & scroll position before incremental search (`/` or `?`) for Esc restoration.
-    search_origin: Option<(BufferId, CursorSet, usize, usize)>,
+    search_origin: Option<(BufferId, CursorSet, usize, usize, usize)>,
     /// Live match char ranges highlighted while typing a `/` or `?` search query.
     pub incsearch_matches: Vec<(usize, usize)>,
 
@@ -801,7 +801,7 @@ impl Editor {
         if self
             .search_origin
             .as_ref()
-            .is_some_and(|(b, _, _, _)| *b == id)
+            .is_some_and(|(b, _, _, _, _)| *b == id)
         {
             self.search_origin = None;
         }
@@ -3551,6 +3551,7 @@ impl Editor {
                         buf.set_virtual_content(&cur);
                         let last_line = buf.rope.len_lines().saturating_sub(1);
                         buf.scroll_line = last_line.saturating_sub(8);
+                        buf.scroll_sub_row = 0;
                     }
                 }
             }
@@ -12586,6 +12587,7 @@ impl Editor {
             b.highlights = highlights;
             b.cursors = CursorSet::single(Cursor::point(0));
             b.scroll_line = 0;
+            b.scroll_sub_row = 0;
             b.scroll_col = 0;
         }
         self.cursor_popup = Some(CursorPopupState {
@@ -12801,6 +12803,7 @@ impl Editor {
             b.readonly = false;
             b.cursors = CursorSet::single(Cursor::point(end_col));
             b.scroll_line = 0;
+            b.scroll_sub_row = 0;
             b.scroll_col = 0;
             b.begin_undo_group();
         }
@@ -14273,16 +14276,32 @@ impl Editor {
     fn scroll_cursor_viewport(&mut self, align: i8) {
         let vh = self.last_viewport_height.max(1);
         let eff_so = self.config.scrolloff.min(vh.saturating_sub(1) / 2);
+        let wrap_w = self.active_wrap_width();
         let buf = self.active_mut();
-        let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
-        let total = buf.line_count();
-        let max_scroll = total.saturating_sub(1);
-        buf.scroll_line = match align {
-            0 => line.saturating_sub(vh / 2),
-            -1 => line.saturating_sub(eff_so),
-            _ => line.saturating_add(eff_so + 1).saturating_sub(vh),
+        let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
+        if let Some(w) = wrap_w {
+            let line_slice = buf.rope.line(line);
+            let breaks = motion::wrap_line_row_starts(line_slice, w);
+            let sub = motion::wrapped_cursor_row(line_slice, col, &breaks, w);
+            let back = match align {
+                0 => vh / 2,
+                -1 => eff_so,
+                _ => vh.saturating_sub(1 + eff_so),
+            };
+            let (sl, ssub) = motion::step_visual_back(&buf.rope, line, sub, back, w);
+            buf.scroll_line = sl;
+            buf.scroll_sub_row = ssub;
+        } else {
+            let total = buf.line_count();
+            let max_scroll = total.saturating_sub(1);
+            buf.scroll_line = match align {
+                0 => line.saturating_sub(vh / 2),
+                -1 => line.saturating_sub(eff_so),
+                _ => line.saturating_add(eff_so + 1).saturating_sub(vh),
+            }
+            .min(max_scroll);
+            buf.scroll_sub_row = 0;
         }
-        .min(max_scroll);
     }
 
     /// Half-page scroll (`<A-u>`/`<PageUp>`, `<A-d>`/`<PageDown>`), optionally centering cursor (`zz`).
@@ -14324,6 +14343,7 @@ impl Editor {
             let buf = self.active_mut();
             let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
             buf.scroll_line = line.saturating_sub(vh / 2);
+            buf.scroll_sub_row = 0;
         } else {
             let buf = self.active_mut();
             let max_scroll = buf.line_count().saturating_sub(1);
@@ -14332,6 +14352,7 @@ impl Editor {
             } else {
                 buf.scroll_line.saturating_sub(half)
             };
+            buf.scroll_sub_row = 0;
         }
     }
 
@@ -14907,7 +14928,12 @@ impl Editor {
     }
 
     fn active_wrap_width(&self) -> Option<usize> {
-        if self.config.wrap && !matches!(self.active().kind, BufferKind::Oil(_)) {
+        if self.config.wrap
+            && !matches!(
+                self.active().kind,
+                BufferKind::Oil(_) | BufferKind::Quickfix
+            )
+        {
             Some(self.last_viewport_text_width.max(1))
         } else {
             None
@@ -15008,17 +15034,25 @@ impl Editor {
     fn begin_incsearch(&mut self) {
         let id = self.active_buffer;
         let buf = self.active();
-        self.search_origin = Some((id, buf.cursors.clone(), buf.scroll_line, buf.scroll_col));
+        self.search_origin = Some((
+            id,
+            buf.cursors.clone(),
+            buf.scroll_line,
+            buf.scroll_sub_row,
+            buf.scroll_col,
+        ));
         self.incsearch_matches.clear();
     }
 
     fn cancel_incsearch(&mut self) {
         self.incsearch_matches.clear();
-        if let Some((bid, cursors, scroll_line, scroll_col)) = self.search_origin.take()
+        if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) =
+            self.search_origin.take()
             && let Some(buf) = self.buffers.get_mut(&bid)
         {
             buf.cursors = cursors;
             buf.scroll_line = scroll_line;
+            buf.scroll_sub_row = scroll_sub_row;
             buf.scroll_col = scroll_col;
         }
     }
@@ -15034,11 +15068,13 @@ impl Editor {
     fn update_incsearch(&mut self, forward: bool) {
         self.incsearch_matches.clear();
         if self.cmd_input.is_empty() {
-            if let Some((bid, cursors, scroll_line, scroll_col)) = &self.search_origin
+            if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) =
+                &self.search_origin
                 && let Some(buf) = self.buffers.get_mut(bid)
             {
                 buf.cursors = cursors.clone();
                 buf.scroll_line = *scroll_line;
+                buf.scroll_sub_row = *scroll_sub_row;
                 buf.scroll_col = *scroll_col;
             }
             return;
@@ -15051,11 +15087,13 @@ impl Editor {
         ) {
             Ok(m) => m,
             Err(_) => {
-                if let Some((bid, cursors, scroll_line, scroll_col)) = &self.search_origin
+                if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) =
+                    &self.search_origin
                     && let Some(buf) = self.buffers.get_mut(bid)
                 {
                     buf.cursors = cursors.clone();
                     buf.scroll_line = *scroll_line;
+                    buf.scroll_sub_row = *scroll_sub_row;
                     buf.scroll_col = *scroll_col;
                 }
                 return;
@@ -15064,8 +15102,8 @@ impl Editor {
         let origin_pos = self
             .search_origin
             .as_ref()
-            .filter(|(bid, _, _, _)| *bid == self.active_buffer)
-            .map(|(_, cs, _, _)| cs.primary().head)
+            .filter(|(bid, _, _, _, _)| *bid == self.active_buffer)
+            .map(|(_, cs, _, _, _)| cs.primary().head)
             .unwrap_or_else(|| self.active().cursors.primary().head);
 
         let target = if forward {
@@ -15086,11 +15124,13 @@ impl Editor {
         self.incsearch_matches = matches;
         if let Some((s, _)) = target {
             self.active_mut().cursors = CursorSet::single(Cursor::point(s));
-        } else if let Some((bid, cursors, scroll_line, scroll_col)) = &self.search_origin
+        } else if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) =
+            &self.search_origin
             && let Some(buf) = self.buffers.get_mut(bid)
         {
             buf.cursors = cursors.clone();
             buf.scroll_line = *scroll_line;
+            buf.scroll_sub_row = *scroll_sub_row;
             buf.scroll_col = *scroll_col;
         }
     }
@@ -15099,21 +15139,23 @@ impl Editor {
         let origin = self.search_origin.take();
         self.incsearch_matches.clear();
         if input.is_empty() {
-            if let Some((bid, cursors, scroll_line, scroll_col)) = origin
+            if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) = origin
                 && let Some(buf) = self.buffers.get_mut(&bid)
             {
                 buf.cursors = cursors;
                 buf.scroll_line = scroll_line;
+                buf.scroll_sub_row = scroll_sub_row;
                 buf.scroll_col = scroll_col;
             }
             return;
         }
         // Restore origin momentarily so `search_next` records jump from origin and advances from it
-        if let Some((bid, cursors, scroll_line, scroll_col)) = origin
+        if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) = origin
             && let Some(buf) = self.buffers.get_mut(&bid)
         {
             buf.cursors = cursors;
             buf.scroll_line = scroll_line;
+            buf.scroll_sub_row = scroll_sub_row;
             buf.scroll_col = scroll_col;
         }
         self.last_search = input;
@@ -15611,58 +15653,81 @@ impl Editor {
                 // (otherwise even/small splits oscillate `scroll_line` by 1 every frame).
                 let scrolloff = cfg_scrolloff.min(text_h.saturating_sub(1) / 2);
                 let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
-                if line < buf.scroll_line + scrolloff {
-                    buf.scroll_line = line.saturating_sub(scrolloff);
-                } else if line + scrolloff >= buf.scroll_line + text_h {
-                    buf.scroll_line = (line + scrolloff + 1).saturating_sub(text_h);
-                }
 
                 let is_oil = matches!(buf.kind, BufferKind::Oil(_));
-                let sign_w: usize = if show_signcolumn { 2 } else { 0 };
+                let is_qf = matches!(buf.kind, BufferKind::Quickfix);
+                let sign_w: usize = if show_signcolumn && !is_qf { 2 } else { 0 };
                 let render_lines = buf.line_count().max(line + 1).min(buf.rope.len_lines());
-                let num_digits = render_lines.to_string().len().max(3);
-                let linenr_w: usize = if show_line_numbers { num_digits + 1 } else { 0 };
+                let num_digits = if is_qf {
+                    render_lines.to_string().len().max(2)
+                } else {
+                    render_lines.to_string().len().max(3)
+                };
+                let show_ln = if is_qf { true } else { show_line_numbers };
+                let linenr_w: usize = if show_ln { num_digits + 1 } else { 0 };
                 let icon_w: usize = if is_oil && nerd_font { 3 } else { 0 };
                 let gutter_w = sign_w + linenr_w + icon_w;
                 let text_w = (rect.width as usize).saturating_sub(gutter_w).max(1);
                 self.last_viewport_text_width = text_w;
 
-                if wrap && !is_oil {
+                let buf_wraps = wrap && !is_oil && !is_qf && gutter_w < rect.width as usize;
+                if buf_wraps {
                     buf.scroll_col = 0;
-                    while buf.scroll_line < line {
-                        let mut rows_needed = 0usize;
-                        for l in buf.scroll_line..=line {
-                            let line_slice = buf.rope.line(l);
-                            let breaks = motion::wrap_line_row_starts(line_slice, text_w);
-                            let visual_rows = if l == line {
-                                let mut vis_len = line_slice.len_chars();
-                                if vis_len > 0 && line_slice.char(vis_len - 1) == '\n' {
-                                    vis_len -= 1;
-                                }
-                                if vis_len > 0 && line_slice.char(vis_len - 1) == '\r' {
-                                    vis_len -= 1;
-                                }
-                                let clamped_col = col.min(vis_len);
-                                let mut vrow = breaks.partition_point(|&b| b <= clamped_col);
-                                let row_start = if vrow == 0 { 0 } else { breaks[vrow - 1] };
-                                if clamped_col == vis_len
-                                    && vis_len > 0
-                                    && vis_len.saturating_sub(row_start) >= text_w
-                                {
-                                    vrow += 1;
-                                }
-                                vrow + 1
-                            } else {
-                                breaks.len() + 1
-                            };
-                            rows_needed += visual_rows;
+                    let max_line_idx = buf.rope.len_lines().saturating_sub(1);
+                    buf.scroll_line = buf.scroll_line.min(max_line_idx);
+                    let cur_line_slice = buf.rope.line(line);
+                    let cur_breaks = motion::wrap_line_row_starts(cur_line_slice, text_w);
+                    let cursor_sub =
+                        motion::wrapped_cursor_row(cur_line_slice, col, &cur_breaks, text_w);
+                    let max_top_sub = if buf.scroll_line == line {
+                        cur_breaks.len().max(cursor_sub)
+                    } else {
+                        motion::wrap_line_row_starts(buf.rope.line(buf.scroll_line), text_w).len()
+                    };
+                    buf.scroll_sub_row = buf.scroll_sub_row.min(max_top_sub);
+
+                    if (line, cursor_sub) < (buf.scroll_line, buf.scroll_sub_row) {
+                        let (sl, ssub) = motion::step_visual_back(
+                            &buf.rope, line, cursor_sub, scrolloff, text_w,
+                        );
+                        buf.scroll_line = sl;
+                        buf.scroll_sub_row = ssub;
+                    } else {
+                        let dist = motion::visual_rows_between(
+                            &buf.rope,
+                            buf.scroll_line,
+                            buf.scroll_sub_row,
+                            line,
+                            cursor_sub,
+                            text_w,
+                            text_h,
+                        );
+                        if dist < scrolloff {
+                            let (sl, ssub) = motion::step_visual_back(
+                                &buf.rope, line, cursor_sub, scrolloff, text_w,
+                            );
+                            buf.scroll_line = sl;
+                            buf.scroll_sub_row = ssub;
+                        } else if dist + scrolloff >= text_h {
+                            let target_dist = text_h.saturating_sub(1 + scrolloff);
+                            let (sl, ssub) = motion::step_visual_back(
+                                &buf.rope,
+                                line,
+                                cursor_sub,
+                                target_dist,
+                                text_w,
+                            );
+                            buf.scroll_line = sl;
+                            buf.scroll_sub_row = ssub;
                         }
-                        if rows_needed <= text_h {
-                            break;
-                        }
-                        buf.scroll_line += 1;
                     }
                 } else {
+                    buf.scroll_sub_row = 0;
+                    if line < buf.scroll_line + scrolloff {
+                        buf.scroll_line = line.saturating_sub(scrolloff);
+                    } else if line + scrolloff >= buf.scroll_line + text_h {
+                        buf.scroll_line = (line + scrolloff + 1).saturating_sub(text_h);
+                    }
                     let conceal = if is_oil {
                         Self::oil_line_prefix_len(&buf.rope, line)
                     } else {
@@ -15677,6 +15742,7 @@ impl Editor {
                 }
                 if let Some(w) = self.windows.windows.get_mut(&win_id) {
                     w.scroll_line = buf.scroll_line;
+                    w.scroll_sub_row = buf.scroll_sub_row;
                     w.scroll_col = buf.scroll_col;
                 }
             }
@@ -22856,6 +22922,177 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
                 "cursor disappeared under word-boundary wrap after {k:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn e2e_jk_scrolls_to_eof_through_overflowing_and_wide_wrapped_lines() {
+        let dir = tempdir().unwrap();
+
+        // Helper: collect all rendered text rows of a surface (excluding bottom status/cmdline).
+        let surface_text = |surface: &Surface, text_h: u16| -> String {
+            (0..text_h)
+                .map(|y| {
+                    (0..surface.width)
+                        .map(|x| surface.cell_at(x, y).map_or(' ', |c| c.ch))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Case 1: Single overflowing line taller than viewport height (> text_h visual rows),
+        // followed by normal lines to EOF.
+        let single_big = dir.path().join("single_overflow.txt");
+        let mut long_line = String::new();
+        for i in 0..20u8 {
+            let ch = (b'A' + i) as char;
+            for _ in 0..10 {
+                long_line.push(ch);
+            }
+        }
+        // 200 chars -> 20 visual rows on text_w = 10, inside a viewport of text_h = 8!
+        std::fs::write(
+            &single_big,
+            format!("TOP_LINE\n{long_line}\nAFTER_BIG\nFINAL_EOF\n"),
+        )
+        .unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.wrap = true;
+        cfg.scrolloff = 2;
+        cfg.show_line_numbers = false;
+        cfg.show_signcolumn = true; // gutter_w = 2
+        cfg.hide_cmdline = true;
+        cfg.listchars.enabled = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg.clone(),
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&single_big).await.unwrap();
+
+        // Width 12 -> text_w = 10; height 9 with hide_cmdline -> text_h = 8.
+        let mut surface = Surface::new(12, 9);
+        assert!(ed.render(&mut surface).is_some());
+        assert_eq!(ed.last_viewport_text_width, 10);
+
+        let mut saw_sub_row_scroll = false;
+        let last_line_idx = ed.active().line_count() - 1;
+        for step in 0..40 {
+            let pos = ed.render(&mut surface);
+            let (cx, cy) = pos.unwrap_or_else(|| {
+                panic!("cursor vanished on step {step} while moving down with j")
+            });
+            let head = ed.active().cursors.primary().head;
+            let expected_ch = ed.active().rope.char(head);
+            let rendered_ch = surface.cell_at(cx, cy).unwrap().ch;
+            assert_eq!(
+                rendered_ch, expected_ch,
+                "cursor at ({cx},{cy}) rendered '{rendered_ch}' instead of '{expected_ch}' on step {step}"
+            );
+            if ed.active().scroll_sub_row > 0 {
+                saw_sub_row_scroll = true;
+            }
+            if ed.active().cursor_line_col(head).0 == last_line_idx {
+                break;
+            }
+            ed.handle_key(key('j')).await;
+        }
+        assert!(
+            saw_sub_row_scroll,
+            "viewport must sub-row scroll inside an overflowing line taller than text_h"
+        );
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            last_line_idx,
+            "j must reach the last line of the file"
+        );
+        assert!(
+            surface_text(&surface, 8).contains("FINAL_EOF"),
+            "EOF line must be visibly rendered on screen after scrolling down with j"
+        );
+
+        // Now walk all the way back up with `k` through the overflowing line to line 0.
+        for step in 0..40 {
+            let pos = ed.render(&mut surface);
+            let (cx, cy) = pos
+                .unwrap_or_else(|| panic!("cursor vanished on step {step} while moving up with k"));
+            let head = ed.active().cursors.primary().head;
+            let expected_ch = ed.active().rope.char(head);
+            let rendered_ch = surface.cell_at(cx, cy).unwrap().ch;
+            assert_eq!(
+                rendered_ch, expected_ch,
+                "k step {step}: cursor at ({cx},{cy}) rendered '{rendered_ch}' instead of '{expected_ch}'"
+            );
+            if ed.active().cursor_line_col(head).0 == 0 {
+                break;
+            }
+            ed.handle_key(key('k')).await;
+        }
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            0
+        );
+        assert!(surface_text(&surface, 8).contains("TOP_LINE"));
+
+        // Case 2: Multiple overflowing lines with high scrolloff (scrolloff = 8) AND
+        // 2-cell wide Unicode characters (emojis) that overflow display width even when
+        // char_count <= text_w.
+        let wide_file = dir.path().join("wide_overflow.txt");
+        let mut wide_content = String::new();
+        for i in 0..25 {
+            // 12 wide emojis = 24 display cols > text_w (18), even though 12 chars < 18!
+            wide_content.push_str(&format!("{i:02}🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥\n"));
+        }
+        wide_content.push_str("WIDE_EOF_MARKER\n");
+        std::fs::write(&wide_file, &wide_content).unwrap();
+
+        let mut cfg2 = cfg;
+        cfg2.scrolloff = 8;
+        let mut ed2 = Editor::new(
+            dir.path().to_path_buf(),
+            cfg2,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed2.open_path(&wide_file).await.unwrap();
+
+        // Width 20 -> text_w = 18; height 21 -> text_h = 20.
+        let mut surface2 = Surface::new(20, 21);
+        assert!(ed2.render(&mut surface2).is_some());
+        let last_wide_line = ed2.active().line_count() - 1;
+        for step in 0..120 {
+            let pos = ed2.render(&mut surface2);
+            let (cx, cy) =
+                pos.unwrap_or_else(|| panic!("wide-char wrap cursor vanished on j step {step}"));
+            let head = ed2.active().cursors.primary().head;
+            let expected_ch = ed2.active().rope.char(head);
+            assert_eq!(
+                surface2.cell_at(cx, cy).unwrap().ch,
+                expected_ch,
+                "wide-char j step {step} cursor cell mismatch"
+            );
+            if ed2.active().cursor_line_col(head).0 == last_wide_line {
+                break;
+            }
+            ed2.handle_key(key('j')).await;
+        }
+        assert_eq!(
+            ed2.active()
+                .cursor_line_col(ed2.active().cursors.primary().head)
+                .0,
+            last_wide_line
+        );
+        assert!(
+            surface_text(&surface2, 20).contains("WIDE_EOF_MARKER"),
+            "WIDE_EOF_MARKER must be visibly rendered after scrolling down with j"
+        );
     }
 
     #[tokio::test]
