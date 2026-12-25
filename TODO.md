@@ -2,6 +2,12 @@
 
 ## High
 
+### Spell
+
+- [ ] feat(spell): implement full parity with cspell native config `https://raw.githubusercontent.com/streetsidesoftware/cspell/main/cspell.schema.json`. The idea is to be able to use vee-spell as a drop in replacement with same behavior. Ensure comments like `cspell:ignore` are also fully supported.
+- [!] feat(spell,cmp): implement autocompletion target for spell checker with top N (configurable) words by default.
+- [!] feat(spell): Install "starter-pack" default dictionaries when launching editor without it.
+
 ### Platform
 
 - [ ] feat: implement log collection for all plugins and core editor. Store logs `~/.local/share/vee` and standard location equivalent for win32. Add config option for log verbosity and in my personal config set log level to `WARNING`. Every message that prints to popup definitely needs to be logged, any error or unexpected thing covered in code branches should be logged in appropriate place.

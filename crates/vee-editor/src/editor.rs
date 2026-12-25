@@ -13744,28 +13744,38 @@ impl Editor {
     }
 
     fn jump_diagnostic(&mut self, forward: bool, severity_filter: Option<DiagnosticSeverity>) {
-        let cur_line = self
+        let (cur_line, cur_col) = self
             .active()
-            .cursor_line_col(self.active().cursors.primary().head)
-            .0;
-        let diags: Vec<_> = self
+            .cursor_line_col(self.active().cursors.primary().head);
+        let mut diags: Vec<_> = self
             .active()
             .diagnostics
             .iter()
             .filter(|d| severity_filter.is_none_or(|s| d.severity == s))
             .cloned()
             .collect();
+        diags.sort_by_key(|d| {
+            let sev = match d.severity {
+                DiagnosticSeverity::Error => 0u8,
+                DiagnosticSeverity::Warning => 1,
+                DiagnosticSeverity::Info => 2,
+                DiagnosticSeverity::Hint => 3,
+            };
+            (d.line, d.col, sev)
+        });
         let target = if forward {
             diags
                 .iter()
-                .find(|d| d.line > cur_line)
+                .find(|d| (d.line, d.col) > (cur_line, cur_col))
                 .or_else(|| diags.first())
         } else {
-            diags
+            let prev_pos = diags
                 .iter()
                 .rev()
-                .find(|d| d.line < cur_line)
+                .find(|d| (d.line, d.col) < (cur_line, cur_col))
                 .or_else(|| diags.last())
+                .map(|d| (d.line, d.col));
+            prev_pos.and_then(|pos| diags.iter().find(|d| (d.line, d.col) == pos))
         };
         if let Some(d) = target.cloned() {
             self.record_current_jump();
@@ -26924,6 +26934,80 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
         ed.execute_ex_command("q").await;
         assert_eq!(ed.windows.window_count(), 1);
         assert_eq!(ed.active_buffer, orig_buf);
+    }
+
+    #[tokio::test]
+    async fn jump_diagnostic_visits_same_line_and_multi_line_forward_and_backward() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("spell.txt");
+        std::fs::write(&file, "first speling and typooo here\nsecond wrold line\n").unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&file).await.unwrap();
+
+        // Intentionally unsorted to verify `jump_diagnostic` orders by (line, col).
+        ed.active_mut().diagnostics = vec![
+            vee_core::Diagnostic {
+                line: 1,
+                col: 7,
+                end_line: 1,
+                end_col: 12,
+                severity: DiagnosticSeverity::Hint,
+                message: "Unknown word: \"wrold\"".into(),
+                source: Some("vee-spell".into()),
+                code: None,
+            },
+            vee_core::Diagnostic {
+                line: 0,
+                col: 18,
+                end_line: 0,
+                end_col: 24,
+                severity: DiagnosticSeverity::Hint,
+                message: "Unknown word: \"typooo\"".into(),
+                source: Some("vee-spell".into()),
+                code: None,
+            },
+            vee_core::Diagnostic {
+                line: 0,
+                col: 6,
+                end_line: 0,
+                end_col: 13,
+                severity: DiagnosticSeverity::Hint,
+                message: "Unknown word: \"speling\"".into(),
+                source: Some("vee-spell".into()),
+                code: None,
+            },
+        ];
+
+        let cur = |e: &Editor| {
+            e.active()
+                .cursor_line_col(e.active().cursors.primary().head)
+        };
+        assert_eq!(cur(&ed), (0, 0));
+
+        // Forward visits every word including same-line diagnostics, then wraps.
+        ed.jump_diagnostic(true, None);
+        assert_eq!(cur(&ed), (0, 6));
+        ed.jump_diagnostic(true, None);
+        assert_eq!(cur(&ed), (0, 18));
+        ed.jump_diagnostic(true, None);
+        assert_eq!(cur(&ed), (1, 7));
+        ed.jump_diagnostic(true, None);
+        assert_eq!(cur(&ed), (0, 6));
+
+        // Backward visits every word in reverse including same-line diagnostics, wrapping cleanly.
+        ed.jump_diagnostic(false, None);
+        assert_eq!(cur(&ed), (1, 7));
+        ed.jump_diagnostic(false, None);
+        assert_eq!(cur(&ed), (0, 18));
+        ed.jump_diagnostic(false, None);
+        assert_eq!(cur(&ed), (0, 6));
     }
 
     #[tokio::test]
