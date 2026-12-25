@@ -1,4 +1,4 @@
-use super::*;
+use crate::editor::*;
 
 impl Editor {
     /// Opens a floating "on cursor" popup backed by a real readonly `Buffer`.
@@ -51,7 +51,7 @@ impl Editor {
         self.sync_code_action_overlay();
     }
 
-    pub(super) fn sync_code_action_overlay(&mut self) {
+    pub(crate) fn sync_code_action_overlay(&mut self) {
         let Some(menu) = &self.code_action_menu else {
             return;
         };
@@ -75,7 +75,7 @@ impl Editor {
         self.set_popup_overlay(menu.title.clone(), lines);
     }
 
-    pub(super) async fn handle_code_action_menu_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_code_action_menu_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.code_action_menu = None;
@@ -126,7 +126,7 @@ impl Editor {
     /// Uses the attached `vee-spell` LSP when available; otherwise falls back to a lazily cached
     /// in-process `SpellEngine` so `z=` also works in unsaved buffers or buffers without a CSpell
     /// root marker.
-    pub(super) async fn spell_suggestions(&mut self, is_visual: bool) {
+    pub(crate) async fn spell_suggestions(&mut self, is_visual: bool) {
         const LOCAL_SPELL_SERVER_ID: &str = "__vee_spell_local__";
 
         let (sl, sc, el, ec, line_text, lang, file_path, diags) = {
@@ -326,7 +326,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn execute_code_action_item(
+    pub(crate) async fn execute_code_action_item(
         &mut self,
         server_id: &str,
         mut item: vee_lsp::CodeActionItem,
@@ -561,7 +561,7 @@ impl Editor {
         );
     }
 
-    pub(super) fn wrap_popup_line(line: &str, max_w: usize) -> Vec<String> {
+    pub(crate) fn wrap_popup_line(line: &str, max_w: usize) -> Vec<String> {
         if line.chars().count() <= max_w || max_w < 8 {
             return vec![line.to_string()];
         }
@@ -623,7 +623,7 @@ impl Editor {
     }
 
     /// Auto-dismisses an unfocused cursor popup if the cursor moved, buffer changed, or mode left Normal.
-    pub(super) fn maybe_auto_dismiss_cursor_popup(&mut self) {
+    pub(crate) fn maybe_auto_dismiss_cursor_popup(&mut self) {
         let should_dismiss = match &self.cursor_popup {
             Some(popup) if !popup.focused => {
                 self.active_buffer != popup.parent_buffer

@@ -1,7 +1,7 @@
 use super::*;
 
 impl Editor {
-    pub(super) fn surround_current_line_ranges(&self) -> Vec<(usize, usize)> {
+    pub(crate) fn surround_current_line_ranges(&self) -> Vec<(usize, usize)> {
         let buf = self.active();
         let len = buf.rope.len_chars();
         buf.cursors
@@ -16,7 +16,7 @@ impl Editor {
             .collect()
     }
 
-    pub(super) fn handle_surround_add_motion(&mut self, key: KeyEvent, linewise: bool) {
+    pub(crate) fn handle_surround_add_motion(&mut self, key: KeyEvent, linewise: bool) {
         if key.modifiers.is_empty()
             && let KeyCode::Char(d @ '0'..='9') = key.code
             && (d != '0' || self.count.is_some())
@@ -165,7 +165,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn line_indent_at(&self, char_pos: usize) -> String {
+    pub(crate) fn line_indent_at(&self, char_pos: usize) -> String {
         let rope = &self.active().rope;
         let l = rope.char_to_line(char_pos.min(rope.len_chars()));
         let slice = rope.line(l);
@@ -175,7 +175,7 @@ impl Editor {
             .collect()
     }
 
-    pub(super) fn apply_surround_add(
+    pub(crate) fn apply_surround_add(
         &mut self,
         ranges: Vec<(usize, usize)>,
         ch: char,
@@ -204,7 +204,7 @@ impl Editor {
         self.clamp_normal_cursors();
     }
 
-    pub(super) fn apply_surround_delete(&mut self, target: char) {
+    pub(crate) fn apply_surround_delete(&mut self, target: char) {
         let aliases = self.config.surround.char_aliases();
         let buf = self.active();
         let mut changes = Vec::new();
@@ -244,7 +244,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn find_surround_spans(
+    pub(crate) fn find_surround_spans(
         &self,
         target: char,
     ) -> Vec<vee_core::surround::SurroundSpan> {
@@ -264,7 +264,7 @@ impl Editor {
             .collect()
     }
 
-    pub(super) fn apply_surround_change(
+    pub(crate) fn apply_surround_change(
         &mut self,
         spans: Vec<vee_core::surround::SurroundSpan>,
         repl: char,
@@ -309,7 +309,7 @@ impl Editor {
         self.clamp_normal_cursors();
     }
 
-    pub(super) fn apply_surround_visual(&mut self, ch: char, linewise: bool) {
+    pub(crate) fn apply_surround_visual(&mut self, ch: char, linewise: bool) {
         let was_visual_line = self.mode == Mode::VisualLine;
         let buf = self.active();
         let len = buf.rope.len_chars();
@@ -343,7 +343,7 @@ impl Editor {
         self.apply_surround_add(ranges, ch, linewise || was_visual_line);
     }
 
-    pub(super) fn apply_surround_insert(&mut self, ch: char, linewise: bool) {
+    pub(crate) fn apply_surround_insert(&mut self, ch: char, linewise: bool) {
         let (left, right) = vee_core::surround::pair_for_add(ch);
         let positions: Vec<usize> = self
             .active()
@@ -386,7 +386,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn should_sync_clipboard(&self, reg: Option<char>) -> bool {
+    pub(crate) fn should_sync_clipboard(&self, reg: Option<char>) -> bool {
         match reg {
             Some('+' | '*') => true,
             Some('_') => false,
@@ -437,7 +437,7 @@ impl Editor {
         self.registers.get(reg).cloned()
     }
 
-    pub(super) fn paste(&mut self, after: bool, count: usize) {
+    pub(crate) fn paste(&mut self, after: bool, count: usize) {
         if !self.guard_modifiable() {
             return;
         }
@@ -535,7 +535,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn record_join_dot_repeat(&mut self, count: usize, add_spaces: bool) {
+    pub(crate) fn record_join_dot_repeat(&mut self, count: usize, add_spaces: bool) {
         if self.recording_edit {
             return;
         }
@@ -554,7 +554,7 @@ impl Editor {
 
     /// Computes the index of the last real line in a buffer (ignoring any empty phantom
     /// line after a trailing `\n`).
-    pub(super) fn last_real_line(rope: &ropey::Rope) -> usize {
+    pub(crate) fn last_real_line(rope: &ropey::Rope) -> usize {
         let len = rope.len_chars();
         if len > 0 && rope.char(len - 1) == '\n' {
             rope.len_lines().saturating_sub(2)
@@ -565,7 +565,7 @@ impl Editor {
 
     /// Builds a single atomic join change for lines `start_line..=end_line` (inclusive)
     /// returning `(change, cursor_offset_within_joined_text)`.
-    pub(super) fn build_line_range_join(
+    pub(crate) fn build_line_range_join(
         rope: &ropey::Rope,
         start_line: usize,
         end_line: usize,
@@ -610,7 +610,7 @@ impl Editor {
         ))
     }
 
-    pub(super) fn join_lines(&mut self, count: usize, add_spaces: bool) {
+    pub(crate) fn join_lines(&mut self, count: usize, add_spaces: bool) {
         let joins = count.saturating_sub(1).max(1);
         let buf = self.active();
         let last_real = Self::last_real_line(&buf.rope);
@@ -682,7 +682,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn visual_join_lines(&mut self, add_spaces: bool) {
+    pub(crate) fn visual_join_lines(&mut self, add_spaces: bool) {
         let buf = self.active();
         let last_real = Self::last_real_line(&buf.rope);
         let len = buf.rope.len_chars();

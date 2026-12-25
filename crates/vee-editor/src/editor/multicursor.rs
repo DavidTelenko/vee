@@ -159,7 +159,7 @@ impl Editor {
         self.mode = Mode::Command(CmdKind::MulticursorMatch { visual_kind });
     }
 
-    pub(super) fn update_multicursor_match_preview(&mut self, visual_kind: VisualKind) {
+    pub(crate) fn update_multicursor_match_preview(&mut self, visual_kind: VisualKind) {
         self.incsearch_matches.clear();
         if self.cmd_input.is_empty() {
             return;
@@ -177,7 +177,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn execute_multicursor_match(&mut self, pattern: &str, visual_kind: VisualKind) {
+    pub(crate) fn execute_multicursor_match(&mut self, pattern: &str, visual_kind: VisualKind) {
         if pattern.is_empty() {
             self.mode = visual_kind.to_mode();
             return;
@@ -353,7 +353,7 @@ impl Editor {
     /// Vim / `multicursor.nvim` number increment/decrement (`<C-a>`, `<C-x>`, `g<C-a>`, `g<C-x>`).
     /// When `sequential` is true (`g<C-a>` / `g<C-x>`), each matched cursor/line increments by
     /// `step * 1`, `step * 2`, `step * 3`, ... in document order.
-    pub(super) fn increment_numbers(&mut self, direction: i128, sequential: bool) {
+    pub(crate) fn increment_numbers(&mut self, direction: i128, sequential: bool) {
         let count = self.take_count() as i128;
         let step = count * direction;
         let is_visual = matches!(
@@ -464,7 +464,7 @@ impl Editor {
 
 /// Locates the first signed decimal (or `0x`/`0X` hex) integer at or after `start_col`
 /// (up to optional `end_col`) on `line` and returns `(from_char, to_char, incremented_text)`.
-pub(super) fn find_and_increment_number(
+pub(crate) fn find_and_increment_number(
     rope: &ropey::Rope,
     line: usize,
     start_col: usize,

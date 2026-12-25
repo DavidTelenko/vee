@@ -1,4 +1,7 @@
-use super::*;
+pub mod fugitive;
+pub mod runner;
+
+use crate::editor::*;
 
 impl Editor {
     /// Toggles the Git Fugitive top split (`<leader>gg`).
@@ -87,7 +90,7 @@ impl Editor {
     }
 
     /// Lazily starts the `GIT_EDITOR` localhost IPC server and returns the `GIT_EDITOR` command string.
-    pub(super) fn ensure_git_editor_command(&mut self) -> Option<String> {
+    pub(crate) fn ensure_git_editor_command(&mut self) -> Option<String> {
         if self.git_shim_server.is_none() {
             match EditorShimServer::start(self.git_shim_tx.clone()) {
                 Ok(srv) => self.git_shim_server = Some(srv),
@@ -152,7 +155,7 @@ impl Editor {
 
     /// Opens (or reuses) a bottom horizontal split for streaming git command output
     /// while preserving focus in the currently active window.
-    pub(super) fn open_git_output_split(&mut self, repo_root: PathBuf, title: String) -> BufferId {
+    pub(crate) fn open_git_output_split(&mut self, repo_root: PathBuf, title: String) -> BufferId {
         let prev_win = self.windows.active_window().id;
         // Reuse an existing GitOutput window if one is already open
         if let Some(existing_win) = self.windows.find_window(|w| {
@@ -186,7 +189,7 @@ impl Editor {
     }
 
     /// Closes any window showing `out_buf` without disturbing the currently focused window.
-    pub(super) fn close_git_output_window(&mut self, out_buf: BufferId) {
+    pub(crate) fn close_git_output_window(&mut self, out_buf: BufferId) {
         let prev_win = self.windows.active_window().id;
         while let Some(win_id) = self.windows.find_window(|w| w.buffer == out_buf) {
             if !self.windows.close_window(win_id) {
@@ -222,7 +225,7 @@ impl Editor {
     }
 
     /// Closes a `GIT_EDITOR` buffer cleanly without quitting the editor and notifies the shim.
-    pub(super) fn close_git_editor_buffer(&mut self, buf_id: BufferId, exit_code: i32) {
+    pub(crate) fn close_git_editor_buffer(&mut self, buf_id: BufferId, exit_code: i32) {
         if self.windows.window_count() > 1 {
             let _ = self.windows.close_active();
             self.sync_active_buffer_from_window();
@@ -244,7 +247,7 @@ impl Editor {
         self.notify_git_editor_session(buf_id, exit_code);
     }
 
-    pub(super) fn handle_git_shim_request(&mut self, req: EditorShimRequest) {
+    pub(crate) fn handle_git_shim_request(&mut self, req: EditorShimRequest) {
         let abs = req.path.canonicalize().unwrap_or(req.path);
         let text = std::fs::read_to_string(&abs).unwrap_or_default();
         // Open as a regular BufferKind::File (reusing if already open, reloading from disk)
@@ -273,7 +276,7 @@ impl Editor {
         self.git_editor_sessions.insert(id, req.reply_tx);
     }
 
-    pub(super) fn handle_git_job_event(&mut self, ev: GitJobEvent) {
+    pub(crate) fn handle_git_job_event(&mut self, ev: GitJobEvent) {
         match ev {
             GitJobEvent::Output { job_id, chunk } => {
                 if let Some(state) = self.git_active_jobs.get(&job_id) {
@@ -405,7 +408,7 @@ impl Editor {
         self.wait_for_git_jobs().await;
     }
 
-    pub(super) fn jump_git_hunk(&mut self, forward: bool) -> bool {
+    pub(crate) fn jump_git_hunk(&mut self, forward: bool) -> bool {
         let cur_line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
@@ -427,7 +430,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn current_hunk(&self) -> Option<GitHunk> {
+    pub(crate) fn current_hunk(&self) -> Option<GitHunk> {
         let cur_line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
@@ -442,7 +445,7 @@ impl Editor {
             .cloned()
     }
 
-    pub(super) fn git_stage_current_hunk(&mut self) {
+    pub(crate) fn git_stage_current_hunk(&mut self) {
         let id = self.active_buffer;
         let is_visual = matches!(
             self.mode,
@@ -453,10 +456,14 @@ impl Editor {
                 if is_visual {
                     self.execute_fugitive_visual_action(
                         id,
-                        crate::keymap::FugitiveAction::VisualStage,
+                        crate::config::keymap::FugitiveAction::VisualStage,
                     );
                 } else if matches!(self.active().kind, BufferKind::GitDiff { .. }) {
-                    self.fugitive_diff_stage_action(id, crate::keymap::FugitiveAction::Stage, None);
+                    self.fugitive_diff_stage_action(
+                        id,
+                        crate::config::keymap::FugitiveAction::Stage,
+                        None,
+                    );
                 } else {
                     let line = self
                         .active()
@@ -490,7 +497,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn git_reset_current_hunk(&mut self) {
+    pub(crate) fn git_reset_current_hunk(&mut self) {
         let Some(hunk) = self.current_hunk() else {
             return;
         };
@@ -510,7 +517,7 @@ impl Editor {
         self.status_message = "Reset hunk".into();
     }
 
-    pub(super) fn git_preview_current_hunk(&mut self) {
+    pub(crate) fn git_preview_current_hunk(&mut self) {
         if let Some(popup) = &self.cursor_popup
             && popup.kind == CursorPopupKind::GitHunkPreview
         {
@@ -531,7 +538,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn git_blame_current_line(&mut self) {
+    pub(crate) fn git_blame_current_line(&mut self) {
         let line_1 = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)

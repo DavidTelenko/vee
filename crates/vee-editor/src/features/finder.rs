@@ -1,8 +1,8 @@
-use super::*;
+use crate::editor::*;
 
 impl Editor {
     /// Initializes `FffEngine` for `root` (including `~` and `/` with broad-root optimizations).
-    pub(super) fn init_fff_engine(root: &Path) -> (Option<FffEngine>, Option<String>) {
+    pub(crate) fn init_fff_engine(root: &Path) -> (Option<FffEngine>, Option<String>) {
         let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
         match FffEngine::new(root, db_dir.as_deref()) {
             Ok(engine) => (Some(engine), None),
@@ -14,7 +14,7 @@ impl Editor {
     }
 
     /// Closes the active finder session and purges its temporary prompt/results/preview buffers.
-    pub(super) fn close_finder(&mut self) -> Option<FinderSession> {
+    pub(crate) fn close_finder(&mut self) -> Option<FinderSession> {
         let session = self.finder.take()?;
         self.overlay = None;
         self.purge_buffer_metadata(session.prompt_buf);
@@ -309,7 +309,7 @@ impl Editor {
     }
 
     /// Loads or fetches the cached preview + syntax highlights for the currently selected finder item.
-    pub(super) fn resolve_selected_preview(
+    pub(crate) fn resolve_selected_preview(
         session: &mut FinderSession,
         syntax_registry: &SyntaxRegistry,
     ) -> CachedPreviewData {
@@ -402,7 +402,7 @@ impl Editor {
 
     /// Batch-highlights live grep match lines grouped by detected language using
     /// cached Tree-sitter `SyntaxState`s so each language is parsed at most once.
-    pub(super) fn highlight_grep_items(
+    pub(crate) fn highlight_grep_items(
         items: &[PickerItem],
         syntax_states: &mut HashMap<String, SyntaxState>,
         syntax_registry: &SyntaxRegistry,
@@ -633,7 +633,7 @@ impl Editor {
 
     /// Refreshes an open `FindFiles`/`LiveGrep` finder while `fff-search` is scanning a large
     /// directory and once immediately upon scan completion.
-    pub(super) fn poll_fff_scan_progress(&mut self) {
+    pub(crate) fn poll_fff_scan_progress(&mut self) {
         let finder_uses_fff = self
             .finder
             .as_ref()
@@ -658,7 +658,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn handle_finder_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_finder_key(&mut self, key: KeyEvent) {
         let combo = KeyCombo::from_event(key);
         let finder_layers = [&self.keymaps.finder, &self.default_keymaps.finder];
         if let LookupResult::Matched(action) = KeyTrie::lookup_layered(&finder_layers, &[combo]) {

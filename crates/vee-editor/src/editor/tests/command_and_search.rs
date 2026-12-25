@@ -241,7 +241,7 @@ async fn e2e_ex_bang_runs_shell_commands() {
 
 #[tokio::test]
 async fn e2e_layout_independent_keycode_commands_and_insert() {
-    use crate::keyboard::{KeyInput, parse_kitty_csi_u};
+    use crate::config::keyboard::{KeyInput, parse_kitty_csi_u};
 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("layout.txt");

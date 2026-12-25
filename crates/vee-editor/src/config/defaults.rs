@@ -1,14 +1,15 @@
 use std::sync::OnceLock;
 
-use crate::keymap::KeysConfig;
+use crate::config::keymap::KeysConfig;
 
-pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../../defaults/config.toml");
-pub const DEFAULT_TREESITTER_TOML: &str = include_str!("../../../defaults/config/treesitter.toml");
-pub const DEFAULT_LSP_TOML: &str = include_str!("../../../defaults/config/lsp.toml");
-pub const DEFAULT_FORMAT_TOML: &str = include_str!("../../../defaults/config/format.toml");
-pub const DEFAULT_PLUGINS_TOML: &str = include_str!("../../../defaults/config/plugins.toml");
-pub const DEFAULT_SPELL_TOML: &str = include_str!("../../../defaults/config/spell.toml");
-pub const DEFAULT_KEYMAPS_TOML: &str = include_str!("../../../defaults/config/keymaps.toml");
+pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../../../defaults/config.toml");
+pub const DEFAULT_TREESITTER_TOML: &str =
+    include_str!("../../../../defaults/config/treesitter.toml");
+pub const DEFAULT_LSP_TOML: &str = include_str!("../../../../defaults/config/lsp.toml");
+pub const DEFAULT_FORMAT_TOML: &str = include_str!("../../../../defaults/config/format.toml");
+pub const DEFAULT_PLUGINS_TOML: &str = include_str!("../../../../defaults/config/plugins.toml");
+pub const DEFAULT_SPELL_TOML: &str = include_str!("../../../../defaults/config/spell.toml");
+pub const DEFAULT_KEYMAPS_TOML: &str = include_str!("../../../../defaults/config/keymaps.toml");
 
 #[derive(serde::Deserialize)]
 struct KeymapsFile {

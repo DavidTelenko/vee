@@ -5,7 +5,7 @@ impl Editor {
     /// find char, `sf` hop char, `r` replace char, operator-pending motions/text objects, and
     /// surround motions/delimiters). All Normal-mode keybindings are resolved from `[keys.normal]`
     /// and buffer-local keymaps in config.
-    pub(super) async fn handle_normal_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_normal_key(&mut self, key: KeyEvent) {
         match self.pending.clone() {
             Pending::None => {}
             Pending::Register => {
@@ -154,7 +154,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn action_goto_first_line(&mut self, is_visual: bool) {
+    pub(crate) fn action_goto_first_line(&mut self, is_visual: bool) {
         self.record_current_jump();
         let line = self.count.take().unwrap_or(1).saturating_sub(1);
         let max_line = self.active().line_count().saturating_sub(1);
@@ -185,7 +185,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn action_goto_last_line(&mut self, is_visual: bool) {
+    pub(crate) fn action_goto_last_line(&mut self, is_visual: bool) {
         self.record_current_jump();
         let explicit = self.count.take();
         let max_line = self.active().line_count().saturating_sub(1);
@@ -219,7 +219,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn action_repeat_find_char(&mut self, reverse: bool, is_visual: bool) {
+    pub(crate) fn action_repeat_find_char(&mut self, reverse: bool, is_visual: bool) {
         let count = self.take_count();
         if let Some((ch, forward, till)) = self.last_find_char {
             let dir = if reverse { !forward } else { forward };
@@ -237,7 +237,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn action_enter_insert(&mut self, trigger: KeyEvent, pos: InsertEntry) {
+    pub(crate) fn action_enter_insert(&mut self, trigger: KeyEvent, pos: InsertEntry) {
         if !self.guard_modifiable() {
             return;
         }
@@ -305,7 +305,7 @@ impl Editor {
         self.mode = Mode::Insert;
     }
 
-    pub(super) fn action_delete_char(&mut self, forward: bool) {
+    pub(crate) fn action_delete_char(&mut self, forward: bool) {
         let count = self.take_count();
         let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
         let mut deleted_all = String::new();
@@ -366,7 +366,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn action_toggle_char_case(&mut self) {
+    pub(crate) fn action_toggle_char_case(&mut self) {
         let count = self.take_count();
         if !self.guard_modifiable() {
             return;
@@ -414,7 +414,7 @@ impl Editor {
         self.clamp_normal_cursors();
     }
 
-    pub(super) fn insert_blank_lines(&mut self, below: bool) {
+    pub(crate) fn insert_blank_lines(&mut self, below: bool) {
         if self.active().readonly {
             self.status_message = "Buffer is readonly".into();
             return;
@@ -455,7 +455,7 @@ impl Editor {
     }
 
     /// Clamps normal-mode cursors so they never rest on a `\n` or past the last char of a non-empty line.
-    pub(super) fn clamp_normal_cursors(&mut self) {
+    pub(crate) fn clamp_normal_cursors(&mut self) {
         if self.mode != Mode::Normal {
             return;
         }
@@ -487,7 +487,7 @@ impl Editor {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum InsertEntry {
+pub(crate) enum InsertEntry {
     Here,
     After,
     LineStart,

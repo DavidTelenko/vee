@@ -133,7 +133,7 @@ impl Editor {
         self.switch_buffer_inner(id, true);
     }
 
-    pub(super) fn switch_buffer_inner(&mut self, id: BufferId, refresh_oil: bool) {
+    pub(crate) fn switch_buffer_inner(&mut self, id: BufferId, refresh_oil: bool) {
         if self.buffers.contains_key(&id) {
             let switched = self.active_buffer != id;
             let prev_id = self.active_buffer;
@@ -184,7 +184,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn window_content_area(&self) -> Rect {
+    pub(crate) fn window_content_area(&self) -> Rect {
         let (w, h) = self.last_surface_size;
         let bottom_chrome = if self.config.hide_cmdline { 1 } else { 2 };
         Rect::new(0, 0, w.max(1), h.saturating_sub(bottom_chrome).max(1))
@@ -259,7 +259,7 @@ impl Editor {
     }
 
     /// Activates an existing buffer in the active window without modifying `buffer_history` or `jumplist`.
-    pub(super) fn activate_buffer_without_history(&mut self, id: BufferId, refresh_oil: bool) {
+    pub(crate) fn activate_buffer_without_history(&mut self, id: BufferId, refresh_oil: bool) {
         if !self.buffers.contains_key(&id) {
             return;
         }
@@ -319,7 +319,7 @@ impl Editor {
     }
 
     /// Records a jump point in the cross-buffer jump stack (`Alt+o` / `Alt+i`).
-    pub(super) fn record_jump(&mut self, buf_id: BufferId, pos: usize) {
+    pub(crate) fn record_jump(&mut self, buf_id: BufferId, pos: usize) {
         const MAX_JUMPLIST_ENTRIES: usize = 200;
         if self.jump_index < self.jumplist.len() {
             self.jumplist.truncate(self.jump_index);
@@ -335,7 +335,7 @@ impl Editor {
     }
 
     /// Records the active buffer's primary cursor position in the cross-buffer jump stack.
-    pub(super) fn record_current_jump(&mut self) {
+    pub(crate) fn record_current_jump(&mut self) {
         let bid = self.active_buffer;
         let pos = self.active().cursors.primary().head;
         self.record_jump(bid, pos);
@@ -399,7 +399,7 @@ impl Editor {
     /// Opens a file path (or `oil` directory buffer if `path` is a directory).
     /// Resolves a user-supplied path: expands leading `~` and environment variables,
     /// joins relative paths with `self.workspace_root`, and normalizes lexically.
-    pub(super) fn resolve_user_path(&self, raw_path: &Path) -> PathBuf {
+    pub(crate) fn resolve_user_path(&self, raw_path: &Path) -> PathBuf {
         let expanded: std::borrow::Cow<'_, Path> = if raw_path.is_absolute() && raw_path.exists() {
             std::borrow::Cow::Borrowed(raw_path)
         } else {
@@ -496,7 +496,7 @@ impl Editor {
         std::mem::take(&mut self.image_invalidations)
     }
 
-    pub(super) fn format_image_status(path: &Path, info: &ImageInfo, zoom: f32) -> String {
+    pub(crate) fn format_image_status(path: &Path, info: &ImageInfo, zoom: f32) -> String {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -511,7 +511,7 @@ impl Editor {
         )
     }
 
-    pub(super) fn build_image_buffer_state(
+    pub(crate) fn build_image_buffer_state(
         &self,
         abs: &Path,
         zoom: f32,
@@ -614,7 +614,7 @@ impl Editor {
         Ok(id)
     }
 
-    pub(super) fn adjust_active_image_zoom(&mut self, delta: Option<f32>) {
+    pub(crate) fn adjust_active_image_zoom(&mut self, delta: Option<f32>) {
         let id = self.active_buffer;
         let BufferKind::Image(path) = self.active().kind.clone() else {
             return;
@@ -778,7 +778,7 @@ impl Editor {
     }
 
     /// Whether a file buffer's file has a different mtime on disk than when it was last read/written.
-    pub(super) fn changed_on_disk_since_read(&self, id: BufferId) -> bool {
+    pub(crate) fn changed_on_disk_since_read(&self, id: BufferId) -> bool {
         let Some(path) = self.buffers.get(&id).and_then(|b| b.kind.file_path()) else {
             return false;
         };
@@ -823,7 +823,7 @@ impl Editor {
         self.status_message = format!("root: {}", self.workspace_root.display());
     }
 
-    pub(super) fn record_buffer_mtime(&mut self, id: BufferId, path: &Path) {
+    pub(crate) fn record_buffer_mtime(&mut self, id: BufferId, path: &Path) {
         if let Ok(meta) = std::fs::metadata(path)
             && let Ok(mtime) = meta.modified()
         {
@@ -842,7 +842,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn handle_format_ready(&mut self, ready: FormatReady) {
+    pub(crate) fn handle_format_ready(&mut self, ready: FormatReady) {
         if self.format_in_flight.get(&ready.buffer_id) == Some(&ready.seq) {
             self.format_in_flight.remove(&ready.buffer_id);
         } else if self.format_in_flight.contains_key(&ready.buffer_id) {
@@ -992,14 +992,14 @@ impl Editor {
         true
     }
 
-    pub(super) fn auto_save_all_eligible(&mut self) {
+    pub(crate) fn auto_save_all_eligible(&mut self) {
         let ids: Vec<BufferId> = self.buffers.keys().copied().collect();
         for id in ids {
             self.auto_save_buffer(id);
         }
     }
 
-    pub(super) fn poll_autosave(&mut self) {
+    pub(crate) fn poll_autosave(&mut self) {
         if self.config.auto_save.mode != crate::config::AutoSaveMode::AfterDelay {
             return;
         }
@@ -1021,7 +1021,7 @@ impl Editor {
     /// Tree-sitter registry & highlights, LSP clients/caches, grapple, git caches, popups).
     pub fn apply_config(&mut self, cfg: EditorConfig, langs: LanguagesConfig) {
         self.theme = crate::config::load_theme(&cfg.theme);
-        self.default_keymaps = crate::defaults::bundled_default_keys().compile(cfg.leader);
+        self.default_keymaps = crate::config::defaults::bundled_default_keys().compile(cfg.leader);
         self.keymaps = cfg.keys.compile(cfg.leader);
         self.special_buffers = SpecialBufferRegistry::from_keymaps(&self.default_keymaps);
         self.saved_line_numbers = cfg.show_line_numbers;
@@ -1121,7 +1121,7 @@ impl Editor {
     }
 
     /// Returns the first modified buffer blocking editor exit (preferring the active buffer).
-    pub(super) fn first_dirty_buffer(&self) -> Option<BufferId> {
+    pub(crate) fn first_dirty_buffer(&self) -> Option<BufferId> {
         if self.active().dirty {
             return Some(self.active_buffer);
         }
@@ -1129,7 +1129,7 @@ impl Editor {
     }
 
     /// Returns the first modified buffer other than the currently active buffer.
-    pub(super) fn first_other_dirty_buffer(&self) -> Option<BufferId> {
+    pub(crate) fn first_other_dirty_buffer(&self) -> Option<BufferId> {
         self.buffer_order
             .iter()
             .copied()
@@ -1141,14 +1141,14 @@ impl Editor {
             })
     }
 
-    pub(super) fn refuse_quit_for_dirty(&mut self, dirty_id: BufferId) {
+    pub(crate) fn refuse_quit_for_dirty(&mut self, dirty_id: BufferId) {
         self.status_message = self.dirty_quit_error(dirty_id);
         if dirty_id != self.active_buffer {
             self.switch_buffer(dirty_id);
         }
     }
 
-    pub(super) fn dirty_quit_error(&self, id: BufferId) -> String {
+    pub(crate) fn dirty_quit_error(&self, id: BufferId) -> String {
         if id == self.active_buffer {
             "E37: No write since last change (add ! to override)".into()
         } else {
@@ -1162,7 +1162,7 @@ impl Editor {
     }
 
     /// Prepares the editor to cleanly restart the current executable in-place.
-    pub(super) fn request_restart(&mut self, force: bool, arg: &str) {
+    pub(crate) fn request_restart(&mut self, force: bool, arg: &str) {
         if !force && self.buffers.values().any(|b| b.dirty) {
             self.status_message = "No write since last change (add ! to override)".into();
             return;
@@ -1382,7 +1382,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn save_file_buffer(
+    pub(crate) fn save_file_buffer(
         &mut self,
         id: BufferId,
         existing_path: &Path,
@@ -1520,13 +1520,13 @@ impl Editor {
         written_ids
     }
 
-    pub(super) async fn format_active_buffer(&mut self, on_save: bool) -> bool {
+    pub(crate) async fn format_active_buffer(&mut self, on_save: bool) -> bool {
         self.dispatch_format_buffer(self.active_buffer, on_save, None)
     }
 
     /// Dispatches formatting asynchronously on a background `tokio::spawn` task so the editor
     /// remains 100% responsive while external formatters or LSP formatting run.
-    pub(super) fn dispatch_format_buffer(
+    pub(crate) fn dispatch_format_buffer(
         &mut self,
         buf_id: BufferId,
         on_save: bool,
@@ -1680,7 +1680,7 @@ impl Editor {
     // Git Hunks & LSP Features
     // ========================================================================
 
-    pub(super) fn close_all_buffers(&mut self) {
+    pub(crate) fn close_all_buffers(&mut self) {
         self.buffers.clear();
         self.buffer_order.clear();
         self.oil_views.clear();
@@ -1708,7 +1708,7 @@ impl Editor {
         self.status_message = "Closed all buffers".into();
     }
 
-    pub(super) fn yank_relative_path(&mut self) {
+    pub(crate) fn yank_relative_path(&mut self) {
         let rel = match self.active().kind.file_path() {
             Some(p) => p
                 .strip_prefix(&self.workspace_root)
@@ -1735,7 +1735,7 @@ impl Editor {
         Ok(id)
     }
 
-    pub(super) fn jump_to_line_col(&mut self, line: usize, col: Option<usize>) {
+    pub(crate) fn jump_to_line_col(&mut self, line: usize, col: Option<usize>) {
         if matches!(self.active().kind, BufferKind::Oil(_)) {
             return;
         }
@@ -1759,7 +1759,7 @@ impl Editor {
         buf.cursors = CursorSet::single(Cursor::point(pos));
     }
 
-    pub(super) fn is_user_buffer(&self, id: BufferId) -> bool {
+    pub(crate) fn is_user_buffer(&self, id: BufferId) -> bool {
         self.buffers.get(&id).is_some_and(|b| {
             !matches!(
                 b.kind,
@@ -1773,7 +1773,7 @@ impl Editor {
 
     /// Closes/replaces any windows showing `target_id` and purges all buffer state,
     /// including `jumplist` and `buffer_history`.
-    pub(super) fn close_and_purge_buffer(&mut self, target_id: BufferId) {
+    pub(crate) fn close_and_purge_buffer(&mut self, target_id: BufferId) {
         if self.git_editor_sessions.contains_key(&target_id) {
             self.notify_git_editor_session(target_id, 0);
         }
@@ -1882,7 +1882,7 @@ impl Editor {
         self.status_message = format!("Deleted buffer {}", target_id.0);
     }
 
-    pub(super) fn cycle_buffer(&mut self, delta: isize) {
+    pub(crate) fn cycle_buffer(&mut self, delta: isize) {
         let valid: Vec<BufferId> = self
             .buffer_order
             .iter()

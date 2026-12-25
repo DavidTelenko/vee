@@ -1,8 +1,8 @@
-use super::*;
+use crate::editor::*;
 
 impl Editor {
     /// Returns all configured LSP servers that apply to buffer `id` (including multi-server, `"*"`, and `vee-spell`).
-    pub(super) fn resolved_servers_for_buffer(
+    pub(crate) fn resolved_servers_for_buffer(
         &self,
         id: BufferId,
     ) -> Vec<crate::config::ResolvedLspServer> {
@@ -35,7 +35,7 @@ impl Editor {
     }
 
     /// Returns all active LSP clients attached to buffer `id`, in deterministic order.
-    pub(super) fn clients_for_buffer(&self, id: BufferId) -> Vec<(String, Arc<LspClient>)> {
+    pub(crate) fn clients_for_buffer(&self, id: BufferId) -> Vec<(String, Arc<LspClient>)> {
         let Some(buf) = self.buffers.get(&id) else {
             return Vec::new();
         };
@@ -83,7 +83,7 @@ impl Editor {
     }
 
     /// Rebuilds `buf.diagnostics` by merging per-server diagnostics from all active LSP servers.
-    pub(super) fn rebuild_buffer_diagnostics(&mut self, id: BufferId) {
+    pub(crate) fn rebuild_buffer_diagnostics(&mut self, id: BufferId) {
         let mut merged: Vec<vee_core::Diagnostic> = self
             .lsp_diagnostics
             .iter()
@@ -111,7 +111,7 @@ impl Editor {
 
     /// Spawns a non-blocking `textDocument/diagnostic` pull request for servers advertising
     /// LSP 3.17 `diagnosticProvider` (such as `tsc --lsp --stdio`).
-    pub(super) fn spawn_pull_diagnostics(
+    pub(crate) fn spawn_pull_diagnostics(
         &self,
         client: Arc<LspClient>,
         path: PathBuf,
@@ -138,7 +138,7 @@ impl Editor {
 
     /// Broadcasts `didSave` and `didChangeWatchedFiles` to all LSP clients attached to `id`,
     /// and pulls diagnostics for servers using LSP 3.17 pull diagnostics.
-    pub(super) fn notify_lsp_did_save(&self, id: BufferId, path: &Path, text: &str) {
+    pub(crate) fn notify_lsp_did_save(&self, id: BufferId, path: &Path, text: &str) {
         let ver = self.buffers.get(&id).map_or(0, |b| b.version as i64);
         for (server_id, client) in self.clients_for_buffer(id) {
             if let Err(e) = client.did_save(path, Some(text)) {
@@ -249,7 +249,7 @@ impl Editor {
         })
     }
 
-    pub(super) fn hover_cache_insert(&mut self, entry: HoverCacheEntry) {
+    pub(crate) fn hover_cache_insert(&mut self, entry: HoverCacheEntry) {
         if self.hover_cache.len() >= HOVER_CACHE_CAPACITY {
             self.hover_cache.remove(0);
         }
@@ -281,7 +281,7 @@ impl Editor {
                         && self.active().version == ver
                     {
                         let buf = self.active();
-                        let ctx = crate::cmp::CompletionContext {
+                        let ctx = crate::features::cmp::CompletionContext {
                             rope: &buf.rope,
                             buffer_kind: &buf.kind,
                             workspace_root: &self.workspace_root,
@@ -292,10 +292,14 @@ impl Editor {
                             lsp_items: &lsp_items,
                             spell_items: &spell_items,
                         };
-                        let items = crate::cmp::collect_completions(&self.config.cmp, &ctx);
+                        let items =
+                            crate::features::cmp::collect_completions(&self.config.cmp, &ctx);
                         if !items.is_empty() {
-                            let prefix = crate::cmp::active_completion_prefix(&buf.rope, line, col);
-                            let mut next = crate::cmp::CmpState::new(items, prefix, line, col);
+                            let prefix = crate::features::cmp::active_completion_prefix(
+                                &buf.rope, line, col,
+                            );
+                            let mut next =
+                                crate::features::cmp::CmpState::new(items, prefix, line, col);
                             if let Some(prev) = &self.cmp
                                 && prev.anchor_line == line
                                 && prev.anchor_col <= col
@@ -477,7 +481,7 @@ impl Editor {
     }
 
     /// Converts an LSP UTF-16 column offset on `line` into a Rope char offset.
-    pub(super) fn utf16_col_to_char_offset(
+    pub(crate) fn utf16_col_to_char_offset(
         rope: &ropey::Rope,
         line: usize,
         utf16_col: usize,
@@ -499,7 +503,7 @@ impl Editor {
     }
 
     /// Converts a char column on `line` to a UTF-16 column offset for LSP requests.
-    pub(super) fn char_col_to_utf16(rope: &ropey::Rope, line: usize, char_col: usize) -> usize {
+    pub(crate) fn char_col_to_utf16(rope: &ropey::Rope, line: usize, char_col: usize) -> usize {
         if line >= rope.len_lines() {
             return 0;
         }
@@ -636,7 +640,7 @@ impl Editor {
         (files_touched, edits_applied)
     }
 
-    pub(super) async fn lsp_rename_start(&mut self) {
+    pub(crate) async fn lsp_rename_start(&mut self) {
         let Some((lang, path, line, u16_col, word)) = ({
             let buf = self.active();
             let head = buf.cursors.primary().head;
@@ -723,7 +727,7 @@ impl Editor {
         self.cmp_lsp_pending = None;
     }
 
-    pub(super) async fn lsp_rename_confirm(&mut self) {
+    pub(crate) async fn lsp_rename_confirm(&mut self) {
         let new_name = self
             .active()
             .text()
@@ -738,7 +742,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn lsp_rename_apply(&mut self, new_name: &str) {
+    pub(crate) async fn lsp_rename_apply(&mut self, new_name: &str) {
         let Some((_, path, line, u16_col)) = ({
             let buf = self.active();
             let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
@@ -770,7 +774,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn lsp_code_actions(&mut self, only_kinds: Option<&[&str]>, is_visual: bool) {
+    pub(crate) async fn lsp_code_actions(&mut self, only_kinds: Option<&[&str]>, is_visual: bool) {
         let Some((lang, path, sl, sc, el, ec, diags)) = ({
             let buf = self.active();
             let (start_pos, end_pos) = if is_visual {
@@ -850,7 +854,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn jump_diagnostic(
+    pub(crate) fn jump_diagnostic(
         &mut self,
         forward: bool,
         severity_filter: Option<DiagnosticSeverity>,
@@ -906,7 +910,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn lsp_hover(&mut self) {
+    pub(crate) async fn lsp_hover(&mut self) {
         // Pressing `K` a second time while LSP hover is open focuses the hover buffer
         // so regular Vim motions can navigate inside it.
         if let Some(popup) = &self.cursor_popup
@@ -999,7 +1003,7 @@ impl Editor {
         });
     }
 
-    pub(super) async fn lsp_goto_definition(&mut self) {
+    pub(crate) async fn lsp_goto_definition(&mut self) {
         let Some(path) = self.active().kind.file_path().map(PathBuf::from) else {
             return;
         };
@@ -1022,7 +1026,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn lsp_references(&mut self) {
+    pub(crate) async fn lsp_references(&mut self) {
         let Some(path) = self.active().kind.file_path().map(PathBuf::from) else {
             return;
         };
@@ -1069,7 +1073,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn lsp_document_symbols(&mut self) {
+    pub(crate) async fn lsp_document_symbols(&mut self) {
         let Some(path) = self.active().kind.file_path().map(PathBuf::from) else {
             return;
         };
@@ -1113,7 +1117,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn notify_lsp_did_change(&self, id: BufferId) {
+    pub(crate) fn notify_lsp_did_change(&self, id: BufferId) {
         if let Some(buf) = self.buffers.get(&id)
             && let Some(path) = buf.kind.file_path()
         {
@@ -1129,7 +1133,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn lsp_display_name(&self, server_id: &str) -> String {
+    pub(crate) fn lsp_display_name(&self, server_id: &str) -> String {
         self.lsp_server_display_names
             .get(server_id)
             .cloned()
@@ -1138,7 +1142,7 @@ impl Editor {
 
     /// Displays active and configured LSP servers in a centered floating popup (`:LspInfo` / `:lsp info`)
     /// and updates `status_message` with a one-line summary.
-    pub(super) fn show_lsp_info(&mut self) {
+    pub(crate) fn show_lsp_info(&mut self) {
         let resolved = self.resolved_servers_for_buffer(self.active_buffer);
         let mut active_lsps: Vec<String> = self
             .lsp_clients
@@ -1251,7 +1255,7 @@ impl Editor {
         self.set_popup_overlay("LSP Info", lines);
     }
 
-    pub(super) fn restart_lsp_for_active_buffer(&mut self) {
+    pub(crate) fn restart_lsp_for_active_buffer(&mut self) {
         let id = self.active_buffer;
         let resolved = self.resolved_servers_for_buffer(id);
         let active_ids: Vec<String> = self
@@ -1297,7 +1301,7 @@ impl Editor {
 /// Maps a canonical Vee/Tree-sitter language ID + file path to the LSP `languageId`
 /// expected by language servers (e.g. `tsx` -> `typescriptreact`, `jsx` -> `javascriptreact`,
 /// `bash`/`sh` -> `shellscript`).
-pub(super) fn lsp_language_id(lang: Option<&str>, path: &Path) -> String {
+pub(crate) fn lsp_language_id(lang: Option<&str>, path: &Path) -> String {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

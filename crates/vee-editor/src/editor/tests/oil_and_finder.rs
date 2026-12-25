@@ -1613,11 +1613,11 @@ async fn gx_in_oil_buffer_resolves_files_with_spaces_dirs_and_ignores_unsaved() 
     ed.open_oil(dir.path(), true).unwrap();
 
     // Oil special buffer binds `gx` -> KeyAction::OpenExternal
-    let g = crate::keymap::KeyCombo::new(
+    let g = crate::config::keymap::KeyCombo::new(
         crossterm::event::KeyCode::Char('g'),
         crossterm::event::KeyModifiers::NONE,
     );
-    let x = crate::keymap::KeyCombo::new(
+    let x = crate::config::keymap::KeyCombo::new(
         crossterm::event::KeyCode::Char('x'),
         crossterm::event::KeyModifiers::NONE,
     );
@@ -1627,7 +1627,9 @@ async fn gx_in_oil_buffer_resolves_files_with_spaces_dirs_and_ignores_unsaved() 
         .unwrap();
     assert_eq!(
         oil_spec.normal_keymap().lookup(&[g, x]),
-        crate::keymap::LookupResult::Matched(crate::keymap::KeyAction::OpenExternal)
+        crate::config::keymap::LookupResult::Matched(
+            crate::config::keymap::KeyAction::OpenExternal
+        )
     );
 
     // Locate `my report.pdf` line and verify resolve_gx_target returns its full path

@@ -1239,7 +1239,7 @@ async fn e2e_gf_path_expansion_visual_location_and_open_path() {
 #[tokio::test]
 async fn e2e_ex_commands_are_lowercase_and_categorized() {
     // Every registered Ex command in completion table must be lowercase and free of hyphens/camelCase.
-    for &(cmd, _) in crate::fugitive::EX_COMMANDS {
+    for &(cmd, _) in crate::features::git::fugitive::EX_COMMANDS {
         assert!(
             !cmd.chars().any(char::is_uppercase),
             "EX_COMMANDS contains capitalized command: {cmd}"

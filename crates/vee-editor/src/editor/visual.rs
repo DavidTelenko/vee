@@ -4,7 +4,7 @@ impl Editor {
     /// Handles only argument-taking pending states in Visual mode (`i`/`a` text objects,
     /// `f`/`F`/`t`/`T` find char, `sf` hop char, and `s`/`gS` visual surround delimiter).
     /// All Visual-mode keybindings are resolved from `[keys.visual]` in config.
-    pub(super) async fn handle_visual_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_visual_key(&mut self, key: KeyEvent) {
         match self.pending.clone() {
             Pending::VisualTextObj(inner) => {
                 self.pending = Pending::None;
@@ -47,7 +47,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn spawn_visual_block_cursors(&mut self, at_right_edge: bool) {
+    pub(crate) fn spawn_visual_block_cursors(&mut self, at_right_edge: bool) {
         let buf = self.active();
         let primary = *buf.cursors.primary();
         let (l1, c1) = buf.cursor_line_col(primary.anchor);
@@ -70,7 +70,7 @@ impl Editor {
         self.active_mut().cursors = CursorSet::from_cursors(cursors, 0);
     }
 
-    pub(super) fn apply_visual_case(&mut self, case_op: motion::CaseOp) {
+    pub(crate) fn apply_visual_case(&mut self, case_op: motion::CaseOp) {
         let Some(visual_kind) = VisualKind::from_mode(self.mode) else {
             return;
         };
@@ -90,7 +90,7 @@ impl Editor {
         self.apply_case_ranges(case_op, ranges);
     }
 
-    pub(super) fn apply_case_ranges(
+    pub(crate) fn apply_case_ranges(
         &mut self,
         case_op: motion::CaseOp,
         ranges: Vec<(usize, usize)>,
@@ -143,7 +143,7 @@ impl Editor {
         self.clamp_normal_cursors();
     }
 
-    pub(super) fn apply_visual_operator(&mut self, op: Operator) {
+    pub(crate) fn apply_visual_operator(&mut self, op: Operator) {
         if matches!(op, Operator::Indent | Operator::Outdent) {
             self.apply_visual_indent(op == Operator::Indent, 1);
             return;
@@ -232,7 +232,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn visual_selected_line_ranges(&self) -> Vec<(usize, usize)> {
+    pub(crate) fn visual_selected_line_ranges(&self) -> Vec<(usize, usize)> {
         let buf = self.active();
         let len = buf.rope.len_chars();
         let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
@@ -248,14 +248,14 @@ impl Editor {
             .collect()
     }
 
-    pub(super) fn apply_visual_indent(&mut self, indent: bool, shifts: usize) {
+    pub(crate) fn apply_visual_indent(&mut self, indent: bool, shifts: usize) {
         let line_ranges = self.visual_selected_line_ranges();
         self.apply_indent_line_ranges(indent, line_ranges, shifts);
     }
 
     /// Computes the half-open char ranges covered by the current visual selection(s)
     /// for `VisualKind::Char`, `VisualKind::Line`, or `VisualKind::Block`.
-    pub(super) fn visual_selection_ranges(&self, visual_kind: VisualKind) -> Vec<(usize, usize)> {
+    pub(crate) fn visual_selection_ranges(&self, visual_kind: VisualKind) -> Vec<(usize, usize)> {
         let buf = self.active();
         let len = buf.rope.len_chars();
         let mut ranges = Vec::new();
@@ -299,7 +299,7 @@ impl Editor {
         ranges
     }
 
-    pub(super) fn visual_primary_selection_text(&self) -> String {
+    pub(crate) fn visual_primary_selection_text(&self) -> String {
         let buf = self.active();
         let len = buf.rope.len_chars();
         let (s, e) = buf.cursors.primary().range();
@@ -313,7 +313,7 @@ impl Editor {
 
     /// Visual `p` (keymaps.lua `map('v', 'p', 'P')`): replaces selection with register content
     /// WITHOUT overwriting the unnamed register with the deleted text.
-    pub(super) fn visual_paste_no_yank(&mut self) {
+    pub(crate) fn visual_paste_no_yank(&mut self) {
         let reg = self.active_register.take();
         let Some(content) = self.register_read(reg) else {
             self.mode = Mode::Normal;
@@ -354,7 +354,7 @@ impl Editor {
         self.mode = Mode::Normal;
     }
 
-    pub(super) fn select_visual_text_object(&mut self, inner: bool, obj: char) {
+    pub(crate) fn select_visual_text_object(&mut self, inner: bool, obj: char) {
         let id = self.active_buffer;
         let len = self.buffers[&id].rope.len_chars();
         let cursors: Vec<Cursor> = self.buffers[&id].cursors.cursors().to_vec();
@@ -399,7 +399,7 @@ impl Editor {
     }
 
     /// Records the inclusive 0-based line range touched by the current visual selection (`'<`, `'>`).
-    pub(super) fn record_visual_marks(&mut self) {
+    pub(crate) fn record_visual_marks(&mut self) {
         let buf = self.active();
         let len = buf.rope.len_chars();
         let max_line = buf.line_count().saturating_sub(1);
@@ -420,7 +420,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn move_visual_heads<F>(&mut self, mut f: F)
+    pub(crate) fn move_visual_heads<F>(&mut self, mut f: F)
     where
         F: FnMut(&ropey::Rope, &mut Cursor) -> usize,
     {
@@ -431,7 +431,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn move_visual_heads_keep_sticky<F>(&mut self, mut f: F)
+    pub(crate) fn move_visual_heads_keep_sticky<F>(&mut self, mut f: F)
     where
         F: FnMut(&ropey::Rope, &mut Cursor) -> usize,
     {

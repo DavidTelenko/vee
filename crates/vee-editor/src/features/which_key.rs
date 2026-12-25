@@ -1,7 +1,7 @@
 use vee_ui::{BorderStyle, WhichKeyItem, WhichKeyPopup, WhichKeyPreset};
 
+use crate::config::keymap::KeyAction;
 use crate::editor::{Editor, Operator, Pending};
-use crate::keymap::KeyAction;
 
 fn item(key: &str, desc: &str) -> WhichKeyItem {
     WhichKeyItem {

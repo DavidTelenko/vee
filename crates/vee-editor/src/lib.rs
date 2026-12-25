@@ -1,15 +1,3 @@
-pub mod autopairs;
-pub mod clipboard;
-pub mod cmp;
 pub mod config;
-pub mod defaults;
 pub mod editor;
-pub mod fugitive;
-pub mod git_runner;
-pub mod grapple;
-pub mod keyboard;
-pub mod keymap;
-pub mod quickfix;
-pub mod special_buffer;
-pub mod which_key;
-pub mod window;
+pub mod features;

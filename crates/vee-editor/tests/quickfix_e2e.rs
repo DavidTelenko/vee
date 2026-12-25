@@ -1,10 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tempfile::tempdir;
 use vee_core::BufferKind;
+use vee_editor::config::keymap::KeysConfig;
 use vee_editor::config::{EditorConfig, LanguagesConfig};
 use vee_editor::editor::Editor;
-use vee_editor::keymap::KeysConfig;
-use vee_editor::quickfix::QuickfixEntry;
+use vee_editor::features::quickfix::QuickfixEntry;
 use vee_finder::{PickerItem, PickerKind};
 use vee_ui::Surface;
 

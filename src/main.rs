@@ -10,11 +10,11 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use vee_core::logging::{DEFAULT_MAX_LOG_BYTES, LogLevel, init_file_logger, install_panic_hook};
+use vee_editor::config::keyboard::KeyInput;
+#[cfg(unix)]
+use vee_editor::config::keyboard::{TerminalEvent, parse_next_terminal_event};
 use vee_editor::config::{EditorConfig, LanguagesConfig, try_load_config};
 use vee_editor::editor::{Editor, resolve_restart_exe};
-use vee_editor::keyboard::KeyInput;
-#[cfg(unix)]
-use vee_editor::keyboard::{TerminalEvent, parse_next_terminal_event};
 use vee_image::{
     ImageManager, ProbeOutcome, TerminalCapabilities, TmuxInfo, detect_from_env,
     detect_tmux_capabilities, kitty_graphics_query_bytes, parse_kitty_graphics_probe,
@@ -246,7 +246,7 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--editor-shim") {
         init_subprocess_logging(&args[1..]);
-        let code = vee_editor::git_runner::run_editor_shim_cli(&args[1..]);
+        let code = vee_editor::features::git::runner::run_editor_shim_cli(&args[1..]);
         std::process::exit(code);
     }
     if args.first().map(String::as_str) == Some("--spell-lsp") {

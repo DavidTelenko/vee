@@ -2,7 +2,7 @@ use super::*;
 
 impl Editor {
     /// Layout-independent key event entry point (supports Kitty `base_layout_key` + fallback).
-    pub async fn handle_key_input(&mut self, input: crate::keyboard::KeyInput) {
+    pub async fn handle_key_input(&mut self, input: crate::config::keyboard::KeyInput) {
         let expects_literal_char = self.pending_prompt.is_none()
             && (self.finder.is_some()
                 || matches!(
@@ -25,7 +25,7 @@ impl Editor {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let key = if !expects_literal_char || has_cmd_modifier {
-            crate::keyboard::resolve_command_key(input)
+            crate::config::keyboard::resolve_command_key(input)
         } else {
             input.event
         };
@@ -34,11 +34,11 @@ impl Editor {
 
     /// Main key event dispatcher (strictly Neovim modal philosophy).
     pub async fn handle_key(&mut self, key: KeyEvent) {
-        self.handle_key_input(crate::keyboard::KeyInput::from(key))
+        self.handle_key_input(crate::config::keyboard::KeyInput::from(key))
             .await;
     }
 
-    pub(super) async fn handle_key_resolved(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_key_resolved(&mut self, key: KeyEvent) {
         // 0. Blocking choice prompt (`W12`, write conflict) swallows every key
         if self.handle_prompt_key(key).await {
             return;
@@ -335,7 +335,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn dispatch_builtin_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn dispatch_builtin_key(&mut self, key: KeyEvent) {
         let prev_mode = self.mode;
         match self.mode {
             Mode::Normal => self.handle_normal_key(key).await,
@@ -356,7 +356,7 @@ impl Editor {
         self.update_pending_timestamp();
     }
 
-    pub(super) fn update_pending_timestamp(&mut self) {
+    pub(crate) fn update_pending_timestamp(&mut self) {
         let is_pending = self.pending != Pending::None || !self.pending_custom_keys.is_empty();
         if is_pending {
             if self.pending_since.is_none() {
@@ -369,7 +369,7 @@ impl Editor {
 
     /// Returns the prioritized keymap layers active for the current mode and buffer
     /// (highest priority first: user buffer-local -> default buffer-local -> user global -> default global).
-    pub(super) fn active_keymap_layers(
+    pub(crate) fn active_keymap_layers(
         &self,
         seq: Option<&[KeyCombo]>,
     ) -> ([Option<&KeyTrie>; 4], usize) {
@@ -492,12 +492,12 @@ impl Editor {
         None
     }
 
-    pub(super) fn has_custom_keymaps_for_current_mode(&self) -> bool {
+    pub(crate) fn has_custom_keymaps_for_current_mode(&self) -> bool {
         let (_, len) = self.active_keymap_layers(None);
         len > 0
     }
 
-    pub(super) fn longest_prefix_custom_keymap(
+    pub(crate) fn longest_prefix_custom_keymap(
         &self,
         seq: &[KeyCombo],
     ) -> Option<(usize, KeyAction)> {
@@ -512,7 +512,7 @@ impl Editor {
         KeyTrie::longest_prefix_action_layered(&refs[..len], seq)
     }
 
-    pub(super) fn lookup_custom_keymap(&self, seq: &[KeyCombo]) -> LookupResult {
+    pub(crate) fn lookup_custom_keymap(&self, seq: &[KeyCombo]) -> LookupResult {
         let (layers, len) = self.active_keymap_layers(Some(seq));
         if len == 0 {
             return LookupResult::NoMatch;
@@ -541,7 +541,7 @@ impl Editor {
         LookupResult::NoMatch
     }
 
-    pub(super) fn execute_key_action<'a>(
+    pub(crate) fn execute_key_action<'a>(
         &'a mut self,
         action: KeyAction,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
@@ -602,22 +602,31 @@ impl Editor {
                     }
                 }
                 KeyAction::EnterInsert => {
-                    self.action_enter_insert(trigger, super::normal::InsertEntry::Here);
+                    self.action_enter_insert(trigger, crate::editor::normal::InsertEntry::Here);
                 }
                 KeyAction::EnterInsertLineStart => {
-                    self.action_enter_insert(trigger, super::normal::InsertEntry::LineStart);
+                    self.action_enter_insert(
+                        trigger,
+                        crate::editor::normal::InsertEntry::LineStart,
+                    );
                 }
                 KeyAction::EnterInsertAfter => {
-                    self.action_enter_insert(trigger, super::normal::InsertEntry::After);
+                    self.action_enter_insert(trigger, crate::editor::normal::InsertEntry::After);
                 }
                 KeyAction::EnterInsertLineEnd => {
-                    self.action_enter_insert(trigger, super::normal::InsertEntry::LineEnd);
+                    self.action_enter_insert(trigger, crate::editor::normal::InsertEntry::LineEnd);
                 }
                 KeyAction::OpenLineBelow => {
-                    self.action_enter_insert(trigger, super::normal::InsertEntry::OpenBelow);
+                    self.action_enter_insert(
+                        trigger,
+                        crate::editor::normal::InsertEntry::OpenBelow,
+                    );
                 }
                 KeyAction::OpenLineAbove => {
-                    self.action_enter_insert(trigger, super::normal::InsertEntry::OpenAbove);
+                    self.action_enter_insert(
+                        trigger,
+                        crate::editor::normal::InsertEntry::OpenAbove,
+                    );
                 }
                 KeyAction::EnterReplace => {
                     if self.guard_modifiable() {

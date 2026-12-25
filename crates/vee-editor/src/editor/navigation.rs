@@ -3,7 +3,7 @@ use super::*;
 impl Editor {
     /// Moves all cursors (or visual heads) vertically by `count` visible lines/wrapped rows,
     /// skipping closed folds and respecting oil concealed prefixes.
-    pub(super) fn move_vertical(
+    pub(crate) fn move_vertical(
         &mut self,
         down: bool,
         count: usize,
@@ -75,7 +75,7 @@ impl Editor {
     }
 
     /// Viewport alignment (`zz` = center `0`, `zt` = top `-1`, `zb` = bottom `1`).
-    pub(super) fn scroll_cursor_viewport(&mut self, align: i8) {
+    pub(crate) fn scroll_cursor_viewport(&mut self, align: i8) {
         let vh = self.last_viewport_height.max(1);
         let eff_so = self.config.scrolloff.min(vh.saturating_sub(1) / 2);
         let wrap_w = self.active_wrap_width();
@@ -104,7 +104,7 @@ impl Editor {
     }
 
     /// Half-page scroll (`<A-u>`/`<PageUp>`, `<A-d>`/`<PageDown>`), optionally centering cursor (`zz`).
-    pub(super) fn half_page_scroll(&mut self, down: bool, visual: bool) {
+    pub(crate) fn half_page_scroll(&mut self, down: bool, visual: bool) {
         self.record_current_jump();
         let half = (self.last_viewport_height / 2).max(1);
         self.move_vertical(down, half, visual, false, false);
@@ -127,14 +127,14 @@ impl Editor {
         }
     }
 
-    pub(super) fn active_is_markdown(&self) -> bool {
+    pub(crate) fn active_is_markdown(&self) -> bool {
         self.active()
             .language
             .as_deref()
             .is_some_and(|l| matches!(l, "markdown" | "md"))
     }
 
-    pub(super) fn toggle_fold_at_cursor(&mut self) {
+    pub(crate) fn toggle_fold_at_cursor(&mut self) {
         let line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
@@ -145,7 +145,7 @@ impl Editor {
         self.close_fold_at_cursor();
     }
 
-    pub(super) fn close_fold_at_cursor(&mut self) {
+    pub(crate) fn close_fold_at_cursor(&mut self) {
         let is_md = self.active_is_markdown();
         let tab_size = self.config.tab_size.max(1);
         let line = self
@@ -166,7 +166,7 @@ impl Editor {
         buf.cursors.primary_mut().sticky_col = None;
     }
 
-    pub(super) fn open_fold_at_cursor(&mut self) {
+    pub(crate) fn open_fold_at_cursor(&mut self) {
         let line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
@@ -174,7 +174,7 @@ impl Editor {
         self.active_mut().unfold_line(line);
     }
 
-    pub(super) fn close_all_folds(&mut self) {
+    pub(crate) fn close_all_folds(&mut self) {
         let is_md = self.active_is_markdown();
         let tab_size = self.config.tab_size.max(1);
         let folds = motion::compute_top_level_folds(&self.active().rope, is_md, tab_size);
@@ -192,13 +192,13 @@ impl Editor {
         }
     }
 
-    pub(super) fn open_all_folds(&mut self) {
+    pub(crate) fn open_all_folds(&mut self) {
         self.active_mut().clear_folds();
     }
 
     /// Opens URL, file, or directory under cursor (or visual selection) using the OS default
     /// handler (`start` on Windows, `open` on macOS, `xdg-open` on Linux).
-    pub(super) fn open_target_externally(&mut self) {
+    pub(crate) fn open_target_externally(&mut self) {
         let selection = if matches!(
             self.mode,
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock
@@ -233,7 +233,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn resolve_gx_target(&self, selection: Option<&str>) -> Option<String> {
+    pub(crate) fn resolve_gx_target(&self, selection: Option<&str>) -> Option<String> {
         if selection.is_none()
             && let BufferKind::Image(path) = &self.active().kind
         {
@@ -312,7 +312,7 @@ impl Editor {
         None
     }
 
-    pub(super) async fn open_file_under_cursor(&mut self) {
+    pub(crate) async fn open_file_under_cursor(&mut self) {
         let is_visual = matches!(
             self.mode,
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock
@@ -446,7 +446,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn active_wrap_width(&self) -> Option<usize> {
+    pub(crate) fn active_wrap_width(&self) -> Option<usize> {
         if self.config.wrap
             && !matches!(
                 self.active().kind,
@@ -459,7 +459,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn move_all_cursors<F>(&mut self, mut f: F)
+    pub(crate) fn move_all_cursors<F>(&mut self, mut f: F)
     where
         F: FnMut(&ropey::Rope, &mut Cursor) -> usize,
     {
@@ -474,7 +474,7 @@ impl Editor {
         buf.cursors.normalize(p);
     }
 
-    pub(super) fn move_all_cursors_keep_sticky<F>(&mut self, mut f: F)
+    pub(crate) fn move_all_cursors_keep_sticky<F>(&mut self, mut f: F)
     where
         F: FnMut(&ropey::Rope, &mut Cursor) -> usize,
     {
@@ -488,7 +488,7 @@ impl Editor {
         buf.cursors.normalize(p);
     }
 
-    pub(super) fn match_bracket_in_active_buffer(&self, pos: usize) -> Option<usize> {
+    pub(crate) fn match_bracket_in_active_buffer(&self, pos: usize) -> Option<usize> {
         let id = self.active_buffer;
         let rope = &self.active().rope;
         if let Some(st) = self.syntax_states.get(&id)
@@ -499,7 +499,7 @@ impl Editor {
         motion::match_bracket(rope, pos)
     }
 
-    pub(super) fn move_cursors_to_matching_bracket(&mut self, visual: bool) {
+    pub(crate) fn move_cursors_to_matching_bracket(&mut self, visual: bool) {
         let primary_before = self.active().cursors.primary().head;
         let targets: Vec<usize> = self
             .active()
@@ -531,7 +531,7 @@ impl Editor {
 }
 
 /// Lexically normalizes `.` and `..` path components without requiring the path to exist on disk.
-pub(super) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(s) = path.to_str()
@@ -546,7 +546,7 @@ pub(super) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub(super) fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let stripped = strip_windows_verbatim_prefix(path);
     let mut out = PathBuf::new();
@@ -565,7 +565,7 @@ pub(super) fn normalize_lexical_path(path: &Path) -> PathBuf {
 }
 
 /// Returns true if two paths refer to the same file (fast equality check with canonicalize fallback).
-pub(super) fn paths_match(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -575,7 +575,7 @@ pub(super) fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub(super) fn is_gf_path_char(c: char) -> bool {
+pub(crate) fn is_gf_path_char(c: char) -> bool {
     c.is_alphanumeric()
         || matches!(
             c,
@@ -583,7 +583,7 @@ pub(super) fn is_gf_path_char(c: char) -> bool {
         )
 }
 
-pub(super) fn strip_matching_quotes(s: &str) -> &str {
+pub(crate) fn strip_matching_quotes(s: &str) -> &str {
     if s.len() >= 2
         && ((s.starts_with('"') && s.ends_with('"'))
             || (s.starts_with('\'') && s.ends_with('\''))
@@ -595,12 +595,12 @@ pub(super) fn strip_matching_quotes(s: &str) -> &str {
     }
 }
 
-pub(super) fn is_windows_drive_prefix(s: &str) -> bool {
+pub(crate) fn is_windows_drive_prefix(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
-pub(super) fn looks_like_explicit_path(s: &str) -> bool {
+pub(crate) fn looks_like_explicit_path(s: &str) -> bool {
     s.starts_with('~')
         || s.starts_with('%')
         || s.starts_with('$')
@@ -613,7 +613,7 @@ pub(super) fn looks_like_explicit_path(s: &str) -> bool {
         || is_windows_drive_prefix(s)
 }
 
-pub(super) fn clean_unquoted_gf_token(raw: &str) -> &str {
+pub(crate) fn clean_unquoted_gf_token(raw: &str) -> &str {
     let mut s = raw.trim_end_matches(':');
     while let Some(rest) = s.strip_prefix('{') {
         s = rest;
@@ -624,7 +624,7 @@ pub(super) fn clean_unquoted_gf_token(raw: &str) -> &str {
     s.trim_end_matches(':')
 }
 
-pub(super) fn find_enclosing_quoted_span(chars: &[char], col: usize) -> Option<(usize, usize)> {
+pub(crate) fn find_enclosing_quoted_span(chars: &[char], col: usize) -> Option<(usize, usize)> {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -662,7 +662,7 @@ pub(super) fn find_enclosing_quoted_span(chars: &[char], col: usize) -> Option<(
 
 /// Extracts ordered candidate file path strings under `col` in `line`, along with
 /// the preferred index to use for `fff` fallback / error reporting if none exist on disk.
-pub(super) fn extract_gf_candidates(line: &str, col: usize) -> (Vec<String>, usize) {
+pub(crate) fn extract_gf_candidates(line: &str, col: usize) -> (Vec<String>, usize) {
     let trimmed_line = line.trim_end_matches(['\r', '\n']);
     let chars: Vec<char> = trimmed_line.chars().collect();
     if chars.is_empty() {
@@ -747,7 +747,7 @@ pub(super) fn extract_gf_candidates(line: &str, col: usize) -> (Vec<String>, usi
 
 /// Parses optional trailing `:line` or `:line:col` (1-based) from a path reference,
 /// returning `(path_part, Some((line_0based, col_0based)))` while preserving Windows drive letters.
-pub(super) fn split_path_and_location(raw: &str) -> (&str, Option<(usize, Option<usize>)>) {
+pub(crate) fn split_path_and_location(raw: &str) -> (&str, Option<(usize, Option<usize>)>) {
     let trimmed = raw.trim_end_matches(':');
     let Some((before_last, last)) = trimmed.rsplit_once(':') else {
         return (trimmed, None);
@@ -778,7 +778,7 @@ pub(super) fn split_path_and_location(raw: &str) -> (&str, Option<(usize, Option
     (before_last, Some((n1.saturating_sub(1), None)))
 }
 
-pub(super) fn resolve_existing_gf_path(
+pub(crate) fn resolve_existing_gf_path(
     expanded: &Path,
     base: &Path,
     workspace_root: &Path,
@@ -816,7 +816,7 @@ pub(super) fn resolve_existing_gf_path(
     None
 }
 
-pub(super) fn gf_fff_query(
+pub(crate) fn gf_fff_query(
     _raw_path: &str,
     expanded_path: &Path,
     workspace_root: &Path,
@@ -844,7 +844,7 @@ pub(super) fn gf_fff_query(
 
 /// Parses `:[range]s<delim>pat[<delim>rep[<delim>flags]]` (e.g. `:s/a/b/g`, `:%s/a/b/g`,
 /// `:'<,'>s/a/b/g`, `:3,10s/a/b/g`), including partial input while typing for live highlighting.
-pub(super) fn os_open_command(target: &str) -> (&'static str, Vec<String>) {
+pub(crate) fn os_open_command(target: &str) -> (&'static str, Vec<String>) {
     #[cfg(target_os = "windows")]
     {
         (
@@ -867,7 +867,7 @@ pub(super) fn os_open_command(target: &str) -> (&'static str, Vec<String>) {
     }
 }
 
-pub(super) fn normalize_url_candidate(raw: &str) -> Option<String> {
+pub(crate) fn normalize_url_candidate(raw: &str) -> Option<String> {
     let trimmed = strip_matching_quotes(raw.trim());
     if trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
@@ -885,7 +885,7 @@ pub(super) fn normalize_url_candidate(raw: &str) -> Option<String> {
 
 /// Extracts a URL under character column `col` in `line`, supporting plain URLs,
 /// `www.*` links, balanced parentheses inside URLs, and Markdown `[label](url)` links.
-pub(super) fn extract_url_at(line: &str, col: usize) -> Option<String> {
+pub(crate) fn extract_url_at(line: &str, col: usize) -> Option<String> {
     let line_clean = line.trim_end_matches(&['\r', '\n'][..]);
     let chars: Vec<(usize, char)> = line_clean.char_indices().collect();
     if chars.is_empty() {

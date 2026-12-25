@@ -1,7 +1,7 @@
 use super::*;
 
 impl Editor {
-    pub(super) fn handle_operator_motion(
+    pub(crate) fn handle_operator_motion(
         &mut self,
         op: Operator,
         op_count: Option<usize>,
@@ -354,7 +354,7 @@ impl Editor {
         self.apply_operator_ranges(op, ranges, false);
     }
 
-    pub(super) fn handle_operator_g_motion(&mut self, op: Operator, key: KeyEvent) {
+    pub(crate) fn handle_operator_g_motion(&mut self, op: Operator, key: KeyEvent) {
         let count = self.take_count();
         let buf = self.active();
         let len = buf.rope.len_chars();
@@ -454,7 +454,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn apply_operator_find_char(
+    pub(crate) fn apply_operator_find_char(
         &mut self,
         op: Operator,
         target: char,
@@ -485,7 +485,7 @@ impl Editor {
 
     /// Resolves a text object (`iw`, `i"`, `af`, `it`/`at`, etc.) into a char-offset range.
     /// Tag text objects (`'t'`) are strictly Tree-sitter AST based.
-    pub(super) fn resolve_text_object_range(
+    pub(crate) fn resolve_text_object_range(
         &mut self,
         id: BufferId,
         head: usize,
@@ -549,7 +549,7 @@ impl Editor {
 
     /// Jumps to the next/previous start or end of a Tree-sitter text object (`]f`/`[f`/`]F`/`[F`,
     /// `]c`/`[c`/`]C`/`[C`, `]a`/`[a`/`]A`/`[A`, `]b`/`[b`/`]B`/`[B`), recording a jump.
-    pub(super) fn jump_ts_text_object(
+    pub(crate) fn jump_ts_text_object(
         &mut self,
         capture: &str,
         forward: bool,
@@ -603,7 +603,7 @@ impl Editor {
 
     /// Swaps the Tree-sitter text object under the cursor with its next (`forward = true`)
     /// or previous (`forward = false`) sibling (`<leader>S{a,f,c,b}` / `<leader>S{A,F,C,B}`).
-    pub(super) fn swap_ts_text_object(&mut self, capture: &str, forward: bool) {
+    pub(crate) fn swap_ts_text_object(&mut self, capture: &str, forward: bool) {
         let id = self.active_buffer;
         let pair = {
             let Some(buf) = self.buffers.get(&id) else {
@@ -655,7 +655,7 @@ impl Editor {
 
     /// Jumps to the end (`]t`, `forward = true`) or start (`[t`, `forward = false`) of the
     /// enclosing or adjacent Tree-sitter tag element.
-    pub(super) fn jump_tag(&mut self, forward: bool, visual: bool) {
+    pub(crate) fn jump_tag(&mut self, forward: bool, visual: bool) {
         let id = self.active_buffer;
         let targets: Vec<Option<usize>> = {
             let Some(buf) = self.buffers.get(&id) else {
@@ -698,7 +698,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn apply_operator_text_object(&mut self, op: Operator, inner: bool, obj: char) {
+    pub(crate) fn apply_operator_text_object(&mut self, op: Operator, inner: bool, obj: char) {
         if obj == 'p' {
             let buf = self.active();
             let line_ranges: Vec<(usize, usize)> = buf
@@ -743,7 +743,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn apply_operator_to_eol(&mut self, op: Operator, count: usize) {
+    pub(crate) fn apply_operator_to_eol(&mut self, op: Operator, count: usize) {
         let buf = self.active();
         let max_line = buf.line_count().saturating_sub(1);
         let ranges = buf
@@ -768,7 +768,7 @@ impl Editor {
     // `nvim-surround` operations (`ys`/`yss`/`yS`/`ySS`, `ds`, `cs`/`cS`, visual `s`/`gS`, insert `<C-g>s`/`<C-g>S`)
     // ========================================================================
 
-    pub(super) fn compute_text_object_ranges(
+    pub(crate) fn compute_text_object_ranges(
         &mut self,
         inner: bool,
         obj: char,
@@ -791,7 +791,7 @@ impl Editor {
         ranges
     }
 
-    pub(super) fn apply_linewise_operator(&mut self, op: Operator, count: usize) {
+    pub(crate) fn apply_linewise_operator(&mut self, op: Operator, count: usize) {
         let buf = self.active();
         let total_lines = buf.line_count();
         let len = buf.rope.len_chars();
@@ -808,7 +808,7 @@ impl Editor {
         self.apply_linewise_line_ranges(op, line_ranges);
     }
 
-    pub(super) fn apply_linewise_line_ranges(
+    pub(crate) fn apply_linewise_line_ranges(
         &mut self,
         op: Operator,
         line_ranges: Vec<(usize, usize)>,
@@ -944,7 +944,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn apply_visual_comment(&mut self) {
+    pub(crate) fn apply_visual_comment(&mut self) {
         let buf = self.active();
         let len = buf.rope.len_chars();
         let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
@@ -962,13 +962,13 @@ impl Editor {
         self.apply_comment_line_ranges(line_ranges);
     }
 
-    pub(super) fn comment_tokens_for_language(
+    pub(crate) fn comment_tokens_for_language(
         lang: Option<&str>,
     ) -> Option<(&'static str, &'static str)> {
         vee_core::comment_tokens_for_language(lang?)
     }
 
-    pub(super) fn apply_comment_line_ranges(&mut self, line_ranges: Vec<(usize, usize)>) {
+    pub(crate) fn apply_comment_line_ranges(&mut self, line_ranges: Vec<(usize, usize)>) {
         if line_ranges.is_empty() {
             return;
         }
@@ -1110,7 +1110,7 @@ impl Editor {
         self.clamp_normal_cursors();
     }
 
-    pub(super) fn apply_indent_line_ranges(
+    pub(crate) fn apply_indent_line_ranges(
         &mut self,
         indent: bool,
         line_ranges: Vec<(usize, usize)>,
@@ -1122,7 +1122,8 @@ impl Editor {
         let shifts = shifts.max(1);
         let buf = self.active();
         let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
-        let indent_unit = crate::autopairs::detect_indent_unit(&buf.rope, self.config.tab_size);
+        let indent_unit =
+            crate::features::autopairs::detect_indent_unit(&buf.rope, self.config.tab_size);
         let shiftwidth = if indent_unit == "\t" {
             self.config.tab_size.max(1)
         } else {
@@ -1212,14 +1213,14 @@ impl Editor {
     }
 
     /// Auto-indents each `(start_line, end_line)` range (`=` motion / `==` / Visual `=`).
-    pub(super) fn apply_auto_indent_line_ranges(&mut self, line_ranges: Vec<(usize, usize)>) {
+    pub(crate) fn apply_auto_indent_line_ranges(&mut self, line_ranges: Vec<(usize, usize)>) {
         if line_ranges.is_empty() {
             return;
         }
         let buf = self.active();
         let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
         let tab_size = self.config.tab_size.max(1);
-        let detected = crate::autopairs::detect_indent_unit(&buf.rope, tab_size);
+        let detected = crate::features::autopairs::detect_indent_unit(&buf.rope, tab_size);
         let indent_unit = if detected == "\t" {
             "\t".to_string()
         } else {
@@ -1326,7 +1327,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn trigger_yank_highlight(&mut self, ranges: Vec<(usize, usize)>) {
+    pub(crate) fn trigger_yank_highlight(&mut self, ranges: Vec<(usize, usize)>) {
         if !self.config.highlight_yank || ranges.is_empty() {
             return;
         }
@@ -1334,7 +1335,7 @@ impl Editor {
         self.yank_highlight = Some((self.active_buffer, ranges, std::time::Instant::now() + dur));
     }
 
-    pub(super) fn apply_operator_ranges(
+    pub(crate) fn apply_operator_ranges(
         &mut self,
         op: Operator,
         mut ranges: Vec<(usize, usize)>,
@@ -1438,7 +1439,7 @@ impl Editor {
     }
 }
 
-pub(super) fn leading_indent_cols(line: &str, tab_size: usize) -> usize {
+pub(crate) fn leading_indent_cols(line: &str, tab_size: usize) -> usize {
     let mut cols = 0usize;
     for ch in line.chars() {
         match ch {
@@ -1453,7 +1454,7 @@ pub(super) fn leading_indent_cols(line: &str, tab_size: usize) -> usize {
 /// Computes `(before_delta, after_delta)` in indent steps for a trimmed non-empty line.
 /// `before_delta` is applied to this line (e.g. `-1` for leading `}`/`end`/`else`),
 /// and `after_delta` is applied to subsequent lines (e.g. `+1` for trailing `{`/`then`/`do`/`:`).
-pub(super) fn line_indent_deltas(trimmed: &str, lang: &str) -> (isize, isize) {
+pub(crate) fn line_indent_deltas(trimmed: &str, lang: &str) -> (isize, isize) {
     // Strip trailing single-line comment outside strings so `{` or `}` in comments don't skew indent.
     let mut in_single = false;
     let mut in_double = false;

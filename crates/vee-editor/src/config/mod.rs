@@ -1,3 +1,7 @@
+pub mod defaults;
+pub mod keyboard;
+pub mod keymap;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -10,7 +14,7 @@ use vee_ui::{
     PreviewPosition, PromptPosition, ResultsOrder, Theme, VirtualTextOptions, VirtualTextSource,
 };
 
-use crate::keymap::KeysConfig;
+use crate::config::keymap::KeysConfig;
 
 /// Quickfix list configuration (`[quickfix]` in `config.toml`),
 /// taking inspiration from `quicker.nvim`.
@@ -1179,7 +1183,7 @@ pub struct WhichKeyConfig {
 
 impl Default for WhichKeyConfig {
     fn default() -> Self {
-        let groups = crate::defaults::bundled_default_settings_table()
+        let groups = crate::config::defaults::bundled_default_settings_table()
             .get("which_key")
             .and_then(|v| v.get("groups"))
             .and_then(|v| v.as_table())
@@ -2166,7 +2170,7 @@ impl EditorConfig {
     /// Deserializes an `EditorConfig` from a merged `toml::Table`, overlaying user settings
     /// on top of the bundled `defaults/` settings table.
     fn from_toml_table(table: toml::Table) -> anyhow::Result<Self> {
-        let mut base = crate::defaults::bundled_default_settings_table().clone();
+        let mut base = crate::config::defaults::bundled_default_settings_table().clone();
         if table.contains_key("virtual_text")
             && !table
                 .get("editor")
@@ -2196,7 +2200,7 @@ impl EditorConfig {
     }
 
     pub fn uses_system_clipboard(&self) -> bool {
-        crate::clipboard::ClipboardMode::parse(&self.clipboard).uses_system_by_default()
+        crate::editor::clipboard::ClipboardMode::parse(&self.clipboard).uses_system_by_default()
     }
 
     pub fn resolved_undo_dir(&self) -> Option<PathBuf> {
@@ -2527,16 +2531,16 @@ enabled = false
 
     fn assert_all_keymaps_valid(table: &toml::Table, leader: char, context: &str) {
         for (k, v) in table {
-            crate::keymap::parse_key_sequence(k, leader)
+            crate::config::keymap::parse_key_sequence(k, leader)
                 .unwrap_or_else(|e| panic!("invalid key sequence '{k}' in {context}: {e}"));
             match v {
                 toml::Value::Table(sub)
-                    if crate::keymap::KeyAction::from_toml_value(v).is_err() =>
+                    if crate::config::keymap::KeyAction::from_toml_value(v).is_err() =>
                 {
                     assert_all_keymaps_valid(sub, leader, &format!("{context}.{k}"));
                 }
                 other => {
-                    crate::keymap::KeyAction::from_toml_value(other).unwrap_or_else(|e| {
+                    crate::config::keymap::KeyAction::from_toml_value(other).unwrap_or_else(|e| {
                         panic!("invalid keymap action for '{k}' in {context}: {e}")
                     });
                 }

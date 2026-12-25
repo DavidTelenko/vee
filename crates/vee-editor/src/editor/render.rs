@@ -413,7 +413,8 @@ impl Editor {
             if opts.indent_guides.enabled
                 && matches!(buf.kind, BufferKind::File(_) | BufferKind::Scratch(_))
             {
-                let unit = crate::autopairs::detect_indent_unit(&buf.rope, self.config.tab_size);
+                let unit =
+                    crate::features::autopairs::detect_indent_unit(&buf.rope, self.config.tab_size);
                 opts.indent_guides.indent_width = if unit == "\t" { 1 } else { unit.len().max(1) };
                 opts.indent_guides.active_scope = if opts.indent_guides.scope_enabled
                     && (is_focused || !opts.indent_guides.scope_only_current)

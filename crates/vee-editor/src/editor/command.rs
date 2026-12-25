@@ -13,11 +13,11 @@ impl Editor {
         self.cmd_history_idx = None;
     }
 
-    pub(super) fn cmd_char_len(&self) -> usize {
+    pub(crate) fn cmd_char_len(&self) -> usize {
         self.cmd_input.chars().count()
     }
 
-    pub(super) fn cmd_byte_pos(&self) -> usize {
+    pub(crate) fn cmd_byte_pos(&self) -> usize {
         let clamped = self.cmd_cursor.min(self.cmd_char_len());
         self.cmd_input
             .char_indices()
@@ -26,7 +26,7 @@ impl Editor {
             .unwrap_or(self.cmd_input.len())
     }
 
-    pub(super) fn cmd_insert_char(&mut self, ch: char) {
+    pub(crate) fn cmd_insert_char(&mut self, ch: char) {
         let len = self.cmd_char_len();
         self.cmd_cursor = self.cmd_cursor.min(len);
         let byte_idx = self.cmd_byte_pos();
@@ -36,7 +36,7 @@ impl Editor {
     }
 
     /// Deletes char before cursor. Returns `false` if `cmd_input` was already empty (caller exits cmdline).
-    pub(super) fn cmd_backspace(&mut self) -> bool {
+    pub(crate) fn cmd_backspace(&mut self) -> bool {
         if self.cmd_input.is_empty() {
             return false;
         }
@@ -53,7 +53,7 @@ impl Editor {
         true
     }
 
-    pub(super) fn cmd_delete(&mut self) {
+    pub(crate) fn cmd_delete(&mut self) {
         let len = self.cmd_char_len();
         if self.cmd_cursor >= len {
             return;
@@ -68,7 +68,7 @@ impl Editor {
         self.cmd_history_idx = None;
     }
 
-    pub(super) fn cmd_move_word_back(&mut self) {
+    pub(crate) fn cmd_move_word_back(&mut self) {
         let chars: Vec<char> = self.cmd_input.chars().collect();
         let mut idx = self.cmd_cursor.min(chars.len());
         while idx > 0 && (chars[idx - 1].is_whitespace() || chars[idx - 1] == '/') {
@@ -80,7 +80,7 @@ impl Editor {
         self.cmd_cursor = idx;
     }
 
-    pub(super) fn cmd_move_word_forward(&mut self) {
+    pub(crate) fn cmd_move_word_forward(&mut self) {
         let chars: Vec<char> = self.cmd_input.chars().collect();
         let len = chars.len();
         let mut idx = self.cmd_cursor.min(len);
@@ -93,7 +93,7 @@ impl Editor {
         self.cmd_cursor = idx;
     }
 
-    pub(super) fn cmd_delete_word_back(&mut self) {
+    pub(crate) fn cmd_delete_word_back(&mut self) {
         let end_c = self.cmd_cursor.min(self.cmd_char_len());
         let end_b = self.cmd_byte_pos();
         self.cmd_move_word_back();
@@ -104,7 +104,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn cmd_delete_word_forward(&mut self) {
+    pub(crate) fn cmd_delete_word_forward(&mut self) {
         let start_c = self.cmd_cursor.min(self.cmd_char_len());
         let start_b = self.cmd_byte_pos();
         self.cmd_move_word_forward();
@@ -116,7 +116,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn cmd_history_step(&mut self, older: bool) -> bool {
+    pub(crate) fn cmd_history_step(&mut self, older: bool) -> bool {
         if self.cmd_history.is_empty() {
             return false;
         }
@@ -153,7 +153,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn notify_cmd_input_changed(&mut self, kind: CmdKind) {
+    pub(crate) fn notify_cmd_input_changed(&mut self, kind: CmdKind) {
         match kind {
             CmdKind::Ex => {
                 self.update_cmdline_suggestions();
@@ -168,7 +168,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn handle_command_key(&mut self, key: KeyEvent, kind: CmdKind) {
+    pub(crate) async fn handle_command_key(&mut self, key: KeyEvent, kind: CmdKind) {
         // Ex command-line auto-suggestion navigation (`<Tab>`/`<S-Tab>`/`<C-n>`/`<C-p>`/`<C-y>`)
         // `<Up>`/`<Down>` navigate suggestions when the popup is visible, otherwise Ex history.
         if kind == CmdKind::Ex {
@@ -392,7 +392,7 @@ impl Editor {
     }
 
     /// Executes a shell command via `:!<command>` (or `:!!` to repeat the previous command).
-    pub(super) async fn execute_shell_command(&mut self, raw: &str) {
+    pub(crate) async fn execute_shell_command(&mut self, raw: &str) {
         let trimmed = raw.trim();
         let cmd_str = if trimmed == "!" {
             match &self.last_shell_cmd {
@@ -508,7 +508,7 @@ impl Editor {
 
     /// Jumps to 1-based line `one_based` (clamped to `1..=line_count`), placing cursors at
     /// first non-blank (or past Oil's concealed prefix) and recording the origin in the jumplist.
-    pub(super) fn goto_line_number(&mut self, one_based: usize) {
+    pub(crate) fn goto_line_number(&mut self, one_based: usize) {
         self.record_current_jump();
         let last_line = self.active().line_count().saturating_sub(1);
         let target_line = one_based.saturating_sub(1).min(last_line);
@@ -991,7 +991,7 @@ impl Editor {
 
     /// Sorts inclusive 0-based lines `start_line..=end_line` in the active buffer using `opts`
     /// as a single undoable transaction, preserving line endings and trailing newline.
-    pub(super) fn execute_sort_lines(
+    pub(crate) fn execute_sort_lines(
         &mut self,
         start_line: usize,
         end_line: usize,
@@ -1081,7 +1081,7 @@ impl Editor {
     /// `:w` / `:w!`: without `force`, refuses (with a `(y/n)` prompt) to clobber a file that
     /// changed on disk since it was read.
     /// Opens the extended command-line split buffer (`q:` or `<C-f>` in Ex mode).
-    pub(super) fn open_command_window(&mut self, initial: Option<&str>) {
+    pub(crate) fn open_command_window(&mut self, initial: Option<&str>) {
         if matches!(self.active().kind, BufferKind::CommandWindow) {
             self.status_message = "Already in command-line window".into();
             return;
@@ -1120,7 +1120,7 @@ impl Editor {
 
     /// Closes the extended command-line split buffer, restores the originating window/buffer,
     /// and returns the trimmed command text from the cursor's line.
-    pub(super) fn close_command_window(&mut self) -> Option<String> {
+    pub(crate) fn close_command_window(&mut self) -> Option<String> {
         if !matches!(self.active().kind, BufferKind::CommandWindow) {
             return None;
         }
@@ -1149,7 +1149,7 @@ impl Editor {
         Some(cmd_text)
     }
 
-    pub(super) fn substitute_search_options(&self, flags: &str) -> motion::SearchOptions {
+    pub(crate) fn substitute_search_options(&self, flags: &str) -> motion::SearchOptions {
         let mut opts = self.search_options();
         for ch in flags.chars() {
             match ch {
@@ -1168,7 +1168,7 @@ impl Editor {
     }
 
     /// Resolves an `ExRangeSpec` into an inclusive 0-based `(start_line, end_line)` pair in the active buffer.
-    pub(super) fn resolve_ex_range(&self, range: ExRangeSpec) -> Result<(usize, usize), String> {
+    pub(crate) fn resolve_ex_range(&self, range: ExRangeSpec) -> Result<(usize, usize), String> {
         let buf = self.active();
         let last_line = buf.line_count().saturating_sub(1);
         let cur_line = buf
@@ -1210,7 +1210,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn update_substitute_preview(&mut self) {
+    pub(crate) fn update_substitute_preview(&mut self) {
         let trimmed = self.cmd_input.trim_start();
         let Some(spec) = parse_substitute_cmd(trimmed) else {
             self.incsearch_matches.clear();
@@ -1258,7 +1258,7 @@ impl Editor {
             .collect();
     }
 
-    pub(super) fn execute_substitute(&mut self, spec: &SubstituteSpec) {
+    pub(crate) fn execute_substitute(&mut self, spec: &SubstituteSpec) {
         let Some(rep) = spec.replacement.as_deref() else {
             self.status_message = "Usage: :%s/pattern/replacement/g".into();
             return;
@@ -1322,7 +1322,7 @@ impl Editor {
         );
     }
 
-    pub(super) fn begin_incsearch(&mut self) {
+    pub(crate) fn begin_incsearch(&mut self) {
         let id = self.active_buffer;
         let buf = self.active();
         self.search_origin = Some(SearchOrigin {
@@ -1336,7 +1336,7 @@ impl Editor {
         self.incsearch_matches.clear();
     }
 
-    pub(super) fn restore_search_origin(&mut self, origin: &SearchOrigin) {
+    pub(crate) fn restore_search_origin(&mut self, origin: &SearchOrigin) {
         if let Some(buf) = self.buffers.get_mut(&origin.buffer) {
             buf.cursors = origin.cursors.clone();
             buf.scroll_line = origin.scroll_line;
@@ -1346,14 +1346,14 @@ impl Editor {
         }
     }
 
-    pub(super) fn cancel_incsearch(&mut self) {
+    pub(crate) fn cancel_incsearch(&mut self) {
         self.incsearch_matches.clear();
         if let Some(origin) = self.search_origin.take() {
             self.restore_search_origin(&origin);
         }
     }
 
-    pub(super) fn search_options(&self) -> motion::SearchOptions {
+    pub(crate) fn search_options(&self) -> motion::SearchOptions {
         motion::SearchOptions {
             ignore_case: self.config.ignorecase,
             smart_case: self.config.smartcase,
@@ -1361,7 +1361,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn update_incsearch(&mut self, forward: bool) {
+    pub(crate) fn update_incsearch(&mut self, forward: bool) {
         self.incsearch_matches.clear();
         if self.cmd_input.is_empty() {
             if let Some(origin) = self.search_origin.clone() {
@@ -1424,7 +1424,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn confirm_incsearch(&mut self, input: String, forward: bool) {
+    pub(crate) fn confirm_incsearch(&mut self, input: String, forward: bool) {
         let origin = self.search_origin.take();
         self.incsearch_matches.clear();
         if input.is_empty() {
@@ -1442,7 +1442,7 @@ impl Editor {
         self.search_next(forward);
     }
 
-    pub(super) fn search_next(&mut self, forward: bool) {
+    pub(crate) fn search_next(&mut self, forward: bool) {
         if self.last_search.is_empty() {
             return;
         }
@@ -1485,7 +1485,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn search_word_under_cursor(&mut self, forward: bool) {
+    pub(crate) fn search_word_under_cursor(&mut self, forward: bool) {
         let buf = self.active();
         if let Some((s, e)) = motion::word_range_at(&buf.rope, buf.cursors.primary().head, false) {
             let word = buf.rope.slice(s..e).to_string();
@@ -1498,7 +1498,7 @@ impl Editor {
 
 /// Deletes the previous word (or punctuation run) backward from `s`,
 /// matching Neovim/readline `<C-w>` / `<C-BS>` behavior.
-pub(super) fn delete_last_word_in_string(s: &mut String) {
+pub(crate) fn delete_last_word_in_string(s: &mut String) {
     while s.chars().last().is_some_and(|c| c.is_whitespace()) {
         s.pop();
     }
@@ -1543,7 +1543,7 @@ pub(crate) enum ExRangeSpec {
     Span(ExLineAddrSpec, ExLineAddrSpec),
 }
 
-pub(super) fn parse_ex_line_addr(input: &str) -> Option<(ExLineAddrSpec, &str)> {
+pub(crate) fn parse_ex_line_addr(input: &str) -> Option<(ExLineAddrSpec, &str)> {
     let s = input.trim_start();
     let (base, mut rest) = if let Some(r) = s.strip_prefix("'<") {
         (ExLineBase::VisualStart, r)
@@ -1613,14 +1613,14 @@ pub(crate) fn split_ex_range(input: &str) -> (Option<ExRangeSpec>, &str) {
     (Some(ExRangeSpec::Single(first)), after_ws)
 }
 
-pub(super) struct SubstituteSpec {
+pub(crate) struct SubstituteSpec {
     range: Option<ExRangeSpec>,
     pattern: String,
     replacement: Option<String>,
     flags: String,
 }
 
-pub(super) fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
+pub(crate) fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
     let (range, after_range) = split_ex_range(input);
     let rest = after_range.strip_prefix('s')?;
     let mut chars = rest.chars();
@@ -1665,7 +1665,7 @@ pub(super) fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
     })
 }
 
-pub(super) fn parse_sort_flags(flags: &str, reverse: bool) -> Result<motion::SortOptions, String> {
+pub(crate) fn parse_sort_flags(flags: &str, reverse: bool) -> Result<motion::SortOptions, String> {
     let mut opts = motion::SortOptions {
         reverse,
         ..Default::default()
@@ -1689,11 +1689,11 @@ pub(super) fn parse_sort_flags(flags: &str, reverse: bool) -> Result<motion::Sor
     Ok(opts)
 }
 
-pub(super) fn normalize_filetype(raw: &str) -> String {
+pub(crate) fn normalize_filetype(raw: &str) -> String {
     vee_core::normalize_language_id(raw).into_owned()
 }
 
-pub(super) fn shell_quote_path(path: &Path) -> String {
+pub(crate) fn shell_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     #[cfg(windows)]
     {

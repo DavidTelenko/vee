@@ -1,4 +1,4 @@
-use super::*;
+use crate::editor::*;
 
 impl Editor {
     /// Opens an `oil.nvim`-style directory buffer.
@@ -85,7 +85,7 @@ impl Editor {
     /// Force-refreshes an oil buffer from disk (discarding unsaved buffer edits).
     /// When the buffer is already clean and the rendered listing is unchanged, avoids
     /// mutating the buffer rope, cursors, or highlight cache.
-    pub(super) fn refresh_oil_buffer(&mut self, id: BufferId) -> Result<bool, String> {
+    pub(crate) fn refresh_oil_buffer(&mut self, id: BufferId) -> Result<bool, String> {
         let Some((dir, show_hidden, selected_name)) = self.oil_views.get(&id).map(|v| {
             let selected = self.buffers.get(&id).and_then(|b| {
                 let head = b.cursors.primary().head.min(b.rope.len_chars());
@@ -143,7 +143,7 @@ impl Editor {
     }
 
     /// Refreshes a single non-archive Oil buffer if it has no unsaved edits.
-    pub(super) fn refresh_clean_oil_buffer(&mut self, id: BufferId) {
+    pub(crate) fn refresh_clean_oil_buffer(&mut self, id: BufferId) {
         if self.oil_views.contains_key(&id)
             && !self.archive_views.contains_key(&id)
             && self.buffers.get(&id).is_some_and(|b| !b.dirty)
@@ -156,7 +156,7 @@ impl Editor {
     /// On periodic ticks (`force_check == false`), uses one `stat` per open oil buffer;
     /// on explicit checks (`FocusGained` / `:checktime`), also re-checks the active clean
     /// oil buffer to catch changes within the same filesystem mtime tick.
-    pub(super) fn check_external_oil_modifications(&mut self, force_check: bool) {
+    pub(crate) fn check_external_oil_modifications(&mut self, force_check: bool) {
         let candidates: Vec<(BufferId, PathBuf)> = self
             .oil_views
             .iter()
@@ -184,7 +184,7 @@ impl Editor {
     }
 
     /// Refreshes any open clean Oil buffer showing the parent directory of `path`.
-    pub(super) fn refresh_clean_oil_buffers_for_parent(&mut self, path: &Path) {
+    pub(crate) fn refresh_clean_oil_buffers_for_parent(&mut self, path: &Path) {
         let Some(parent) = path.parent() else {
             return;
         };
@@ -214,7 +214,7 @@ impl Editor {
 
     /// Updates open file and oil buffers whose paths were affected by `FsOp::Rename`
     /// (mirrors `oil.nvim/lua/oil/util.lua:update_moved_buffers`).
-    pub(super) fn update_moved_buffers(&mut self, ops: &[FsOp]) {
+    pub(crate) fn update_moved_buffers(&mut self, ops: &[FsOp]) {
         for op in ops {
             let FsOp::Rename { from, to } = op else {
                 continue;
@@ -277,7 +277,7 @@ impl Editor {
 
     /// Returns `true` if `candidate` matches `target` or (when `include_descendants` is true)
     /// lies underneath `target`, checking both raw and lexically normalized forms.
-    pub(super) fn path_matches_deleted(
+    pub(crate) fn path_matches_deleted(
         candidate: &Path,
         deleted_forms: &[PathBuf],
         include_descendants: bool,
@@ -293,7 +293,7 @@ impl Editor {
 
     /// Closes and purges open file, directory Oil, and archive Oil buffers for entries
     /// deleted by `FsOp::Delete` so `Alt+o`/`Ctrl+o` can never revisit dead buffers.
-    pub(super) fn remove_deleted_buffers(&mut self, ops: &[FsOp]) {
+    pub(crate) fn remove_deleted_buffers(&mut self, ops: &[FsOp]) {
         let mut to_remove: Vec<BufferId> = Vec::new();
         for op in ops {
             let FsOp::Delete { path, is_dir } = op else {
@@ -337,7 +337,7 @@ impl Editor {
     }
 
     /// Refreshes all open oil buffers from disk and marks them clean (mirrors `rerender_all_oil_buffers`).
-    pub(super) fn refresh_all_oil_buffers(&mut self) {
+    pub(crate) fn refresh_all_oil_buffers(&mut self) {
         let oil_ids: Vec<BufferId> = self
             .oil_views
             .keys()
@@ -350,7 +350,7 @@ impl Editor {
         self.clamp_oil_cursors();
     }
 
-    pub(super) fn show_oil_help(&mut self) {
+    pub(crate) fn show_oil_help(&mut self) {
         self.set_popup_overlay(
             "oil.nvim Help",
             vec![
@@ -369,7 +369,7 @@ impl Editor {
         );
     }
 
-    pub(super) async fn oil_select_at_cursor(&mut self, split: Option<SplitDirection>) {
+    pub(crate) async fn oil_select_at_cursor(&mut self, split: Option<SplitDirection>) {
         let id = self.active_buffer;
         let line = self
             .active()
@@ -481,7 +481,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn open_archive_view(&mut self, view: vee_oil::ArchiveView) {
+    pub(crate) fn open_archive_view(&mut self, view: vee_oil::ArchiveView) {
         let text = view.render_buffer_text();
         let virtual_path = if view.inner_dir.is_empty() {
             view.archive_path.clone()
@@ -496,7 +496,7 @@ impl Editor {
         self.status_message = format!("archive: {label} (l/<CR>=open, h/-=up)");
     }
 
-    pub(super) fn oil_unpack_at_cursor(&mut self) {
+    pub(crate) fn oil_unpack_at_cursor(&mut self) {
         let id = self.active_buffer;
         if self.archive_views.contains_key(&id) {
             let Some(aview) = self.archive_views.get(&id).cloned() else {
@@ -558,7 +558,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn oil_archive_at_cursor(&mut self, format_arg: Option<&str>) {
+    pub(crate) fn oil_archive_at_cursor(&mut self, format_arg: Option<&str>) {
         let id = self.active_buffer;
         if self.archive_views.contains_key(&id) {
             self.status_message = "oil: already inside an archive".into();
@@ -619,7 +619,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn open_oil_parent_of_active(&mut self) {
+    pub(crate) fn open_oil_parent_of_active(&mut self) {
         if let Some(aview) = self.archive_views.get(&self.active_buffer).cloned() {
             if let Some(parent_inner) = aview.parent_inner_dir() {
                 let next = aview.navigate(&parent_inner);
@@ -673,7 +673,7 @@ impl Editor {
     }
 
     /// Returns the character length of an oil entry ID prefix (`/001 `) on `line_idx`, or `0`.
-    pub(super) fn oil_line_prefix_len(rope: &ropey::Rope, line_idx: usize) -> usize {
+    pub(crate) fn oil_line_prefix_len(rope: &ropey::Rope, line_idx: usize) -> usize {
         if line_idx >= rope.len_lines() {
             return 0;
         }
@@ -695,7 +695,7 @@ impl Editor {
 
     /// Moves cursor vertically in an oil buffer while preserving visible column across lines
     /// that may have different concealed `/NNN ` prefix lengths (`../`, `/001 file`, `new_file`).
-    pub(super) fn oil_move_to_line(
+    pub(crate) fn oil_move_to_line(
         rope: &ropey::Rope,
         head: usize,
         target_line: usize,
@@ -717,7 +717,7 @@ impl Editor {
         (target_min + desired).min(target_max)
     }
 
-    pub(super) fn oil_move_down(
+    pub(crate) fn oil_move_down(
         rope: &ropey::Rope,
         head: usize,
         count: usize,
@@ -734,7 +734,7 @@ impl Editor {
         )
     }
 
-    pub(super) fn oil_move_up(
+    pub(crate) fn oil_move_up(
         rope: &ropey::Rope,
         head: usize,
         count: usize,
@@ -754,7 +754,7 @@ impl Editor {
     /// In oil buffers, starting a backward word motion from the first visible character of a line
     /// rewinds to `line_start` so the motion crosses cleanly to the previous line instead of
     /// getting trapped inside the concealed `/NNN ` prefix.
-    pub(super) fn oil_backward_word_start(rope: &ropey::Rope, is_oil: bool, head: usize) -> usize {
+    pub(crate) fn oil_backward_word_start(rope: &ropey::Rope, is_oil: bool, head: usize) -> usize {
         if !is_oil {
             return head;
         }
@@ -770,7 +770,7 @@ impl Editor {
 
     /// In oil buffers, if a forward word-end motion (`e`/`E`) lands inside the concealed `/NNN `
     /// prefix on a new line, advance to the end of the first visible word on that line.
-    pub(super) fn oil_adjust_word_end_forward(
+    pub(crate) fn oil_adjust_word_end_forward(
         rope: &ropey::Rope,
         is_oil: bool,
         pos: usize,
@@ -797,7 +797,7 @@ impl Editor {
 
     /// Runs `find_char_on_line_ex` while ignoring matches inside the concealed `/NNN ` prefix.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn oil_find_char_on_line(
+    pub(crate) fn oil_find_char_on_line(
         rope: &ropey::Rope,
         is_oil: bool,
         head: usize,
@@ -819,13 +819,13 @@ impl Editor {
     }
 
     /// Returns `true` if `kind` uses concealed `/<digits> ` line ID prefixes (`Oil` and `Quickfix`).
-    pub(super) fn has_concealed_id_prefix(kind: &BufferKind) -> bool {
+    pub(crate) fn has_concealed_id_prefix(kind: &BufferKind) -> bool {
         matches!(kind, BufferKind::Oil(_) | BufferKind::Quickfix)
     }
 
     /// Keeps cursors out of the concealed `/001 ` ID prefix in oil and quickfix buffers,
     /// while preserving `sticky_col` so vertical navigation matches normal buffers.
-    pub(super) fn clamp_oil_cursors(&mut self) {
+    pub(crate) fn clamp_oil_cursors(&mut self) {
         if !Self::has_concealed_id_prefix(&self.active().kind) {
             return;
         }

@@ -4,7 +4,7 @@ impl Editor {
     /// Computes how many characters `<Backspace>` in Insert mode should delete:
     /// when `soft_tab_w > 1` and the character immediately before `head` is a space,
     /// deletes consecutive spaces back to the previous tab stop (matching Neovim's `softtabstop`).
-    pub(super) fn soft_tab_backspace_len(
+    pub(crate) fn soft_tab_backspace_len(
         rope: &ropey::Rope,
         head: usize,
         line_start: usize,
@@ -27,7 +27,7 @@ impl Editor {
         del.max(1)
     }
 
-    pub(super) async fn handle_insert_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_insert_key(&mut self, key: KeyEvent) {
         if let Pending::SurroundInsert { linewise } = self.pending.clone() {
             self.pending = Pending::None;
             if let KeyCode::Char(ch) = key.code {
@@ -47,7 +47,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn leave_insert_mode(&mut self) {
+    pub(crate) fn leave_insert_mode(&mut self) {
         self.active_mut().end_undo_group();
         self.mode = Mode::Normal;
         self.finish_edit_recording();
@@ -58,12 +58,12 @@ impl Editor {
         self.clamp_normal_cursors();
     }
 
-    pub(super) async fn insert_backspace_at_cursors(&mut self) {
+    pub(crate) async fn insert_backspace_at_cursors(&mut self) {
         let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
         let pair_tx = if self.autopairs_active() && self.config.autopairs.map_bs {
             let rope = &self.active().rope;
             let cursors = self.active().cursors.cursors();
-            crate::autopairs::plan_backspace_pair(rope, cursors, |line| {
+            crate::features::autopairs::plan_backspace_pair(rope, cursors, |line| {
                 if is_oil {
                     let prefix = Self::oil_line_prefix_len(rope, line);
                     if prefix > 0 {
@@ -82,7 +82,8 @@ impl Editor {
             self.apply_tx(tx, "autopair backspace", Assoc::Before);
         } else {
             let rope = &self.active().rope;
-            let indent_unit = crate::autopairs::detect_indent_unit(rope, self.config.tab_size);
+            let indent_unit =
+                crate::features::autopairs::detect_indent_unit(rope, self.config.tab_size);
             let soft_tab_w = if indent_unit == "\t" {
                 1
             } else {
@@ -128,7 +129,7 @@ impl Editor {
         }
     }
 
-    pub(super) async fn insert_delete_at_cursors(&mut self) {
+    pub(crate) async fn insert_delete_at_cursors(&mut self) {
         let changes: Vec<Change> = self
             .active()
             .cursors
@@ -146,12 +147,12 @@ impl Editor {
         self.apply_tx(Transaction::from_changes(changes), "delete", Assoc::Before);
     }
 
-    pub(super) fn insert_tab_at_cursors(&mut self) {
+    pub(crate) fn insert_tab_at_cursors(&mut self) {
         let spaces = " ".repeat(self.config.tab_size);
         self.insert_text_at_all_cursors(&spaces);
     }
 
-    pub(super) async fn insert_literal_char(&mut self, c: char) {
+    pub(crate) async fn insert_literal_char(&mut self, c: char) {
         let autotag_plan = if c == '>' && self.autotag_active() {
             let id = self.active_buffer;
             let buf = self.active();
@@ -168,7 +169,7 @@ impl Editor {
                         .is_some_and(|e| {
                             e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx")
                         });
-            crate::autopairs::plan_autotag_close(
+            crate::features::autopairs::plan_autotag_close(
                 &rope,
                 &cursors,
                 is_html,
@@ -191,12 +192,13 @@ impl Editor {
             let rope = self.active().rope.clone();
             let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
             let cfg = self.config.autopairs.clone();
-            let plan = crate::autopairs::plan_char_input(&rope, &cursors, c, &cfg, |char_pos| {
-                let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
-                self.syntax_states
-                    .get(&id)
-                    .is_some_and(|st| st.is_in_string_or_comment(byte_pos))
-            });
+            let plan =
+                crate::features::autopairs::plan_char_input(&rope, &cursors, c, &cfg, |char_pos| {
+                    let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
+                    self.syntax_states
+                        .get(&id)
+                        .is_some_and(|st| st.is_in_string_or_comment(byte_pos))
+                });
             self.apply_autopair_plan(plan, "insert");
         } else {
             let s = c.to_string();
@@ -211,7 +213,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn insert_text_at_all_cursors(&mut self, text: &str) {
+    pub(crate) fn insert_text_at_all_cursors(&mut self, text: &str) {
         let changes: Vec<Change> = self
             .active()
             .cursors
@@ -222,7 +224,7 @@ impl Editor {
         self.apply_tx(Transaction::from_changes(changes), "insert", Assoc::After);
     }
 
-    pub(super) fn handle_replace_key(&mut self, key: KeyEvent) {
+    pub(crate) fn handle_replace_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
@@ -271,7 +273,7 @@ impl Editor {
         // Immediately evaluate fast local sources (`path`, `buffer`)
         let (items, prefix) = {
             let buf = self.active();
-            let ctx = crate::cmp::CompletionContext {
+            let ctx = crate::features::cmp::CompletionContext {
                 rope: &buf.rope,
                 buffer_kind: &buf.kind,
                 workspace_root: &self.workspace_root,
@@ -283,15 +285,15 @@ impl Editor {
                 spell_items: &[],
             };
             (
-                crate::cmp::collect_completions(&self.config.cmp, &ctx),
-                crate::cmp::active_completion_prefix(&buf.rope, line, col),
+                crate::features::cmp::collect_completions(&self.config.cmp, &ctx),
+                crate::features::cmp::active_completion_prefix(&buf.rope, line, col),
             )
         };
 
         if items.is_empty() {
             self.cmp = None;
         } else {
-            let mut next = crate::cmp::CmpState::new(items, prefix, line, col);
+            let mut next = crate::features::cmp::CmpState::new(items, prefix, line, col);
             if let Some(prev) = &self.cmp
                 && prev.anchor_line == line
                 && prev.anchor_col <= col
@@ -319,9 +321,10 @@ impl Editor {
         let spell_min_kw = spell_source
             .and_then(|s| s.keyword_length)
             .unwrap_or(self.config.cmp.min_keyword_length);
-        let word_len = crate::cmp::active_completion_prefix(&self.active().rope, line, col)
-            .chars()
-            .count();
+        let word_len =
+            crate::features::cmp::active_completion_prefix(&self.active().rope, line, col)
+                .chars()
+                .count();
 
         if (lsp_enabled || spell_enabled)
             && let Some(path) = self.active().kind.file_path().map(PathBuf::from)
@@ -373,14 +376,14 @@ impl Editor {
         }
     }
 
-    pub(super) fn autopairs_active(&self) -> bool {
+    pub(crate) fn autopairs_active(&self) -> bool {
         self.config.autopairs.enabled
             && !(self.config.autopairs.disable_in_oil
                 && matches!(self.active().kind, BufferKind::Oil(_)))
     }
 
     /// Returns `true` when `[autotag]` is enabled and applies to the active buffer's language/path.
-    pub(super) fn autotag_active(&self) -> bool {
+    pub(crate) fn autotag_active(&self) -> bool {
         let buf = self.active();
         if buf.readonly || matches!(buf.kind, BufferKind::Oil(_)) {
             return false;
@@ -390,7 +393,7 @@ impl Editor {
             .applies_to(buf.language.as_deref(), buf.kind.file_path())
     }
 
-    pub(super) fn insert_newline_at_cursors(&mut self, label: &str) {
+    pub(crate) fn insert_newline_at_cursors(&mut self, label: &str) {
         if self.autopairs_active() && self.config.autopairs.map_cr {
             let id = self.active_buffer;
             let rope = self.active().rope.clone();
@@ -398,7 +401,7 @@ impl Editor {
             let tab_size = self.config.tab_size;
             let check_ts = self.config.autopairs.check_ts;
             let language = self.active().language.clone();
-            let plan = crate::autopairs::plan_enter(
+            let plan = crate::features::autopairs::plan_enter(
                 &rope,
                 &cursors,
                 tab_size,
@@ -419,9 +422,9 @@ impl Editor {
         }
     }
 
-    pub(super) fn apply_autopair_plan(
+    pub(crate) fn apply_autopair_plan(
         &mut self,
-        plan: crate::autopairs::AutopairEditPlan,
+        plan: crate::features::autopairs::AutopairEditPlan,
         label: &str,
     ) {
         let primary_idx = self.active().cursors.primary_index();
@@ -442,7 +445,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn replace_cmp_text(&mut self, replace_len: usize, text: &str) {
+    pub(crate) fn replace_cmp_text(&mut self, replace_len: usize, text: &str) {
         let changes: Vec<Change> = self
             .active()
             .cursors
@@ -456,7 +459,7 @@ impl Editor {
         self.apply_tx(Transaction::from_changes(changes), "complete", Assoc::After);
     }
 
-    pub(super) async fn finish_cmp_confirm(&mut self, item: &crate::cmp::CompletionItem) {
+    pub(crate) async fn finish_cmp_confirm(&mut self, item: &crate::features::cmp::CompletionItem) {
         // `nvim-autopairs` cmp integration: append `()` after callable LSP completions
         let is_callable = item.source == "lsp"
             && (matches!(
@@ -484,7 +487,10 @@ impl Editor {
                 .and_then(|c| (c.head < rope.len_chars()).then(|| rope.char(c.head)))
                 == Some('(');
             if !next_is_paren {
-                let plan = crate::autopairs::plan_char_input(&rope, &cursors, '(', &cfg, |_| false);
+                let plan =
+                    crate::features::autopairs::plan_char_input(&rope, &cursors, '(', &cfg, |_| {
+                        false
+                    });
                 self.apply_autopair_plan(plan, "autopair cmp");
             }
         }
@@ -498,7 +504,7 @@ impl Editor {
     // Helpers
     // ========================================================================
 
-    pub(super) fn delete_word_backward_insert(&mut self) {
+    pub(crate) fn delete_word_backward_insert(&mut self) {
         let buf = self.active();
         let is_oil = Self::has_concealed_id_prefix(&buf.kind);
         let changes: Vec<Change> = buf
@@ -535,7 +541,7 @@ impl Editor {
         );
     }
 
-    pub(super) fn delete_word_forward_insert(&mut self) {
+    pub(crate) fn delete_word_forward_insert(&mut self) {
         let buf = self.active();
         let len = buf.rope.len_chars();
         let changes: Vec<Change> = buf

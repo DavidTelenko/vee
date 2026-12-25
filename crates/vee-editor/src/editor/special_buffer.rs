@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crossterm::event::{KeyCode, KeyModifiers};
 use vee_core::{Buffer, BufferKind, BufferTraits, SpecialBufferType};
 
-use crate::keymap::{KeyCombo, KeyTrie, Keymaps};
+use crate::config::keymap::{KeyCombo, KeyTrie, Keymaps};
 
 /// Trait implemented by special (non-regular) buffer types that provide
 /// behavioral traits and config-driven contextual Normal/Visual keymap overlays.
@@ -72,7 +72,7 @@ pub struct SpecialBufferRegistry {
 
 impl SpecialBufferRegistry {
     pub fn new(leader: char) -> Self {
-        let defaults = crate::defaults::bundled_default_keys().compile(leader);
+        let defaults = crate::config::defaults::bundled_default_keys().compile(leader);
         Self::from_keymaps(&defaults)
     }
 
@@ -213,9 +213,9 @@ impl SpecialBufferRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::keymap::{KeyAction, KeysConfig, LookupResult};
     use crate::config::{EditorConfig, LanguagesConfig};
     use crate::editor::Editor;
-    use crate::keymap::{KeyAction, KeysConfig, LookupResult};
     use crossterm::event::KeyEvent;
     use tempfile::tempdir;
     use vee_core::{BufferId, Cursor};

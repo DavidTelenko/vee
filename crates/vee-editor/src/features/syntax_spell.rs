@@ -1,4 +1,4 @@
-use super::*;
+use crate::editor::*;
 
 impl Editor {
     /// Overrides the active buffer's filetype/language (`:set ft=<lang>` / `:setf <lang>`),
@@ -63,7 +63,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn build_treesitter_picker_items(&self, specs: &[ParserSpec]) -> Vec<PickerItem> {
+    pub(crate) fn build_treesitter_picker_items(&self, specs: &[ParserSpec]) -> Vec<PickerItem> {
         let parser_dir = vee_syntax::default_parser_install_dir();
         let query_dir = vee_syntax::default_query_install_dir();
         specs
@@ -135,7 +135,7 @@ impl Editor {
             .collect()
     }
 
-    pub(super) fn execute_treesitter_ex_command(&mut self, arg: &str) {
+    pub(crate) fn execute_treesitter_ex_command(&mut self, arg: &str) {
         let mut parts = arg.split_whitespace();
         match parts.next() {
             None => self.open_treesitter_picker(),
@@ -181,7 +181,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn refresh_treesitter_catalog(&mut self, open_picker_if_active: bool) {
+    pub(crate) fn refresh_treesitter_catalog(&mut self, open_picker_if_active: bool) {
         if self.ts_catalog_loading {
             return;
         }
@@ -388,7 +388,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn reload_syntax_for_language(&mut self, lang: &str) -> usize {
+    pub(crate) fn reload_syntax_for_language(&mut self, lang: &str) -> usize {
         self.syntax_registry.enable_and_reload(lang);
         let matching_ids: Vec<BufferId> = self
             .buffers
@@ -411,7 +411,7 @@ impl Editor {
         parsed_count
     }
 
-    pub(super) fn poll_treesitter_events(&mut self) {
+    pub(crate) fn poll_treesitter_events(&mut self) {
         while let Ok(ev) = self.ts_event_rx.try_recv() {
             match ev {
                 TreeSitterAsyncEvent::CatalogLoaded {
@@ -502,7 +502,7 @@ impl Editor {
     // Standalone CSpell Dictionary Manager (`:spell`)
     // ========================================================================
 
-    pub(super) fn build_spell_picker_items(&self, specs: &[DictSpec]) -> Vec<PickerItem> {
+    pub(crate) fn build_spell_picker_items(&self, specs: &[DictSpec]) -> Vec<PickerItem> {
         let install_dir = self.config.spell.effective_install_dir();
         let search_dirs = self.config.spell.effective_search_dirs();
         let installed = vee_spell::discover_installed_dictionaries(&search_dirs);
@@ -586,7 +586,7 @@ impl Editor {
             .collect()
     }
 
-    pub(super) fn execute_spell_ex_command(&mut self, arg: &str) {
+    pub(crate) fn execute_spell_ex_command(&mut self, arg: &str) {
         let mut parts = arg.split_whitespace();
         match parts.next() {
             None => self.open_spell_picker(false),
@@ -647,7 +647,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn refresh_spell_catalog(&mut self, open_picker_if_active: bool) {
+    pub(crate) fn refresh_spell_catalog(&mut self, open_picker_if_active: bool) {
         if self.spell_catalog_loading {
             return;
         }
@@ -796,7 +796,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn restart_spell_lsp(&mut self) {
+    pub(crate) fn restart_spell_lsp(&mut self) {
         let sid = "vee-spell";
         self.local_spell_engine = None;
         self.lsp_clients.remove(sid);
@@ -815,7 +815,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn poll_spell_events(&mut self) {
+    pub(crate) fn poll_spell_events(&mut self) {
         while let Ok(ev) = self.spell_event_rx.try_recv() {
             match ev {
                 SpellAsyncEvent::CatalogLoaded {

@@ -19,10 +19,10 @@ use vee_git::{
 };
 use vee_ui::CmdSuggestion;
 
-use crate::window::{FocusDir, SplitDirection, SplitPlacement};
+use crate::editor::window::{FocusDir, SplitDirection, SplitPlacement};
 
+use crate::config::keymap::FugitiveAction;
 use crate::editor::{CmdKind, Editor, Mode};
-use crate::keymap::FugitiveAction;
 
 /// Default height ratio for the top Git Fugitive status split (48% of screen).
 const FUGITIVE_SPLIT_RATIO: f32 = 0.48;

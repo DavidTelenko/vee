@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tempfile::tempdir;
 use vee_core::BufferKind;
+use vee_editor::config::keymap::KeysConfig;
 use vee_editor::config::{EditorConfig, LanguagesConfig};
 use vee_editor::editor::Editor;
-use vee_editor::keymap::KeysConfig;
 
 fn key(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
