@@ -178,3 +178,7 @@
 - [x] Implement quick list (https://github.com/cbochs/grapple.nvim plugin). Save this list per branch, check out local plugin code before implementing.
 - [x] hop: it offsets all symbols in the browser.
 - [x] implement autopairs plugin like in neovim, add additional feature, when you press enter in brackets or in treesitter block context automatically insert relevant spacer (spaces or tabs depending on the current file formatting)
+
+## Spell
+
+- [x] feat(spell): implement CSpell high-impact parity (JSONC support, whole-word-first lookup, built-in & language-aware noise filters, random-string heuristic, file-wide inline directives, `:spell install default` bundle) and `cspell.json` / `cspell-ext.json` config parity (`dictionaries` enable/disable, `ignorePaths`, `ignoreRegExpList`, `patterns`, `languageSettings`, `minWordLength`, default lockfile/minified skipping, and per-file problem caps).

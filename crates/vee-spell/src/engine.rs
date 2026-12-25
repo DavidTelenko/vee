@@ -1,11 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::CspellProjectConfig;
 use crate::manager::{InstalledDictionary, discover_installed_dictionaries, normalize_dict_id};
-use crate::tokenizer::tokenize_document;
+use crate::tokenizer::{
+    DEFAULT_MIN_RANDOM_LENGTH, TokenizeOptions, WordSpan, tokenize_document_groups,
+};
 use crate::trie::{LookupResult, Trie};
+
+/// CSpell default cap on total spelling diagnostics emitted for a single document.
+pub const DEFAULT_MAX_NUMBER_OF_PROBLEMS: usize = 100;
+/// CSpell default cap on repeated diagnostics for the same misspelled word in a single document.
+pub const DEFAULT_MAX_DUPLICATE_PROBLEMS: usize = 5;
 
 /// Diagnostic severity level emitted by `vee-spell`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,14 +79,15 @@ pub struct SpellIssue {
     pub is_forbidden: bool,
 }
 
-struct LoadedDictionary {
-    name: String,
+struct LoadedDictEntry {
+    name_norm: String,
     language_ids: Vec<String>,
-    tries: Vec<Trie>,
+    default_enabled: bool,
+    trie: Trie,
 }
 
-impl LoadedDictionary {
-    fn applies_to(&self, language_id: Option<&str>) -> bool {
+impl LoadedDictEntry {
+    fn applies_to_language(&self, language_id: Option<&str>) -> bool {
         if self.language_ids.is_empty() || self.language_ids.iter().any(|l| l == "*") {
             return true;
         }
@@ -91,6 +99,12 @@ impl LoadedDictionary {
             .iter()
             .any(|l| l.eq_ignore_ascii_case(&lang_lower))
     }
+}
+
+struct LoadedDictionary {
+    name: String,
+    name_norm: String,
+    entries: Vec<LoadedDictEntry>,
 }
 
 /// In-memory spell-checking engine backed by loaded CSpell dictionaries,
@@ -145,14 +159,24 @@ impl SpellEngine {
 
     /// Creates an engine directly from in-memory tries (useful for tests).
     pub fn from_tries(tries: Vec<Trie>, options: SpellOptions) -> Self {
+        let entries = tries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, trie)| LoadedDictEntry {
+                name_norm: format!("memory_{idx}"),
+                language_ids: vec!["*".into()],
+                default_enabled: true,
+                trie,
+            })
+            .collect();
         Self {
             options,
             project_config: CspellProjectConfig::default(),
             workspace_root: None,
             dictionaries: vec![LoadedDictionary {
                 name: "memory".into(),
-                language_ids: vec!["*".into()],
-                tries,
+                name_norm: "memory".into(),
+                entries,
             }],
             user_words: HashSet::new(),
         }
@@ -180,8 +204,53 @@ impl SpellEngine {
         }
     }
 
+    fn dict_overrides(&self, language_id: Option<&str>) -> (HashSet<String>, HashSet<String>) {
+        let mut enabled = HashSet::new();
+        let mut disabled = HashSet::new();
+        for raw in self.project_config.effective_dictionaries(language_id) {
+            let trimmed = raw.trim();
+            if let Some(neg) = trimmed.strip_prefix('!') {
+                let norm = normalize_dict_id(neg);
+                enabled.remove(&norm);
+                disabled.insert(norm);
+            } else if !trimmed.is_empty() {
+                let norm = normalize_dict_id(trimmed);
+                disabled.remove(&norm);
+                enabled.insert(norm);
+            }
+        }
+        (enabled, disabled)
+    }
+
+    fn is_entry_active(
+        pkg_norm: &str,
+        entry: &LoadedDictEntry,
+        language_id: Option<&str>,
+        enabled_overrides: &HashSet<String>,
+        disabled_overrides: &HashSet<String>,
+    ) -> bool {
+        if disabled_overrides.contains(&entry.name_norm) || disabled_overrides.contains(pkg_norm) {
+            return false;
+        }
+        if enabled_overrides.contains(&entry.name_norm) || enabled_overrides.contains(pkg_norm) {
+            return true;
+        }
+        entry.default_enabled && entry.applies_to_language(language_id)
+    }
+
     /// Checks a single word against all dictionaries active for `language_id`.
     pub fn check_word(&self, word: &str, language_id: Option<&str>) -> LookupResult {
+        let (enabled_overrides, disabled_overrides) = self.dict_overrides(language_id);
+        self.check_word_with_overrides(word, language_id, &enabled_overrides, &disabled_overrides)
+    }
+
+    fn check_word_with_overrides(
+        &self,
+        word: &str,
+        language_id: Option<&str>,
+        enabled_overrides: &HashSet<String>,
+        disabled_overrides: &HashSet<String>,
+    ) -> LookupResult {
         let lower = word.to_lowercase();
 
         if self.project_config.flag_words.contains(&lower) {
@@ -193,11 +262,17 @@ impl SpellEngine {
 
         let mut forbidden = false;
         for dict in &self.dictionaries {
-            if !dict.applies_to(language_id) {
-                continue;
-            }
-            for trie in &dict.tries {
-                match trie.lookup(word) {
+            for entry in &dict.entries {
+                if !Self::is_entry_active(
+                    &dict.name_norm,
+                    entry,
+                    language_id,
+                    enabled_overrides,
+                    disabled_overrides,
+                ) {
+                    continue;
+                }
+                match entry.trie.lookup(word) {
                     LookupResult::Valid => return LookupResult::Valid,
                     LookupResult::Forbidden => forbidden = true,
                     LookupResult::Unknown => {}
@@ -212,32 +287,141 @@ impl SpellEngine {
         }
     }
 
-    /// Checks an entire document and returns all spelling issues.
+    /// Checks an entire document (without a file path) and returns all spelling issues.
     /// If no dictionaries are loaded, returns an empty list (never false-positives everything).
     pub fn check_text(&self, text: &str, language_id: Option<&str>) -> Vec<SpellIssue> {
+        self.check_document(text, language_id, None)
+    }
+
+    /// Checks a document with full path-aware `ignorePaths`, default lockfile/minified skipping,
+    /// `cspell.json` `languageSettings`, `ignoreRegExpList`, whole-word-first lookup, and problem caps.
+    pub fn check_document(
+        &self,
+        text: &str,
+        language_id: Option<&str>,
+        file_path: Option<&Path>,
+    ) -> Vec<SpellIssue> {
         if self.dictionaries.is_empty() {
             return Vec::new();
         }
-        let tokens = tokenize_document(text, self.options.min_word_length);
-        let mut issues = Vec::new();
+        if !self.project_config.is_enabled_for_language(language_id) {
+            return Vec::new();
+        }
+        if let Some(path) = file_path
+            && self
+                .project_config
+                .should_ignore_path(path, self.workspace_root.as_deref())
+        {
+            return Vec::new();
+        }
 
-        for tok in tokens {
-            match self.check_word(&tok.word, language_id) {
-                LookupResult::Valid => {}
-                LookupResult::Forbidden => issues.push(SpellIssue {
-                    word: tok.word,
-                    line: tok.line,
-                    start_col: tok.start_col,
-                    end_col: tok.end_col,
-                    is_forbidden: true,
-                }),
-                LookupResult::Unknown => issues.push(SpellIssue {
-                    word: tok.word,
-                    line: tok.line,
-                    start_col: tok.start_col,
-                    end_col: tok.end_col,
-                    is_forbidden: false,
-                }),
+        let min_word_length = self
+            .project_config
+            .effective_min_word_length(language_id, self.options.min_word_length);
+        let ignore_random_strings = self.project_config.ignore_random_strings.unwrap_or(true);
+        let min_random_length = self
+            .project_config
+            .min_random_length
+            .unwrap_or(DEFAULT_MIN_RANDOM_LENGTH);
+        let max_problems = self
+            .project_config
+            .max_number_of_problems
+            .unwrap_or(DEFAULT_MAX_NUMBER_OF_PROBLEMS);
+        let max_duplicates = self
+            .project_config
+            .max_duplicate_problems
+            .unwrap_or(DEFAULT_MAX_DUPLICATE_PROBLEMS);
+        let extra_ignore_regexes = self.project_config.compiled_ignore_regexes(language_id);
+
+        let tok_opts = TokenizeOptions {
+            min_word_length,
+            language_id,
+            ignore_random_strings,
+            min_random_length,
+            extra_ignore_regexes: &extra_ignore_regexes,
+        };
+        let groups = tokenize_document_groups(text, &tok_opts);
+        let (enabled_overrides, disabled_overrides) = self.dict_overrides(language_id);
+
+        let mut issues = Vec::new();
+        let mut dup_counts: HashMap<String, usize> = HashMap::new();
+
+        let push_issue = |tok: WordSpan,
+                          is_forbidden: bool,
+                          issues: &mut Vec<SpellIssue>,
+                          dup_counts: &mut HashMap<String, usize>|
+         -> bool {
+            if max_problems > 0 && issues.len() >= max_problems {
+                return false;
+            }
+            if max_duplicates > 0 {
+                let count = dup_counts.entry(tok.word.to_lowercase()).or_insert(0);
+                if *count >= max_duplicates {
+                    return true;
+                }
+                *count += 1;
+            }
+            issues.push(SpellIssue {
+                word: tok.word,
+                line: tok.line,
+                start_col: tok.start_col,
+                end_col: tok.end_col,
+                is_forbidden,
+            });
+            true
+        };
+
+        for group in groups {
+            if max_problems > 0 && issues.len() >= max_problems {
+                break;
+            }
+
+            // Whole-word-first check (e.g. `PostgreSQL`, `macOS`, `cSpell`, `JavaScript`).
+            if let Some(full) = group.full {
+                match self.check_word_with_overrides(
+                    &full.word,
+                    language_id,
+                    &enabled_overrides,
+                    &disabled_overrides,
+                ) {
+                    LookupResult::Valid => continue,
+                    LookupResult::Forbidden => {
+                        if !push_issue(full, true, &mut issues, &mut dup_counts) {
+                            break;
+                        }
+                        continue;
+                    }
+                    LookupResult::Unknown => {
+                        if group.parts.is_empty() {
+                            if !push_issue(full, false, &mut issues, &mut dup_counts) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Fall back to camelCase/PascalCase sub-words.
+            for part in group.parts {
+                match self.check_word_with_overrides(
+                    &part.word,
+                    language_id,
+                    &enabled_overrides,
+                    &disabled_overrides,
+                ) {
+                    LookupResult::Valid => {}
+                    LookupResult::Forbidden => {
+                        if !push_issue(part, true, &mut issues, &mut dup_counts) {
+                            break;
+                        }
+                    }
+                    LookupResult::Unknown => {
+                        if !push_issue(part, false, &mut issues, &mut dup_counts) {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -250,14 +434,21 @@ impl SpellEngine {
             return Vec::new();
         }
         let max_dist = if word.chars().count() <= 4 { 1 } else { 2 };
+        let (enabled_overrides, disabled_overrides) = self.dict_overrides(language_id);
         let mut candidates: Vec<(usize, String)> = Vec::new();
 
         for dict in &self.dictionaries {
-            if !dict.applies_to(language_id) {
-                continue;
-            }
-            for trie in &dict.tries {
-                candidates.extend(trie.suggest(word, max_dist, limit));
+            for entry in &dict.entries {
+                if !Self::is_entry_active(
+                    &dict.name_norm,
+                    entry,
+                    language_id,
+                    &enabled_overrides,
+                    &disabled_overrides,
+                ) {
+                    continue;
+                }
+                candidates.extend(entry.trie.suggest(word, max_dist, limit));
             }
         }
 
@@ -277,30 +468,35 @@ impl SpellEngine {
 }
 
 fn load_installed_dict(inst: &InstalledDictionary) -> Option<LoadedDictionary> {
-    let mut tries = Vec::new();
-    for file in &inst.files {
-        match Trie::load_from_path(file) {
+    let mut entries = Vec::new();
+    for entry in &inst.entries {
+        match Trie::load_from_path(&entry.path) {
             Ok(trie) => {
                 if !trie.is_empty() {
-                    tries.push(trie);
+                    entries.push(LoadedDictEntry {
+                        name_norm: normalize_dict_id(&entry.name),
+                        language_ids: entry.language_ids.clone(),
+                        default_enabled: entry.default_enabled,
+                        trie,
+                    });
                 }
             }
             Err(err) => {
                 crate::log::log_error(format!(
                     "failed to load dictionary '{}' file {}: {err:#}",
                     inst.name,
-                    file.display()
+                    entry.path.display()
                 ));
             }
         }
     }
-    if tries.is_empty() {
+    if entries.is_empty() {
         return None;
     }
     Some(LoadedDictionary {
+        name_norm: normalize_dict_id(&inst.name),
         name: inst.name.clone(),
-        language_ids: inst.language_ids.clone(),
-        tries,
+        entries,
     })
 }
 

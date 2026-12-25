@@ -6,16 +6,21 @@ pub mod manager;
 pub mod tokenizer;
 pub mod trie;
 
-pub use config::{CspellProjectConfig, add_word_to_project_config, add_word_to_user_dict};
+pub use config::{
+    CspellProjectConfig, add_word_to_project_config, add_word_to_user_dict, strip_jsonc_comments,
+};
 pub use engine::{SpellEngine, SpellIssue, SpellOptions, SpellSeverity};
 pub use log::{default_log_path, log_error, log_info, log_warn};
 pub use manager::{
-    DEFAULT_DICTS_BRANCH, DEFAULT_DICTS_REPO, DictSpec, InstalledDictionary, SpellInstallEvent,
-    default_cache_dir, default_dict_install_dir, default_user_dict_path,
-    discover_installed_dictionaries, fetch_and_cache_catalog, install_dictionary,
-    load_cached_catalog, uninstall_dictionary, vee_data_dir,
+    DEFAULT_BUNDLE_DICTS, DEFAULT_DICTS_BRANCH, DEFAULT_DICTS_REPO, DictFileEntry, DictSpec,
+    InstalledDictionary, SpellInstallEvent, default_cache_dir, default_dict_install_dir,
+    default_user_dict_path, discover_installed_dictionaries, fetch_and_cache_catalog,
+    install_dictionary, load_cached_catalog, uninstall_dictionary, vee_data_dir,
 };
-pub use tokenizer::{WordSpan, tokenize_document};
+pub use tokenizer::{
+    TokenGroup, TokenizeOptions, WordSpan, is_random_string, tokenize_document,
+    tokenize_document_groups,
+};
 pub use trie::{LookupResult, Trie};
 
 use std::path::PathBuf;

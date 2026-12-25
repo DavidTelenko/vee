@@ -14,6 +14,7 @@ const CMD_ADD_PROJECT_WORD: &str = "vee-spell.addToProjectDictionary";
 
 struct OpenDocument {
     uri: String,
+    file_path: Option<PathBuf>,
     language_id: Option<String>,
     text: String,
     issues: Vec<SpellIssue>,
@@ -81,7 +82,9 @@ pub fn run_server_io<R: BufRead, W: Write>(
                         .get("languageId")
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    let issues = engine.check_text(text, lang_id.as_deref());
+                    let file_path = uri_to_file_path(uri);
+                    let issues =
+                        engine.check_document(text, lang_id.as_deref(), file_path.as_deref());
                     publish_diagnostics(
                         &mut writer,
                         uri,
@@ -92,6 +95,7 @@ pub fn run_server_io<R: BufRead, W: Write>(
                         uri.to_string(),
                         OpenDocument {
                             uri: uri.to_string(),
+                            file_path,
                             language_id: lang_id,
                             text: text.to_string(),
                             issues,
@@ -112,7 +116,12 @@ pub fn run_server_io<R: BufRead, W: Write>(
                         .and_then(Value::as_str)
                 {
                     let lang_id = docs.get(uri).and_then(|d| d.language_id.clone());
-                    let issues = engine.check_text(last_text, lang_id.as_deref());
+                    let file_path = docs
+                        .get(uri)
+                        .and_then(|d| d.file_path.clone())
+                        .or_else(|| uri_to_file_path(uri));
+                    let issues =
+                        engine.check_document(last_text, lang_id.as_deref(), file_path.as_deref());
                     publish_diagnostics(
                         &mut writer,
                         uri,
@@ -127,6 +136,7 @@ pub fn run_server_io<R: BufRead, W: Write>(
                             uri.to_string(),
                             OpenDocument {
                                 uri: uri.to_string(),
+                                file_path,
                                 language_id: lang_id,
                                 text: last_text.to_string(),
                                 issues,
@@ -144,7 +154,11 @@ pub fn run_server_io<R: BufRead, W: Write>(
                     if let Some(text) = msg.pointer("/params/text").and_then(Value::as_str) {
                         doc.text = text.to_string();
                     }
-                    doc.issues = engine.check_text(&doc.text, doc.language_id.as_deref());
+                    doc.issues = engine.check_document(
+                        &doc.text,
+                        doc.language_id.as_deref(),
+                        doc.file_path.as_deref(),
+                    );
                     publish_diagnostics(
                         &mut writer,
                         uri,
@@ -216,7 +230,11 @@ pub fn run_server_io<R: BufRead, W: Write>(
                     if changed {
                         let sev = engine.options.severity.lsp_code();
                         for doc in docs.values_mut() {
-                            doc.issues = engine.check_text(&doc.text, doc.language_id.as_deref());
+                            doc.issues = engine.check_document(
+                                &doc.text,
+                                doc.language_id.as_deref(),
+                                doc.file_path.as_deref(),
+                            );
                             publish_diagnostics(&mut writer, &doc.uri, &doc.issues, sev)?;
                         }
                     }
@@ -248,6 +266,10 @@ pub fn run_server_io<R: BufRead, W: Write>(
     }
 
     Ok(())
+}
+
+fn uri_to_file_path(uri: &str) -> Option<PathBuf> {
+    Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 fn extract_root_path(params: Option<&Value>) -> Option<PathBuf> {

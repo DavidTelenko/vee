@@ -440,3 +440,284 @@ fn spell_logger_writes_timestamped_lines_and_rotates() {
             .contains("[INFO] after rotation")
     );
 }
+
+#[test]
+fn jsonc_comments_and_cspell_ext_active_sub_dictionaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("software-terms");
+    std::fs::create_dir_all(pkg.join("dict")).unwrap();
+    std::fs::write(
+        pkg.join("cspell-ext.json"),
+        r#"{
+            // Line comment and URL inside string: "https://example.com"
+            "id": "software-terms",
+            /* Block comment */
+            "dictionaryDefinitions": [
+                { "name": "softwareTerms", "path": "./dict/softwareTerms.txt" },
+                { "name": "networking-terms", "path": "./dict/networkingTerms.txt" },
+            ],
+            "dictionaries": [
+                "softwareTerms",
+                // "networking-terms" is intentionally not enabled by default
+            ],
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("dict/softwareTerms.txt"),
+        "kubernetes\nterraform\n",
+    )
+    .unwrap();
+    std::fs::write(pkg.join("dict/networkingTerms.txt"), "vxlan\nbgpsec\n").unwrap();
+
+    let found = discover_installed_dictionaries(&[dir.path().to_path_buf()]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].entries.len(), 2);
+    assert!(found[0].entries[0].default_enabled);
+    assert!(!found[0].entries[1].default_enabled);
+
+    // Without cspell.json opt-in, softwareTerms is active and networking-terms is not.
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        None,
+    );
+    assert_eq!(engine.check_text("kubernetes terraform", None).len(), 0);
+    assert_eq!(engine.check_text("vxlan bgpsec", None).len(), 2);
+
+    // With cspell.json opting into `networking-terms` and disabling `softwareTerms`:
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ws.path().join("cspell.json"),
+        r#"{
+            // Project override
+            "dictionaries": ["networking-terms", "!softwareTerms"],
+        }"#,
+    )
+    .unwrap();
+    let engine_ws = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(ws.path().to_path_buf()),
+    );
+    assert_eq!(engine_ws.check_text("vxlan bgpsec", None).len(), 0);
+    assert_eq!(engine_ws.check_text("kubernetes", None).len(), 1);
+}
+
+#[test]
+fn whole_word_first_accepts_mixed_case_dictionary_terms() {
+    let trie = Trie::from_word_list("PostgreSQL\nmacOS\ncSpell\nJavaScript\nhello\n");
+    let engine = SpellEngine::from_tries(vec![trie], SpellOptions::default());
+
+    let issues = engine.check_text("PostgreSQL macOS cSpell JavaScript hello", None);
+    assert!(issues.is_empty(), "expected no issues, got: {issues:?}");
+
+    let typo_issues = engine.check_text("helloBadword", None);
+    assert_eq!(typo_issues.len(), 1);
+    assert_eq!(typo_issues[0].word, "Badword");
+}
+
+#[test]
+fn noise_filters_skip_uuids_hex_hashes_base64_random_repeated_and_acronyms() {
+    let trie = Trie::from_word_list(
+        "hello\nworld\ncolor\ntoken\ncommit\nlink\nunicode\nrand\nfiller\nplurals\nactual\n",
+    );
+    let engine = SpellEngine::from_tries(vec![trie], SpellOptions::default());
+
+    let doc = "\
+let id = \"550e8400-e29b-41d4-a716-446655440000\";
+let color = \"#ff00aa\";
+let commit = \"a1b2c3d4e5\";
+let link = \"[abcdef0]\";
+let unicode = \"U+1F600\";
+let sha = \"sha256-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789=\";
+let b64 = \"SGVsbG8gd29ybGQgMTIzNDU2Nzg5MCBhYmNkZWZnaGlqa2xtbm9w\";
+let rand = \"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2\";
+let filler = \"aaaa XXXXXX\";
+let plurals = \"URLs UUIDs APIs HTTPs LSPs\";
+let actual = \"speling\";
+";
+    let issues = engine.check_text(doc, Some("rust"));
+    let flagged: Vec<&str> = issues.iter().map(|i| i.word.as_str()).collect();
+    assert_eq!(flagged, vec!["speling"]);
+}
+
+#[test]
+fn language_aware_ignores_for_markdown_and_html() {
+    let trie = Trie::from_word_list("hello\nworld\nlink\ntext\n");
+    let engine = SpellEngine::from_tries(vec![trie], SpellOptions::default());
+
+    let md = "hello [link text](relative/typoo_path.md) [world][my_weird_ref] &nbsp; speling\n[my_weird_ref]: https://example.com/typoo\n";
+    let md_issues = engine.check_text(md, Some("markdown"));
+    let md_flagged: Vec<&str> = md_issues.iter().map(|i| i.word.as_str()).collect();
+    assert_eq!(md_flagged, vec!["speling"]);
+
+    let html = r#"<a href="/weird/typoo/path">hello</a> &mdash; speling"#;
+    let html_issues = engine.check_text(html, Some("html"));
+    let html_flagged: Vec<&str> = html_issues.iter().map(|i| i.word.as_str()).collect();
+    assert_eq!(html_flagged, vec!["speling"]);
+}
+
+#[test]
+fn inline_directives_apply_file_wide_and_never_flag_directive_keywords() {
+    let trie = Trie::from_word_list("hello\nworld\n");
+    let engine = SpellEngine::from_tries(vec![trie], SpellOptions::default());
+
+    let doc = "\
+let mycustomident = \"hello\";
+let world = 1;
+// cspell:ignore mycustomident
+";
+    let issues = engine.check_text(doc, Some("rust"));
+    assert!(
+        issues.is_empty(),
+        "expected directive & file-wide ignored word to produce no issues, got: {issues:?}"
+    );
+}
+
+#[test]
+fn project_config_ignore_paths_regex_language_settings_and_problem_caps() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(
+        en_dir.join("cspell-ext.json"),
+        r#"{
+            "id": "en-us",
+            "dictionaryDefinitions": [{ "name": "en_us", "path": "./en.txt" }],
+            "languageSettings": [{ "languageId": "*", "dictionaries": ["en_us"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\n").unwrap();
+
+    std::fs::write(
+        ws.path().join("cspell.json"),
+        r#"{
+            // JSONC project config
+            "ignorePaths": ["dist/**", "*.generated.rs"],
+            "patterns": [
+                { "name": "JiraTicket", "pattern": "/\\bPROJ-\\d+\\b/g" }
+            ],
+            "ignoreRegExpList": ["JiraTicket", "/tk_[a-z0-9]+/gi"],
+            "maxNumberOfProblems": 4,
+            "maxDuplicateProblems": 2,
+            "languageSettings": [
+                { "languageId": "markdown", "minWordLength": 6 },
+                { "languageId": "generated", "enabled": false }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(ws.path().to_path_buf()),
+    );
+
+    // 1. Default lockfiles & minified files are skipped automatically.
+    assert!(
+        engine
+            .check_document("speling typooo", None, Some(&ws.path().join("Cargo.lock")))
+            .is_empty()
+    );
+    assert!(
+        engine
+            .check_document(
+                "speling typooo",
+                None,
+                Some(&ws.path().join("bundle.min.js"))
+            )
+            .is_empty()
+    );
+
+    // 2. `ignorePaths` skips matching workspace paths.
+    assert!(
+        engine
+            .check_document(
+                "speling typooo",
+                Some("javascript"),
+                Some(&ws.path().join("dist/out.js"))
+            )
+            .is_empty()
+    );
+    assert!(
+        engine
+            .check_document(
+                "speling typooo",
+                Some("rust"),
+                Some(&ws.path().join("src/schema.generated.rs"))
+            )
+            .is_empty()
+    );
+
+    // 3. `ignoreRegExpList` and named `patterns` are honored.
+    let regex_issues = engine.check_document(
+        "hello PROJ-1234 tk_xyz123 speling",
+        Some("rust"),
+        Some(&ws.path().join("src/main.rs")),
+    );
+    assert_eq!(regex_issues.len(), 1);
+    assert_eq!(regex_issues[0].word, "speling");
+
+    // 4. `languageSettings` overrides `minWordLength` and `enabled`.
+    let md_issues = engine.check_document("abcd abcde abcdefg", Some("markdown"), None);
+    assert_eq!(md_issues.len(), 1);
+    assert_eq!(md_issues[0].word, "abcdefg");
+    assert!(
+        engine
+            .check_document("speling typooo", Some("generated"), None)
+            .is_empty()
+    );
+
+    // 5. `maxDuplicateProblems = 2` and `maxNumberOfProblems = 4`.
+    let capped = engine.check_document(
+        "typa typa typa typb typb typb typc typd type",
+        Some("rust"),
+        None,
+    );
+    assert_eq!(capped.len(), 4);
+    assert_eq!(capped.iter().filter(|i| i.word == "typa").count(), 2);
+    assert_eq!(capped.iter().filter(|i| i.word == "typb").count(), 2);
+}
+
+#[test]
+fn real_mason_software_terms_parses_jsonc_if_present() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let mason_cspell = PathBuf::from(home)
+        .join(".local/share/nvim/mason/packages/cspell/node_modules/cspell/node_modules/@cspell");
+    if !mason_cspell
+        .join("dict-software-terms/cspell-ext.json")
+        .is_file()
+    {
+        return;
+    }
+
+    let found = discover_installed_dictionaries(&[mason_cspell]);
+    let sw = found
+        .iter()
+        .find(|d| d.name == "software-terms")
+        .expect("should discover software-terms with JSONC cspell-ext.json");
+    assert!(
+        sw.entries
+            .iter()
+            .any(|e| e.name == "softwareTerms" && e.default_enabled),
+        "softwareTerms should be default_enabled"
+    );
+    assert!(
+        sw.entries
+            .iter()
+            .any(|e| e.name == "networking-terms" && !e.default_enabled),
+        "networking-terms should not be default_enabled"
+    );
+}

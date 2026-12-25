@@ -17497,6 +17497,12 @@ impl Editor {
         if dict.is_empty() {
             return;
         }
+        if dict.eq_ignore_ascii_case("default") {
+            for name in vee_spell::DEFAULT_BUNDLE_DICTS {
+                self.install_spell_dictionary(name);
+            }
+            return;
+        }
         if self.spell_installing.contains(&dict) {
             self.upsert_notification(
                 Some(format!("spell:{dict}")),

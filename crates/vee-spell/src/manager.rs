@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DICTS_REPO: &str = "streetsidesoftware/cspell-dicts";
 pub const DEFAULT_DICTS_BRANCH: &str = "main";
+/// Baseline CSpell dictionaries matching CSpell's default global programming bundle.
+pub const DEFAULT_BUNDLE_DICTS: &[&str] = &["en_US", "software-terms", "companies", "filetypes"];
 
 /// Metadata for an installable CSpell dictionary from `streetsidesoftware/cspell-dicts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +39,19 @@ pub enum SpellInstallEvent {
     },
 }
 
+/// An individual dictionary file entry within an installed CSpell dictionary package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictFileEntry {
+    /// Dictionary definition name from `cspell-ext.json` (e.g. `"softwareTerms"`, `"networking-terms"`).
+    pub name: String,
+    /// Path to the `.trie`, `.trie.gz`, `.txt`, or `.txt.gz` file on disk.
+    pub path: PathBuf,
+    /// Filetype/language IDs this entry applies to (`"*"` = all files).
+    pub language_ids: Vec<String>,
+    /// Whether `cspell-ext.json` enables this definition by default.
+    pub default_enabled: bool,
+}
+
 /// An installed CSpell dictionary discovered on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledDictionary {
@@ -46,6 +61,8 @@ pub struct InstalledDictionary {
     pub root_dir: PathBuf,
     /// Individual `.trie`, `.trie.gz`, `.txt`, `.txt.gz` files belonging to this dictionary.
     pub files: Vec<PathBuf>,
+    /// Per-definition metadata preserving `cspell-ext.json` activation rules.
+    pub entries: Vec<DictFileEntry>,
     /// Filetype/language IDs this dictionary applies to (`"*"` = all files).
     pub language_ids: Vec<String>,
     /// Optional description from `cspell-ext.json`.
@@ -67,6 +84,8 @@ struct CspellExtJson {
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
+    dictionaries: Vec<String>,
+    #[serde(default)]
     dictionary_definitions: Vec<CspellDictDef>,
     #[serde(default)]
     language_settings: Vec<CspellLanguageSetting>,
@@ -75,7 +94,6 @@ struct CspellExtJson {
 #[derive(Debug, Deserialize)]
 struct CspellDictDef {
     #[serde(default)]
-    #[allow(dead_code)]
     name: String,
     #[serde(default)]
     path: Option<String>,
@@ -86,6 +104,8 @@ struct CspellDictDef {
 struct CspellLanguageSetting {
     #[serde(default)]
     language_id: Option<serde_json::Value>,
+    #[serde(default)]
+    dictionaries: Vec<String>,
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -294,7 +314,8 @@ where
         .with_context(|| format!("failed to fetch {ext_url} (check dictionary name)"))?;
     let ext_json_raw = String::from_utf8(ext_bytes)
         .with_context(|| format!("invalid UTF-8 response from {ext_url}"))?;
-    let ext: CspellExtJson = serde_json::from_str(&ext_json_raw)
+    let ext_json_clean = crate::config::strip_jsonc_comments(&ext_json_raw);
+    let ext: CspellExtJson = serde_json::from_str(&ext_json_clean)
         .with_context(|| format!("failed to parse cspell-ext.json for {dict_name}"))?;
 
     let mut rel_paths: Vec<String> = Vec::new();
@@ -374,12 +395,24 @@ where
         downloaded_files.push(dest);
     }
 
-    let installed = parse_installed_dir(&target_root, dict_name).unwrap_or(InstalledDictionary {
-        name: dict_name.to_string(),
-        root_dir: target_root.clone(),
-        files: downloaded_files.clone(),
-        language_ids: vec!["*".to_string()],
-        description: ext.description,
+    let installed = parse_installed_dir(&target_root, dict_name).unwrap_or_else(|| {
+        let entries = downloaded_files
+            .iter()
+            .map(|p| DictFileEntry {
+                name: dict_name.to_string(),
+                path: p.clone(),
+                language_ids: vec!["*".to_string()],
+                default_enabled: true,
+            })
+            .collect();
+        InstalledDictionary {
+            name: dict_name.to_string(),
+            root_dir: target_root.clone(),
+            files: downloaded_files.clone(),
+            entries,
+            language_ids: vec!["*".to_string()],
+            description: ext.description,
+        }
     });
 
     on_event(SpellInstallEvent::Completed {
@@ -453,7 +486,13 @@ pub fn discover_installed_dictionaries(search_dirs: &[PathBuf]) -> Vec<Installed
                     found.push(InstalledDictionary {
                         name: stem.to_string(),
                         root_dir: dir.clone(),
-                        files: vec![path],
+                        files: vec![path.clone()],
+                        entries: vec![DictFileEntry {
+                            name: stem.to_string(),
+                            path,
+                            language_ids: vec!["*".to_string()],
+                            default_enabled: true,
+                        }],
                         language_ids: vec!["*".to_string()],
                         description: None,
                     });
@@ -485,33 +524,103 @@ fn parse_installed_dir(dir: &Path, fallback_name: &str) -> Option<InstalledDicti
     let ext_path = dir.join("cspell-ext.json");
     if ext_path.is_file()
         && let Ok(raw) = fs::read_to_string(&ext_path)
-        && let Ok(ext) = serde_json::from_str::<CspellExtJson>(&raw)
+        && let Ok(ext) =
+            serde_json::from_str::<CspellExtJson>(&crate::config::strip_jsonc_comments(&raw))
     {
+        let top_level_enabled: HashSet<String> = ext
+            .dictionaries
+            .iter()
+            .filter(|d| !d.starts_with('!'))
+            .map(|d| normalize_dict_id(d))
+            .collect();
+
+        // Map normalized dict definition name -> languageIds from `languageSettings`.
+        let mut lang_setting_dicts: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for ls in &ext.language_settings {
+            let ls_langs = extract_language_ids(std::slice::from_ref(ls));
+            let effective_langs = if ls_langs.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                ls_langs
+            };
+            for d in &ls.dictionaries {
+                if d.starts_with('!') {
+                    continue;
+                }
+                let entry = lang_setting_dicts.entry(normalize_dict_id(d)).or_default();
+                for lang in &effective_langs {
+                    if !entry.iter().any(|x| x == lang) {
+                        entry.push(lang.clone());
+                    }
+                }
+            }
+        }
+
+        let has_explicit_activation =
+            !top_level_enabled.is_empty() || !lang_setting_dicts.is_empty();
+        let pkg_lang_ids = {
+            let mut ids = extract_language_ids(&ext.language_settings);
+            if ids.is_empty() {
+                ids.push("*".to_string());
+            }
+            ids
+        };
+
         let mut files = Vec::new();
+        let mut entries = Vec::new();
         for def in &ext.dictionary_definitions {
             if let Some(rel) = &def.path
                 && let Ok(clean) = normalize_rel_path(rel)
                 && let Some(full) = resolve_dict_file_path(dir, &clean)
                 && !files.contains(&full)
             {
-                files.push(full);
+                let def_name = if def.name.trim().is_empty() {
+                    fallback_name.to_string()
+                } else {
+                    def.name.trim().to_string()
+                };
+                let norm = normalize_dict_id(&def_name);
+
+                let (default_enabled, entry_langs) = if !has_explicit_activation {
+                    (true, pkg_lang_ids.clone())
+                } else if top_level_enabled.contains(&norm) {
+                    (true, vec!["*".to_string()])
+                } else if let Some(langs) = lang_setting_dicts.get(&norm) {
+                    (true, langs.clone())
+                } else {
+                    (false, pkg_lang_ids.clone())
+                };
+
+                files.push(full.clone());
+                entries.push(DictFileEntry {
+                    name: def_name,
+                    path: full,
+                    language_ids: entry_langs,
+                    default_enabled,
+                });
             }
         }
         if files.is_empty() {
             collect_dict_files_recursive(dir, &mut files);
+            for f in &files {
+                entries.push(DictFileEntry {
+                    name: fallback_name.to_string(),
+                    path: f.clone(),
+                    language_ids: pkg_lang_ids.clone(),
+                    default_enabled: true,
+                });
+            }
         }
         if files.is_empty() {
             return None;
-        }
-        let mut lang_ids = extract_language_ids(&ext.language_settings);
-        if lang_ids.is_empty() {
-            lang_ids.push("*".to_string());
         }
         return Some(InstalledDictionary {
             name: fallback_name.to_string(),
             root_dir: dir.to_path_buf(),
             files,
-            language_ids: lang_ids,
+            entries,
+            language_ids: pkg_lang_ids,
             description: ext.description.or(ext.id),
         });
     }
@@ -521,10 +630,20 @@ fn parse_installed_dir(dir: &Path, fallback_name: &str) -> Option<InstalledDicti
     if files.is_empty() {
         return None;
     }
+    let entries = files
+        .iter()
+        .map(|f| DictFileEntry {
+            name: fallback_name.to_string(),
+            path: f.clone(),
+            language_ids: vec!["*".to_string()],
+            default_enabled: true,
+        })
+        .collect();
     Some(InstalledDictionary {
         name: fallback_name.to_string(),
         root_dir: dir.to_path_buf(),
         files,
+        entries,
         language_ids: vec!["*".to_string()],
         description: None,
     })
