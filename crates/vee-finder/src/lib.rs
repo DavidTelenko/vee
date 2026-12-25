@@ -940,7 +940,7 @@ pub fn filter_items(items: &[PickerItem], query: &str) -> Vec<PickerItem> {
             }
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|b| std::cmp::Reverse(b.0));
     scored.into_iter().map(|(_, item)| item).collect()
 }
 
@@ -1106,7 +1106,7 @@ fn sanitize_preview_line(line: &str) -> String {
             match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    while let Some(c) = chars.next() {
+                    for c in chars.by_ref() {
                         if ('@'..='~').contains(&c) {
                             break;
                         }

@@ -404,34 +404,34 @@ impl Editor {
         let primary = &parsed[fallback_idx.min(parsed.len() - 1)];
 
         // Fall back to fff file picker when the path isn't found directly on disk
-        if let Some(fff) = &self.fff {
-            if let Some(query) = gf_fff_query(
+        if let Some(fff) = &self.fff
+            && let Some(query) = gf_fff_query(
                 &primary.raw_path,
                 &primary.expanded_path,
                 &self.workspace_root,
-            ) {
-                let current_file = self
-                    .active()
-                    .kind
-                    .file_path()
-                    .map(|p| p.to_string_lossy().into_owned());
-                let matches = fff.find_files(&query, current_file.as_deref(), 100);
-                if matches.len() == 1
-                    && let Some(path) = matches[0].path.clone()
-                {
-                    if let Some((line, col)) = primary.location {
-                        let _ = self.goto_path_location(&path, line, col).await;
-                    } else {
-                        let _ = self.open_path(&path).await;
-                    }
-                    return;
-                } else if matches.len() > 1 {
-                    self.open_finder_with_query(PickerKind::FindFiles, &query);
-                    if let Some(session) = &mut self.finder {
-                        session.pending_location = primary.location;
-                    }
-                    return;
+            )
+        {
+            let current_file = self
+                .active()
+                .kind
+                .file_path()
+                .map(|p| p.to_string_lossy().into_owned());
+            let matches = fff.find_files(&query, current_file.as_deref(), 100);
+            if matches.len() == 1
+                && let Some(path) = matches[0].path.clone()
+            {
+                if let Some((line, col)) = primary.location {
+                    let _ = self.goto_path_location(&path, line, col).await;
+                } else {
+                    let _ = self.open_path(&path).await;
                 }
+                return;
+            } else if matches.len() > 1 {
+                self.open_finder_with_query(PickerKind::FindFiles, &query);
+                if let Some(session) = &mut self.finder {
+                    session.pending_location = primary.location;
+                }
+                return;
             }
         }
 
@@ -491,10 +491,10 @@ impl Editor {
     pub(super) fn match_bracket_in_active_buffer(&self, pos: usize) -> Option<usize> {
         let id = self.active_buffer;
         let rope = &self.active().rope;
-        if let Some(st) = self.syntax_states.get(&id) {
-            if st.has_tree() {
-                return st.match_bracket(rope, pos);
-            }
+        if let Some(st) = self.syntax_states.get(&id)
+            && st.has_tree()
+        {
+            return st.match_bracket(rope, pos);
         }
         motion::match_bracket(rope, pos)
     }

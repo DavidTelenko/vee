@@ -306,7 +306,7 @@ async fn e2e_oil_copy_move_and_rename_targets_highlight_as_new_entries() {
     assert!(copied_cell.style.italic);
 
     // 2. Rename the duplicated line to `copied.rs` -> still highlighted as new
-    let buf_text = ed.active().text().replacen("existing.rs", "existing.rs", 1);
+    let buf_text = ed.active().text();
     let mut lines: Vec<String> = buf_text.lines().map(String::from).collect();
     lines[3] = lines[3].replace("existing.rs", "copied.rs");
     ed.active_mut().set_virtual_content(&lines.join("\n"));

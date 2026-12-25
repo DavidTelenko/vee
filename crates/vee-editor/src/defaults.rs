@@ -43,21 +43,8 @@ pub fn bundled_default_settings_table() -> &'static toml::Table {
             let mut tbl: toml::Table = toml::from_str(src)
                 .unwrap_or_else(|e| panic!("bundled defaults/{name} must parse: {e}"));
             tbl.remove("imports");
-            merge_tables(&mut merged, tbl);
+            crate::config::merge_toml_tables(&mut merged, tbl);
         }
         merged
     })
-}
-
-fn merge_tables(base: &mut toml::Table, overlay: toml::Table) {
-    for (k, v) in overlay {
-        match (base.get_mut(&k), v) {
-            (Some(toml::Value::Table(base_tbl)), toml::Value::Table(overlay_tbl)) => {
-                merge_tables(base_tbl, overlay_tbl);
-            }
-            (_, val) => {
-                base.insert(k, val);
-            }
-        }
-    }
 }

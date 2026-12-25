@@ -360,17 +360,19 @@ pub fn wrap_line_row_starts(line: ropey::RopeSlice<'_>, wrap_width: usize) -> Ve
 
     while row_start < vis_len {
         let mut row_cols = 0usize;
-        let mut i = row_start;
         let mut hard_end = None;
 
-        for ch in line.chars_at(row_start).take(vis_len - row_start) {
+        for (offset, ch) in line
+            .chars_at(row_start)
+            .take(vis_len - row_start)
+            .enumerate()
+        {
             let cw = char_display_width(ch);
-            if row_cols + cw > wrap_width && i > row_start {
-                hard_end = Some(i);
+            if row_cols + cw > wrap_width && offset > 0 {
+                hard_end = Some(row_start + offset);
                 break;
             }
             row_cols += cw;
-            i += 1;
         }
 
         let Some(hard_end) = hard_end else {

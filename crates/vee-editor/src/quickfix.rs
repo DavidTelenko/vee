@@ -464,7 +464,15 @@ fn parse_import_line(line: &str, root: &Path) -> Option<QuickfixImportItem> {
 
 fn resolve_import_path(raw: &str, root: &Path) -> PathBuf {
     let p = PathBuf::from(raw);
-    if p.is_absolute() { p } else { root.join(p) }
+    let is_windows_drive = {
+        let b = raw.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+    };
+    if p.is_absolute() || is_windows_drive {
+        p
+    } else {
+        root.join(p)
+    }
 }
 
 fn apply_whitespace_trimming(entries: &mut [QuickfixEntry], mode: TrimWhitespaceMode) {

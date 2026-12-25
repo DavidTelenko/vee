@@ -36,7 +36,6 @@
 
 ### Platform health
 
-- [!] refactor: clean the repository code, eliminate duplication, dead code, simplify comments, remove all tech debt where possible, if something is too complicated just for the sake of it - simplify it.
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.
 
 ### Editor

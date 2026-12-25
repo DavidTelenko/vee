@@ -79,7 +79,7 @@ impl CursorSet {
         }
         let mut set = Self {
             cursors,
-            primary: primary.min(0),
+            primary: 0,
         };
         let target_primary = set.cursors.get(primary).copied().unwrap_or(set.cursors[0]);
         set.normalize(target_primary);

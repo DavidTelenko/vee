@@ -110,10 +110,8 @@ fn detect_os_tool() -> OsTool {
     }
     #[cfg(not(windows))]
     {
-        if cfg!(target_os = "macos") {
-            if command_exists("pbcopy") && command_exists("pbpaste") {
-                return OsTool::Pbcopy;
-            }
+        if cfg!(target_os = "macos") && command_exists("pbcopy") && command_exists("pbpaste") {
+            return OsTool::Pbcopy;
         }
         if std::env::var_os("WAYLAND_DISPLAY").is_some()
             && command_exists("wl-copy")

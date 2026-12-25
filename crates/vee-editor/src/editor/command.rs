@@ -686,18 +686,18 @@ impl Editor {
             }
             "sp" | "split" => {
                 self.window_split(SplitDirection::Horizontal, SplitPlacement::After, None);
-                if !arg.is_empty() {
-                    if let Err(e) = self.open_path(arg).await {
-                        self.set_status_error(format!("Error opening {arg}: {e}"));
-                    }
+                if !arg.is_empty()
+                    && let Err(e) = self.open_path(arg).await
+                {
+                    self.set_status_error(format!("Error opening {arg}: {e}"));
                 }
             }
             "vs" | "vsp" | "vsplit" => {
                 self.window_split(SplitDirection::Vertical, SplitPlacement::After, None);
-                if !arg.is_empty() {
-                    if let Err(e) = self.open_path(arg).await {
-                        self.set_status_error(format!("Error opening {arg}: {e}"));
-                    }
+                if !arg.is_empty()
+                    && let Err(e) = self.open_path(arg).await
+                {
+                    self.set_status_error(format!("Error opening {arg}: {e}"));
                 }
             }
             "clo" | "close" => {
@@ -1603,13 +1603,12 @@ pub(crate) fn split_ex_range(input: &str) -> (Option<ExRangeSpec>, &str) {
     if let Some(after_sep) = after_ws
         .strip_prefix(',')
         .or_else(|| after_ws.strip_prefix(';'))
+        && let Some((second, after_second)) = parse_ex_line_addr(after_sep)
     {
-        if let Some((second, after_second)) = parse_ex_line_addr(after_sep) {
-            return (
-                Some(ExRangeSpec::Span(first, second)),
-                after_second.trim_start(),
-            );
-        }
+        return (
+            Some(ExRangeSpec::Span(first, second)),
+            after_second.trim_start(),
+        );
     }
     (Some(ExRangeSpec::Single(first)), after_ws)
 }

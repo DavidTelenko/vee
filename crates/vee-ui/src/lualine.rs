@@ -221,6 +221,7 @@ fn trim_filename_to_width(name: &str, max_width: u16) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_component(
     name: &str,
     buf: &Buffer,
@@ -777,6 +778,7 @@ pub fn render_lualine(
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use std::path::PathBuf;

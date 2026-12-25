@@ -80,9 +80,7 @@ impl Surface {
 
     pub fn clear(&mut self, style: Style) {
         let blank = Cell { ch: ' ', style };
-        for cell in &mut self.current {
-            *cell = blank;
-        }
+        self.current.fill(blank);
     }
 
     pub fn set(&mut self, x: u16, y: u16, ch: char, style: Style) {
@@ -139,6 +137,7 @@ impl Surface {
         col
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_box(
         &mut self,
         x: u16,

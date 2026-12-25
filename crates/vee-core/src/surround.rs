@@ -129,7 +129,7 @@ fn find_symmetric_on_line(rope: &Rope, pos: usize, sym: char) -> Option<Surround
             positions.push(i);
         }
     }
-    for pair in positions.chunks_exact(2) {
+    for pair in positions.as_chunks::<2>().0 {
         if clamped >= pair[0] && clamped <= pair[1] {
             return Some(SurroundSpan {
                 open_start: pair[0],

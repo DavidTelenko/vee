@@ -290,7 +290,7 @@ impl Editor {
                 }
                 LookupResult::NoMatch => {
                     let buffered: Vec<(KeyCombo, KeyEvent)> =
-                        self.pending_custom_keys.drain(..).collect();
+                        std::mem::take(&mut self.pending_custom_keys);
                     let buf_combos: Vec<KeyCombo> = buffered.iter().map(|(c, _)| *c).collect();
                     if let Some((prefix_len, action)) =
                         self.longest_prefix_custom_keymap(&buf_combos)
@@ -484,8 +484,8 @@ impl Editor {
 
     pub(crate) fn exact_custom_keymap_action(&self, seq: &[KeyCombo]) -> Option<KeyAction> {
         let (layers, len) = self.active_keymap_layers(Some(seq));
-        for i in 0..len {
-            if let Some(act) = layers[i].unwrap().exact_action(seq) {
+        for layer in layers.iter().take(len) {
+            if let Some(act) = layer.unwrap().exact_action(seq) {
                 return Some(act);
             }
         }

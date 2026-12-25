@@ -291,7 +291,7 @@ impl Buffer {
     pub fn new(id: BufferId, kind: BufferKind, text: &str) -> Self {
         let language = kind
             .file_path()
-            .and_then(|p| detect_language_from_path(p))
+            .and_then(detect_language_from_path)
             .map(String::from);
         let readonly = !kind.traits().modifiable;
         Self {

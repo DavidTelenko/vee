@@ -290,13 +290,20 @@ pub enum TerminalEvent {
     FocusLost,
 }
 
+/// Returned when the input byte buffer contains an incomplete terminal sequence
+/// and the caller should wait for more bytes before re-parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncompleteSequence;
+
 /// Parses one complete terminal event (key or focus change) from the front of `buf`,
 /// draining the consumed bytes.
 /// Returns `Ok(Some(event))` when an event is parsed, `Ok(None)` when a sequence was consumed
-/// but produced no event (e.g. key release), and `Err(())` when more bytes are needed.
-pub fn parse_next_terminal_event(buf: &mut Vec<u8>) -> Result<Option<TerminalEvent>, ()> {
+/// but produced no event (e.g. key release), and `Err(IncompleteSequence)` when more bytes are needed.
+pub fn parse_next_terminal_event(
+    buf: &mut Vec<u8>,
+) -> Result<Option<TerminalEvent>, IncompleteSequence> {
     if buf.is_empty() {
-        return Err(());
+        return Err(IncompleteSequence);
     }
     let b0 = buf[0];
     if b0 == 0x1b {
@@ -316,7 +323,7 @@ pub fn parse_next_terminal_event(buf: &mut Vec<u8>) -> Result<Option<TerminalEve
                     idx += 1;
                 }
                 if idx >= buf.len() {
-                    return Err(());
+                    return Err(IncompleteSequence);
                 }
                 let seq: Vec<u8> = buf.drain(..=idx).collect();
                 if seq == b"\x1b[I" {
@@ -334,7 +341,7 @@ pub fn parse_next_terminal_event(buf: &mut Vec<u8>) -> Result<Option<TerminalEve
             b'O' => {
                 // SS3 sequence: `ESC O <final>`
                 if buf.len() < 3 {
-                    return Err(());
+                    return Err(IncompleteSequence);
                 }
                 let seq: Vec<u8> = buf.drain(..3).collect();
                 let code = match seq[2] {
@@ -369,7 +376,7 @@ pub fn parse_next_terminal_event(buf: &mut Vec<u8>) -> Result<Option<TerminalEve
                     }
                     idx += 1;
                 }
-                return Err(());
+                return Err(IncompleteSequence);
             }
             0x1b => {
                 buf.remove(0);
@@ -436,7 +443,7 @@ pub fn parse_next_terminal_event(buf: &mut Vec<u8>) -> Result<Option<TerminalEve
             )))))
         }
         _ => {
-            let ch = drain_utf8_char(buf)?.ok_or(())?;
+            let ch = drain_utf8_char(buf)?.ok_or(IncompleteSequence)?;
             let mods = if ch.is_ascii_uppercase() {
                 KeyModifiers::SHIFT
             } else {
@@ -452,16 +459,16 @@ pub fn parse_next_terminal_event(buf: &mut Vec<u8>) -> Result<Option<TerminalEve
 
 /// Parses one complete key event from the front of `buf`, draining the consumed bytes.
 /// Non-key events (such as focus gain/loss) are consumed and return `Ok(None)`.
-pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, ()> {
+pub fn parse_next_terminal_key(buf: &mut Vec<u8>) -> Result<Option<KeyInput>, IncompleteSequence> {
     match parse_next_terminal_event(buf)? {
         Some(TerminalEvent::Key(k)) => Ok(Some(k)),
         _ => Ok(None),
     }
 }
 
-fn drain_utf8_char(buf: &mut Vec<u8>) -> Result<Option<char>, ()> {
+fn drain_utf8_char(buf: &mut Vec<u8>) -> Result<Option<char>, IncompleteSequence> {
     if buf.is_empty() {
-        return Err(());
+        return Err(IncompleteSequence);
     }
     let b0 = buf[0];
     let needed = if b0 < 0x80 {
@@ -477,7 +484,7 @@ fn drain_utf8_char(buf: &mut Vec<u8>) -> Result<Option<char>, ()> {
         return Ok(None);
     };
     if buf.len() < needed {
-        return Err(());
+        return Err(IncompleteSequence);
     }
     let bytes: Vec<u8> = buf.drain(..needed).collect();
     Ok(std::str::from_utf8(&bytes)

@@ -414,26 +414,25 @@ impl Editor {
     }
 
     pub(crate) fn register_read(&self, reg: Option<char>) -> Option<RegisterContent> {
-        if self.should_sync_clipboard(reg) {
-            if let Some(sys_text) = self.clipboard.get() {
-                if !sys_text.is_empty() {
-                    if let Some(cached) = self.registers.get(reg) {
-                        if cached.text == sys_text {
-                            return Some(cached.clone());
-                        }
-                    }
-                    if let Some(cached_plus) = self.registers.get(Some('+')) {
-                        if cached_plus.text == sys_text {
-                            return Some(cached_plus.clone());
-                        }
-                    }
-                    return Some(if sys_text.ends_with('\n') {
-                        RegisterContent::linewise(sys_text)
-                    } else {
-                        RegisterContent::charwise(sys_text)
-                    });
-                }
+        if self.should_sync_clipboard(reg)
+            && let Some(sys_text) = self.clipboard.get()
+            && !sys_text.is_empty()
+        {
+            if let Some(cached) = self.registers.get(reg)
+                && cached.text == sys_text
+            {
+                return Some(cached.clone());
             }
+            if let Some(cached_plus) = self.registers.get(Some('+'))
+                && cached_plus.text == sys_text
+            {
+                return Some(cached_plus.clone());
+            }
+            return Some(if sys_text.ends_with('\n') {
+                RegisterContent::linewise(sys_text)
+            } else {
+                RegisterContent::charwise(sys_text)
+            });
         }
         self.registers.get(reg).cloned()
     }

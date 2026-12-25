@@ -1361,12 +1361,12 @@ fn extract_locations(val: &Value) -> Vec<(PathBuf, usize, usize)> {
             .get("range")
             .or_else(|| obj.get("targetSelectionRange"))
             .or_else(|| obj.get("targetRange"));
-        if let (Some(u), Some(r)) = (uri, range) {
-            if let Some(path) = uri_to_path(u) {
-                let line = r["start"]["line"].as_u64().unwrap_or(0) as usize;
-                let col = r["start"]["character"].as_u64().unwrap_or(0) as usize;
-                out.push((path, line, col));
-            }
+        if let (Some(u), Some(r)) = (uri, range)
+            && let Some(path) = uri_to_path(u)
+        {
+            let line = r["start"]["line"].as_u64().unwrap_or(0) as usize;
+            let col = r["start"]["character"].as_u64().unwrap_or(0) as usize;
+            out.push((path, line, col));
         }
     };
     if let Some(arr) = val.as_array() {
@@ -1437,33 +1437,32 @@ fn handle_notification(
                 diagnostics: diags,
             });
         }
-    } else if method == "window/showMessage" || method == "window/logMessage" {
-        if let Some(msg) = params
+    } else if (method == "window/showMessage" || method == "window/logMessage")
+        && let Some(msg) = params
             .and_then(|p| p.get("message"))
             .and_then(|v| v.as_str())
-        {
-            // LSP MessageType: 1 = Error, 2 = Warning, 3 = Info, 4 = Log
-            let msg_type = params
-                .and_then(|p| p.get("type"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3);
-            match msg_type {
-                1 => {
-                    tracing::error!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
-                }
-                2 => {
-                    tracing::warn!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
-                }
-                3 => {
-                    tracing::info!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
-                }
-                _ => {
-                    tracing::debug!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
-                }
+    {
+        // LSP MessageType: 1 = Error, 2 = Warning, 3 = Info, 4 = Log
+        let msg_type = params
+            .and_then(|p| p.get("type"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3);
+        match msg_type {
+            1 => {
+                tracing::error!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
             }
-            if method == "window/showMessage" {
-                let _ = events_tx.send(LspEvent::LogMessage(msg.to_string()));
+            2 => {
+                tracing::warn!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
             }
+            3 => {
+                tracing::info!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
+            }
+            _ => {
+                tracing::debug!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
+            }
+        }
+        if method == "window/showMessage" {
+            let _ = events_tx.send(LspEvent::LogMessage(msg.to_string()));
         }
     }
 }

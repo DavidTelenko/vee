@@ -909,13 +909,13 @@ impl Editor {
     pub(super) async fn lsp_hover(&mut self) {
         // Pressing `K` a second time while LSP hover is open focuses the hover buffer
         // so regular Vim motions can navigate inside it.
-        if let Some(popup) = &self.cursor_popup {
-            if popup.kind == CursorPopupKind::LspHover {
-                if !popup.focused {
-                    self.focus_cursor_popup();
-                }
-                return;
+        if let Some(popup) = &self.cursor_popup
+            && popup.kind == CursorPopupKind::LspHover
+        {
+            if !popup.focused {
+                self.focus_cursor_popup();
             }
+            return;
         }
         let buf_id = self.active_buffer;
         let (buf_version, cursor_head, line, col, lang, path) = {

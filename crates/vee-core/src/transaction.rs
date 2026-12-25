@@ -81,13 +81,13 @@ impl Transaction {
 
         let mut merged: Vec<Change> = Vec::with_capacity(changes.len());
         for c in changes {
-            if let Some(last) = merged.last_mut() {
-                if c.from < last.to || (c.from == last.to && c.from == last.from) {
-                    // Overlapping or identical-point insertions: combine cleanly.
-                    last.to = last.to.max(c.to);
-                    last.insert.push_str(&c.insert);
-                    continue;
-                }
+            if let Some(last) = merged.last_mut()
+                && (c.from < last.to || (c.from == last.to && c.from == last.from))
+            {
+                // Overlapping or identical-point insertions: combine cleanly.
+                last.to = last.to.max(c.to);
+                last.insert.push_str(&c.insert);
+                continue;
             }
             merged.push(c);
         }

@@ -1210,10 +1210,11 @@ pub fn render_buffer_in_rect(
                         } else {
                             usize::MAX
                         };
-                        if char_offset >= d_start && char_offset < d_end {
-                            if best_sev.is_none_or(|cur| d.severity < cur) {
-                                best_sev = Some(d.severity);
-                            }
+                        if char_offset >= d_start
+                            && char_offset < d_end
+                            && best_sev.is_none_or(|cur| d.severity < cur)
+                        {
+                            best_sev = Some(d.severity);
                         }
                     }
                     if let Some(sev) = best_sev {
@@ -1884,11 +1885,9 @@ pub enum Overlay {
     },
 }
 
-fn compute_finder_rects(
-    w: u16,
-    h: u16,
-    layout: &FinderLayout,
-) -> ((u16, u16, u16, u16), Option<(u16, u16, u16, u16)>) {
+type BoxRect = (u16, u16, u16, u16);
+
+fn compute_finder_rects(w: u16, h: u16, layout: &FinderLayout) -> (BoxRect, Option<BoxRect>) {
     let w_frac = layout.width.clamp(0.1, 1.0);
     let h_frac = layout.height.clamp(0.1, 1.0);
     let box_w = ((w as f32 * w_frac).round() as u16).max(20).min(w);
@@ -2751,7 +2750,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                 })
                 .max()
                 .unwrap_or(28);
-            let max_allowed_w = w.saturating_sub(2).min(68).max(20);
+            let max_allowed_w = w.saturating_sub(2).clamp(20, 68);
             let box_w = ((max_content_w + 2) as u16).clamp(24.min(max_allowed_w), max_allowed_w);
             let x0 = (*anchor_x).min(w.saturating_sub(box_w));
 
@@ -2857,11 +2856,9 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                 let total = items.len();
                 let max_scroll = total - vis;
                 let thumb_len = ((vis * vis) / total).max(1).min(vis);
-                let thumb_top = if max_scroll == 0 {
-                    0
-                } else {
-                    (scroll * (vis - thumb_len) + max_scroll / 2) / max_scroll
-                };
+                let thumb_top = (scroll * (vis - thumb_len) + max_scroll / 2)
+                    .checked_div(max_scroll)
+                    .unwrap_or(0);
                 let thumb_style = Style {
                     fg: theme.finder_title.fg,
                     bg: theme.float_border.bg,
@@ -3255,7 +3252,7 @@ pub fn render_cmdline_suggestions(
         .unwrap_or(0)
         .min(10);
 
-    let box_w = (w.saturating_sub(2)).min(88).max(28);
+    let box_w = w.saturating_sub(2).clamp(28, 88);
     let box_h = (visible_rows as u16) + 2;
     let x0 = 0u16;
     let y0 = avail_h.saturating_sub(box_h);
@@ -3324,16 +3321,17 @@ pub fn render_cmdline_suggestions(
             let badge = format!(" [{:<width$}]", item.kind, width = max_kind_w);
             cx = surface.put_str(cx, row_y, &badge, kst, right_limit);
         }
-        if let Some(detail) = &item.detail {
-            if !detail.is_empty() && cx + 2 < right_limit {
-                let dst = if is_sel {
-                    theme.finder_selected
-                } else {
-                    detail_style
-                };
-                cx = surface.put_str(cx, row_y, "  ", dst, right_limit);
-                surface.put_str(cx, row_y, detail, dst, right_limit);
-            }
+        if let Some(detail) = &item.detail
+            && !detail.is_empty()
+            && cx + 2 < right_limit
+        {
+            let dst = if is_sel {
+                theme.finder_selected
+            } else {
+                detail_style
+            };
+            cx = surface.put_str(cx, row_y, "  ", dst, right_limit);
+            surface.put_str(cx, row_y, detail, dst, right_limit);
         }
     }
 }
@@ -3391,7 +3389,7 @@ pub fn cursor_popup_rect(
     let min_box_w = 16u16.max(title_box_w).min(max_box_w);
     let box_w = ((max_line_w + 4) as u16).clamp(min_box_w, max_box_w);
 
-    let max_box_h = avail_h.saturating_sub(1).min(20).max(3);
+    let max_box_h = avail_h.saturating_sub(1).clamp(3, 20);
     let mut box_h = ((line_count + 2) as u16).clamp(3, max_box_h);
 
     let y0 = if anchor_y + 1 + box_h <= avail_h {
@@ -3504,9 +3502,8 @@ pub fn render_cursor_popup(
         let line_slice = buf.rope.line(line_idx);
         let mut byte_offset = buf.rope.line_to_byte(line_idx);
 
-        let mut col = 0usize;
         let mut drawn_x = 0usize;
-        for ch in line_slice.chars() {
+        for (col, ch) in line_slice.chars().enumerate() {
             if ch == '\n' || ch == '\r' {
                 break;
             }
@@ -3530,10 +3527,11 @@ pub fn render_cursor_popup(
                     theme.float_bg
                 };
 
-                if let Some((sa, sb)) = sel_range {
-                    if abs_char >= sa && abs_char <= sb {
-                        st = theme.selection;
-                    }
+                if let Some((sa, sb)) = sel_range
+                    && abs_char >= sa
+                    && abs_char <= sb
+                {
+                    st = theme.selection;
                 }
                 if focused && line_idx == cur_line && col == cur_col {
                     cursor_screen = Some((inner_x + drawn_x as u16, y));
@@ -3545,7 +3543,6 @@ pub fn render_cursor_popup(
             }
 
             byte_offset += ch_len;
-            col += 1;
         }
 
         // Cursor on empty line or at end of line
@@ -3673,6 +3670,7 @@ pub fn render_notifications(
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use crossterm::style::Color;

@@ -686,17 +686,17 @@ impl Editor {
             | (_, KeyCode::Down) => {
                 let bottom_to_top = vee_ui::ResultsOrder::parse(&self.config.finder.results_order)
                     == vee_ui::ResultsOrder::BottomToTop;
-                if let Some(s) = &mut self.finder {
-                    if !s.filtered.is_empty() {
-                        if bottom_to_top {
-                            s.selected = if s.selected == 0 {
-                                s.filtered.len() - 1
-                            } else {
-                                s.selected - 1
-                            };
+                if let Some(s) = &mut self.finder
+                    && !s.filtered.is_empty()
+                {
+                    if bottom_to_top {
+                        s.selected = if s.selected == 0 {
+                            s.filtered.len() - 1
                         } else {
-                            s.selected = (s.selected + 1) % s.filtered.len();
-                        }
+                            s.selected - 1
+                        };
+                    } else {
+                        s.selected = (s.selected + 1) % s.filtered.len();
                     }
                 }
                 self.update_finder_selection();
@@ -706,17 +706,17 @@ impl Editor {
             | (_, KeyCode::Up) => {
                 let bottom_to_top = vee_ui::ResultsOrder::parse(&self.config.finder.results_order)
                     == vee_ui::ResultsOrder::BottomToTop;
-                if let Some(s) = &mut self.finder {
-                    if !s.filtered.is_empty() {
-                        if bottom_to_top {
-                            s.selected = (s.selected + 1) % s.filtered.len();
+                if let Some(s) = &mut self.finder
+                    && !s.filtered.is_empty()
+                {
+                    if bottom_to_top {
+                        s.selected = (s.selected + 1) % s.filtered.len();
+                    } else {
+                        s.selected = if s.selected == 0 {
+                            s.filtered.len() - 1
                         } else {
-                            s.selected = if s.selected == 0 {
-                                s.filtered.len() - 1
-                            } else {
-                                s.selected - 1
-                            };
-                        }
+                            s.selected - 1
+                        };
                     }
                 }
                 self.update_finder_selection();

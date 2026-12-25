@@ -306,6 +306,18 @@ struct HoverCacheEntry {
 }
 
 /// Async result delivered from a background `textDocument/hover` + highlight task.
+type HoverResult = (
+    Option<vee_lsp::HoverRange>,
+    Arc<str>,
+    Arc<Vec<HighlightSpan>>,
+);
+type YankHighlight = (BufferId, Vec<(usize, usize)>, std::time::Instant);
+type CmpLspReceiver = tokio::sync::oneshot::Receiver<(
+    Vec<vee_lsp::LspCompletionItem>,
+    Vec<vee_lsp::LspCompletionItem>,
+)>;
+type CmpLspPending = (BufferId, u64, usize, usize, bool, CmpLspReceiver);
+
 struct HoverReady {
     seq: u64,
     buffer_id: BufferId,
@@ -313,11 +325,7 @@ struct HoverReady {
     cursor_head: usize,
     line: usize,
     col: usize,
-    result: Option<(
-        Option<vee_lsp::HoverRange>,
-        Arc<str>,
-        Arc<Vec<HighlightSpan>>,
-    )>,
+    result: Option<HoverResult>,
 }
 
 const HOVER_CACHE_CAPACITY: usize = 64;
@@ -478,7 +486,7 @@ pub struct Editor {
     last_viewport_height: usize,
     last_viewport_text_width: usize,
     /// Temporary highlight-on-yank overlay: `(buffer_id, char_ranges, expires_at)`.
-    pub yank_highlight: Option<(BufferId, Vec<(usize, usize)>, std::time::Instant)>,
+    pub yank_highlight: Option<YankHighlight>,
     /// Saved cursor, scroll & fold state before incremental search (`/` or `?`) for Esc restoration.
     search_origin: Option<SearchOrigin>,
     /// Live match char ranges highlighted while typing a `/` or `?` search query.
@@ -566,17 +574,7 @@ pub struct Editor {
     /// Active inline `nvim-cmp` completion popup state.
     pub cmp: Option<crate::cmp::CmpState>,
     /// Non-blocking in-flight LSP completion request `(buf_id, version, line, col, manual, rx)`.
-    cmp_lsp_pending: Option<(
-        BufferId,
-        u64,
-        usize,
-        usize,
-        bool,
-        tokio::sync::oneshot::Receiver<(
-            Vec<vee_lsp::LspCompletionItem>,
-            Vec<vee_lsp::LspCompletionItem>,
-        )>,
-    )>,
+    cmp_lsp_pending: Option<CmpLspPending>,
     hover_cache: Vec<HoverCacheEntry>,
     hover_request_seq: u64,
     hover_in_flight: Option<u64>,
@@ -995,13 +993,6 @@ impl Editor {
     pub(crate) fn set_status_error(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         tracing::error!(target: "vee_editor::status", "{msg}");
-        self.status_message = msg;
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_status_warn(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        tracing::warn!(target: "vee_editor::status", "{msg}");
         self.status_message = msg;
     }
 

@@ -300,7 +300,7 @@ impl Editor {
                 let used_editor_shim = job_state.as_ref().is_some_and(|s| s.use_editor_shim);
                 if used_editor_shim {
                     let pending_commit_bufs: Vec<BufferId> =
-                        self.git_closed_commit_buffers.drain(..).collect();
+                        std::mem::take(&mut self.git_closed_commit_buffers);
                     if exit_code == 0 {
                         for bid in pending_commit_bufs {
                             if !self.windows.is_buffer_visible(bid)
@@ -511,13 +511,13 @@ impl Editor {
     }
 
     pub(super) fn git_preview_current_hunk(&mut self) {
-        if let Some(popup) = &self.cursor_popup {
-            if popup.kind == CursorPopupKind::GitHunkPreview {
-                if !popup.focused {
-                    self.focus_cursor_popup();
-                }
-                return;
+        if let Some(popup) = &self.cursor_popup
+            && popup.kind == CursorPopupKind::GitHunkPreview
+        {
+            if !popup.focused {
+                self.focus_cursor_popup();
             }
+            return;
         }
         if let Some(hunk) = self.current_hunk() {
             let text = hunk.unified_preview().join("\n");
@@ -540,16 +540,15 @@ impl Editor {
         if let (Some(root), Some(path)) = (
             self.git_root.clone(),
             self.active().kind.file_path().map(PathBuf::from),
-        ) {
-            if let Ok(out) = vee_git::blame_line(&root, &path, line_1) {
-                let text = out.lines().take(12).collect::<Vec<_>>().join("\n");
-                self.open_cursor_popup(
-                    CursorPopupKind::GitBlameLine,
-                    format!("Git Blame (line {line_1})"),
-                    text,
-                    Vec::new(),
-                );
-            }
+        ) && let Ok(out) = vee_git::blame_line(&root, &path, line_1)
+        {
+            let text = out.lines().take(12).collect::<Vec<_>>().join("\n");
+            self.open_cursor_popup(
+                CursorPopupKind::GitBlameLine,
+                format!("Git Blame (line {line_1})"),
+                text,
+                Vec::new(),
+            );
         }
     }
 }

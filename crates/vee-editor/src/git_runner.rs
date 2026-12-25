@@ -186,15 +186,10 @@ pub fn is_auto_close_subcommand(args: &[String]) -> bool {
             | "rm" | "mv" | "restore" | "apply" | "am" | "bisect" | "submodule" | "worktree"
             | "gc" | "prune" | "repack" | "init" | "clone" | "notes" => {
                 // `stash list` / `stash show` are read-only
-                if a == "stash"
+                !(a == "stash"
                     && rest
                         .first()
-                        .is_some_and(|s| matches!(s.as_str(), "list" | "show"))
-                {
-                    false
-                } else {
-                    true
-                }
+                        .is_some_and(|s| matches!(s.as_str(), "list" | "show")))
             }
             "tag" => rest.iter().any(|f| {
                 matches!(

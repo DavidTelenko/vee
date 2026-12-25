@@ -385,10 +385,10 @@ fn parse_toml_into(
     // 2. Merge `[palette]` colors (child overrides parent palette entries)
     if let Some(pal_tbl) = table.get("palette").and_then(|v| v.as_table()) {
         for (k, v) in pal_tbl {
-            if let Some(s) = v.as_str() {
-                if let Some(c) = parse_color(s, palette) {
-                    palette.insert(k.clone(), c);
-                }
+            if let Some(s) = v.as_str()
+                && let Some(c) = parse_color(s, palette)
+            {
+                palette.insert(k.clone(), c);
             }
         }
     }
@@ -460,13 +460,13 @@ fn parse_color(s: &str, palette: &HashMap<String, Color>) -> Option<Color> {
     if let Some(&c) = palette.get(trimmed) {
         return Some(c);
     }
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some(Color::Rgb { r, g, b });
-        }
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && hex.len() == 6
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(Color::Rgb { r, g, b });
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "default" | "none" | "reset" => Some(Color::Reset),

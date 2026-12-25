@@ -597,13 +597,13 @@ impl Editor {
 
     /// Enters (focuses) the active cursor popup so regular Vim motions navigate inside its buffer.
     pub(crate) fn focus_cursor_popup(&mut self) {
-        if let Some(popup) = &mut self.cursor_popup {
-            if !popup.focused {
-                popup.focused = true;
-                self.active_buffer = popup.buffer_id;
-                self.mode = Mode::Normal;
-                self.pending = Pending::None;
-            }
+        if let Some(popup) = &mut self.cursor_popup
+            && !popup.focused
+        {
+            popup.focused = true;
+            self.active_buffer = popup.buffer_id;
+            self.mode = Mode::Normal;
+            self.pending = Pending::None;
         }
     }
 
@@ -748,17 +748,19 @@ pub fn highlight_lsp_hover(
                         i = end;
                         continue;
                     }
-                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-                    if let Some(rel) = line[i + 2..].find("**") {
-                        let end = i + 2 + rel + 2;
-                        spans.push(HighlightSpan {
-                            start_byte: offset + i,
-                            end_byte: offset + end,
-                            capture: std::borrow::Cow::Borrowed("type"),
-                        });
-                        i = end;
-                        continue;
-                    }
+                } else if i + 1 < bytes.len()
+                    && bytes[i] == b'*'
+                    && bytes[i + 1] == b'*'
+                    && let Some(rel) = line[i + 2..].find("**")
+                {
+                    let end = i + 2 + rel + 2;
+                    spans.push(HighlightSpan {
+                        start_byte: offset + i,
+                        end_byte: offset + end,
+                        capture: std::borrow::Cow::Borrowed("type"),
+                    });
+                    i = end;
+                    continue;
                 }
                 i += 1;
             }

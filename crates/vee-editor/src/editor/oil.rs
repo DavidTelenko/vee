@@ -796,6 +796,7 @@ impl Editor {
     }
 
     /// Runs `find_char_on_line_ex` while ignoring matches inside the concealed `/NNN ` prefix.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn oil_find_char_on_line(
         rope: &ropey::Rope,
         is_oil: bool,

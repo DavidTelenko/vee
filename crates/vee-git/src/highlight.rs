@@ -83,44 +83,44 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
         }
 
         // 1. Top-level headers (`Head:`, `Pull:`, `Rebase:`, `Merge:`, `Push:`, `Help:`, etc.)
-        if section == ActiveSection::None {
-            if let Some(colon) = line.find(':') {
-                let key = &line[..colon];
-                let first_upper = key
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_uppercase());
-                let valid_key = first_upper
-                    && key
-                        .bytes()
-                        .skip(1)
-                        .all(|b| b.is_ascii_alphabetic() || b == b' ');
-                if valid_key {
-                    let hdr_cap = if key == "Help" {
-                        "fugitive.help_header"
-                    } else {
-                        "fugitive.header"
-                    };
-                    push_span(&mut spans, line_start, line_start + colon + 1, hdr_cap);
+        if section == ActiveSection::None
+            && let Some(colon) = line.find(':')
+        {
+            let key = &line[..colon];
+            let first_upper = key
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_uppercase());
+            let valid_key = first_upper
+                && key
+                    .bytes()
+                    .skip(1)
+                    .all(|b| b.is_ascii_alphabetic() || b == b' ');
+            if valid_key {
+                let hdr_cap = if key == "Help" {
+                    "fugitive.help_header"
+                } else {
+                    "fugitive.header"
+                };
+                push_span(&mut spans, line_start, line_start + colon + 1, hdr_cap);
 
-                    let rest = &line[colon + 1..];
-                    let trimmed_start = rest.len() - rest.trim_start().len();
-                    let val_start = line_start + colon + 1 + trimmed_start;
-                    let val = rest.trim();
-                    if !val.is_empty() {
-                        let val_cap = if key == "Help" {
-                            "fugitive.help_tag"
-                        } else if key == "Head" && is_hex_hash(val) {
-                            "fugitive.hash"
-                        } else if matches!(key, "Head" | "Pull" | "Rebase" | "Merge" | "Push") {
-                            "fugitive.symbolic_ref"
-                        } else {
-                            "string"
-                        };
-                        push_span(&mut spans, val_start, val_start + val.len(), val_cap);
-                    }
-                    continue;
+                let rest = &line[colon + 1..];
+                let trimmed_start = rest.len() - rest.trim_start().len();
+                let val_start = line_start + colon + 1 + trimmed_start;
+                let val = rest.trim();
+                if !val.is_empty() {
+                    let val_cap = if key == "Help" {
+                        "fugitive.help_tag"
+                    } else if key == "Head" && is_hex_hash(val) {
+                        "fugitive.hash"
+                    } else if matches!(key, "Head" | "Pull" | "Rebase" | "Merge" | "Push") {
+                        "fugitive.symbolic_ref"
+                    } else {
+                        "string"
+                    };
+                    push_span(&mut spans, val_start, val_start + val.len(), val_cap);
                 }
+                continue;
             }
         }
 
@@ -242,16 +242,16 @@ pub fn highlight_fugitive_status(text: &str) -> Vec<HighlightSpan> {
         }
 
         // 5. Stash entries (`stash@{0} WIP on main: ...`)
-        if line.starts_with("stash@{") {
-            if let Some(end) = line.find('}') {
-                push_span(
-                    &mut spans,
-                    line_start,
-                    line_start + end + 1,
-                    "fugitive.symbolic_ref",
-                );
-                continue;
-            }
+        if line.starts_with("stash@{")
+            && let Some(end) = line.find('}')
+        {
+            push_span(
+                &mut spans,
+                line_start,
+                line_start + end + 1,
+                "fugitive.symbolic_ref",
+            );
+            continue;
         }
 
         // 6. Rebase / sequencer lines (`done <hash> <msg>`, `stop <hash> <msg>`, `pick <hash> <msg>`)
@@ -301,9 +301,8 @@ pub fn highlight_git_diff(text: &str) -> Vec<HighlightSpan> {
             continue;
         }
 
-        if line.starts_with("commit ") {
+        if let Some(rest) = line.strip_prefix("commit ") {
             push_span(&mut spans, line_start, line_start + 6, "fugitive.header");
-            let rest = &line[7..];
             let hash_end = rest.find(' ').unwrap_or(rest.len());
             push_span(
                 &mut spans,
@@ -503,9 +502,8 @@ pub fn highlight_git_log(text: &str) -> Vec<HighlightSpan> {
             continue;
         }
 
-        if line.starts_with("commit ") {
+        if let Some(rest) = line.strip_prefix("commit ") {
             push_span(&mut spans, line_start, line_start + 6, "fugitive.header");
-            let rest = &line[7..];
             let hash_end = rest.find(' ').unwrap_or(rest.len());
             push_span(
                 &mut spans,

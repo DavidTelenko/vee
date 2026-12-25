@@ -955,10 +955,10 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
         if let Some(home) = home_dir() {
             return home;
         }
-    } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-        if let Some(home) = home_dir() {
-            return home.join(rest);
-        }
+    } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
     }
     path.to_path_buf()
 }
@@ -1603,7 +1603,8 @@ impl FormatConfig {
             user_spec.clone()
         } else if let Some(default_spec) = Self::default_formatters().remove(lang) {
             default_spec
-        } else if let Some(entry) = fallback_langs.languages.get(lang) {
+        } else {
+            let entry = fallback_langs.languages.get(lang)?;
             let cmd = entry.formatter_command.as_ref()?;
             if cmd.trim().is_empty() {
                 return None;
@@ -1615,8 +1616,6 @@ impl FormatConfig {
                 on_save: None,
                 timeout_ms: None,
             }
-        } else {
-            return None;
         };
 
         let resolved_cmd = self.resolve_binary(&spec.command);
@@ -2312,7 +2311,7 @@ impl LanguagesConfig {
     }
 }
 
-fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
+pub(crate) fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
     for (k, v) in overlay {
         match (base.get_mut(&k), v) {
             (Some(toml::Value::Table(base_tbl)), toml::Value::Table(overlay_tbl)) => {

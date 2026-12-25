@@ -395,12 +395,11 @@ impl Editor {
                         let delta = if sequential { inc } else { step };
                         if let Some((from, to, formatted)) =
                             find_and_increment_number(rope, line, start_col, end_col, delta)
+                            && from >= last_end
                         {
-                            if from >= last_end {
-                                last_end = to;
-                                changes.push(Change::new(from, to, formatted));
-                                inc += step;
-                            }
+                            last_end = to;
+                            changes.push(Change::new(from, to, formatted));
+                            inc += step;
                         }
                     }
                 }
@@ -410,14 +409,13 @@ impl Editor {
                     let delta = if sequential { inc } else { step };
                     if let Some((from, to, formatted)) =
                         find_and_increment_number(rope, line, col, None, delta)
+                        && from >= last_end
                     {
-                        if from >= last_end {
-                            last_end = to;
-                            let change_idx = changes.len();
-                            changes.push(Change::new(from, to, formatted));
-                            cursor_targets.push((ci, change_idx));
-                            inc += step;
-                        }
+                        last_end = to;
+                        let change_idx = changes.len();
+                        changes.push(Change::new(from, to, formatted));
+                        cursor_targets.push((ci, change_idx));
+                        inc += step;
                     }
                 }
             }

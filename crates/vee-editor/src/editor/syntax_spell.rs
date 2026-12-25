@@ -136,7 +136,7 @@ impl Editor {
     }
 
     pub(super) fn execute_treesitter_ex_command(&mut self, arg: &str) {
-        let mut parts = arg.trim().split_whitespace();
+        let mut parts = arg.split_whitespace();
         match parts.next() {
             None => self.open_treesitter_picker(),
             Some("install") => {
@@ -587,7 +587,7 @@ impl Editor {
     }
 
     pub(super) fn execute_spell_ex_command(&mut self, arg: &str) {
-        let mut parts = arg.trim().split_whitespace();
+        let mut parts = arg.split_whitespace();
         match parts.next() {
             None => self.open_spell_picker(false),
             Some("install") => {

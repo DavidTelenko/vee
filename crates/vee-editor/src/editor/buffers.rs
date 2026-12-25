@@ -284,10 +284,11 @@ impl Editor {
     /// Navigate to the previous buffer in the buffer stack (`Ctrl+o`) without losing forward history.
     pub fn buffer_prev(&mut self) {
         if self.buffer_history.is_empty() {
-            if let Some(prev) = self.previous_buffer {
-                if self.buffers.contains_key(&prev) && prev != self.active_buffer {
-                    self.activate_buffer_without_history(prev, true);
-                }
+            if let Some(prev) = self.previous_buffer
+                && self.buffers.contains_key(&prev)
+                && prev != self.active_buffer
+            {
+                self.activate_buffer_without_history(prev, true);
             }
             return;
         }

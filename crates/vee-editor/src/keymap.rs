@@ -1441,29 +1441,30 @@ pub fn parse_key_sequence(spec: &str, leader: char) -> Result<Vec<KeyCombo>> {
     }
 
     // Single Helix-style token (e.g. "C-d", "A-u", "C-S-w", "space", "ret", "pageup", "F1")
-    if !spec.contains('<') && (spec.contains('-') || spec.len() > 1) {
-        if let Ok(single) = parse_key_token(spec, leader) {
-            return Ok(vec![single]);
-        }
+    if !spec.contains('<')
+        && (spec.contains('-') || spec.len() > 1)
+        && let Ok(single) = parse_key_token(spec, leader)
+    {
+        return Ok(vec![single]);
     }
 
     let mut out = Vec::new();
     let mut chars = spec.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
-        if ch == '<' {
-            if let Some(rel_end) = spec[idx + 1..].find('>') {
-                let end = idx + 1 + rel_end;
-                let tok = &spec[idx..=end];
-                out.push(parse_key_token(tok, leader)?);
-                while let Some(&(next_idx, _)) = chars.peek() {
-                    if next_idx <= end {
-                        chars.next();
-                    } else {
-                        break;
-                    }
+        if ch == '<'
+            && let Some(rel_end) = spec[idx + 1..].find('>')
+        {
+            let end = idx + 1 + rel_end;
+            let tok = &spec[idx..=end];
+            out.push(parse_key_token(tok, leader)?);
+            while let Some(&(next_idx, _)) = chars.peek() {
+                if next_idx <= end {
+                    chars.next();
+                } else {
+                    break;
                 }
-                continue;
             }
+            continue;
         }
         out.push(KeyCombo::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }

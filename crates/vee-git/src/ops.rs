@@ -135,12 +135,12 @@ pub fn build_commit_template(repo_root: &Path, opts: &CommitOptions) -> String {
         out.push_str(&format!("# On branch {}\n", branch.trim()));
     }
 
-    if let Ok(status) = run_git(repo_root, &["status", "--short"]) {
-        if !status.trim().is_empty() {
-            out.push_str("#\n# Changes:\n");
-            for line in status.lines() {
-                out.push_str(&format!("#   {line}\n"));
-            }
+    if let Ok(status) = run_git(repo_root, &["status", "--short"])
+        && !status.trim().is_empty()
+    {
+        out.push_str("#\n# Changes:\n");
+        for line in status.lines() {
+            out.push_str(&format!("#   {line}\n"));
         }
     }
 
@@ -525,10 +525,10 @@ pub fn git_blame_at(
         .unwrap_or_else(|| crate::path_to_git_slashes(file_path));
     let mut args: Vec<&str> = vec!["blame"];
     args.extend_from_slice(extra_flags);
-    if let Some(r) = rev {
-        if !r.is_empty() {
-            args.push(r);
-        }
+    if let Some(r) = rev
+        && !r.is_empty()
+    {
+        args.push(r);
     }
     args.push("--");
     args.push(&rel_s);

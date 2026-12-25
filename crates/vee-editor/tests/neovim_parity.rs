@@ -29,27 +29,27 @@ fn parse_keys_for_vee(keys: &str) -> Vec<KeyEvent> {
     let mut out = Vec::new();
     let mut chars = keys.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
-        if ch == '<' {
-            if let Some(rel_end) = keys[idx + 1..].find('>') {
-                let end = idx + 1 + rel_end;
-                let tok = &keys[idx + 1..end];
-                let ev = match tok.to_ascii_lowercase().as_str() {
-                    "esc" => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-                    "cr" | "enter" => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                    "bs" => KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
-                    "space" => KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-                    _ => panic!("unsupported test key token <{tok}>"),
-                };
-                out.push(ev);
-                while let Some(&(next_idx, _)) = chars.peek() {
-                    if next_idx <= end {
-                        chars.next();
-                    } else {
-                        break;
-                    }
+        if ch == '<'
+            && let Some(rel_end) = keys[idx + 1..].find('>')
+        {
+            let end = idx + 1 + rel_end;
+            let tok = &keys[idx + 1..end];
+            let ev = match tok.to_ascii_lowercase().as_str() {
+                "esc" => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                "cr" | "enter" => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                "bs" => KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                "space" => KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+                _ => panic!("unsupported test key token <{tok}>"),
+            };
+            out.push(ev);
+            while let Some(&(next_idx, _)) = chars.peek() {
+                if next_idx <= end {
+                    chars.next();
+                } else {
+                    break;
                 }
-                continue;
             }
+            continue;
         }
         out.push(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }

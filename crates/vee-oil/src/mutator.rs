@@ -45,8 +45,7 @@ pub struct ParsedLine {
 
 /// Parses a single buffer line in an oil buffer (mirrors `parser.parse_line`).
 pub fn parse_line(cache: &OilCache, line: &str) -> std::result::Result<Option<ParsedLine>, String> {
-    if line.starts_with('/') {
-        let rest = &line[1..];
+    if let Some(rest) = line.strip_prefix('/') {
         let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digit_len > 0 {
             let after_digits = &rest[digit_len..];

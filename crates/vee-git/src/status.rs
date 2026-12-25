@@ -418,9 +418,9 @@ impl GitStatusView {
         let (rebasing_head, rebasing) = load_rebase_state(gdir.as_deref());
         let (sequencing_label, sequencing) = load_sequencing_state(&repo_root, gdir.as_deref());
 
-        let has_stash_ref = gdir.as_deref().map_or(true, |d| {
-            d.join("refs/stash").exists() || d.join("logs/refs/stash").exists()
-        });
+        let has_stash_ref = gdir
+            .as_deref()
+            .is_none_or(|d| d.join("refs/stash").exists() || d.join("logs/refs/stash").exists());
 
         // Second parallel wave: only query commit logs & stashes that are actually needed.
         let (unpushed_label, unpushed, unpulled_label, unpulled, stashes, recent_commits) =
@@ -1214,15 +1214,15 @@ fn load_sequencing_state(
                     section: StatusSection::Sequencing,
                 });
             }
-        } else if gdir.join("REVERT_HEAD").is_file() {
-            if let Ok(h) = run_git(repo_root, &["rev-parse", "--short", "REVERT_HEAD"]) {
-                entries.push(CommitEntry {
-                    hash: h.trim().to_string(),
-                    subject: first_line,
-                    instruction: Some("revert".into()),
-                    section: StatusSection::Sequencing,
-                });
-            }
+        } else if gdir.join("REVERT_HEAD").is_file()
+            && let Ok(h) = run_git(repo_root, &["rev-parse", "--short", "REVERT_HEAD"])
+        {
+            entries.push(CommitEntry {
+                hash: h.trim().to_string(),
+                subject: first_line,
+                instruction: Some("revert".into()),
+                section: StatusSection::Sequencing,
+            });
         }
     }
     let label = if entries.first().and_then(|e| e.instruction.as_deref()) == Some("revert") {

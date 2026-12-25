@@ -477,6 +477,40 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Computes a deterministic flat undo-file path inside `undo_dir` for `file_path`.
+pub fn undo_file_path_for(undo_dir: &Path, file_path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let path_str = canonical.to_string_lossy();
+    let hash = fnv1a_128(path_str.as_bytes());
+    let base = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let safe_base: String = base
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    undo_dir.join(format!("{hash:032x}-{safe_base}.veeundo.gz"))
+}
+
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,38 +778,4 @@ mod tests {
         loaded.undo(&mut rope2).unwrap();
         assert_eq!(rope2.to_string(), "hi");
     }
-}
-
-/// Computes a deterministic flat undo-file path inside `undo_dir` for `file_path`.
-pub fn undo_file_path_for(undo_dir: &Path, file_path: &Path) -> PathBuf {
-    let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
-    let path_str = canonical.to_string_lossy();
-    let hash = fnv1a_128(path_str.as_bytes());
-    let base = canonical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let safe_base: String = base
-        .chars()
-        .take(48)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    undo_dir.join(format!("{hash:032x}-{safe_base}.veeundo.gz"))
-}
-
-fn fnv1a_128(bytes: &[u8]) -> u128 {
-    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const PRIME: u128 = 0x0000000001000000000000000000013b;
-    let mut hash = OFFSET_BASIS;
-    for &b in bytes {
-        hash ^= b as u128;
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
 }

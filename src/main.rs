@@ -426,7 +426,7 @@ async fn main() -> Result<()> {
                             editor.set_terminal_focused(false);
                         }
                         Ok(None) => {}
-                        Err(()) => {
+                        Err(_) => {
                             if !poll_stdin_bytes(&mut stdin_buf, 5)? {
                                 stdin_buf.clear();
                                 break;

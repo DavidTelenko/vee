@@ -1573,15 +1573,13 @@ pub(super) fn line_indent_deltas(trimmed: &str, lang: &str) -> (isize, isize) {
         }
     }
 
-    if balance == 0 {
-        if matches!(lang, "python" | "yaml") && code.ends_with(':') {
-            after += 1;
-        } else if matches!(lang, "lua" | "bash" | "sh" | "ruby" | "elixir")
-            && matches!(last_word, "then" | "do")
-            && !matches!(first_word, "end" | "fi" | "done")
-        {
-            after += 1;
-        }
+    if balance == 0
+        && ((matches!(lang, "python" | "yaml") && code.ends_with(':'))
+            || (matches!(lang, "lua" | "bash" | "sh" | "ruby" | "elixir")
+                && matches!(last_word, "then" | "do")
+                && !matches!(first_word, "end" | "fi" | "done")))
+    {
+        after += 1;
     }
 
     (before, after)

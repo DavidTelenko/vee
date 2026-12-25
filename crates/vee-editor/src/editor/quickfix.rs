@@ -39,11 +39,10 @@ impl Editor {
             self.buffers
                 .get(&w.buffer)
                 .is_some_and(|b| matches!(b.kind, BufferKind::UndoTree { .. }))
-        }) {
-            if self.windows.close_window(existing_win) {
-                self.sync_active_buffer_from_window();
-                return;
-            }
+        }) && self.windows.close_window(existing_win)
+        {
+            self.sync_active_buffer_from_window();
+            return;
         }
         self.open_undotree();
     }
