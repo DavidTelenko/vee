@@ -535,6 +535,104 @@ impl TreeSitterConfig {
     }
 }
 
+/// CSpell-compatible spell checker configuration (`[spell]` in `config.toml` or `config/spell.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpellConfig {
+    /// Master switch for the built-in `vee-spell` LSP server (default `true`).
+    pub enabled: bool,
+    /// Optional override for the directory where `:spell install` stores downloaded dictionaries
+    /// (supports `~/...` and `%VAR%`). Defaults to `~/.local/share/vee/spell/dictionaries`.
+    pub dict_dir: Option<PathBuf>,
+    /// Optional extra directories searched for CSpell dictionaries (e.g. Mason's `@cspell` folder).
+    pub dict_dirs: Vec<PathBuf>,
+    /// Optional allowlist of enabled dictionary names (empty = load all installed dictionaries).
+    pub languages: Vec<String>,
+    /// Minimum word length to spell-check (default `4`).
+    pub min_word_length: usize,
+    /// Diagnostic severity emitted by `vee-spell`: `"hint"` | `"info"` | `"warning"` | `"error"`.
+    pub severity: String,
+    /// GitHub `owner/repo` hosting CSpell dictionaries (default `"streetsidesoftware/cspell-dicts"`).
+    pub dicts_repo: String,
+    /// Branch/ref in `dicts_repo` (default `"main"`).
+    pub dicts_branch: String,
+}
+
+impl Default for SpellConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dict_dir: None,
+            dict_dirs: Vec::new(),
+            languages: Vec::new(),
+            min_word_length: 4,
+            severity: "hint".to_string(),
+            dicts_repo: vee_spell::DEFAULT_DICTS_REPO.to_string(),
+            dicts_branch: vee_spell::DEFAULT_DICTS_BRANCH.to_string(),
+        }
+    }
+}
+
+impl SpellConfig {
+    /// Resolved install directory where `:spell install` writes dictionaries.
+    pub fn effective_install_dir(&self) -> Option<PathBuf> {
+        self.dict_dir
+            .as_deref()
+            .map(expand_path_vars)
+            .or_else(vee_spell::default_dict_install_dir)
+    }
+
+    /// All directories searched for installed CSpell dictionaries (install dir first, then `dict_dirs`).
+    pub fn effective_search_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(install) = self.effective_install_dir() {
+            dirs.push(install);
+        }
+        for extra in &self.dict_dirs {
+            let expanded = expand_path_vars(extra);
+            if !dirs.contains(&expanded) {
+                dirs.push(expanded);
+            }
+        }
+        dirs
+    }
+
+    /// Builds a `ResolvedLspServer` for the built-in `vee-spell` LSP when enabled and at least one
+    /// dictionary is installed in `effective_search_dirs()`.
+    pub fn resolved_lsp_server(&self, exe: PathBuf) -> Option<ResolvedLspServer> {
+        if !self.enabled {
+            return None;
+        }
+        let search_dirs = self.effective_search_dirs();
+        if vee_spell::discover_installed_dictionaries(&search_dirs).is_empty() {
+            return None;
+        }
+        let mut args = vec!["--spell-lsp".to_string()];
+        for dir in search_dirs {
+            args.push("--dict-dir".to_string());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        for lang in &self.languages {
+            if !lang.trim().is_empty() {
+                args.push("--language".to_string());
+                args.push(lang.trim().to_string());
+            }
+        }
+        args.push("--min-word-length".to_string());
+        args.push(self.min_word_length.max(1).to_string());
+        args.push("--severity".to_string());
+        args.push(self.severity.clone());
+
+        Some(ResolvedLspServer {
+            id: "vee-spell".to_string(),
+            command: exe,
+            display_name: "vee-spell".to_string(),
+            args,
+            root_markers: vec!["cspell.json".to_string(), ".cspell.json".to_string()],
+        })
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1293,6 +1391,9 @@ pub struct EditorConfig {
     /// Tree-sitter languages, parser search dirs, and query search dirs (`[treesitter]`).
     #[serde(default)]
     pub treesitter: TreeSitterConfig,
+    /// CSpell-compatible spell checker dictionaries and LSP settings (`[spell]`).
+    #[serde(default)]
+    pub spell: SpellConfig,
     /// `nvim-surround` settings & aliases (`[surround]`).
     #[serde(default)]
     pub surround: SurroundConfig,
@@ -1592,6 +1693,7 @@ impl Default for EditorConfig {
             listchars: ListCharsConfig::default(),
             indent: IndentGuidesConfig::default(),
             treesitter: TreeSitterConfig::default(),
+            spell: SpellConfig::default(),
             surround: SurroundConfig::default(),
             lsp: LspConfig::default(),
             format: FormatConfig::default(),

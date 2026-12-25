@@ -101,6 +101,10 @@
 - [x] feat: support `display_name` in `lsp.toml` and fix `:LspInfo` (`:lsp info`) to render a floating popup overlay.
 - [x] fix(lsp): tsc does not work properly, ensure LSP works for all supported languages. The errors are not reported for tsc, and instead when I hit save with autoformat and blatant issue it reformats the whole file incorrectly.
 
+## Spell checker
+
+- [x] feat(spell): implement simple cspell-like lsp server for vee. Piggyback off of cspell dictionaries, same exact mechanism as for treesitter (`:spell install/uninstall` with selection of languages right away) with ability to override the directory in config. Make this into it's own crate in the project `vee-spell`.
+
 ## Treesitter
 
 - [x] Add treesitter queries as submodule from nvim-treesitter. https://github.com/nvim-treesitter/nvim-treesitter/tree/main/runtime/queries.

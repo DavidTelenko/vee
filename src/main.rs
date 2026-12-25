@@ -109,6 +109,10 @@ async fn main() -> Result<()> {
         let code = vee_editor::git_runner::run_editor_shim_cli(&args[1..]);
         std::process::exit(code);
     }
+    if args.first().map(String::as_str) == Some("--spell-lsp") {
+        let code = vee_spell::run_cli(&args[1..]);
+        std::process::exit(code);
+    }
     let cwd = std::env::current_dir()?;
     let (cfg, langs, config_err) = match try_load_config() {
         Ok((c, l)) => (c, l, None),

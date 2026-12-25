@@ -22,6 +22,7 @@ vee-format.workspace = true
 vee-git.workspace = true
 vee-lsp.workspace = true
 vee-oil.workspace = true
+vee-spell.workspace = true
 vee-syntax.workspace = true
 vee-ui.workspace = true
 

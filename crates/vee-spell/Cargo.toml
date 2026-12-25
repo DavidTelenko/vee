@@ -1,0 +1,21 @@
+[package]
+name = "vee-spell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CSpell-compatible spell-checking LSP server and dictionary manager for vee"
+
+[[bin]]
+name = "vee-spell"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

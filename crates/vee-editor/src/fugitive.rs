@@ -1071,6 +1071,20 @@ impl Editor {
                         }
                     }
                 }
+                "spell" => {
+                    for &(sub, desc) in SPELL_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
                 "quickfix" | "qf" => {
                     for &(sub, desc) in QUICKFIX_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
@@ -3434,6 +3448,10 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
         "treesitter",
         "Manage Tree-sitter parsers + queries (install, uninstall, update)",
     ),
+    (
+        "spell",
+        "Manage CSpell dictionaries (install, uninstall, update)",
+    ),
     ("lsp", "LSP control commands (info, restart)"),
     (
         "quickfix",
@@ -3533,6 +3551,12 @@ const TREESITTER_SUBCOMMANDS: &[(&str, &str)] = &[
     ("install", "Install a Tree-sitter parser + queries"),
     ("uninstall", "Uninstall a Tree-sitter parser + queries"),
     ("update", "Refresh Tree-sitter parser catalog"),
+];
+
+const SPELL_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("install", "Install a CSpell dictionary"),
+    ("uninstall", "Uninstall a CSpell dictionary"),
+    ("update", "Refresh CSpell dictionary catalog"),
 ];
 
 const QUICKFIX_SUBCOMMANDS: &[(&str, &str)] = &[

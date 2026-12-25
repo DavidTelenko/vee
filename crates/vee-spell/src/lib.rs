@@ -1,0 +1,99 @@
+pub mod config;
+pub mod engine;
+pub mod lsp;
+pub mod manager;
+pub mod tokenizer;
+pub mod trie;
+
+pub use config::{CspellProjectConfig, add_word_to_project_config, add_word_to_user_dict};
+pub use engine::{SpellEngine, SpellIssue, SpellOptions, SpellSeverity};
+pub use manager::{
+    DEFAULT_DICTS_BRANCH, DEFAULT_DICTS_REPO, DictSpec, InstalledDictionary, SpellInstallEvent,
+    default_cache_dir, default_dict_install_dir, default_user_dict_path,
+    discover_installed_dictionaries, fetch_and_cache_catalog, install_dictionary,
+    load_cached_catalog, uninstall_dictionary, vee_data_dir,
+};
+pub use tokenizer::{WordSpan, tokenize_document};
+pub use trie::{LookupResult, Trie};
+
+use std::path::PathBuf;
+
+/// Entry point for both the standalone `vee-spell` binary and `vee --spell-lsp`.
+pub fn run_cli(args: &[String]) -> i32 {
+    let mut dict_dirs: Vec<PathBuf> = Vec::new();
+    let mut languages: Vec<String> = Vec::new();
+    let mut min_word_length: usize = 4;
+    let mut severity = SpellSeverity::Hint;
+    let mut user_dict_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dict-dir" => {
+                if let Some(val) = args.get(i + 1) {
+                    dict_dirs.push(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--language" | "--dict" => {
+                if let Some(val) = args.get(i + 1) {
+                    languages.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--min-word-length" => {
+                if let Some(val) = args.get(i + 1)
+                    && let Ok(n) = val.parse::<usize>()
+                {
+                    min_word_length = n.max(1);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--severity" => {
+                if let Some(val) = args.get(i + 1) {
+                    severity = SpellSeverity::parse(val);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--user-dict" => {
+                if let Some(val) = args.get(i + 1) {
+                    user_dict_path = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--stdio" => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if dict_dirs.is_empty()
+        && let Some(default_dir) = default_dict_install_dir()
+    {
+        dict_dirs.push(default_dir);
+    }
+
+    let options = SpellOptions {
+        dict_dirs,
+        languages,
+        min_word_length,
+        severity,
+        user_dict_path: user_dict_path.or_else(default_user_dict_path),
+    };
+
+    if let Err(err) = lsp::run_stdio_server(options) {
+        let _ = writeln!(std::io::stderr(), "vee-spell error: {err:#}");
+        return 1;
+    }
+    0
+}
+
+use std::io::Write as _;

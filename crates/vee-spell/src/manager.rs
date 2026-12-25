@@ -1,0 +1,562 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_DICTS_REPO: &str = "streetsidesoftware/cspell-dicts";
+pub const DEFAULT_DICTS_BRANCH: &str = "main";
+
+/// Metadata for an installable CSpell dictionary from `streetsidesoftware/cspell-dicts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictSpec {
+    /// Directory name in `cspell-dicts/dictionaries/<name>` (e.g. `"en_US"`, `"rust"`, `"de_DE"`).
+    pub name: String,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Progress & completion events emitted during background dictionary installation.
+#[derive(Debug, Clone)]
+pub enum SpellInstallEvent {
+    Progress {
+        dict: String,
+        stage: String,
+    },
+    Completed {
+        dict: String,
+        dict_dir: PathBuf,
+        files_downloaded: usize,
+    },
+    Failed {
+        dict: String,
+        error: String,
+    },
+}
+
+/// An installed CSpell dictionary discovered on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledDictionary {
+    /// Canonical dictionary name (e.g. `"en_US"`, `"rust"`, `"software-terms"`).
+    pub name: String,
+    /// Root directory of this dictionary package.
+    pub root_dir: PathBuf,
+    /// Individual `.trie`, `.trie.gz`, `.txt`, `.txt.gz` files belonging to this dictionary.
+    pub files: Vec<PathBuf>,
+    /// Filetype/language IDs this dictionary applies to (`"*"` = all files).
+    pub language_ids: Vec<String>,
+    /// Optional description from `cspell-ext.json`.
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubContentEntry {
+    name: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CspellExtJson {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    dictionary_definitions: Vec<CspellDictDef>,
+    #[serde(default)]
+    language_settings: Vec<CspellLanguageSetting>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CspellDictDef {
+    #[serde(default)]
+    #[allow(dead_code)]
+    name: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CspellLanguageSetting {
+    #[serde(default)]
+    language_id: Option<serde_json::Value>,
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Standard OS data directory for `vee` (`$XDG_DATA_HOME/vee`, `%LOCALAPPDATA%\vee`, or `~/.local/share/vee`).
+pub fn vee_data_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("vee"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(local).join("vee"));
+    }
+    home_dir().map(|h| h.join(".local/share/vee"))
+}
+
+/// Default directory where `:spell install` stores downloaded CSpell dictionaries.
+pub fn default_dict_install_dir() -> Option<PathBuf> {
+    vee_data_dir().map(|d| d.join("spell").join("dictionaries"))
+}
+
+/// Default path for the user's personal word list (`~/.local/share/vee/spell/user-words.txt`).
+pub fn default_user_dict_path() -> Option<PathBuf> {
+    vee_data_dir().map(|d| d.join("spell").join("user-words.txt"))
+}
+
+/// Standard OS cache directory for the CSpell dictionary catalog.
+pub fn default_cache_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("vee").join("spell"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(local).join("vee").join("cache").join("spell"));
+    }
+    home_dir().map(|h| h.join(".cache/vee/spell"))
+}
+
+/// Built-in curated fallback catalog used when offline or before the first remote catalog refresh.
+pub fn builtin_fallback_catalog() -> Vec<DictSpec> {
+    const COMMON: &[(&str, &str)] = &[
+        ("en_US", "American English"),
+        ("en-gb", "British English"),
+        ("en-common-misspellings", "Common English misspellings"),
+        ("software-terms", "Software engineering terms"),
+        ("companies", "Tech companies & brands"),
+        ("filetypes", "Filetype extensions"),
+        ("misc", "Miscellaneous terms"),
+        ("rust", "Rust keywords & crates"),
+        ("typescript", "TypeScript & JavaScript"),
+        ("node", "Node.js terms"),
+        ("python", "Python standard library & terms"),
+        ("golang", "Go standard library & terms"),
+        ("cpp", "C / C++ terms"),
+        ("csharp", "C# / .NET terms"),
+        ("java", "Java terms"),
+        ("lua", "Lua terms"),
+        ("bash", "Bash & shell terms"),
+        ("html", "HTML tags & attributes"),
+        ("css", "CSS properties & values"),
+        ("markdown", "Markdown terms"),
+        ("sql", "SQL keywords"),
+        ("docker", "Docker terms"),
+        ("git", "Git terms"),
+        ("de_DE", "German (Germany)"),
+        ("es_ES", "Spanish (Spain)"),
+        ("fr_FR", "French (France)"),
+        ("it_IT", "Italian"),
+        ("nl_NL", "Dutch"),
+        ("pl_PL", "Polish"),
+        ("pt_BR", "Portuguese (Brazil)"),
+        ("ru_RU", "Russian"),
+        ("sv", "Swedish"),
+        ("uk_UA", "Ukrainian"),
+    ];
+    let mut specs: Vec<DictSpec> = COMMON
+        .iter()
+        .map(|&(name, desc)| DictSpec {
+            name: name.to_string(),
+            description: Some(desc.to_string()),
+        })
+        .collect();
+    specs.sort_by(|a, b| a.name.cmp(&b.name));
+    specs
+}
+
+/// Loads the cached dictionary catalog if present.
+pub fn load_cached_catalog(cache_dir: &Path) -> Option<Vec<DictSpec>> {
+    let path = cache_dir.join("catalog.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let specs: Vec<DictSpec> = serde_json::from_str(&raw).ok()?;
+    if specs.is_empty() { None } else { Some(specs) }
+}
+
+/// Fetches the dictionary catalog from GitHub (`streetsidesoftware/cspell-dicts/dictionaries`),
+/// caches it locally, and returns sorted [`DictSpec`] entries.
+pub fn fetch_and_cache_catalog(
+    cache_dir: &Path,
+    dicts_repo: &str,
+    dicts_branch: &str,
+) -> Result<Vec<DictSpec>> {
+    let url = format!(
+        "https://api.github.com/repos/{dicts_repo}/contents/dictionaries?ref={dicts_branch}"
+    );
+    let raw = http_get_string(&url)
+        .with_context(|| format!("failed to fetch CSpell dictionary catalog from {url}"))?;
+    let entries: Vec<GitHubContentEntry> = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse GitHub catalog JSON from {url}"))?;
+
+    let mut specs: Vec<DictSpec> = entries
+        .into_iter()
+        .filter(|e| e.entry_type == "dir" && !e.name.starts_with('.'))
+        .map(|e| DictSpec {
+            name: e.name,
+            description: None,
+        })
+        .collect();
+
+    if specs.is_empty() {
+        return Err(anyhow!("fetched dictionary catalog from {url} was empty"));
+    }
+    specs.sort_by(|a, b| a.name.cmp(&b.name));
+    specs.dedup_by(|a, b| a.name == b.name);
+
+    if fs::create_dir_all(cache_dir).is_ok()
+        && let Ok(serialized) = serde_json::to_string_pretty(&specs)
+    {
+        let _ = fs::write(cache_dir.join("catalog.json"), serialized);
+    }
+    Ok(specs)
+}
+
+/// Downloads and installs a single CSpell dictionary from `dicts_repo` into `install_dir/<dict_name>`.
+pub fn install_dictionary<F>(
+    dict_name: &str,
+    install_dir: &Path,
+    dicts_repo: &str,
+    dicts_branch: &str,
+    mut on_event: F,
+) -> Result<InstalledDictionary>
+where
+    F: FnMut(SpellInstallEvent),
+{
+    let dict_name = dict_name.trim();
+    validate_dict_name(dict_name)?;
+
+    on_event(SpellInstallEvent::Progress {
+        dict: dict_name.to_string(),
+        stage: "Fetching cspell-ext.json...".into(),
+    });
+
+    let base_raw = format!(
+        "https://raw.githubusercontent.com/{dicts_repo}/{dicts_branch}/dictionaries/{dict_name}"
+    );
+    let ext_url = format!("{base_raw}/cspell-ext.json");
+    let ext_json_raw = http_get_string(&ext_url)
+        .with_context(|| format!("failed to fetch {ext_url} (check dictionary name)"))?;
+    let ext: CspellExtJson = serde_json::from_str(&ext_json_raw)
+        .with_context(|| format!("failed to parse cspell-ext.json for {dict_name}"))?;
+
+    let mut rel_paths: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for def in &ext.dictionary_definitions {
+        if let Some(p) = &def.path {
+            let clean = normalize_rel_path(p)?;
+            if seen.insert(clean.clone()) {
+                rel_paths.push(clean);
+            }
+        }
+    }
+
+    if rel_paths.is_empty() {
+        return Err(anyhow!(
+            "dictionary '{dict_name}' has no downloadable dictionaryDefinitions in cspell-ext.json"
+        ));
+    }
+
+    let target_root = install_dir.join(dict_name);
+    fs::create_dir_all(&target_root)
+        .with_context(|| format!("failed to create {}", target_root.display()))?;
+    fs::write(target_root.join("cspell-ext.json"), &ext_json_raw)?;
+
+    let mut downloaded_files: Vec<PathBuf> = Vec::new();
+    let total = rel_paths.len();
+    for (idx, rel) in rel_paths.iter().enumerate() {
+        on_event(SpellInstallEvent::Progress {
+            dict: dict_name.to_string(),
+            stage: format!("Downloading {rel} ({}/{total})...", idx + 1),
+        });
+        let file_url = format!("{base_raw}/{rel}");
+        let bytes = http_get_bytes(&file_url)
+            .with_context(|| format!("failed to download dictionary file {file_url}"))?;
+        let dest = target_root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, &bytes).with_context(|| format!("failed to write {}", dest.display()))?;
+        downloaded_files.push(dest);
+    }
+
+    let installed = parse_installed_dir(&target_root, dict_name).unwrap_or(InstalledDictionary {
+        name: dict_name.to_string(),
+        root_dir: target_root.clone(),
+        files: downloaded_files.clone(),
+        language_ids: vec!["*".to_string()],
+        description: ext.description,
+    });
+
+    on_event(SpellInstallEvent::Completed {
+        dict: dict_name.to_string(),
+        dict_dir: target_root,
+        files_downloaded: downloaded_files.len(),
+    });
+
+    Ok(installed)
+}
+
+/// Removes an installed dictionary directory from `install_dir`.
+/// Returns `Ok(true)` if the directory existed and was removed, `Ok(false)` if not found.
+pub fn uninstall_dictionary(dict_name: &str, install_dir: &Path) -> Result<bool> {
+    let dict_name = dict_name.trim();
+    validate_dict_name(dict_name)?;
+    let target = install_dir.join(dict_name);
+    if target.is_dir() {
+        fs::remove_dir_all(&target)
+            .with_context(|| format!("failed to remove {}", target.display()))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Discovers all installed CSpell dictionaries across `search_dirs`.
+///
+/// Recognizes:
+/// 1. `<dir>/<name>/cspell-ext.json` (installed by `:spell install`)
+/// 2. `<dir>/dict-<name>/cspell-ext.json` (Mason / npm `@cspell/dict-*` layout)
+/// 3. Standalone `.trie`, `.trie.gz`, `.txt`, `.txt.gz` files directly inside `<dir>`.
+pub fn discover_installed_dictionaries(search_dirs: &[PathBuf]) -> Vec<InstalledDictionary> {
+    let mut found: Vec<InstalledDictionary> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    for dir in search_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+
+        for path in children {
+            if path.is_dir() {
+                let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                // Normalize npm `@cspell/dict-<name>` folder names to `<name>`.
+                let canonical = dir_name.strip_prefix("dict-").unwrap_or(dir_name);
+                if let Some(dict) = parse_installed_dir(&path, canonical)
+                    && seen_names.insert(dict.name.to_lowercase())
+                {
+                    found.push(dict);
+                }
+            } else if path.is_file() && is_dictionary_file(&path) {
+                let stem = strip_dict_extensions(
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("custom"),
+                );
+                if seen_names.insert(stem.to_lowercase()) {
+                    found.push(InstalledDictionary {
+                        name: stem.to_string(),
+                        root_dir: dir.clone(),
+                        files: vec![path],
+                        language_ids: vec!["*".to_string()],
+                        description: None,
+                    });
+                }
+            }
+        }
+    }
+
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+/// Checks if a specific dictionary `name` is installed in any of `search_dirs`.
+pub fn find_installed_dictionary(
+    name: &str,
+    search_dirs: &[PathBuf],
+) -> Option<InstalledDictionary> {
+    let target_norm = normalize_dict_id(name);
+    discover_installed_dictionaries(search_dirs)
+        .into_iter()
+        .find(|d| normalize_dict_id(&d.name) == target_norm)
+}
+
+pub fn normalize_dict_id(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+fn parse_installed_dir(dir: &Path, fallback_name: &str) -> Option<InstalledDictionary> {
+    let ext_path = dir.join("cspell-ext.json");
+    if ext_path.is_file()
+        && let Ok(raw) = fs::read_to_string(&ext_path)
+        && let Ok(ext) = serde_json::from_str::<CspellExtJson>(&raw)
+    {
+        let mut files = Vec::new();
+        for def in &ext.dictionary_definitions {
+            if let Some(rel) = &def.path
+                && let Ok(clean) = normalize_rel_path(rel)
+            {
+                let full = dir.join(clean);
+                if full.is_file() && !files.contains(&full) {
+                    files.push(full);
+                }
+            }
+        }
+        if files.is_empty() {
+            collect_dict_files_recursive(dir, &mut files);
+        }
+        if files.is_empty() {
+            return None;
+        }
+        let mut lang_ids = extract_language_ids(&ext.language_settings);
+        if lang_ids.is_empty() {
+            lang_ids.push("*".to_string());
+        }
+        return Some(InstalledDictionary {
+            name: fallback_name.to_string(),
+            root_dir: dir.to_path_buf(),
+            files,
+            language_ids: lang_ids,
+            description: ext.description.or(ext.id),
+        });
+    }
+
+    let mut files = Vec::new();
+    collect_dict_files_recursive(dir, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    Some(InstalledDictionary {
+        name: fallback_name.to_string(),
+        root_dir: dir.to_path_buf(),
+        files,
+        language_ids: vec!["*".to_string()],
+        description: None,
+    })
+}
+
+fn extract_language_ids(settings: &[CspellLanguageSetting]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for s in settings {
+        let Some(val) = &s.language_id else {
+            continue;
+        };
+        match val {
+            serde_json::Value::String(st) => {
+                for part in st.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() && !ids.iter().any(|x| x == p) {
+                        ids.push(p.to_string());
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(st) = item.as_str() {
+                        for part in st.split(',') {
+                            let p = part.trim();
+                            if !p.is_empty() && !ids.iter().any(|x| x == p) {
+                                ids.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn collect_dict_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_dict_files_recursive(&p, out);
+        } else if p.is_file() && is_dictionary_file(&p) {
+            out.push(p);
+        }
+    }
+}
+
+fn is_dictionary_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.ends_with(".trie")
+        || name.ends_with(".trie.gz")
+        || name.ends_with(".txt")
+        || name.ends_with(".txt.gz")
+}
+
+fn strip_dict_extensions(name: &str) -> &str {
+    for suffix in [".trie.gz", ".txt.gz", ".trie", ".txt"] {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            return stem;
+        }
+    }
+    name
+}
+
+fn validate_dict_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || name.contains("..")
+    {
+        return Err(anyhow!("invalid dictionary name '{name}'"));
+    }
+    Ok(())
+}
+
+fn normalize_rel_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    let path = Path::new(trimmed);
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(s) => {
+                if let Some(st) = s.to_str() {
+                    parts.push(st);
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(anyhow!("unsafe relative path '{raw}' in cspell-ext.json"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(anyhow!("empty path in cspell-ext.json"));
+    }
+    Ok(parts.join("/"))
+}
+
+fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
+    let resp = ureq::get(url)
+        .header("User-Agent", "vee-spell/0.1")
+        .call()
+        .with_context(|| format!("HTTP GET {url} failed"))?;
+    let mut buf = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading response body from {url}"))?;
+    Ok(buf)
+}
+
+fn http_get_string(url: &str) -> Result<String> {
+    let bytes = http_get_bytes(url)?;
+    String::from_utf8(bytes).with_context(|| format!("invalid UTF-8 response from {url}"))
+}

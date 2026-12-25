@@ -17,6 +17,7 @@ use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_
 use vee_git::{GitHunk, GitStatusView, StatusLineInfo};
 use vee_lsp::{LspClient, LspEvent, PullDiagnosticsResult};
 use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
+use vee_spell::{DictSpec, SpellInstallEvent};
 use vee_syntax::{InstallEvent, ParserSpec, SyntaxRegistry, SyntaxState};
 use vee_ui::{
     BorderStyle, CmdSuggestion, GrappleItem, HopHint, IndentScope, NotificationLevel,
@@ -359,6 +360,15 @@ enum TreeSitterAsyncEvent {
     Install(InstallEvent),
 }
 
+enum SpellAsyncEvent {
+    CatalogLoaded {
+        specs: Vec<DictSpec>,
+        open_picker_if_active: bool,
+    },
+    CatalogFailed(String),
+    Install(SpellInstallEvent),
+}
+
 enum SaveFileOutcome {
     Written { target: PathBuf, bytes: usize },
     Conflict,
@@ -504,6 +514,12 @@ pub struct Editor {
     ts_installing: std::collections::HashSet<String>,
     ts_event_tx: mpsc::UnboundedSender<TreeSitterAsyncEvent>,
     ts_event_rx: mpsc::UnboundedReceiver<TreeSitterAsyncEvent>,
+    pub spell_catalog: Option<Vec<DictSpec>>,
+    spell_catalog_loading: bool,
+    spell_installing: std::collections::HashSet<String>,
+    spell_picker_uninstall_mode: bool,
+    spell_event_tx: mpsc::UnboundedSender<SpellAsyncEvent>,
+    spell_event_rx: mpsc::UnboundedReceiver<SpellAsyncEvent>,
 
     pub fff: Option<FffEngine>,
     fff_enabled: bool,
@@ -565,6 +581,7 @@ impl Editor {
         let (format_ready_tx, format_ready_rx) = mpsc::unbounded_channel();
         let (syntax_ready_tx, syntax_ready_rx) = mpsc::unbounded_channel();
         let (ts_event_tx, ts_event_rx) = mpsc::unbounded_channel();
+        let (spell_event_tx, spell_event_rx) = mpsc::unbounded_channel();
         let (git_shim_tx, git_shim_rx) = mpsc::unbounded_channel();
         let (git_job_tx, git_job_rx) = mpsc::unbounded_channel();
         let git_root = vee_git::find_repo_root(&workspace_root);
@@ -690,6 +707,12 @@ impl Editor {
             ts_installing: std::collections::HashSet::new(),
             ts_event_tx,
             ts_event_rx,
+            spell_catalog: None,
+            spell_catalog_loading: false,
+            spell_installing: std::collections::HashSet::new(),
+            spell_picker_uninstall_mode: false,
+            spell_event_tx,
+            spell_event_rx,
             fff,
             fff_enabled: init_fff,
             fff_init_error,
@@ -2731,6 +2754,13 @@ impl Editor {
                     Vec::new()
                 }
             }
+            PickerKind::Spell => {
+                if let Some(specs) = &self.spell_catalog {
+                    self.build_spell_picker_items(specs)
+                } else {
+                    Vec::new()
+                }
+            }
             _ => Vec::new(),
         };
 
@@ -3195,7 +3225,7 @@ impl Editor {
         self.git_hunks.insert(id, hunks);
     }
 
-    /// Returns all configured LSP servers that apply to buffer `id` (including multi-server and `"*"` entries).
+    /// Returns all configured LSP servers that apply to buffer `id` (including multi-server, `"*"`, and `vee-spell`).
     fn resolved_servers_for_buffer(&self, id: BufferId) -> Vec<crate::config::ResolvedLspServer> {
         let Some(buf) = self.buffers.get(&id) else {
             return Vec::new();
@@ -3203,9 +3233,18 @@ impl Editor {
         if buf.kind.file_path().is_none() {
             return Vec::new();
         }
-        self.config
+        let mut servers = self
+            .config
             .lsp
-            .resolve_servers_for_buffer(buf.language.as_deref(), &self.languages)
+            .resolve_servers_for_buffer(buf.language.as_deref(), &self.languages);
+        let spell_exe =
+            resolve_restart_exe(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vee")));
+        if let Some(spell_srv) = self.config.spell.resolved_lsp_server(spell_exe)
+            && !servers.iter().any(|s| s.id == spell_srv.id)
+        {
+            servers.push(spell_srv);
+        }
+        servers
     }
 
     /// Returns all active LSP clients attached to buffer `id`, in deterministic order.
@@ -3333,10 +3372,7 @@ impl Editor {
         let version_i64 = buf.version as i64;
         let text = buf.text();
 
-        let servers = self
-            .config
-            .lsp
-            .resolve_servers_for_buffer(lang_opt.as_deref(), &self.languages);
+        let servers = self.resolved_servers_for_buffer(id);
         for resolved in servers {
             self.lsp_server_display_names
                 .insert(resolved.id.clone(), resolved.display_name.clone());
@@ -3732,6 +3768,8 @@ impl Editor {
             || self.cmp_lsp_pending.is_some()
             || self.ts_catalog_loading
             || !self.ts_installing.is_empty()
+            || self.spell_catalog_loading
+            || !self.spell_installing.is_empty()
             || fff_scanning_open_finder
     }
 
@@ -3885,6 +3923,7 @@ impl Editor {
         self.check_external_modifications(false);
         self.poll_autosave();
         self.poll_treesitter_events();
+        self.poll_spell_events();
         self.poll_fff_scan_progress();
         self.prune_expired_notifications();
         while let Ok(req) = self.git_shim_rx.try_recv() {
@@ -5229,6 +5268,19 @@ impl Editor {
                         }
                         self.update_finder_results();
                     }
+                } else if let Some(s) = &self.finder
+                    && s.kind == PickerKind::Spell
+                    && let Some(item) = s.filtered.get(s.selected).cloned()
+                    && let Some(dict) = item.relative_path
+                {
+                    self.uninstall_spell_dictionary(&dict);
+                    if let Some(specs) = self.spell_catalog.clone() {
+                        let refreshed = self.build_spell_picker_items(&specs);
+                        if let Some(sess) = &mut self.finder {
+                            sess.all_items = refreshed;
+                        }
+                        self.update_finder_results();
+                    }
                 }
             }
             (_, KeyCode::Enter) => {
@@ -5243,6 +5295,14 @@ impl Editor {
                     if picker_kind == Some(PickerKind::TreeSitter) {
                         if let Some(lang) = item.relative_path {
                             self.install_treesitter_language(&lang);
+                        }
+                    } else if picker_kind == Some(PickerKind::Spell) {
+                        if let Some(dict) = item.relative_path {
+                            if self.spell_picker_uninstall_mode {
+                                self.uninstall_spell_dictionary(&dict);
+                            } else {
+                                self.install_spell_dictionary(&dict);
+                            }
                         }
                     } else {
                         self.record_current_jump();
@@ -11919,6 +11979,9 @@ impl Editor {
             "treesitter" => {
                 self.execute_treesitter_ex_command(arg);
             }
+            "spell" => {
+                self.execute_spell_ex_command(arg);
+            }
             "lsp" => match arg {
                 "info" => self.show_lsp_info(),
                 "restart" => self.restart_lsp_for_active_buffer(),
@@ -17228,6 +17291,395 @@ impl Editor {
                         Some(format!("ts:{lang}")),
                         "Tree-sitter",
                         format!("{lang} failed: {error}"),
+                        NotificationLevel::Error,
+                        Some(std::time::Duration::from_secs(6)),
+                    );
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // Standalone CSpell Dictionary Manager (`:spell`)
+    // ========================================================================
+
+    fn build_spell_picker_items(&self, specs: &[DictSpec]) -> Vec<PickerItem> {
+        let install_dir = self.config.spell.effective_install_dir();
+        let search_dirs = self.config.spell.effective_search_dirs();
+        let installed = vee_spell::discover_installed_dictionaries(&search_dirs);
+
+        specs
+            .iter()
+            .filter(|spec| {
+                if !self.spell_picker_uninstall_mode {
+                    return true;
+                }
+                let norm = vee_spell::manager::normalize_dict_id(&spec.name);
+                installed
+                    .iter()
+                    .any(|d| vee_spell::manager::normalize_dict_id(&d.name) == norm)
+            })
+            .map(|spec| {
+                let norm = vee_spell::manager::normalize_dict_id(&spec.name);
+                let found = installed
+                    .iter()
+                    .find(|d| vee_spell::manager::normalize_dict_id(&d.name) == norm);
+                let is_installed = found.is_some();
+                let is_installing = self.spell_installing.contains(&spec.name);
+                let display = if is_installing {
+                    format!("⟳ {} [installing...]", spec.name)
+                } else if is_installed {
+                    format!("✓ {} [installed]", spec.name)
+                } else {
+                    format!("  {}", spec.name)
+                };
+                let mut preview = vec![
+                    format!("Dictionary: {}", spec.name),
+                    format!(
+                        "Status:     {}",
+                        if is_installing {
+                            "Installing..."
+                        } else if is_installed {
+                            "Installed"
+                        } else {
+                            "Not installed (Enter to install)"
+                        }
+                    ),
+                    format!("Repo:       {}", self.config.spell.dicts_repo),
+                ];
+                if let Some(desc) = found
+                    .and_then(|d| d.description.as_deref())
+                    .or(spec.description.as_deref())
+                {
+                    preview.push(format!("Info:       {desc}"));
+                }
+                if let Some(d) = found {
+                    preview.push(format!("Path:       {}", d.root_dir.display()));
+                    preview.push(format!("Files:      {}", d.files.len()));
+                } else if let Some(id) = &install_dir {
+                    preview.push(format!("Install:    {}", id.display()));
+                }
+                preview.push(String::new());
+                preview.push("Keybindings:".into());
+                if self.spell_picker_uninstall_mode {
+                    preview.push("  <CR>   Uninstall dictionary".into());
+                    preview.push("  <C-d>  Uninstall dictionary".into());
+                } else {
+                    preview.push("  <CR>   Download & install CSpell dictionary".into());
+                    preview.push("  <C-d>  Uninstall dictionary".into());
+                }
+
+                PickerItem {
+                    display,
+                    path: None,
+                    relative_path: Some(spec.name.clone()),
+                    line: None,
+                    col: None,
+                    line_content: None,
+                    match_ranges: Vec::new(),
+                    buffer_id: None,
+                    preview_override: Some(preview),
+                    git_status: None,
+                    frecency: None,
+                    is_binary: false,
+                }
+            })
+            .collect()
+    }
+
+    fn execute_spell_ex_command(&mut self, arg: &str) {
+        let mut parts = arg.trim().split_whitespace();
+        match parts.next() {
+            None => self.open_spell_picker(false),
+            Some("install") => {
+                let dicts: Vec<&str> = parts.collect();
+                if dicts.is_empty() {
+                    self.open_spell_picker(false);
+                } else {
+                    for dict in dicts {
+                        self.install_spell_dictionary(dict);
+                    }
+                }
+            }
+            Some("uninstall") | Some("remove") => {
+                let dicts: Vec<&str> = parts.collect();
+                if dicts.is_empty() {
+                    self.open_spell_picker(true);
+                } else {
+                    for dict in dicts {
+                        self.uninstall_spell_dictionary(dict);
+                    }
+                }
+            }
+            Some("update") | Some("refresh") => {
+                self.refresh_spell_catalog(false);
+            }
+            Some(dict) => {
+                self.install_spell_dictionary(dict);
+            }
+        }
+    }
+
+    pub fn open_spell_picker(&mut self, uninstall_mode: bool) {
+        self.spell_picker_uninstall_mode = uninstall_mode;
+        if self.spell_catalog.is_none() {
+            if let Some(cache_dir) = vee_spell::default_cache_dir()
+                && let Some(cached) = vee_spell::load_cached_catalog(&cache_dir)
+            {
+                self.spell_catalog = Some(cached);
+            } else if uninstall_mode {
+                let installed = vee_spell::discover_installed_dictionaries(
+                    &self.config.spell.effective_search_dirs(),
+                );
+                self.spell_catalog = Some(
+                    installed
+                        .into_iter()
+                        .map(|d| DictSpec {
+                            name: d.name,
+                            description: d.description,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        self.open_finder(PickerKind::Spell);
+        if !uninstall_mode && self.spell_catalog.is_none() {
+            self.refresh_spell_catalog(true);
+        }
+    }
+
+    fn refresh_spell_catalog(&mut self, open_picker_if_active: bool) {
+        if self.spell_catalog_loading {
+            return;
+        }
+        let Some(cache_dir) = vee_spell::default_cache_dir() else {
+            self.upsert_notification(
+                Some("spell:catalog".into()),
+                "Spell",
+                "Could not determine OS cache directory",
+                NotificationLevel::Error,
+                Some(std::time::Duration::from_secs(5)),
+            );
+            return;
+        };
+        self.spell_catalog_loading = true;
+        self.upsert_notification(
+            Some("spell:catalog".into()),
+            "Spell",
+            "Fetching CSpell dictionary catalog...",
+            NotificationLevel::Progress,
+            None,
+        );
+        let repo = self.config.spell.dicts_repo.clone();
+        let branch = self.config.spell.dicts_branch.clone();
+        let tx = self.spell_event_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            match vee_spell::fetch_and_cache_catalog(&cache_dir, &repo, &branch) {
+                Ok(specs) => {
+                    let _ = tx.send(SpellAsyncEvent::CatalogLoaded {
+                        specs,
+                        open_picker_if_active,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(SpellAsyncEvent::CatalogFailed(e.to_string()));
+                }
+            }
+        });
+    }
+
+    pub fn install_spell_dictionary(&mut self, dict: &str) {
+        let dict = dict.trim().to_string();
+        if dict.is_empty() {
+            return;
+        }
+        if self.spell_installing.contains(&dict) {
+            self.upsert_notification(
+                Some(format!("spell:{dict}")),
+                "Spell",
+                format!("{dict} is already installing..."),
+                NotificationLevel::Info,
+                Some(std::time::Duration::from_secs(3)),
+            );
+            return;
+        }
+        let Some(install_dir) = self.config.spell.effective_install_dir() else {
+            self.upsert_notification(
+                Some(format!("spell:{dict}")),
+                "Spell",
+                "Could not determine dictionary install directory",
+                NotificationLevel::Error,
+                Some(std::time::Duration::from_secs(5)),
+            );
+            return;
+        };
+
+        self.spell_installing.insert(dict.clone());
+        self.upsert_notification(
+            Some(format!("spell:{dict}")),
+            "Spell",
+            format!("Installing {dict}..."),
+            NotificationLevel::Progress,
+            None,
+        );
+        self.status_message = format!("Spell: installing {dict}...");
+
+        let repo = self.config.spell.dicts_repo.clone();
+        let branch = self.config.spell.dicts_branch.clone();
+        let tx = self.spell_event_tx.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let res = vee_spell::install_dictionary(&dict, &install_dir, &repo, &branch, |ev| {
+                let _ = tx.send(SpellAsyncEvent::Install(ev));
+            });
+            if let Err(e) = res {
+                let _ = tx.send(SpellAsyncEvent::Install(SpellInstallEvent::Failed {
+                    dict,
+                    error: e.to_string(),
+                }));
+            }
+        });
+    }
+
+    pub fn uninstall_spell_dictionary(&mut self, dict: &str) {
+        let dict = dict.trim();
+        let Some(install_dir) = self.config.spell.effective_install_dir() else {
+            return;
+        };
+        match vee_spell::uninstall_dictionary(dict, &install_dir) {
+            Ok(removed) => {
+                self.restart_spell_lsp();
+                let msg = if removed {
+                    format!("{dict} uninstalled")
+                } else {
+                    format!("{dict} was not installed in {}", install_dir.display())
+                };
+                self.status_message = format!("Spell: {msg}");
+                self.upsert_notification(
+                    Some(format!("spell:{dict}")),
+                    "Spell",
+                    msg,
+                    NotificationLevel::Info,
+                    Some(std::time::Duration::from_secs(3)),
+                );
+            }
+            Err(e) => {
+                self.upsert_notification(
+                    Some(format!("spell:{dict}")),
+                    "Spell",
+                    format!("Uninstall {dict} failed: {e}"),
+                    NotificationLevel::Error,
+                    Some(std::time::Duration::from_secs(5)),
+                );
+            }
+        }
+    }
+
+    fn restart_spell_lsp(&mut self) {
+        let sid = "vee-spell";
+        self.lsp_clients.remove(sid);
+        self.lsp_spawning.remove(sid);
+        self.lsp_spawn_errors.remove(sid);
+        self.lsp_server_display_names.remove(sid);
+        self.lsp_opened_docs.retain(|(s, _)| s != sid);
+        self.lsp_diagnostics.retain(|(_, s), _| s != sid);
+
+        let all_buf_ids: Vec<BufferId> = self.buffers.keys().copied().collect();
+        for bid in &all_buf_ids {
+            self.rebuild_buffer_diagnostics(*bid);
+        }
+        for bid in all_buf_ids {
+            self.ensure_lsp_for_buffer(bid);
+        }
+    }
+
+    fn poll_spell_events(&mut self) {
+        while let Ok(ev) = self.spell_event_rx.try_recv() {
+            match ev {
+                SpellAsyncEvent::CatalogLoaded {
+                    specs,
+                    open_picker_if_active,
+                } => {
+                    let count = specs.len();
+                    self.spell_catalog_loading = false;
+                    self.spell_catalog = Some(specs.clone());
+                    if open_picker_if_active
+                        && self
+                            .finder
+                            .as_ref()
+                            .is_some_and(|f| f.kind == PickerKind::Spell)
+                    {
+                        let items = self.build_spell_picker_items(&specs);
+                        if let Some(sess) = &mut self.finder {
+                            sess.all_items = items;
+                        }
+                        self.update_finder_results();
+                    }
+                    self.upsert_notification(
+                        Some("spell:catalog".into()),
+                        "Spell",
+                        format!("Loaded {count} dictionaries"),
+                        NotificationLevel::Success,
+                        Some(std::time::Duration::from_millis(2500)),
+                    );
+                }
+                SpellAsyncEvent::CatalogFailed(err) => {
+                    self.spell_catalog_loading = false;
+                    // Fall back to curated built-in catalog so the picker still works offline.
+                    let fallback = vee_spell::manager::builtin_fallback_catalog();
+                    self.spell_catalog = Some(fallback.clone());
+                    if self
+                        .finder
+                        .as_ref()
+                        .is_some_and(|f| f.kind == PickerKind::Spell)
+                    {
+                        let items = self.build_spell_picker_items(&fallback);
+                        if let Some(sess) = &mut self.finder {
+                            sess.all_items = items;
+                        }
+                        self.update_finder_results();
+                    }
+                    self.upsert_notification(
+                        Some("spell:catalog".into()),
+                        "Spell",
+                        format!("Catalog fetch failed (using offline list): {err}"),
+                        NotificationLevel::Info,
+                        Some(std::time::Duration::from_secs(5)),
+                    );
+                }
+                SpellAsyncEvent::Install(SpellInstallEvent::Progress { dict, stage }) => {
+                    self.upsert_notification(
+                        Some(format!("spell:{dict}")),
+                        "Spell",
+                        format!("{dict}: {stage}"),
+                        NotificationLevel::Progress,
+                        None,
+                    );
+                }
+                SpellAsyncEvent::Install(SpellInstallEvent::Completed {
+                    dict,
+                    dict_dir: _,
+                    files_downloaded,
+                }) => {
+                    self.spell_installing.remove(&dict);
+                    self.restart_spell_lsp();
+                    let msg = format!("{dict} installed ({files_downloaded} file(s))");
+                    self.status_message = format!("Spell: {msg}");
+                    self.upsert_notification(
+                        Some(format!("spell:{dict}")),
+                        "Spell",
+                        msg,
+                        NotificationLevel::Success,
+                        Some(std::time::Duration::from_secs(4)),
+                    );
+                }
+                SpellAsyncEvent::Install(SpellInstallEvent::Failed { dict, error }) => {
+                    self.spell_installing.remove(&dict);
+                    self.status_message = format!("Spell: {dict} failed: {error}");
+                    self.upsert_notification(
+                        Some(format!("spell:{dict}")),
+                        "Spell",
+                        format!("{dict} failed: {error}"),
                         NotificationLevel::Error,
                         Some(std::time::Duration::from_secs(6)),
                     );
@@ -27146,6 +27598,105 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("rust installed & parsed"));
+    }
+
+    #[tokio::test]
+    async fn spell_picker_config_dir_override_and_uninstall() {
+        let dir = tempdir().unwrap();
+        let dict_dir = tempdir().unwrap();
+
+        // Install a mock dictionary into the overridden `dict_dir`.
+        let en_dir = dict_dir.path().join("en_US");
+        std::fs::create_dir_all(&en_dir).unwrap();
+        std::fs::write(
+            en_dir.join("cspell-ext.json"),
+            r#"{
+                "id": "en-us",
+                "description": "American English",
+                "dictionaryDefinitions": [{ "name": "en_us", "path": "./en.txt" }],
+                "languageSettings": [{ "languageId": "*", "dictionaries": ["en_us"] }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(en_dir.join("en.txt"), "hello\nworld\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.spell.dict_dir = Some(dict_dir.path().to_path_buf());
+
+        // Verify config directory override & LSP server resolution.
+        assert_eq!(
+            cfg.spell.effective_install_dir().as_deref(),
+            Some(dict_dir.path())
+        );
+        let resolved = cfg
+            .spell
+            .resolved_lsp_server(PathBuf::from("/usr/bin/vee"))
+            .expect("vee-spell LSP should resolve when a dictionary is installed");
+        assert_eq!(resolved.id, "vee-spell");
+        assert!(resolved.args.contains(&"--spell-lsp".to_string()));
+        assert!(
+            resolved
+                .args
+                .contains(&dict_dir.path().to_string_lossy().into_owned())
+        );
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.spell_catalog = Some(vec![
+            DictSpec {
+                name: "en_US".into(),
+                description: Some("American English".into()),
+            },
+            DictSpec {
+                name: "rust".into(),
+                description: Some("Rust terms".into()),
+            },
+        ]);
+
+        // `:spell` opens the Spell picker showing installed badge for `en_US`.
+        ed.execute_ex_command("spell").await;
+        assert_eq!(ed.finder.as_ref().map(|f| f.kind), Some(PickerKind::Spell));
+        assert_eq!(ed.finder.as_ref().unwrap().filtered.len(), 2);
+        let en_item = ed
+            .finder
+            .as_ref()
+            .unwrap()
+            .filtered
+            .iter()
+            .find(|i| i.relative_path.as_deref() == Some("en_US"))
+            .unwrap();
+        assert!(en_item.display.contains("[installed]"));
+
+        // Close picker and test `:spell uninstall` (filtered to installed only).
+        ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+        ed.execute_ex_command("spell uninstall").await;
+        assert_eq!(ed.finder.as_ref().map(|f| f.kind), Some(PickerKind::Spell));
+        assert_eq!(ed.finder.as_ref().unwrap().filtered.len(), 1);
+        assert_eq!(
+            ed.finder.as_ref().unwrap().filtered[0]
+                .relative_path
+                .as_deref(),
+            Some("en_US")
+        );
+
+        // Press Enter in uninstall mode -> uninstalls `en_US` from overridden `dict_dir`.
+        ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert!(ed.finder.is_none());
+        assert!(!en_dir.exists(), "en_US directory should be removed");
+        assert!(
+            ed.config
+                .spell
+                .resolved_lsp_server(PathBuf::from("/usr/bin/vee"))
+                .is_none(),
+            "vee-spell LSP should not attach when no dictionaries are installed"
+        );
     }
 
     #[tokio::test]

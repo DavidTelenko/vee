@@ -2211,7 +2211,9 @@ dependencies = [
  "toml",
  "vee-core",
  "vee-editor",
+ "vee-format",
  "vee-git",
+ "vee-spell",
  "vee-ui",
 ]
 
@@ -2255,6 +2257,7 @@ dependencies = [
  "vee-git",
  "vee-lsp",
  "vee-oil",
+ "vee-spell",
  "vee-syntax",
  "vee-ui",
 ]
@@ -2316,6 +2319,19 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "vee-core",
+]
+
+[[package]]
+name = "vee-spell"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "url",
 ]
 
 [[package]]

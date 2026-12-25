@@ -1,0 +1,27 @@
+# CSpell-compatible spell checker (`vee-spell` LSP server)
+# Run `:spell`, `:spell install`, or `:spell uninstall` inside vee to browse and manage dictionaries.
+[spell]
+enabled = true
+
+# Optional: override where `:spell install` downloads dictionaries
+# (defaults to ~/.local/share/vee/spell/dictionaries):
+# dict_dir = "~/.local/share/vee/spell/dictionaries"
+
+# Optional: additional directories searched for existing CSpell dictionaries (e.g. Neovim Mason):
+dict_dirs = [
+  "~/.local/share/nvim/mason/packages/cspell/node_modules/cspell/node_modules/@cspell",
+  "%LOCALAPPDATA%/nvim-data/mason/packages/cspell/node_modules/cspell/node_modules/@cspell",
+]
+
+# Optional allowlist of enabled dictionaries (empty = use all installed dictionaries):
+languages = []
+
+# Minimum word length to spell-check:
+min_word_length = 4
+
+# Diagnostic severity: "hint" | "info" | "warning" | "error"
+severity = "hint"
+
+# Optional: override the GitHub repo used to download CSpell dictionaries:
+# dicts_repo = "streetsidesoftware/cspell-dicts"
+# dicts_branch = "main"

@@ -1,0 +1,376 @@
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use serde_json::{Value, json};
+use std::io::Write as _;
+
+use vee_spell::engine::{SpellEngine, SpellOptions, SpellSeverity};
+use vee_spell::lsp::{read_lsp_message, run_server_io, write_lsp_message};
+use vee_spell::manager::{discover_installed_dictionaries, uninstall_dictionary};
+use vee_spell::tokenizer::tokenize_document;
+use vee_spell::trie::{LookupResult, Trie};
+
+#[test]
+fn trie_v3_parses_words_references_and_special_prefixes() {
+    let sample = "\
+#!/usr/bin/env cspell-trie reader
+TrieXv3
+base=32
+# Test trie
+__DATA__
+apple$5
+apply$5
+hello$5
+help$4
+!teh$4
+~world$6
+";
+    let trie = Trie::from_trie_v3(sample).expect("valid TrieXv3");
+    assert_eq!(trie.lookup("apple"), LookupResult::Valid);
+    assert_eq!(trie.lookup("apply"), LookupResult::Valid);
+    assert_eq!(trie.lookup("hello"), LookupResult::Valid);
+    assert_eq!(trie.lookup("help"), LookupResult::Valid);
+    assert_eq!(trie.lookup("World"), LookupResult::Valid);
+    assert_eq!(trie.lookup("WORLD"), LookupResult::Valid);
+    assert_eq!(trie.lookup("teh"), LookupResult::Forbidden);
+    assert_eq!(trie.lookup("aple"), LookupResult::Unknown);
+
+    let suggs = trie.suggest("helo", 1, 5);
+    assert!(
+        suggs.iter().any(|(_, w)| w == "hello"),
+        "expected 'hello' in suggestions: {suggs:?}"
+    );
+}
+
+#[test]
+fn trie_loads_real_cspell_en_us_if_present() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let path = PathBuf::from(home).join(
+        ".local/share/nvim/mason/packages/cspell/node_modules/cspell/node_modules/@cspell/dict-en_us/en_US.trie.gz",
+    );
+    if !path.is_file() {
+        return;
+    }
+
+    let trie = Trie::load_from_path(&path).expect("load real en_US.trie.gz");
+    assert_eq!(trie.lookup("hello"), LookupResult::Valid);
+    assert_eq!(trie.lookup("dictionary"), LookupResult::Valid);
+    assert_eq!(trie.lookup("spelling"), LookupResult::Valid);
+    assert_eq!(trie.lookup("English"), LookupResult::Valid);
+    assert_eq!(trie.lookup("english"), LookupResult::Valid);
+    assert_eq!(trie.lookup("qwertyzxcvbn"), LookupResult::Unknown);
+
+    let suggs = trie.suggest("speling", 1, 5);
+    assert!(
+        suggs
+            .iter()
+            .any(|(_, w)| w.eq_ignore_ascii_case("spelling")),
+        "expected 'spelling' suggestion for 'speling', got: {suggs:?}"
+    );
+}
+
+#[test]
+fn word_list_txt_and_gz_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let txt_path = dir.path().join("custom.txt");
+    std::fs::write(
+        &txt_path,
+        "# comment\nRustacean\n+tokio\n!mispelled\n~serde\n",
+    )
+    .unwrap();
+
+    let trie = Trie::load_from_path(&txt_path).unwrap();
+    assert_eq!(trie.lookup("Rustacean"), LookupResult::Valid);
+    assert_eq!(trie.lookup("rustacean"), LookupResult::Valid);
+    assert_eq!(trie.lookup("tokio"), LookupResult::Valid);
+    assert_eq!(trie.lookup("Serde"), LookupResult::Valid);
+    assert_eq!(trie.lookup("mispelled"), LookupResult::Forbidden);
+
+    let gz_path = dir.path().join("custom.txt.gz");
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(b"async\nawait\n").unwrap();
+    std::fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+
+    let gz_trie = Trie::load_from_path(&gz_path).unwrap();
+    assert_eq!(gz_trie.lookup("async"), LookupResult::Valid);
+    assert_eq!(gz_trie.lookup("await"), LookupResult::Valid);
+}
+
+#[test]
+fn tokenizer_handles_code_identifiers_and_cspell_directives() {
+    let doc = "\
+let camelCaseWord = \"https://example.com/typoo\";
+let XMLHttpRequest = 0xdeadbeef;
+// cspell:disable-next-line
+let ignoredTypooo = 1;
+let keptTypooo = 2; // cspell:disable-line
+// cspell:disable
+let disabledBlockTypooo = 3;
+// cspell:enable
+// cspell:ignore mycustomident
+let mycustomident = \"speling\";
+";
+    let tokens = tokenize_document(doc, 4);
+    let words: Vec<&str> = tokens.iter().map(|t| t.word.as_str()).collect();
+
+    assert!(words.contains(&"camel"));
+    assert!(words.contains(&"Case"));
+    assert!(words.contains(&"Word"));
+    assert!(words.contains(&"Http"));
+    assert!(words.contains(&"Request"));
+    assert!(words.contains(&"speling"));
+
+    // URL, hex, directives, and inline-ignored identifiers must be skipped.
+    assert!(!words.contains(&"typoo"));
+    assert!(!words.contains(&"deadbeef"));
+    assert!(!words.contains(&"ignored"));
+    assert!(!words.contains(&"Typooo"));
+    assert!(!words.contains(&"disabled"));
+    assert!(!words.contains(&"mycustomident"));
+}
+
+#[test]
+fn manager_discovers_vee_and_mason_layouts_and_uninstalls() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Standard vee layout: <dir>/rust/cspell-ext.json + dict/rust.txt
+    let rust_dir = dir.path().join("rust");
+    std::fs::create_dir_all(rust_dir.join("dict")).unwrap();
+    std::fs::write(
+        rust_dir.join("cspell-ext.json"),
+        r#"{
+            "id": "rust",
+            "description": "Rust dictionary",
+            "dictionaryDefinitions": [{ "name": "rust", "path": "./dict/rust.txt" }],
+            "languageSettings": [{ "languageId": "rust", "dictionaries": ["rust"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(rust_dir.join("dict/rust.txt"), "rustacean\ncargo\n").unwrap();
+
+    // Mason/npm layout: <dir>/dict-en_us/cspell-ext.json
+    let mason_dir = dir.path().join("dict-en_us");
+    std::fs::create_dir_all(&mason_dir).unwrap();
+    std::fs::write(
+        mason_dir.join("cspell-ext.json"),
+        r#"{
+            "id": "en-us",
+            "dictionaryDefinitions": [{ "name": "en_us", "path": "./words.txt" }],
+            "languageSettings": [{ "languageId": "*", "dictionaries": ["en_us"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(mason_dir.join("words.txt"), "hello\nworld\n").unwrap();
+
+    let found = discover_installed_dictionaries(&[dir.path().to_path_buf()]);
+    let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["en_us", "rust"]);
+
+    assert!(uninstall_dictionary("rust", dir.path()).unwrap());
+    assert!(!uninstall_dictionary("rust", dir.path()).unwrap());
+    let after = discover_installed_dictionaries(&[dir.path().to_path_buf()]);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].name, "en_us");
+}
+
+#[test]
+fn lsp_server_end_to_end_diagnostics_code_actions_and_project_word_command() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let user_dict = tempfile::tempdir().unwrap().path().join("user-words.txt");
+
+    // Create a minimal dictionary in `dict_dir`.
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(
+        en_dir.join("cspell-ext.json"),
+        r#"{
+            "id": "en-us",
+            "dictionaryDefinitions": [{ "name": "en_us", "path": "./en.txt" }],
+            "languageSettings": [{ "languageId": "*", "dictionaries": ["en_us"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\nspelling\ncheck\n").unwrap();
+
+    let root_uri = url::Url::from_directory_path(ws.path())
+        .unwrap()
+        .to_string();
+    let file_uri = url::Url::from_file_path(ws.path().join("notes.md"))
+        .unwrap()
+        .to_string();
+
+    let mut input_bytes = Vec::new();
+    let send = |buf: &mut Vec<u8>, msg: Value| {
+        write_lsp_message(buf, &msg).unwrap();
+    };
+
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": root_uri }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    );
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": file_uri,
+                    "languageId": "markdown",
+                    "version": 1,
+                    "text": "hello speling world"
+                }
+            }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": file_uri },
+                "range": {
+                    "start": { "line": 0, "character": 7 },
+                    "end": { "line": 0, "character": 7 }
+                },
+                "context": { "diagnostics": [] }
+            }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "workspace/executeCommand",
+            "params": {
+                "command": "vee-spell.addToProjectDictionary",
+                "arguments": ["speling"]
+            }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": null }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    );
+
+    let options = SpellOptions {
+        dict_dirs: vec![dict_dir.path().to_path_buf()],
+        languages: Vec::new(),
+        min_word_length: 4,
+        severity: SpellSeverity::Hint,
+        user_dict_path: Some(user_dict),
+    };
+
+    let mut output_bytes = Vec::new();
+    run_server_io(Cursor::new(input_bytes), &mut output_bytes, options).unwrap();
+
+    // Parse all outgoing LSP messages.
+    let mut reader = Cursor::new(output_bytes);
+    let mut msgs = Vec::new();
+    while let Some(m) = read_lsp_message(&mut reader).unwrap() {
+        msgs.push(m);
+    }
+
+    // 1. Initialize response advertises codeActionProvider & executeCommandProvider.
+    let init_resp = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(1)))
+        .unwrap();
+    assert_eq!(
+        init_resp.pointer("/result/capabilities/codeActionProvider"),
+        Some(&json!(true))
+    );
+
+    // 2. First publishDiagnostics flags "speling" at col 6..13.
+    let diag_notifs: Vec<&Value> = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+        })
+        .collect();
+    assert!(
+        diag_notifs.len() >= 2,
+        "expected initial + post-command diagnostics"
+    );
+    let first_diags = diag_notifs[0]
+        .pointer("/params/diagnostics")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert_eq!(first_diags.len(), 1);
+    assert_eq!(
+        first_diags[0].pointer("/range/start/character"),
+        Some(&json!(6))
+    );
+    assert_eq!(
+        first_diags[0].pointer("/range/end/character"),
+        Some(&json!(13))
+    );
+    assert_eq!(first_diags[0].get("source"), Some(&json!("vee-spell")));
+
+    // 3. Code actions offer "spelling" quickfix + add to user/project dictionary.
+    let ca_resp = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .unwrap();
+    let actions = ca_resp
+        .pointer("/result")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.get("title").and_then(Value::as_str)
+                == Some("Change \"speling\" to \"spelling\"")),
+        "expected spelling suggestion action, got: {actions:?}"
+    );
+    assert!(actions.iter().any(|a| {
+        a.pointer("/command/command").and_then(Value::as_str)
+            == Some("vee-spell.addToProjectDictionary")
+    }));
+
+    // 4. After executing addToProjectDictionary, cspell.json exists and diagnostics are cleared.
+    let project_cfg = ws.path().join("cspell.json");
+    assert!(project_cfg.is_file());
+    let cfg_text = std::fs::read_to_string(project_cfg).unwrap();
+    assert!(cfg_text.contains("speling"));
+
+    let last_diags = diag_notifs
+        .last()
+        .unwrap()
+        .pointer("/params/diagnostics")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(
+        last_diags.is_empty(),
+        "expected diagnostics cleared after adding word"
+    );
+
+    // Verify SpellEngine standalone check_text respects loaded dictionaries.
+    let engine = SpellEngine::from_tries(
+        vec![Trie::from_word_list("hello\nworld\n")],
+        SpellOptions::default(),
+    );
+    assert!(engine.check_text("hello world", None).is_empty());
+    assert_eq!(engine.check_text("hello wrold", None).len(), 1);
+}

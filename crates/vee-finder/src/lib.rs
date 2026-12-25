@@ -63,6 +63,7 @@ pub enum PickerKind {
     GitCommits,
     CurrentBuffer,
     TreeSitter,
+    Spell,
 }
 
 impl PickerKind {
@@ -77,6 +78,7 @@ impl PickerKind {
             PickerKind::GitCommits => "Git Commits",
             PickerKind::CurrentBuffer => "Current Buffer",
             PickerKind::TreeSitter => "Tree-sitter Languages",
+            PickerKind::Spell => "Spell Dictionaries",
         }
     }
 }
