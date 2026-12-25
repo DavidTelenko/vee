@@ -15,6 +15,10 @@ use vee_finder::{
 };
 use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_path};
 use vee_git::{GitHunk, GitStatusView, StatusLineInfo};
+use vee_image::{
+    CellRect, ImageInfo, ImagePlacementRequest, TerminalCapabilities, clamp_zoom, format_file_size,
+    is_image_path, probe_image_info,
+};
 use vee_lsp::{LspClient, LspEvent, PullDiagnosticsResult};
 use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
 use vee_spell::{DictSpec, SpellInstallEvent};
@@ -22,8 +26,9 @@ use vee_syntax::{InstallEvent, ParserSpec, SyntaxRegistry, SyntaxState};
 use vee_ui::{
     BorderStyle, CmdSuggestion, GrappleItem, HopHint, IndentScope, NotificationLevel,
     NotificationToast, Overlay, Rect, Surface, Theme, ViewportOptions, cursor_popup_rect,
-    render_buffer_in_rect, render_cmdline_suggestions, render_cursor_popup, render_notifications,
-    render_overlay, render_split_separator, render_statusline_and_cmdline, render_which_key,
+    finder_preview_inner_rect, render_buffer_in_rect, render_cmdline_suggestions,
+    render_cursor_popup, render_notifications, render_overlay, render_split_separator,
+    render_statusline_and_cmdline, render_which_key,
 };
 
 use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
@@ -566,6 +571,13 @@ pub struct Editor {
     // Terminal window focus state (tracks DECSET 1004 FocusGained / FocusLost)
     pub terminal_focused: bool,
 
+    // Terminal image rendering state (`vee-image`)
+    pub image_capabilities: TerminalCapabilities,
+    image_zooms: HashMap<BufferId, f32>,
+    image_infos: HashMap<BufferId, ImageInfo>,
+    image_placements: Vec<ImagePlacementRequest>,
+    image_invalidations: Vec<PathBuf>,
+
     // Dot-repeat buffer
     recording_edit: bool,
     current_edit_keys: Vec<KeyEvent>,
@@ -745,6 +757,11 @@ impl Editor {
             format_ready_tx,
             format_ready_rx,
             terminal_focused: true,
+            image_capabilities: TerminalCapabilities::unsupported(),
+            image_zooms: HashMap::new(),
+            image_infos: HashMap::new(),
+            image_placements: Vec::new(),
+            image_invalidations: Vec::new(),
             recording_edit: false,
             current_edit_keys: Vec::new(),
             last_edit_keys: Vec::new(),
@@ -840,6 +857,17 @@ impl Editor {
         }
         self.oil_views.remove(&id);
         self.archive_views.remove(&id);
+        self.image_zooms.remove(&id);
+        self.image_infos.remove(&id);
+        if let Some(BufferKind::Image(path)) = removed.as_ref().map(|b| &b.kind) {
+            let still_open = self
+                .buffers
+                .values()
+                .any(|b| matches!(&b.kind, BufferKind::Image(p) if p == path));
+            if !still_open {
+                self.image_invalidations.push(path.clone());
+            }
+        }
         if self.pending_oil_ops.as_ref().is_some_and(|(b, _)| *b == id) {
             self.pending_oil_ops = None;
         }
@@ -1185,6 +1213,10 @@ impl Editor {
 
         let abs = self.resolve_user_path(raw_path);
 
+        if is_image_path(&abs) {
+            return self.open_image(&abs);
+        }
+
         // Reuse already open buffer if present (and reload if changed on disk while clean)
         if let Some((&id, _)) = self
             .buffers
@@ -1234,6 +1266,160 @@ impl Editor {
         Ok(id)
     }
 
+    /// Configures terminal image rendering capabilities detected at startup.
+    pub fn set_image_capabilities(&mut self, caps: TerminalCapabilities) {
+        self.image_capabilities = caps;
+    }
+
+    /// Returns desired Kitty graphics image placements computed during the most recent `render()`.
+    pub fn image_placements(&self) -> &[ImagePlacementRequest] {
+        &self.image_placements
+    }
+
+    /// Drains image paths whose decoded/transmitted terminal caches should be invalidated.
+    pub fn take_image_invalidations(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.image_invalidations)
+    }
+
+    fn format_image_status(path: &Path, info: &ImageInfo, zoom: f32) -> String {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let pct = (clamp_zoom(zoom) * 100.0).round() as u32;
+        format!(
+            "{name} — {} {}×{} ({}) · {pct}% [+/= zoom in, _ zoom out, 0 reset, r reload, gx open, q close]",
+            info.format_name,
+            info.width,
+            info.height,
+            format_file_size(info.file_size),
+        )
+    }
+
+    fn build_image_buffer_state(
+        &self,
+        abs: &Path,
+        zoom: f32,
+    ) -> (String, Option<ImageInfo>, String) {
+        let probed = probe_image_info(abs);
+        if self.image_capabilities.supports_images() {
+            match probed {
+                Ok(info) => {
+                    let status = Self::format_image_status(abs, &info, zoom);
+                    (String::new(), Some(info), status)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "vee_editor::image",
+                        path = %abs.display(),
+                        error = %e,
+                        "failed to inspect image file"
+                    );
+                    let text = format!(
+                        "Image Viewer\n\nFile: {}\nError: {e}\n\nPress `gx` to open externally, `r` to reload, `-` for Oil, or `q` to close.",
+                        abs.display()
+                    );
+                    (text, None, format!("Image error: {e}"))
+                }
+            }
+        } else {
+            let mut lines = vec![
+                "Image Viewer".to_string(),
+                String::new(),
+                format!("File: {}", abs.display()),
+            ];
+            let info = match probed {
+                Ok(info) => {
+                    lines.push(format!(
+                        "Format: {} · {}×{} · {}",
+                        info.format_name,
+                        info.width,
+                        info.height,
+                        format_file_size(info.file_size),
+                    ));
+                    Some(info)
+                }
+                Err(e) => {
+                    lines.push(format!("Info: {e}"));
+                    None
+                }
+            };
+            lines.push(String::new());
+            lines.push(
+                "Terminal does not support image rendering (requires Kitty Graphics Protocol, e.g. Ghostty or Kitty)."
+                    .to_string(),
+            );
+            if self.image_capabilities.in_tmux {
+                lines.push(
+                    "Hint: Inside tmux, enable `set -g allow-passthrough on` and restart vee."
+                        .to_string(),
+                );
+            }
+            lines.push(String::new());
+            lines.push("Press `gx` to open externally, `-` for Oil, or `q` to close.".to_string());
+            (
+                lines.join("\n"),
+                info,
+                "Image rendering is not supported in this terminal (requires Ghostty/Kitty)".into(),
+            )
+        }
+    }
+
+    /// Opens a raster image file as a dedicated `BufferKind::Image` buffer.
+    pub fn open_image(&mut self, abs: &Path) -> Result<BufferId> {
+        if let Some((&id, _)) = self
+            .buffers
+            .iter()
+            .find(|(_, b)| matches!(&b.kind, BufferKind::Image(p) if p == abs))
+        {
+            self.switch_buffer(id);
+            self.check_external_modifications(true);
+            if let Some(info) = self.image_infos.get(&id)
+                && self.image_capabilities.supports_images()
+            {
+                let zoom = self.image_zooms.get(&id).copied().unwrap_or(1.0);
+                self.status_message = Self::format_image_status(abs, info, zoom);
+            }
+            return Ok(id);
+        }
+
+        let (text, info, status) = self.build_image_buffer_state(abs, 1.0);
+        let id = self.create_buffer(BufferKind::Image(abs.to_path_buf()), &text);
+        self.image_zooms.insert(id, 1.0);
+        if let Some(info) = info {
+            self.image_infos.insert(id, info);
+        }
+        self.record_buffer_mtime(id, abs);
+        self.switch_buffer(id);
+        self.status_message = status;
+
+        if let Some(fff) = &self.fff {
+            fff.record_file_open(abs);
+        }
+        Ok(id)
+    }
+
+    fn adjust_active_image_zoom(&mut self, delta: Option<f32>) {
+        let id = self.active_buffer;
+        let BufferKind::Image(path) = self.active().kind.clone() else {
+            return;
+        };
+        let cur = self.image_zooms.get(&id).copied().unwrap_or(1.0);
+        let next = match delta {
+            Some(d) => clamp_zoom(((cur + d) * 100.0).round() / 100.0),
+            None => 1.0,
+        };
+        self.image_zooms.insert(id, next);
+        if let Some(info) = self.image_infos.get(&id)
+            && self.image_capabilities.supports_images()
+        {
+            self.status_message = Self::format_image_status(&path, info, next);
+        } else {
+            let pct = (next * 100.0).round() as u32;
+            self.status_message = format!("Image zoom: {pct}%");
+        }
+    }
+
     /// Reloads a file buffer from disk, or refreshes a Fugitive or Oil view buffer (`:e` / `:e!`).
     /// When `force == false`, refuses if the buffer has unsaved local edits.
     pub fn reload_buffer(&mut self, id: BufferId, force: bool) -> bool {
@@ -1261,6 +1447,26 @@ impl Editor {
                     false
                 }
             };
+        }
+        if let BufferKind::Image(path) = buf.kind.clone() {
+            let zoom = self.image_zooms.get(&id).copied().unwrap_or(1.0);
+            let (text, info, status) = self.build_image_buffer_state(&path, zoom);
+            if let Some(b) = self.buffers.get_mut(&id) {
+                b.set_virtual_content(&text);
+            }
+            if let Some(info) = info {
+                self.image_infos.insert(id, info);
+            } else {
+                self.image_infos.remove(&id);
+            }
+            self.record_buffer_mtime(id, &path);
+            self.image_invalidations.push(path.clone());
+            self.status_message = if self.image_capabilities.supports_images() {
+                status
+            } else {
+                format!("Reloaded {}", path.display())
+            };
+            return true;
         }
         let BufferKind::File(path) = buf.kind.clone() else {
             self.status_message = "Not a file buffer".into();
@@ -1310,6 +1516,19 @@ impl Editor {
         let Some(buf) = self.buffers.get(&id) else {
             return;
         };
+        if let BufferKind::Image(path) = buf.kind.clone() {
+            if let Ok(meta) = std::fs::metadata(&path)
+                && let Ok(disk_mtime) = meta.modified()
+                && self
+                    .buffer_mtimes
+                    .get(&id)
+                    .copied()
+                    .is_some_and(|m| m != disk_mtime)
+            {
+                self.reload_buffer(id, true);
+            }
+            return;
+        }
         let BufferKind::File(path) = buf.kind.clone() else {
             return;
         };
@@ -1720,7 +1939,9 @@ impl Editor {
                     continue;
                 }
                 let matched = match &buf.kind {
-                    BufferKind::File(p) => Self::path_matches_deleted(p, &deleted_forms, *is_dir),
+                    BufferKind::File(p) | BufferKind::Image(p) => {
+                        Self::path_matches_deleted(p, &deleted_forms, *is_dir)
+                    }
                     BufferKind::Oil(dir) => {
                         if let Some(av) = self.archive_views.get(&bid) {
                             Self::path_matches_deleted(&av.archive_path, &deleted_forms, *is_dir)
@@ -2641,7 +2862,7 @@ impl Editor {
                         return None;
                     }
                     let display = match &b.kind {
-                        BufferKind::File(p) => p
+                        BufferKind::File(p) | BufferKind::Image(p) => p
                             .strip_prefix(&self.workspace_root)
                             .unwrap_or(p)
                             .to_string_lossy()
@@ -2650,7 +2871,7 @@ impl Editor {
                     };
                     Some(PickerItem {
                         display,
-                        path: b.kind.file_path().map(PathBuf::from),
+                        path: b.kind.disk_path().map(PathBuf::from),
                         relative_path: None,
                         line: Some(b.cursor_line_col(b.cursors.primary().head).0),
                         col: None,
@@ -5035,6 +5256,21 @@ impl Editor {
                 }
                 KeyAction::OilHelp => self.show_oil_help(),
                 KeyAction::OpenExternal => self.open_target_externally(),
+                KeyAction::ImageZoomIn => self.adjust_active_image_zoom(Some(0.25)),
+                KeyAction::ImageZoomOut => self.adjust_active_image_zoom(Some(-0.25)),
+                KeyAction::ImageZoomReset => self.adjust_active_image_zoom(None),
+                KeyAction::ImageReload => {
+                    self.reload_buffer(self.active_buffer, true);
+                }
+                KeyAction::ImageClose => {
+                    if self.windows.window_count() > 1 {
+                        self.window_close();
+                    } else if let Some(prev) = self.previous_buffer {
+                        self.switch_buffer(prev);
+                    } else {
+                        self.open_oil_parent_of_active();
+                    }
+                }
                 KeyAction::FindFiles => self.open_finder(PickerKind::FindFiles),
                 KeyAction::LiveGrep => self.open_finder(PickerKind::LiveGrep),
                 KeyAction::LiveGrepSelection => {
@@ -11611,7 +11847,9 @@ impl Editor {
 
         let (cwd, active_oil_dir, active_file_path) = match &self.active().kind {
             BufferKind::Oil(dir) => (dir.clone(), Some(dir.clone()), Some(dir.clone())),
-            BufferKind::File(path) => (self.workspace_root.clone(), None, Some(path.clone())),
+            BufferKind::File(path) | BufferKind::Image(path) => {
+                (self.workspace_root.clone(), None, Some(path.clone()))
+            }
             _ => (self.workspace_root.clone(), None, None),
         };
 
@@ -14386,7 +14624,7 @@ impl Editor {
             return;
         }
         let (target_dir, select_entry) = match &self.active().kind {
-            BufferKind::File(p) => {
+            BufferKind::File(p) | BufferKind::Image(p) => {
                 let abs = if p.is_absolute() {
                     p.clone()
                 } else {
@@ -15205,6 +15443,11 @@ impl Editor {
     }
 
     fn resolve_gx_target(&self, selection: Option<&str>) -> Option<String> {
+        if selection.is_none()
+            && let BufferKind::Image(path) = &self.active().kind
+        {
+            return path.exists().then(|| path.to_string_lossy().into_owned());
+        }
         if selection.is_none() && matches!(self.active().kind, BufferKind::Oil(_)) {
             if self.archive_views.contains_key(&self.active_buffer) {
                 return None;
@@ -16453,6 +16696,7 @@ impl Editor {
     /// refreshes viewport-only Tree-sitter highlights if needed, then renders all split windows to `surface`.
     pub fn render(&mut self, surface: &mut Surface) -> Option<(u16, u16)> {
         self.last_surface_size = (surface.width, surface.height);
+        self.image_placements.clear();
         let bottom_chrome = if self.config.hide_cmdline { 1 } else { 2 };
         let content_h = surface.height.saturating_sub(bottom_chrome);
         let content_rect = Rect::new(0, 0, surface.width, content_h);
@@ -16713,7 +16957,7 @@ impl Editor {
             .unwrap_or_default();
 
         let relative_path = match &self.active().kind {
-            BufferKind::File(path) => path
+            BufferKind::File(path) | BufferKind::Image(path) => path
                 .strip_prefix(&self.workspace_root)
                 .ok()
                 .map(|p| p.display().to_string()),
@@ -16886,6 +17130,37 @@ impl Editor {
         render_statusline_and_cmdline(surface, self.active(), &self.theme, &opts);
 
         if let Some(overlay) = &self.overlay {
+            if self.image_capabilities.supports_images()
+                && let Overlay::Finder { layout, .. } = overlay
+                && let Some(session) = &self.finder
+                && let Some(item) = session.filtered.get(session.selected)
+                && let Some(path) = &item.path
+                && is_image_path(path)
+                && path.is_file()
+                && let Some(inner) =
+                    finder_preview_inner_rect(surface.width, surface.height, layout)
+            {
+                let header_rows: u16 = if inner.height >= 4 {
+                    2
+                } else if inner.height >= 2 {
+                    1
+                } else {
+                    0
+                };
+                if inner.height > header_rows {
+                    self.image_placements.push(ImagePlacementRequest {
+                        key: u64::MAX,
+                        path: path.clone(),
+                        area: CellRect::new(
+                            inner.x,
+                            inner.y + header_rows,
+                            inner.width,
+                            inner.height - header_rows,
+                        ),
+                        zoom: 1.0,
+                    });
+                }
+            }
             render_overlay(surface, overlay, &self.theme);
             return None;
         }
@@ -16981,6 +17256,47 @@ impl Editor {
                 bottom_chrome,
                 BorderStyle::Rounded,
             );
+        }
+
+        if self.image_capabilities.supports_images() {
+            let blocked_by_popup = self.cursor_popup.is_some()
+                || self.active_which_key().is_some()
+                || self.cmdline_suggestions_visible()
+                || (self.mode == Mode::Insert
+                    && self.cmp.as_ref().is_some_and(|c| !c.items.is_empty()));
+            if !blocked_by_popup {
+                let toast_area = if !toasts.is_empty() {
+                    let th = ((toasts.len() as u16) * 4).min(content_h);
+                    let tw = 46u16.min(surface.width);
+                    Some(CellRect::new(
+                        surface.width.saturating_sub(tw),
+                        content_h.saturating_sub(th),
+                        tw,
+                        th,
+                    ))
+                } else {
+                    None
+                };
+                for &(win_id, rect) in &win_rects {
+                    let buf_id = self.windows.windows[&win_id].buffer;
+                    if let Some(buf) = self.buffers.get(&buf_id)
+                        && let BufferKind::Image(path) = &buf.kind
+                        && buf.rope.len_bytes() == 0
+                    {
+                        let area = CellRect::new(rect.x, rect.y, rect.width, rect.height);
+                        if toast_area.is_some_and(|ta| ta.intersects(area)) {
+                            continue;
+                        }
+                        let zoom = self.image_zooms.get(&buf_id).copied().unwrap_or(1.0);
+                        self.image_placements.push(ImagePlacementRequest {
+                            key: (win_id.0 as u64).saturating_add(1),
+                            path: path.clone(),
+                            area,
+                            zoom,
+                        });
+                    }
+                }
+            }
         }
 
         cmdline_cursor.or(cursor_pos)
@@ -30943,5 +31259,181 @@ display_name = "emmet"
         assert!(contents.contains("file changed externally"));
         assert!(contents.contains("fn demo() -> usize"));
         assert!(contents.contains("rust-analyzer: active"));
+    }
+
+    #[tokio::test]
+    async fn e2e_open_image_from_oil_and_finder_supported_and_unsupported_terminals() {
+        const SAMPLE_PNG: [u8; 77] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 8,
+            8, 2, 0, 0, 0, 127, 20, 232, 192, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 64, 18, 34, 77, 245, 168, 6, 34, 17, 0, 36, 198, 127, 129, 222, 74, 125, 162, 0,
+            0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("banner.png");
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&img_path, SAMPLE_PNG).unwrap();
+        std::fs::write(&txt_path, "hello\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+
+        // 1. Supported terminal (Ghostty / Kitty Graphics Protocol)
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg.clone(),
+            LanguagesConfig::default(),
+            true,
+        );
+        ed.set_image_capabilities(TerminalCapabilities::kitty(false, Some("ghostty".into())));
+        if let Some(fff) = &ed.fff {
+            assert!(fff.wait_for_initial_scan(std::time::Duration::from_secs(5)));
+        }
+
+        // Open Oil and select `banner.png` with `<CR>`
+        ed.open_oil(dir.path(), true).unwrap();
+        let oil_text = ed.active().text();
+        let img_line = oil_text
+            .lines()
+            .position(|l| l.contains("banner.png"))
+            .expect("banner.png entry in Oil");
+        let pos = ed.active().rope.line_to_char(img_line);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(pos));
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
+
+        assert!(
+            matches!(&ed.active().kind, BufferKind::Image(p) if p == &img_path),
+            "expected BufferKind::Image, got {:?}",
+            ed.active().kind
+        );
+        assert!(
+            ed.active().text().is_empty(),
+            "live image canvas must be clean"
+        );
+        assert!(ed.status_message.contains("PNG 16×8"));
+
+        // Render emits a Kitty placement request and clean canvas (no '~' tilde)
+        let mut surface = Surface::new(80, 24);
+        let cursor = ed.render(&mut surface);
+        assert!(cursor.is_none(), "live image canvas hides text cursor");
+        assert_ne!(surface.cell_at(0, 1).unwrap().ch, '~');
+        assert_eq!(ed.image_placements().len(), 1);
+        assert_eq!(ed.image_placements()[0].path, img_path);
+        assert_eq!(ed.image_placements()[0].zoom, 1.0);
+
+        // Zoom in (`+`), zoom out (`_`), reset (`0`), reload (`r`), and `gx` target
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)],
+        )
+        .await;
+        ed.render(&mut surface);
+        assert!((ed.image_placements()[0].zoom - 1.25).abs() < 1e-4);
+
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('_'), KeyModifiers::NONE)],
+        )
+        .await;
+        ed.render(&mut surface);
+        assert!((ed.image_placements()[0].zoom - 1.0).abs() < 1e-4);
+
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)],
+        )
+        .await;
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)],
+        )
+        .await;
+        ed.render(&mut surface);
+        assert!((ed.image_placements()[0].zoom - 1.0).abs() < 1e-4);
+
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)],
+        )
+        .await;
+        assert_eq!(ed.take_image_invalidations(), vec![img_path.clone()]);
+        assert_eq!(
+            ed.resolve_gx_target(None).as_deref(),
+            Some(img_path.to_string_lossy().as_ref())
+        );
+
+        // Modal popup suppresses underlying image placements so text overlays are never occluded
+        ed.set_popup_overlay("Info", vec!["hello".into()]);
+        ed.render(&mut surface);
+        assert!(ed.image_placements().is_empty());
+        ed.overlay = None;
+
+        // Pressing `-` from an image buffer returns to Oil with the image selected
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(matches!(ed.active().kind, BufferKind::Oil(_)));
+        let (cur_line, _) = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head);
+        assert!(
+            ed.active()
+                .rope
+                .line(cur_line)
+                .to_string()
+                .contains("banner.png")
+        );
+
+        // Open `banner.png` from Fuzzy Finder -> live preview placement while open, opens image on `<CR>`
+        ed.open_finder_with_query(PickerKind::FindFiles, "banner.png");
+        ed.render(&mut surface);
+        assert_eq!(ed.image_placements().len(), 1);
+        assert_eq!(ed.image_placements()[0].key, u64::MAX);
+        assert_eq!(ed.image_placements()[0].path, img_path);
+        if let Some(Overlay::Finder { preview_lines, .. }) = &ed.overlay {
+            assert!(
+                preview_lines
+                    .first()
+                    .is_some_and(|l| l.contains("PNG 16×8")),
+                "expected PNG metadata in finder preview, got: {preview_lines:?}"
+            );
+        } else {
+            panic!("expected Finder overlay");
+        }
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(matches!(&ed.active().kind, BufferKind::Image(p) if p == &img_path));
+
+        // 2. Unsupported terminal (e.g. alacritty/foot): opens clean info view with ZERO placements
+        let mut ed_unsup = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed_unsup.set_image_capabilities(TerminalCapabilities::unsupported());
+        ed_unsup.open_path(&img_path).await.unwrap();
+        assert!(matches!(&ed_unsup.active().kind, BufferKind::Image(p) if p == &img_path));
+        let info_text = ed_unsup.active().text();
+        assert!(info_text.contains("PNG · 16×8"), "got: {info_text}");
+        assert!(
+            info_text.contains("does not support image rendering"),
+            "got: {info_text}"
+        );
+        ed_unsup.render(&mut surface);
+        assert!(
+            ed_unsup.image_placements().is_empty(),
+            "unsupported terminals must never emit image placements"
+        );
     }
 }

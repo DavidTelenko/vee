@@ -9,6 +9,8 @@
 
 ### Platform
 
+- [ ] feat: All `info` popups from commands should be able to receive vim motions, and should follow wrap settings.
+
 ### Editor
 
 ### LSP
@@ -50,8 +52,6 @@
 ## Low / Needs triage
 
 ### Oil
-
-- [ ] feat(oil): Add image rendering support. This should be a separate nifty module. This feature should be implemented only for terminals that support image rendering.
 
 ### Core
 

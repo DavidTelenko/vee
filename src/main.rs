@@ -15,10 +15,15 @@ use vee_editor::editor::{Editor, resolve_restart_exe};
 use vee_editor::keyboard::KeyInput;
 #[cfg(unix)]
 use vee_editor::keyboard::{TerminalEvent, parse_next_terminal_event};
+use vee_image::{
+    ImageManager, ProbeOutcome, TerminalCapabilities, detect_from_env, kitty_graphics_query_bytes,
+    parse_kitty_graphics_probe, query_terminal_cell_size, resolve_capabilities, write_delete_all,
+};
 use vee_ui::Surface;
 
 struct TerminalGuard {
     kitty_keyboard: bool,
+    image_caps: TerminalCapabilities,
 }
 
 impl TerminalGuard {
@@ -31,7 +36,7 @@ impl TerminalGuard {
             event::EnableFocusChange,
             cursor::Hide
         )?;
-        let kitty_keyboard = probe_kitty_keyboard_support(&mut out);
+        let (kitty_keyboard, image_caps) = probe_terminal_capabilities(&mut out);
         if kitty_keyboard {
             // Enable Kitty Keyboard Protocol:
             // 1 (DISAMBIGUATE_ESCAPE_CODES) | 4 (REPORT_ALTERNATE_KEYS) | 8 (REPORT_ALL_KEYS_AS_ESCAPE_CODES) = 13
@@ -39,36 +44,120 @@ impl TerminalGuard {
             let _ = out.write_all(b"\x1b[>13u");
             let _ = out.flush();
         }
-        Ok(Self { kitty_keyboard })
+        Ok(Self {
+            kitty_keyboard,
+            image_caps,
+        })
     }
 }
 
-/// Fast non-blocking probe for Kitty Keyboard Protocol support (`CSI ? u`).
-/// Avoids crossterm's 2-second blocking timeout on non-Kitty terminals / PTYs.
-fn probe_kitty_keyboard_support(out: &mut std::io::Stdout) -> bool {
+#[cfg(unix)]
+fn contains_kitty_keyboard_reply(resp: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < resp.len() {
+        if resp[i] == 0x1b && resp[i + 1] == b'[' && resp[i + 2] == b'?' {
+            let mut j = i + 3;
+            while j < resp.len() && resp[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 3 && j < resp.len() && resp[j] == b'u' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn contains_da1_reply(resp: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < resp.len() {
+        if resp[i] == 0x1b && resp[i + 1] == b'[' && resp[i + 2] == b'?' {
+            let mut j = i + 3;
+            while j < resp.len() && (resp[j].is_ascii_digit() || resp[j] == b';') {
+                j += 1;
+            }
+            if j < resp.len() && resp[j] == b'c' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fast non-blocking batched probe for Kitty Keyboard Protocol (`CSI ? u`) and
+/// Kitty Graphics Protocol (`_Gi=31,...,a=q` + DA1 `CSI c` terminator).
+/// Uses a single <= 25ms poll window so startup latency is never increased on non-Kitty PTYs.
+fn probe_terminal_capabilities(out: &mut std::io::Stdout) -> (bool, TerminalCapabilities) {
+    let env_caps = detect_from_env(|k| std::env::var(k).ok());
     #[cfg(unix)]
     {
-        if out.write_all(b"\x1b[?u").is_err() || out.flush().is_err() {
-            return false;
+        let should_probe_graphics = !matches!(
+            env_caps.terminal_name.as_deref(),
+            Some("override" | "disabled" | "zellij" | "dumb")
+        );
+        let mut query = Vec::with_capacity(96);
+        query.extend_from_slice(b"\x1b[?u");
+        if should_probe_graphics {
+            query.extend_from_slice(&kitty_graphics_query_bytes(env_caps.in_tmux));
+            query.extend_from_slice(b"\x1b[c");
         }
-        let mut resp = Vec::with_capacity(32);
-        if let Ok(true) = poll_stdin_bytes(&mut resp, 25) {
-            return resp.starts_with(b"\x1b[?") && resp.ends_with(b"u");
+        if out.write_all(&query).is_err() || out.flush().is_err() {
+            return (
+                false,
+                resolve_capabilities(env_caps, ProbeOutcome::Inconclusive),
+            );
         }
-        false
+
+        let mut resp = Vec::with_capacity(128);
+        let deadline = std::time::Instant::now() + Duration::from_millis(25);
+        loop {
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as i32;
+            if remaining <= 0 {
+                break;
+            }
+            match poll_stdin_bytes(&mut resp, remaining) {
+                Ok(true) => {
+                    if should_probe_graphics {
+                        if contains_da1_reply(&resp) {
+                            break;
+                        }
+                    } else if contains_kitty_keyboard_reply(&resp) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        let kitty_keyboard = contains_kitty_keyboard_reply(&resp);
+        let probe = if should_probe_graphics {
+            parse_kitty_graphics_probe(&resp)
+        } else {
+            ProbeOutcome::Inconclusive
+        };
+        let image_caps = resolve_capabilities(env_caps, probe);
+        (kitty_keyboard, image_caps)
     }
     #[cfg(not(unix))]
     {
         // On Windows, crossterm reads native Win32 console KEY_EVENT_RECORDs via
         // ReadConsoleInputW, so we must not push raw Kitty CSI >13u mode onto stdout.
         let _ = out;
-        false
+        (false, env_caps)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = stdout();
+        if self.image_caps.supports_images() {
+            let _ = write_delete_all(&mut out, self.image_caps.in_tmux);
+        }
         if self.kitty_keyboard {
             let _ = out.write_all(b"\x1b[<u");
         }
@@ -188,6 +277,18 @@ async fn main() -> Result<()> {
         #[cfg(not(unix))]
         let _guard = &guard;
         let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
+        editor.set_image_capabilities(guard.image_caps.clone());
+        let mut image_manager =
+            ImageManager::new(guard.image_caps.clone(), query_terminal_cell_size());
+        let mut images_dirty = false;
+        tracing::info!(
+            target: "vee",
+            kitty_keyboard = guard.kitty_keyboard,
+            image_protocol = ?guard.image_caps.protocol,
+            in_tmux = guard.image_caps.in_tmux,
+            terminal = ?guard.image_caps.terminal_name,
+            "detected terminal capabilities"
+        );
         editor.ensure_starter_spell_dictionaries();
         if let Some(err_msg) = config_err {
             editor.status_message = err_msg;
@@ -215,12 +316,31 @@ async fn main() -> Result<()> {
 
         loop {
             editor.poll_lsp_events();
+            for stale_img in editor.take_image_invalidations() {
+                image_manager.invalidate_path(&stale_img);
+                images_dirty = true;
+            }
             let cursor_pos = editor.render(&mut surface);
             let desired_shape = editor.desired_cursor_shape();
             let shape_update =
                 (last_cursor_shape != Some(desired_shape)).then(|| desired_shape.to_crossterm());
             let pos_changed = last_cursor_pos != Some(cursor_pos);
-            surface.flush_with_cursor(&mut out, cursor_pos, shape_update, pos_changed)?;
+            let placements = editor.image_placements();
+            surface.flush_with_cursor_and_graphics(
+                &mut out,
+                cursor_pos,
+                shape_update,
+                pos_changed,
+                |gfx_buf, cells_changed| {
+                    let wrote = image_manager.sync_frame(
+                        gfx_buf,
+                        placements,
+                        cells_changed || images_dirty,
+                    )?;
+                    images_dirty = false;
+                    Ok(wrote)
+                },
+            )?;
             last_cursor_shape = Some(desired_shape);
             last_cursor_pos = Some(cursor_pos);
 
@@ -235,10 +355,12 @@ async fn main() -> Result<()> {
             };
             #[cfg(unix)]
             if kitty_keyboard {
-                if let Ok((nw, nh)) = terminal::size() {
-                    if nw != surface.width || nh != surface.height {
-                        surface.resize(nw, nh);
-                    }
+                if let Ok((nw, nh)) = terminal::size()
+                    && (nw != surface.width || nh != surface.height)
+                {
+                    surface.resize(nw, nh);
+                    image_manager.set_cell_size(query_terminal_cell_size());
+                    images_dirty = true;
                 }
                 if stdin_buf.is_empty() {
                     let _ = poll_stdin_bytes(&mut stdin_buf, poll_ms as i32)?;
@@ -286,6 +408,8 @@ async fn main() -> Result<()> {
                     }
                     Event::Resize(nw, nh) => {
                         surface.resize(nw, nh);
+                        image_manager.set_cell_size(query_terminal_cell_size());
+                        images_dirty = true;
                     }
                     Event::FocusGained => {
                         editor.set_terminal_focused(true);

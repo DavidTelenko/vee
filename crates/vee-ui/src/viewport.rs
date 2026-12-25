@@ -702,9 +702,19 @@ pub fn render_buffer_in_rect(
 
     let is_oil = matches!(buf.kind, BufferKind::Oil(_));
     let is_qf = matches!(buf.kind, BufferKind::Quickfix);
+    let is_image = matches!(buf.kind, BufferKind::Image(_));
+    if is_image && buf.rope.len_bytes() == 0 {
+        return None;
+    }
     let qf_data = if is_qf { opts.quickfix.as_ref() } else { None };
-    let show_signcolumn = opts.show_signcolumn && !is_qf;
-    let show_line_numbers = if is_qf { true } else { opts.show_line_numbers };
+    let show_signcolumn = opts.show_signcolumn && !is_qf && !is_image;
+    let show_line_numbers = if is_qf {
+        true
+    } else if is_image {
+        false
+    } else {
+        opts.show_line_numbers
+    };
     let sign_w: u16 = if show_signcolumn { 2 } else { 0 };
     let num_digits = if is_qf {
         render_lines.to_string().len().max(2) as u16
@@ -777,7 +787,9 @@ pub fn render_buffer_in_rect(
         let mut y = oy + screen_row as u16;
 
         if line_idx >= render_lines {
-            surface.set(ox, y, '~', theme.line_nr);
+            if !is_image {
+                surface.set(ox, y, '~', theme.line_nr);
+            }
             screen_row += 1;
             line_idx += 1;
             continue;
@@ -1779,6 +1791,82 @@ pub enum Overlay {
     },
 }
 
+fn compute_finder_rects(
+    w: u16,
+    h: u16,
+    layout: &FinderLayout,
+) -> ((u16, u16, u16, u16), Option<(u16, u16, u16, u16)>) {
+    let w_frac = layout.width.clamp(0.1, 1.0);
+    let h_frac = layout.height.clamp(0.1, 1.0);
+    let box_w = ((w as f32 * w_frac).round() as u16).max(20).min(w);
+    let box_h = ((h as f32 * h_frac).round() as u16).max(8).min(h);
+    let x0 = (w.saturating_sub(box_w)) / 2;
+    let y0 = (h.saturating_sub(box_h)) / 2;
+
+    // Effective preview position (respects `flex_size` like fff.lua)
+    let eff_preview = match layout.preview_position {
+        PreviewPosition::Right | PreviewPosition::Left
+            if layout.flex_size > 0 && box_w < layout.flex_size =>
+        {
+            if box_h >= 12 {
+                PreviewPosition::Top
+            } else {
+                PreviewPosition::None
+            }
+        }
+        other => other,
+    };
+
+    let p_frac = layout.preview_size.clamp(0.0, 0.85);
+    match eff_preview {
+        PreviewPosition::None => ((x0, y0, box_w, box_h), None),
+        PreviewPosition::Right => {
+            let pw = ((box_w as f32 * p_frac).round() as u16)
+                .max(10)
+                .min(box_w.saturating_sub(10));
+            let mw = box_w.saturating_sub(pw);
+            ((x0, y0, mw, box_h), Some((x0 + mw, y0, pw, box_h)))
+        }
+        PreviewPosition::Left => {
+            let pw = ((box_w as f32 * p_frac).round() as u16)
+                .max(10)
+                .min(box_w.saturating_sub(10));
+            let mw = box_w.saturating_sub(pw);
+            ((x0 + pw, y0, mw, box_h), Some((x0, y0, pw, box_h)))
+        }
+        PreviewPosition::Top => {
+            let ph = ((box_h as f32 * p_frac).round() as u16)
+                .max(4)
+                .min(box_h.saturating_sub(6));
+            let mh = box_h.saturating_sub(ph);
+            ((x0, y0 + ph, box_w, mh), Some((x0, y0, box_w, ph)))
+        }
+        PreviewPosition::Bottom => {
+            let ph = ((box_h as f32 * p_frac).round() as u16)
+                .max(4)
+                .min(box_h.saturating_sub(6));
+            let mh = box_h.saturating_sub(ph);
+            ((x0, y0, box_w, mh), Some((x0, y0 + mh, box_w, ph)))
+        }
+    }
+}
+
+/// Returns the inner drawable rectangle of the Finder preview pane (inside its border),
+/// or `None` when the surface is too small or the preview pane is hidden.
+pub fn finder_preview_inner_rect(w: u16, h: u16, layout: &FinderLayout) -> Option<Rect> {
+    if w < 10 || h < 6 {
+        return None;
+    }
+    let (_, prev) = compute_finder_rects(w, h, layout);
+    let (px, py, pw, ph) = prev?;
+    let iw = pw.saturating_sub(2);
+    let ih = ph.saturating_sub(2);
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    Some(Rect::new(px + 1, py + 1, iw, ih))
+}
+
 pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
     let w = surface.width;
     let h = surface.height;
@@ -1800,60 +1888,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             preview_highlights,
             layout,
         } => {
-            let w_frac = layout.width.clamp(0.1, 1.0);
-            let h_frac = layout.height.clamp(0.1, 1.0);
-            let box_w = ((w as f32 * w_frac).round() as u16).max(20).min(w);
-            let box_h = ((h as f32 * h_frac).round() as u16).max(8).min(h);
-            let x0 = (w.saturating_sub(box_w)) / 2;
-            let y0 = (h.saturating_sub(box_h)) / 2;
-
-            // Effective preview position (respects `flex_size` like fff.lua)
-            let eff_preview = match layout.preview_position {
-                PreviewPosition::Right | PreviewPosition::Left
-                    if layout.flex_size > 0 && box_w < layout.flex_size =>
-                {
-                    if box_h >= 12 {
-                        PreviewPosition::Top
-                    } else {
-                        PreviewPosition::None
-                    }
-                }
-                other => other,
-            };
-
-            let p_frac = layout.preview_size.clamp(0.0, 0.85);
-            // Compute (main_rect, optional preview_rect) as (x, y, w, h)
-            let (main_rect, prev_rect) = match eff_preview {
-                PreviewPosition::None => ((x0, y0, box_w, box_h), None),
-                PreviewPosition::Right => {
-                    let pw = ((box_w as f32 * p_frac).round() as u16)
-                        .max(10)
-                        .min(box_w.saturating_sub(10));
-                    let mw = box_w.saturating_sub(pw);
-                    ((x0, y0, mw, box_h), Some((x0 + mw, y0, pw, box_h)))
-                }
-                PreviewPosition::Left => {
-                    let pw = ((box_w as f32 * p_frac).round() as u16)
-                        .max(10)
-                        .min(box_w.saturating_sub(10));
-                    let mw = box_w.saturating_sub(pw);
-                    ((x0 + pw, y0, mw, box_h), Some((x0, y0, pw, box_h)))
-                }
-                PreviewPosition::Top => {
-                    let ph = ((box_h as f32 * p_frac).round() as u16)
-                        .max(4)
-                        .min(box_h.saturating_sub(6));
-                    let mh = box_h.saturating_sub(ph);
-                    ((x0, y0 + ph, box_w, mh), Some((x0, y0, box_w, ph)))
-                }
-                PreviewPosition::Bottom => {
-                    let ph = ((box_h as f32 * p_frac).round() as u16)
-                        .max(4)
-                        .min(box_h.saturating_sub(6));
-                    let mh = box_h.saturating_sub(ph);
-                    ((x0, y0, box_w, mh), Some((x0, y0 + mh, box_w, ph)))
-                }
-            };
+            let (main_rect, prev_rect) = compute_finder_rects(w, h, layout);
 
             let (mx, my, mw, mh) = main_rect;
             let prompt_h: u16 = 3;

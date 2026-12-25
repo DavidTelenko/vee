@@ -326,17 +326,46 @@ impl Surface {
         cursor_shape: Option<cursor::SetCursorStyle>,
         update_cursor_pos: bool,
     ) -> Result<bool> {
+        self.flush_with_cursor_and_graphics(
+            out,
+            cursor_pos,
+            cursor_shape,
+            update_cursor_pos,
+            |_, _| Ok(false),
+        )
+    }
+
+    /// Like [`Self::flush_with_cursor`], also running `render_graphics(buf, cells_changed)`
+    /// inside the same DEC 2026 synchronized update (`?2026h`..`?2026l`) right after cell diffs
+    /// and before restoring the hardware cursor.
+    pub fn flush_with_cursor_and_graphics<W, F>(
+        &mut self,
+        out: &mut W,
+        cursor_pos: Option<(u16, u16)>,
+        cursor_shape: Option<cursor::SetCursorStyle>,
+        update_cursor_pos: bool,
+        render_graphics: F,
+    ) -> Result<bool>
+    where
+        W: Write,
+        F: FnOnce(&mut Vec<u8>, bool) -> Result<bool>,
+    {
         let any_changed = self.write_diff_cells(out)?;
-        if !any_changed && cursor_shape.is_none() && !update_cursor_pos {
+        let mut gfx_buf = Vec::new();
+        let gfx_changed = render_graphics(&mut gfx_buf, any_changed)?;
+        if !any_changed && !gfx_changed && cursor_shape.is_none() && !update_cursor_pos {
             return Ok(false);
         }
         if !any_changed {
             out.write_all(b"\x1b[?2026h")?;
         }
+        if gfx_changed && !gfx_buf.is_empty() {
+            out.write_all(&gfx_buf)?;
+        }
         if let Some(shape) = cursor_shape {
             queue!(out, shape)?;
         }
-        if any_changed || update_cursor_pos {
+        if any_changed || gfx_changed || update_cursor_pos {
             if let Some((cx, cy)) = cursor_pos {
                 queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
             } else if !any_changed {
@@ -512,6 +541,41 @@ mod tests {
         assert!(
             ansi.contains("\x1b[58;2;251;73;52m"),
             "expected SGR 58 underline color: {ansi:?}"
+        );
+    }
+
+    #[test]
+    fn flush_with_cursor_and_graphics_wraps_graphics_before_cursor_restore() {
+        let mut s = Surface::new(10, 2);
+        let st = Style::default();
+        s.clear(st);
+        let mut out1 = Vec::new();
+        assert!(s.flush(&mut out1).unwrap());
+
+        // Graphics-only update on an unchanged cell grid still wraps in DEC 2026 and restores cursor.
+        let mut out2 = Vec::new();
+        assert!(
+            s.flush_with_cursor_and_graphics(
+                &mut out2,
+                Some((4, 1)),
+                None,
+                false,
+                |buf, changed| {
+                    assert!(!changed);
+                    buf.extend_from_slice(b"\x1b_Ga=p,i=100,p=1,c=5,r=2,C=1,q=2\x1b\\");
+                    Ok(true)
+                }
+            )
+            .unwrap()
+        );
+        let ansi = String::from_utf8_lossy(&out2);
+        assert!(ansi.starts_with("\x1b[?2026h"), "got: {ansi:?}");
+        assert!(ansi.ends_with("\x1b[?2026l"), "got: {ansi:?}");
+        let gfx_idx = ansi.find("\x1b_Ga=p").expect("graphics APC");
+        let cur_idx = ansi.rfind("\x1b[2;5H\x1b[?25h").expect("cursor restore");
+        assert!(
+            gfx_idx < cur_idx,
+            "graphics must precede cursor restore: {ansi:?}"
         );
     }
 }

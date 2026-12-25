@@ -361,6 +361,13 @@ pub enum KeyAction {
     OilHelp,
     OpenExternal,
 
+    // Image viewer
+    ImageZoomIn,
+    ImageZoomOut,
+    ImageZoomReset,
+    ImageReload,
+    ImageClose,
+
     // Finder / Search
     FindFiles,
     LiveGrep,
@@ -547,6 +554,12 @@ impl KeyAction {
             "oil_toggle_hidden" => Self::OilToggleHidden,
             "oil_help" => Self::OilHelp,
             "open_external" | "oil_open_external" => Self::OpenExternal,
+
+            "image_zoom_in" => Self::ImageZoomIn,
+            "image_zoom_out" => Self::ImageZoomOut,
+            "image_zoom_reset" => Self::ImageZoomReset,
+            "image_reload" => Self::ImageReload,
+            "image_close" => Self::ImageClose,
 
             "find_files" | "file_picker" => Self::FindFiles,
             "live_grep" | "global_search" => Self::LiveGrep,
@@ -756,6 +769,11 @@ impl KeyAction {
             Self::OilToggleHidden => "Toggle hidden files".into(),
             Self::OilHelp => "Oil help".into(),
             Self::OpenExternal => "Open externally".into(),
+            Self::ImageZoomIn => "Zoom in image".into(),
+            Self::ImageZoomOut => "Zoom out image".into(),
+            Self::ImageZoomReset => "Reset image zoom".into(),
+            Self::ImageReload => "Reload image".into(),
+            Self::ImageClose => "Close image".into(),
             Self::FindFiles => "Find files".into(),
             Self::LiveGrep => "Live grep".into(),
             Self::LiveGrepSelection => "Live grep selection".into(),

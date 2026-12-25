@@ -355,6 +355,22 @@ pub fn parse_next_terminal_event(buf: &mut Vec<u8>) -> Result<Option<TerminalEve
                     KeyModifiers::NONE,
                 )))));
             }
+            b'_' if buf.len() >= 3 && buf[2] == b'G' => {
+                // Kitty Graphics Protocol APC reply (`ESC _ G ... ESC \` or `BEL`): consume & discard.
+                let mut idx = 3;
+                while idx < buf.len() {
+                    if buf[idx] == 0x07 {
+                        buf.drain(..=idx);
+                        return Ok(None);
+                    }
+                    if buf[idx] == 0x1b && idx + 1 < buf.len() && buf[idx + 1] == b'\\' {
+                        buf.drain(..=idx + 1);
+                        return Ok(None);
+                    }
+                    idx += 1;
+                }
+                return Err(());
+            }
             0x1b => {
                 buf.remove(0);
                 return Ok(Some(TerminalEvent::Key(KeyInput::from(KeyEvent::new(
@@ -608,6 +624,16 @@ mod tests {
         assert!(matches!(
             parse_next_terminal_event(&mut buf),
             Ok(Some(TerminalEvent::Key(k))) if k.event.code == KeyCode::Char('j')
+        ));
+    }
+
+    #[test]
+    fn kitty_graphics_apc_reply_is_consumed_without_emitting_key() {
+        let mut buf = b"\x1b_Gi=31;OK\x1b\\k".to_vec();
+        assert_eq!(parse_next_terminal_event(&mut buf), Ok(None));
+        assert!(matches!(
+            parse_next_terminal_event(&mut buf),
+            Ok(Some(TerminalEvent::Key(k))) if k.event.code == KeyCode::Char('k')
         ));
     }
 }

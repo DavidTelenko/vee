@@ -319,7 +319,7 @@ fn build_component(
             }];
 
             let raw_name = match &buf.kind {
-                BufferKind::File(path) => match ll.filename_path {
+                BufferKind::File(path) | BufferKind::Image(path) => match ll.filename_path {
                     0 => path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -347,7 +347,9 @@ fn build_component(
                     | BufferKind::GitLog { .. }
                     | BufferKind::GitObject { .. }
                     | BufferKind::GitGrep { .. } => icons::GIT_ICON,
-                    BufferKind::File(p) => icons::file_icon(&p.to_string_lossy()),
+                    BufferKind::File(p) | BufferKind::Image(p) => {
+                        icons::file_icon(&p.to_string_lossy())
+                    }
                     _ => icons::file_icon(&raw_name),
                 };
                 out.push(Span {

@@ -85,6 +85,48 @@ impl SpecialBuffer for OilSpecialBuffer {
     }
 }
 
+/// Special buffer descriptor for image viewer buffers (`BufferKind::Image`).
+/// Preserves `-` for navigating back to the parent Oil directory.
+pub struct ImageSpecialBuffer {
+    normal: KeyTrie,
+    visual: KeyTrie,
+}
+
+impl ImageSpecialBuffer {
+    pub fn new(leader: char) -> Self {
+        let mut normal = KeyTrie::default();
+        normal.bind("+", leader, KeyAction::ImageZoomIn);
+        normal.bind("=", leader, KeyAction::ImageZoomIn);
+        normal.bind("_", leader, KeyAction::ImageZoomOut);
+        normal.bind("0", leader, KeyAction::ImageZoomReset);
+        normal.bind("r", leader, KeyAction::ImageReload);
+        normal.bind("q", leader, KeyAction::ImageClose);
+        normal.bind("gx", leader, KeyAction::OpenExternal);
+        Self {
+            normal,
+            visual: KeyTrie::default(),
+        }
+    }
+}
+
+impl SpecialBuffer for ImageSpecialBuffer {
+    fn buffer_type(&self) -> SpecialBufferType {
+        SpecialBufferType::Image
+    }
+
+    fn traits(&self) -> BufferTraits {
+        BufferKind::Image(Default::default()).traits()
+    }
+
+    fn normal_keymap(&self) -> &KeyTrie {
+        &self.normal
+    }
+
+    fn visual_keymap(&self) -> &KeyTrie {
+        &self.visual
+    }
+}
+
 /// Special buffer descriptor for `:Undotree` buffers (`BufferKind::UndoTree`).
 pub struct UndoTreeSpecialBuffer {
     normal: KeyTrie,
@@ -693,6 +735,7 @@ impl SpecialBufferRegistry {
             entries: HashMap::new(),
         };
         reg.register(Box::new(OilSpecialBuffer::new(leader)));
+        reg.register(Box::new(ImageSpecialBuffer::new(leader)));
         reg.register(Box::new(UndoTreeSpecialBuffer::new(leader)));
         reg.register(Box::new(QuickfixSpecialBuffer::new(leader)));
         reg.register(Box::new(GitOutputSpecialBuffer::new(leader)));

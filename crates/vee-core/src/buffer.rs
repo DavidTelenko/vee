@@ -16,6 +16,7 @@ pub struct BufferId(pub usize);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BufferKind {
     File(PathBuf),
+    Image(PathBuf),
     Oil(PathBuf),
     GitStatus(PathBuf),
     GitDiff {
@@ -58,6 +59,7 @@ pub enum BufferKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecialBufferType {
     Oil,
+    Image,
     UndoTree,
     GitStatus,
     GitDiff,
@@ -89,6 +91,7 @@ impl BufferKind {
     pub fn special_type(&self) -> Option<SpecialBufferType> {
         match self {
             BufferKind::File(_) | BufferKind::Scratch(_) => None,
+            BufferKind::Image(_) => Some(SpecialBufferType::Image),
             BufferKind::Oil(_) => Some(SpecialBufferType::Oil),
             BufferKind::UndoTree { .. } => Some(SpecialBufferType::UndoTree),
             BufferKind::GitStatus(_) => Some(SpecialBufferType::GitStatus),
@@ -117,6 +120,12 @@ impl BufferKind {
                 listed: true,
                 reloadable: true,
                 auto_save: true,
+            },
+            BufferKind::Image(_) => BufferTraits {
+                modifiable: false,
+                listed: true,
+                reloadable: true,
+                auto_save: false,
             },
             BufferKind::Scratch(_) => BufferTraits {
                 modifiable: true,
@@ -178,7 +187,7 @@ impl BufferKind {
 
     pub fn display_name(&self) -> String {
         match self {
-            BufferKind::File(p) => p
+            BufferKind::File(p) | BufferKind::Image(p) => p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.to_string_lossy().into_owned()),
@@ -206,6 +215,14 @@ impl BufferKind {
     pub fn file_path(&self) -> Option<&Path> {
         match self {
             BufferKind::File(p) => Some(p.as_path()),
+            _ => None,
+        }
+    }
+
+    /// Returns the underlying on-disk file path for both text files and image buffers.
+    pub fn disk_path(&self) -> Option<&Path> {
+        match self {
+            BufferKind::File(p) | BufferKind::Image(p) => Some(p.as_path()),
             _ => None,
         }
     }

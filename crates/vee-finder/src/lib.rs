@@ -1215,6 +1215,28 @@ pub fn load_preview_data(item: &PickerItem, max_lines: usize) -> PreviewData {
     }
     let file_size = meta.len();
 
+    if vee_image::is_image_path(path) {
+        let lines = match vee_image::probe_image_info(path) {
+            Ok(info) => vec![format!(
+                "{} {}×{} ({})",
+                info.format_name,
+                info.width,
+                info.height,
+                vee_image::format_file_size(info.file_size),
+            )],
+            Err(_) => vec![
+                "Image file (unable to read header)".to_string(),
+                format!("Size: {}", format_file_size(file_size)),
+            ],
+        };
+        return PreviewData {
+            title,
+            lines,
+            start_line: None,
+            highlight_line: None,
+        };
+    }
+
     if item.is_binary || is_known_binary_path(path) {
         return binary_preview(title, Some(file_size));
     }
@@ -1468,6 +1490,23 @@ mod tests {
         let data = load_preview_data(&make_item(log, false), 50);
         assert_eq!(data.start_line, Some(0));
         assert_eq!(data.lines, vec!["ERROR: boom"]);
+
+        // 6. Valid raster image files show format and pixel dimensions in preview
+        let img = dir.path().join("logo.png");
+        let valid_png: [u8; 77] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 8,
+            8, 2, 0, 0, 0, 127, 20, 232, 192, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 64, 18, 34, 77, 245, 168, 6, 34, 17, 0, 36, 198, 127, 129, 222, 74, 125, 162, 0,
+            0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        std::fs::write(&img, valid_png).unwrap();
+        let data = load_preview_data(&make_item(img, true), 50);
+        assert!(data.start_line.is_none());
+        assert!(
+            data.lines[0].contains("PNG 16×8"),
+            "expected image dimensions preview, got: {:?}",
+            data.lines
+        );
     }
 
     #[test]

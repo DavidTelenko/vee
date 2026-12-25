@@ -10,6 +10,7 @@ members = [
   "crates/vee-lsp",
   "crates/vee-format",
   "crates/vee-spell",
+  "crates/vee-image",
   "crates/vee-ui",
   "crates/vee-editor",
 ]
@@ -23,6 +24,7 @@ default-members = [
   "crates/vee-lsp",
   "crates/vee-format",
   "crates/vee-spell",
+  "crates/vee-image",
   "crates/vee-ui",
   "crates/vee-editor",
 ]
@@ -47,6 +49,7 @@ vee-core.workspace = true
 vee-editor.workspace = true
 vee-format.workspace = true
 vee-spell.workspace = true
+vee-image.workspace = true
 vee-ui.workspace = true
 
 [dev-dependencies]
@@ -65,11 +68,24 @@ description = "Terminal modal text editor in Rust with Neovim keybindings and un
 
 [workspace.dependencies]
 anyhow = "1.0"
+base64 = "0.23"
 criterion = { version = "0.8", default-features = false }
 crossterm = "0.29"
 fff-search = "0.11.1-nightly.f9760ac"
 flate2 = { version = "1.1", default-features = false, features = [
   "rust_backend",
+] }
+image = { version = "0.25", default-features = false, features = [
+  "png",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "ico",
+  "tiff",
+  "tga",
+  "pnm",
+  "qoi",
 ] }
 lsp-types = "0.97"
 regex = "1"
@@ -107,6 +123,7 @@ vee-finder = { path = "crates/vee-finder" }
 vee-lsp = { path = "crates/vee-lsp" }
 vee-format = { path = "crates/vee-format" }
 vee-spell = { path = "crates/vee-spell" }
+vee-image = { path = "crates/vee-image" }
 vee-ui = { path = "crates/vee-ui" }
 vee-editor = { path = "crates/vee-editor" }
 

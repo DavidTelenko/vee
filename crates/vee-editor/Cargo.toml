@@ -20,6 +20,7 @@ vee-core.workspace = true
 vee-finder.workspace = true
 vee-format.workspace = true
 vee-git.workspace = true
+vee-image.workspace = true
 vee-lsp.workspace = true
 vee-oil.workspace = true
 vee-spell.workspace = true
