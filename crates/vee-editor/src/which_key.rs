@@ -259,11 +259,17 @@ impl Editor {
                 vec![item(":", "Open extended command buffer")],
             ),
             Pending::Z => (
-                " z · +Viewport ".into(),
+                " z · +Viewport / Fold ".into(),
                 vec![
                     item("z", "Center cursor line"),
                     item("t", "Cursor line to top"),
                     item("b", "Cursor line to bottom"),
+                    item("=", "Toggle fold"),
+                    item("a", "Toggle fold"),
+                    item("c", "Close fold"),
+                    item("o", "Open fold"),
+                    item("M", "Close all folds"),
+                    item("R", "Open all folds"),
                 ],
             ),
             Pending::CtrlW => (

@@ -782,6 +782,10 @@ pub fn render_buffer_in_rect(
             line_idx += 1;
             continue;
         }
+        if buf.is_line_hidden_by_fold(line_idx) {
+            line_idx += 1;
+            continue;
+        }
 
         let line_start_char = buf.rope.line_to_char(line_idx);
         let line_start_byte = buf.rope.line_to_byte(line_idx);
@@ -1365,6 +1369,13 @@ pub fn render_buffer_in_rect(
                         surface.set(ox + x, y, ' ', theme.cursor_secondary);
                     }
                 }
+            }
+
+            // Fold indicator badge on closed fold header lines
+            if let Some(fold_end) = buf.fold_end_at(line_idx) {
+                let hidden = fold_end.saturating_sub(line_idx);
+                let badge = format!(" \u{22ef} (+{hidden} lines)");
+                surface.put_str(ox + x, y, &badge, theme.line_nr, max_x);
             }
 
             // Inline virtual diagnostic text at end of line

@@ -5398,6 +5398,11 @@ impl Editor {
                     KeyCode::Char('z') => self.scroll_cursor_viewport(0),
                     KeyCode::Char('t') => self.scroll_cursor_viewport(-1),
                     KeyCode::Char('b') => self.scroll_cursor_viewport(1),
+                    KeyCode::Char('=') | KeyCode::Char('a') => self.toggle_fold_at_cursor(),
+                    KeyCode::Char('c') => self.close_fold_at_cursor(),
+                    KeyCode::Char('o') => self.open_fold_at_cursor(),
+                    KeyCode::Char('M') => self.close_all_folds(),
+                    KeyCode::Char('R') => self.open_all_folds(),
                     _ => {}
                 }
                 return;
@@ -6317,6 +6322,7 @@ impl Editor {
                         motion::move_down(rope, c.head, count, &mut c.sticky_col, false)
                     }
                 });
+                self.snap_cursors_past_folds(true);
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 let wrap_w = self.active_wrap_width();
@@ -6330,6 +6336,7 @@ impl Editor {
                         motion::move_up(rope, c.head, count, &mut c.sticky_col, false)
                     }
                 });
+                self.snap_cursors_past_folds(false);
             }
             KeyCode::Char('0') => {
                 self.move_all_cursors(|rope, c| {
@@ -7740,6 +7747,11 @@ impl Editor {
                     KeyCode::Char('z') => self.scroll_cursor_viewport(0),
                     KeyCode::Char('t') => self.scroll_cursor_viewport(-1),
                     KeyCode::Char('b') => self.scroll_cursor_viewport(1),
+                    KeyCode::Char('=') | KeyCode::Char('a') => self.toggle_fold_at_cursor(),
+                    KeyCode::Char('c') => self.close_fold_at_cursor(),
+                    KeyCode::Char('o') => self.open_fold_at_cursor(),
+                    KeyCode::Char('M') => self.close_all_folds(),
+                    KeyCode::Char('R') => self.open_all_folds(),
                     _ => {}
                 }
                 return;
@@ -14889,6 +14901,103 @@ impl Editor {
         let clamped_col = col.unwrap_or(0).min(line_len.saturating_sub(1));
         let pos = (line_start + clamped_col).min(buf.rope.len_chars());
         buf.cursors = CursorSet::single(Cursor::point(pos));
+    }
+
+    fn active_is_markdown(&self) -> bool {
+        self.active()
+            .language
+            .as_deref()
+            .is_some_and(|l| matches!(l, "markdown" | "md"))
+    }
+
+    fn toggle_fold_at_cursor(&mut self) {
+        let line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+        if self.active_mut().unfold_line(line) {
+            return;
+        }
+        self.close_fold_at_cursor();
+    }
+
+    fn close_fold_at_cursor(&mut self) {
+        let is_md = self.active_is_markdown();
+        let tab_size = self.config.tab_size.max(1);
+        let line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+        let Some((start, end)) =
+            motion::compute_fold_range(&self.active().rope, line, is_md, tab_size)
+        else {
+            return;
+        };
+        let buf = self.active_mut();
+        buf.add_fold(start, end);
+        // Move cursor onto the fold header line
+        let pos = motion::line_first_non_blank(&buf.rope, start);
+        buf.cursors.primary_mut().head = pos;
+        buf.cursors.primary_mut().anchor = pos;
+        buf.cursors.primary_mut().sticky_col = None;
+    }
+
+    fn open_fold_at_cursor(&mut self) {
+        let line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+        self.active_mut().unfold_line(line);
+    }
+
+    fn close_all_folds(&mut self) {
+        let is_md = self.active_is_markdown();
+        let tab_size = self.config.tab_size.max(1);
+        let folds = motion::compute_top_level_folds(&self.active().rope, is_md, tab_size);
+        let buf = self.active_mut();
+        buf.clear_folds();
+        for (s, e) in folds {
+            buf.add_fold(s, e);
+        }
+        let line = buf.cursor_line_col(buf.cursors.primary().head).0;
+        if let Some((s, _)) = buf.fold_containing(line) {
+            let pos = motion::line_first_non_blank(&buf.rope, s);
+            buf.cursors.primary_mut().head = pos;
+            buf.cursors.primary_mut().anchor = pos;
+            buf.cursors.primary_mut().sticky_col = None;
+        }
+    }
+
+    fn open_all_folds(&mut self) {
+        self.active_mut().clear_folds();
+    }
+
+    /// Moves any cursor that landed on a hidden folded line to the next visible line
+    /// (`down = true`) or the fold header (`down = false`). O(1) no-op when no folds exist.
+    fn snap_cursors_past_folds(&mut self, down: bool) {
+        if self.active().folded_ranges.is_empty() {
+            return;
+        }
+        let buf = self.active_mut();
+        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        let len = buf.rope.len_chars();
+        let folds = buf.folded_ranges.clone();
+        for c in buf.cursors.cursors_mut() {
+            let line = buf.rope.char_to_line(c.head.min(len));
+            if let Some(&(s, e)) = folds.iter().find(|&&(s, e)| s < line && line <= e) {
+                let target_line = if down {
+                    if e < max_line { e + 1 } else { s }
+                } else {
+                    s
+                };
+                let start = buf.rope.line_to_char(target_line);
+                let end = motion::line_last_char(&buf.rope, target_line, false);
+                let col = c.sticky_col.unwrap_or(0);
+                let pos = (start + col).min(end);
+                c.head = pos;
+                c.anchor = pos;
+            }
+        }
     }
 
     /// Opens URL, file, or directory under cursor (or visual selection) using the OS default
@@ -29472,5 +29581,65 @@ display_name = "emmet"
         let (prog, args) = os_open_command("https://example.com");
         assert!(!prog.is_empty());
         assert!(args.iter().any(|a| a == "https://example.com"));
+    }
+
+    #[tokio::test]
+    async fn folds_z_equal_toggle_and_navigation_skip_hidden_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fold.rs");
+        let src =
+            "fn one() {\n    let a = 1;\n    let b = 2;\n}\n\nfn two() {\n    let c = 3;\n}\n";
+        std::fs::write(&path, src).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&path).await.unwrap();
+
+        // `z=` on line 0 folds lines 0..=3
+        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        assert_eq!(ed.active().folded_ranges, vec![(0, 3)]);
+
+        // `j` from line 0 skips hidden lines 1..=3 and lands on line 4 (blank line)
+        send_keys(&mut ed, &[key('j')]).await;
+        let line_after_j = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0;
+        assert_eq!(line_after_j, 4);
+
+        // `k` from line 4 skips hidden lines 1..=3 and lands back on line 0
+        send_keys(&mut ed, &[key('k')]).await;
+        let line_after_k = ed
+            .active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0;
+        assert_eq!(line_after_k, 0);
+
+        // `z=` again opens the fold
+        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        assert!(ed.active().folded_ranges.is_empty());
+
+        // `zM` folds all top-level blocks, `zR` opens all
+        send_keys(&mut ed, &[key('z'), key('M')]).await;
+        assert_eq!(ed.active().folded_ranges, vec![(0, 3), (5, 7)]);
+        send_keys(&mut ed, &[key('z'), key('R')]).await;
+        assert!(ed.active().folded_ranges.is_empty());
+
+        // Markdown heading folding
+        let md_path = dir.path().join("doc.md");
+        std::fs::write(
+            &md_path,
+            "# Section 1\nLine A\nLine B\n\n# Section 2\nLine C\n",
+        )
+        .unwrap();
+        ed.open_path(&md_path).await.unwrap();
+        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        assert_eq!(ed.active().folded_ranges, vec![(0, 2)]);
     }
 }

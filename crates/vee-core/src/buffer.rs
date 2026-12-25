@@ -265,6 +265,9 @@ pub struct Buffer {
     pub scroll_line: usize,
     pub scroll_sub_row: usize,
     pub scroll_col: usize,
+    /// Closed folds as sorted, non-overlapping inclusive `(start_line, end_line)` pairs
+    /// (`start_line < end_line`). Lines `start_line + 1..=end_line` are hidden when rendering.
+    pub folded_ranges: Vec<(usize, usize)>,
 }
 
 impl Buffer {
@@ -290,7 +293,58 @@ impl Buffer {
             scroll_line: 0,
             scroll_sub_row: 0,
             scroll_col: 0,
+            folded_ranges: Vec::new(),
         }
+    }
+
+    /// Returns `true` if `line` is hidden inside a closed fold (`start_line < line <= end_line`).
+    #[inline]
+    pub fn is_line_hidden_by_fold(&self, line: usize) -> bool {
+        self.folded_ranges
+            .iter()
+            .any(|&(s, e)| s < line && line <= e)
+    }
+
+    /// Returns `Some(end_line)` if `line` is the header line of a closed fold.
+    #[inline]
+    pub fn fold_end_at(&self, line: usize) -> Option<usize> {
+        self.folded_ranges
+            .iter()
+            .find(|&&(s, _)| s == line)
+            .map(|&(_, e)| e)
+    }
+
+    /// Returns the closed fold `(start_line, end_line)` containing `line` (including header), if any.
+    #[inline]
+    pub fn fold_containing(&self, line: usize) -> Option<(usize, usize)> {
+        self.folded_ranges
+            .iter()
+            .copied()
+            .find(|&(s, e)| s <= line && line <= e)
+    }
+
+    /// Adds a closed fold `(start_line, end_line)`, keeping `folded_ranges` sorted and non-overlapping.
+    pub fn add_fold(&mut self, start_line: usize, end_line: usize) {
+        if end_line <= start_line {
+            return;
+        }
+        self.folded_ranges
+            .retain(|&(s, e)| e < start_line || s > end_line);
+        self.folded_ranges.push((start_line, end_line));
+        self.folded_ranges.sort_unstable();
+    }
+
+    /// Opens any closed fold containing `line`. Returns `true` if a fold was opened.
+    pub fn unfold_line(&mut self, line: usize) -> bool {
+        let before = self.folded_ranges.len();
+        self.folded_ranges
+            .retain(|&(s, e)| !(s <= line && line <= e));
+        self.folded_ranges.len() != before
+    }
+
+    /// Opens all closed folds in this buffer.
+    pub fn clear_folds(&mut self) {
+        self.folded_ranges.clear();
     }
 
     /// Returns `true` if user edits are allowed in this buffer (`!readonly` and
@@ -325,6 +379,10 @@ impl Buffer {
             .record(tx, inverse, cursors_before, cursors_after, label);
         self.version += 1;
         self.dirty = !self.undo_tree.is_at_saved();
+        if !self.folded_ranges.is_empty() {
+            let max_line = self.rope.len_lines().saturating_sub(1);
+            self.folded_ranges.retain(|&(s, e)| s < e && e <= max_line);
+        }
         byte_edits
     }
 

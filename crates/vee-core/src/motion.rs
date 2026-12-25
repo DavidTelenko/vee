@@ -2118,6 +2118,226 @@ pub fn camel_case_positions(line: &str) -> Vec<usize> {
     tokens.into_iter().map(|(s, _)| s).collect()
 }
 
+fn line_indent_width(rope: &Rope, line: usize, tab_size: usize) -> Option<usize> {
+    let slice = rope.line(line);
+    let mut cols = 0usize;
+    let mut has_non_ws = false;
+    for ch in slice.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += tab_size.max(1),
+            '\n' | '\r' => break,
+            _ => {
+                has_non_ws = true;
+                break;
+            }
+        }
+    }
+    has_non_ws.then_some(cols)
+}
+
+fn markdown_heading_level(rope: &Rope, line: usize) -> Option<usize> {
+    let s = rope.line(line).to_string();
+    let trimmed = s.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if rest.is_empty()
+            || rest.starts_with(' ')
+            || rest.starts_with('\t')
+            || rest.starts_with('\n')
+            || rest.starts_with('\r')
+        {
+            return Some(hashes);
+        }
+    }
+    None
+}
+
+fn is_closing_delim_line(rope: &Rope, line: usize) -> bool {
+    let s = rope.line(line).to_string();
+    let t = s.trim();
+    t.starts_with('}')
+        || t.starts_with(']')
+        || t.starts_with(')')
+        || t == "end"
+        || t == "fi"
+        || t == "done"
+}
+
+/// Computes an inclusive `(start_line, end_line)` fold range around `line`.
+/// - For Markdown (`is_markdown = true`): folds the enclosing ATX heading section (`#`..`######`),
+///   or falls back to indentation/paragraph folding when outside headings.
+/// - For code/text (`is_markdown = false`): folds based on indentation level (`foldmethod = 'indent'`),
+///   including an immediately following closing delimiter line at the header's indent level.
+pub fn compute_fold_range(
+    rope: &Rope,
+    line: usize,
+    is_markdown: bool,
+    tab_size: usize,
+) -> Option<(usize, usize)> {
+    let total = effective_line_count(rope);
+    if total < 2 || line >= total {
+        return None;
+    }
+
+    if is_markdown {
+        // 1. Enclosing Markdown heading at or above `line`
+        let mut h_line = None;
+        let mut h_level = 0usize;
+        for l in (0..=line).rev() {
+            if let Some(lvl) = markdown_heading_level(rope, l) {
+                h_line = Some(l);
+                h_level = lvl;
+                break;
+            }
+        }
+        if let Some(start) = h_line {
+            let mut end = total - 1;
+            for l in (start + 1)..total {
+                if let Some(lvl) = markdown_heading_level(rope, l)
+                    && lvl <= h_level
+                {
+                    end = l - 1;
+                    break;
+                }
+            }
+            while end > start && line_indent_width(rope, end, tab_size).is_none() {
+                end -= 1;
+            }
+            if end > start {
+                return Some((start, end));
+            }
+        }
+
+        // 2. Fallback: contiguous non-empty paragraph around `line`
+        if line_indent_width(rope, line, tab_size).is_some() {
+            let mut start = line;
+            while start > 0 && line_indent_width(rope, start - 1, tab_size).is_some() {
+                start -= 1;
+            }
+            let mut end = line;
+            while end + 1 < total && line_indent_width(rope, end + 1, tab_size).is_some() {
+                end += 1;
+            }
+            if end > start {
+                return Some((start, end));
+            }
+        }
+        return None;
+    }
+
+    // Indentation-based fold:
+    // If the next non-blank line is strictly more indented than `line`, `line` is the fold header.
+    let cur_indent = line_indent_width(rope, line, tab_size);
+    let mut header = line;
+    let mut base_indent = cur_indent.unwrap_or(0);
+
+    let next_indent = ((line + 1)..total).find_map(|l| line_indent_width(rope, l, tab_size));
+    let starts_child_block = cur_indent.is_some() && next_indent.is_some_and(|ni| ni > base_indent);
+
+    if !starts_child_block {
+        // Walk upward to find the nearest enclosing line with strictly smaller indent (the header),
+        // or the start of the current indented block if cur_indent > 0.
+        let target_indent = match cur_indent {
+            Some(i) if i > 0 => i,
+            _ => return None,
+        };
+        let mut found_header = None;
+        for l in (0..line).rev() {
+            if let Some(ind) = line_indent_width(rope, l, tab_size)
+                && ind < target_indent
+            {
+                found_header = Some((l, ind));
+                break;
+            }
+        }
+        if let Some((hl, hi)) = found_header {
+            header = hl;
+            base_indent = hi;
+        } else {
+            // No parent with smaller indent: fold contiguous block at >= target_indent
+            let mut start = line;
+            while start > 0 {
+                match line_indent_width(rope, start - 1, tab_size) {
+                    Some(i) if i >= target_indent => start -= 1,
+                    None => {
+                        if start >= 2
+                            && line_indent_width(rope, start - 2, tab_size)
+                                .is_some_and(|i| i >= target_indent)
+                        {
+                            start -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let mut end = line;
+            while end + 1 < total {
+                match line_indent_width(rope, end + 1, tab_size) {
+                    Some(i) if i >= target_indent => end += 1,
+                    None => end += 1,
+                    _ => break,
+                }
+            }
+            while end > start && line_indent_width(rope, end, tab_size).is_none() {
+                end -= 1;
+            }
+            return (end > start).then_some((start, end));
+        }
+    }
+
+    // Expand downward from `header` while lines are blank or have indent > `base_indent`.
+    let mut end = header;
+    let mut l = header + 1;
+    while l < total {
+        match line_indent_width(rope, l, tab_size) {
+            None => {
+                end = l;
+                l += 1;
+            }
+            Some(ind) if ind > base_indent => {
+                end = l;
+                l += 1;
+            }
+            Some(ind) if ind == base_indent && is_closing_delim_line(rope, l) => {
+                end = l;
+                break;
+            }
+            _ => break,
+        }
+    }
+    while end > header && line_indent_width(rope, end, tab_size).is_none() {
+        end -= 1;
+    }
+    (end > header).then_some((header, end))
+}
+
+/// Computes all non-overlapping top-level folds in the buffer (for `zM`).
+pub fn compute_top_level_folds(
+    rope: &Rope,
+    is_markdown: bool,
+    tab_size: usize,
+) -> Vec<(usize, usize)> {
+    let total = effective_line_count(rope);
+    let mut out = Vec::new();
+    let mut l = 0usize;
+    while l < total {
+        if let Some((s, e)) = compute_fold_range(rope, l, is_markdown, tab_size)
+            && s == l
+            && e > s
+        {
+            out.push((s, e));
+            l = e + 1;
+        } else {
+            l += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2549,5 +2769,31 @@ mod tests {
             ),
             vec!["b 10", "a 2", "d -1"]
         );
+    }
+
+    #[test]
+    fn compute_fold_range_supports_indentation_and_markdown_headings() {
+        let code = Rope::from_str(
+            "fn main() {\n    let a = 1;\n    if a > 0 {\n        println!(\"hi\");\n    }\n}\n\nfn other() {\n    let b = 2;\n}\n",
+        );
+        // Header line `fn main() {` folds through matching `}` (0..=5)
+        assert_eq!(compute_fold_range(&code, 0, false, 4), Some((0, 5)));
+        // Inside inner `if` body folds the inner block (2..=4)
+        assert_eq!(compute_fold_range(&code, 3, false, 4), Some((2, 4)));
+        // Top-level folds (`zM`) finds both functions
+        assert_eq!(
+            compute_top_level_folds(&code, false, 4),
+            vec![(0, 5), (7, 9)]
+        );
+
+        let md = Rope::from_str(
+            "# Title\nIntro line\n\n## Sub\nSub line 1\nSub line 2\n\n# Second\nBody\n",
+        );
+        // H1 folds until next H1 (0..=5, trimming trailing blank line 6)
+        assert_eq!(compute_fold_range(&md, 0, true, 2), Some((0, 5)));
+        // Cursor inside H2 folds only H2 section (3..=5)
+        assert_eq!(compute_fold_range(&md, 4, true, 2), Some((3, 5)));
+        // Second H1 folds (7..=8)
+        assert_eq!(compute_fold_range(&md, 7, true, 2), Some((7, 8)));
     }
 }
