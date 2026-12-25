@@ -1137,6 +1137,36 @@ pub fn render_buffer_in_rect(
                     style.bg = theme.selection.bg;
                 }
 
+                // Diagnostic squiggly underline (undercurl) for errors, warnings, info, and hints.
+                // Highest severity wins when multiple diagnostics overlap the same cell.
+                if !buf.diagnostics.is_empty() {
+                    let mut best_sev: Option<DiagnosticSeverity> = None;
+                    for d in &buf.diagnostics {
+                        if line_idx < d.line || line_idx > d.end_line {
+                            continue;
+                        }
+                        let d_start = if line_idx == d.line { d.col } else { 0 };
+                        let d_end = if line_idx == d.end_line {
+                            d.end_col.max(d_start + 1)
+                        } else {
+                            usize::MAX
+                        };
+                        if char_offset >= d_start && char_offset < d_end {
+                            if best_sev.is_none_or(|cur| d.severity < cur) {
+                                best_sev = Some(d.severity);
+                            }
+                        }
+                    }
+                    if let Some(sev) = best_sev {
+                        style.undercurl_color = Some(match sev {
+                            DiagnosticSeverity::Error => theme.diag_error.fg,
+                            DiagnosticSeverity::Warning => theme.diag_warn.fg,
+                            DiagnosticSeverity::Info => theme.diag_info.fg,
+                            DiagnosticSeverity::Hint => theme.diag_hint.fg,
+                        });
+                    }
+                }
+
                 // Temporary highlight ranges (yank flash / incremental search matches)
                 if is_focused
                     && !opts.highlight_ranges.is_empty()
@@ -3099,6 +3129,7 @@ pub fn render_cmdline_suggestions(
         italic: false,
         underline: false,
         reverse: false,
+        undercurl_color: None,
     };
     let detail_style = Style {
         fg: theme.line_nr.fg,
@@ -3107,6 +3138,7 @@ pub fn render_cmdline_suggestions(
         italic: false,
         underline: false,
         reverse: false,
+        undercurl_color: None,
     };
 
     for (row_i, item) in items.iter().enumerate().skip(scroll).take(visible_rows) {
@@ -4711,5 +4743,86 @@ mod tests {
             surface.cell_at(popup_pos.0, popup_pos.1).unwrap().style,
             theme.cursor_primary
         );
+    }
+
+    #[test]
+    fn diagnostic_ranges_render_colored_squiggly_undercurl() {
+        let mut buf = Buffer::new(
+            vee_core::BufferId(9),
+            BufferKind::Scratch("diag.rs".into()),
+            "let x = foo + bar;\n",
+        );
+        buf.diagnostics.push(vee_core::Diagnostic {
+            line: 0,
+            col: 4,
+            end_line: 0,
+            end_col: 5,
+            severity: DiagnosticSeverity::Warning,
+            message: "unused x".into(),
+            source: None,
+            code: None,
+        });
+        buf.diagnostics.push(vee_core::Diagnostic {
+            line: 0,
+            col: 8,
+            end_line: 0,
+            end_col: 11,
+            severity: DiagnosticSeverity::Error,
+            message: "undefined foo".into(),
+            source: None,
+            code: None,
+        });
+        buf.diagnostics.push(vee_core::Diagnostic {
+            line: 0,
+            col: 14,
+            end_line: 0,
+            end_col: 17,
+            severity: DiagnosticSeverity::Hint,
+            message: "suggestion".into(),
+            source: None,
+            code: None,
+        });
+
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = false;
+        let mut surface = Surface::new(40, 4);
+        surface.clear(theme.normal);
+        render_buffer_in_rect(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 3,
+            },
+            &buf,
+            &theme,
+            &opts,
+            true,
+        );
+
+        // `let ` (cols 0..4): no undercurl
+        assert_eq!(surface.cell_at(0, 0).unwrap().style.undercurl_color, None);
+        // `x` (col 4): warning undercurl
+        assert_eq!(
+            surface.cell_at(4, 0).unwrap().style.undercurl_color,
+            Some(theme.diag_warn.fg)
+        );
+        // `foo` (cols 8..11): error undercurl
+        for col in 8..11 {
+            assert_eq!(
+                surface.cell_at(col, 0).unwrap().style.undercurl_color,
+                Some(theme.diag_error.fg)
+            );
+        }
+        // `bar` (cols 14..17): hint/suggestion undercurl
+        for col in 14..17 {
+            assert_eq!(
+                surface.cell_at(col, 0).unwrap().style.undercurl_color,
+                Some(theme.diag_hint.fg)
+            );
+        }
     }
 }

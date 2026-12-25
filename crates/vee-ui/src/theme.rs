@@ -17,6 +17,8 @@ pub struct Style {
     pub italic: bool,
     pub underline: bool,
     pub reverse: bool,
+    /// Optional colored curly/squiggly underline (SGR `4:3` + underline color, e.g. diagnostics).
+    pub undercurl_color: Option<Color>,
 }
 
 impl Default for Style {
@@ -32,11 +34,24 @@ impl Default for Style {
             italic: false,
             underline: false,
             reverse: false,
+            undercurl_color: None,
         }
     }
 }
 
 impl Style {
+    pub const fn new(fg: Color, bg: Color) -> Self {
+        Self {
+            fg,
+            bg,
+            bold: false,
+            italic: false,
+            underline: false,
+            reverse: false,
+            undercurl_color: None,
+        }
+    }
+
     pub fn fg(mut self, fg: Color) -> Self {
         self.fg = fg;
         self
@@ -64,6 +79,11 @@ impl Style {
 
     pub fn reverse(mut self) -> Self {
         self.reverse = true;
+        self
+    }
+
+    pub fn undercurl(mut self, color: Color) -> Self {
+        self.undercurl_color = Some(color);
         self
     }
 }
@@ -563,6 +583,7 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
             italic: false,
             underline: false,
             reverse: false,
+            undercurl_color: None,
         }
     };
 

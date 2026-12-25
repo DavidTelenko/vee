@@ -81,6 +81,7 @@
 - [x] feat(editor): implement `gx` action which opens url under cursor. If run on a file this motion should open it as `start` command does. If run on path of a directory it should open default file explorer (just as `start`).
 - [x] feat(editor): implement folds (`z=`), fold based on indentation / paragraph level (markdown).
 - [x] feat(editor): implement `:new` command which creates new empty buffer.
+- [x] feat(editor): add squigly line highlighting for errors, warnings and suggestions (same as in neovim).
 
 ## LSP
 

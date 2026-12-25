@@ -96,6 +96,7 @@ const fn style(fg: Color, bg: Color) -> Style {
         italic: false,
         underline: false,
         reverse: false,
+        undercurl_color: None,
     }
 }
 
@@ -304,6 +305,7 @@ fn build_component(
                             italic: false,
                             underline: false,
                             reverse: false,
+                            undercurl_color: None,
                         },
                     });
                 }
@@ -481,6 +483,7 @@ fn build_component(
                             italic: false,
                             underline: false,
                             reverse: false,
+                            undercurl_color: None,
                         },
                     });
                 }

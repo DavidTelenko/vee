@@ -3,7 +3,7 @@ use std::io::Write;
 use anyhow::Result;
 use crossterm::{
     cursor, queue,
-    style::{Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor},
+    style::{Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor, SetUnderlineColor},
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -273,7 +273,13 @@ impl Surface {
                     if cell.style.italic {
                         queue!(out, SetAttribute(Attribute::Italic))?;
                     }
-                    if cell.style.underline {
+                    if let Some(uc) = cell.style.undercurl_color {
+                        queue!(
+                            out,
+                            SetAttribute(Attribute::Undercurled),
+                            SetUnderlineColor(uc)
+                        )?;
+                    } else if cell.style.underline {
                         queue!(out, SetAttribute(Attribute::Underlined))?;
                     }
                     if cell.style.reverse {
@@ -485,5 +491,27 @@ mod tests {
         let ansi4 = String::from_utf8_lossy(&out4);
         assert!(ansi4.contains("\x1b[?25l"), "got: {ansi4:?}");
         assert!(!ansi4.contains("\x1b[?25h"), "got: {ansi4:?}");
+    }
+
+    #[test]
+    fn undercurl_emits_curly_underline_and_underline_color_sgr() {
+        let mut s = Surface::new(10, 1);
+        let red = crossterm::style::Color::Rgb {
+            r: 251,
+            g: 73,
+            b: 52,
+        };
+        s.set(0, 0, 'x', Style::default().undercurl(red));
+        let mut out = Vec::new();
+        assert!(s.flush(&mut out).unwrap());
+        let ansi = String::from_utf8_lossy(&out);
+        assert!(
+            ansi.contains("\x1b[4:3m"),
+            "expected SGR 4:3 undercurl: {ansi:?}"
+        );
+        assert!(
+            ansi.contains("\x1b[58;2;251;73;52m"),
+            "expected SGR 58 underline color: {ansi:?}"
+        );
     }
 }
