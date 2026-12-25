@@ -15,8 +15,10 @@ flate2.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 ureq.workspace = true
 url.workspace = true
+vee-core.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

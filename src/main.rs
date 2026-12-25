@@ -9,6 +9,7 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use vee_core::logging::{DEFAULT_MAX_LOG_BYTES, LogLevel, init_file_logger, install_panic_hook};
 use vee_editor::config::{EditorConfig, LanguagesConfig, try_load_config};
 use vee_editor::editor::{Editor, resolve_restart_exe};
 use vee_editor::keyboard::KeyInput;
@@ -102,14 +103,43 @@ fn poll_stdin_bytes(buf: &mut Vec<u8>, timeout_ms: i32) -> Result<bool> {
     Ok(false)
 }
 
+fn parse_cli_log_level(args: &[String]) -> Option<LogLevel> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--log-level"
+            && let Some(val) = args.get(i + 1)
+        {
+            return LogLevel::parse(val);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn init_subprocess_logging(args: &[String]) {
+    let (path, cfg_level, max_bytes) = match try_load_config() {
+        Ok((cfg, _)) => (
+            cfg.log.resolved_log_path(),
+            cfg.log.parse_level().0,
+            cfg.log.max_size_bytes,
+        ),
+        Err(_) => (None, LogLevel::Info, DEFAULT_MAX_LOG_BYTES),
+    };
+    let level = parse_cli_log_level(args).unwrap_or(cfg_level);
+    init_file_logger(path, level, max_bytes);
+    install_panic_hook();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--editor-shim") {
+        init_subprocess_logging(&args[1..]);
         let code = vee_editor::git_runner::run_editor_shim_cli(&args[1..]);
         std::process::exit(code);
     }
     if args.first().map(String::as_str) == Some("--spell-lsp") {
+        init_subprocess_logging(&args[1..]);
         let code = vee_spell::run_cli(&args[1..]);
         std::process::exit(code);
     }
@@ -122,6 +152,32 @@ async fn main() -> Result<()> {
             Some(format!("Config error: {e}")),
         ),
     };
+
+    let (parsed_log_level, log_level_valid) = cfg.log.parse_level();
+    let log_path = init_file_logger(
+        cfg.log.resolved_log_path(),
+        parsed_log_level,
+        cfg.log.max_size_bytes,
+    );
+    install_panic_hook();
+    if !log_level_valid {
+        tracing::warn!(
+            target: "vee::config",
+            configured = %cfg.log.level,
+            "invalid [log].level value; falling back to 'info'"
+        );
+    }
+    if let Some(ref err_msg) = config_err {
+        tracing::error!(target: "vee::config", "{err_msg}");
+    }
+    tracing::info!(
+        target: "vee",
+        version = env!("CARGO_PKG_VERSION"),
+        cwd = %cwd.display(),
+        level = %vee_core::logging::current_log_level().as_str(),
+        log_path = ?log_path,
+        "starting vee"
+    );
 
     let restart_plan: Option<(PathBuf, Vec<String>)> = {
         let guard = TerminalGuard::enter()?;
@@ -140,11 +196,15 @@ async fn main() -> Result<()> {
         if let Some(first_arg) = args.first() {
             let target = PathBuf::from(first_arg);
             if let Err(e) = editor.open_path(&target).await {
-                editor.status_message = format!("Error opening {}: {e}", target.display());
+                let msg = format!("Error opening {}: {e}", target.display());
+                tracing::error!(target: "vee", path = %target.display(), error = %e, "failed to open initial path");
+                editor.status_message = msg;
             }
         } else {
             // Default: open current working directory in oil.nvim view if no file given
-            let _ = editor.open_oil(&cwd, true);
+            if let Err(e) = editor.open_oil(&cwd, true) {
+                tracing::warn!(target: "vee", cwd = %cwd.display(), error = %e, "failed to open initial oil view");
+            }
         }
 
         let (w, h) = terminal::size()?;
@@ -260,6 +320,7 @@ async fn main() -> Result<()> {
 
         // Drop editor (LSP children, FFF engine) before TerminalGuard restores the terminal.
         drop(editor);
+        tracing::info!(target: "vee", restarting = plan.is_some(), "exiting vee");
         plan
     };
 
@@ -272,12 +333,20 @@ async fn main() -> Result<()> {
                     .map(PathBuf::from)
                     .ok_or_else(|| anyhow::anyhow!("unable to determine executable path"))
             })?;
+        tracing::info!(
+            target: "vee",
+            exe = %exe.display(),
+            cwd = %restart_cwd.display(),
+            args = ?restart_args,
+            "restarting vee"
+        );
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(&restart_args).current_dir(&restart_cwd);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             let err = cmd.exec();
+            tracing::error!(target: "vee", exe = %exe.display(), error = %err, "exec restart failed");
             return Err(err.into());
         }
         #[cfg(not(unix))]

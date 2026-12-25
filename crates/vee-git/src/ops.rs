@@ -24,6 +24,13 @@ pub fn run_git_with_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) 
         } else {
             err.trim()
         };
+        tracing::warn!(
+            target: "vee_git::ops",
+            repo = %repo_root.display(),
+            args = ?args,
+            detail = %detail,
+            "git command failed"
+        );
         return Err(anyhow!("git {:?} failed: {}", args, detail));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -58,11 +65,15 @@ pub fn apply_patch(repo_root: &Path, patch: &str, cached: bool, reverse: bool) -
     }
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        return Err(anyhow!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        tracing::warn!(
+            target: "vee_git::ops",
+            repo = %repo_root.display(),
+            args = ?args,
+            detail = %detail,
+            "git apply patch failed"
+        );
+        return Err(anyhow!("git {:?} failed: {}", args, detail));
     }
     Ok(())
 }

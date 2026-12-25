@@ -343,6 +343,11 @@ fn load_chain(
     entries: &mut HashMap<String, PartialStyle>,
 ) -> Result<()> {
     if depth > 8 {
+        tracing::warn!(
+            target: "vee_ui::theme",
+            theme = %name,
+            "theme inheritance depth exceeded"
+        );
         return Err(anyhow!("theme inheritance depth exceeded for '{name}'"));
     }
 
@@ -359,6 +364,7 @@ fn load_chain(
         return parse_toml_into(builtin, themes_dir, depth, palette, entries);
     }
 
+    tracing::warn!(target: "vee_ui::theme", theme = %name, "theme not found");
     Err(anyhow!("theme '{name}' not found"))
 }
 

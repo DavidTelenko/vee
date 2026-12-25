@@ -117,14 +117,7 @@ fn home_dir() -> Option<PathBuf> {
 
 /// Standard OS data directory for `vee` (`$XDG_DATA_HOME/vee`, `%LOCALAPPDATA%\vee`, or `~/.local/share/vee`).
 pub fn vee_data_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("vee"));
-    }
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(local).join("vee"));
-    }
-    home_dir().map(|h| h.join(".local/share/vee"))
+    vee_core::vee_data_dir()
 }
 
 /// Default directory where `:spell install` stores downloaded CSpell dictionaries.

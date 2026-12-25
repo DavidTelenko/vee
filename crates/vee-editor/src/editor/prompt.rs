@@ -7,7 +7,6 @@ use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use vee_core::BufferId;
-use vee_ui::Overlay;
 
 use super::Editor;
 
@@ -72,7 +71,7 @@ impl Editor {
             })
             .unwrap_or_default();
         let (title, lines) = kind.render(&file);
-        self.overlay = Some(Overlay::Confirm { title, lines });
+        self.set_confirm_overlay(title, lines, vee_core::LogLevel::Warn);
         self.pending_prompt = Some(kind);
     }
 

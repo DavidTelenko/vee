@@ -1257,7 +1257,7 @@ impl Editor {
                     true
                 }
                 Err(e) => {
-                    self.status_message = format!("Failed to read {}: {e}", dir.display());
+                    self.set_status_error(format!("Failed to read {}: {e}", dir.display()));
                     false
                 }
             };
@@ -1270,9 +1270,12 @@ impl Editor {
             self.status_message = "No write since last change (add ! to override)".into();
             return false;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            self.status_message = format!("Failed to read {}", path.display());
-            return false;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status_error(format!("Failed to read {}: {e}", path.display()));
+                return false;
+            }
         };
         if let Some(buf) = self.buffers.get_mut(&id) {
             buf.rope = ropey::Rope::from_str(&text);
@@ -1993,7 +1996,7 @@ impl Editor {
             self.switch_buffer(bid);
         } else if let Some(path) = &entry.path {
             if let Err(e) = self.open_path(path).await {
-                self.status_message = format!("Quickfix: failed to open {}: {e}", path.display());
+                self.set_status_error(format!("Quickfix: failed to open {}: {e}", path.display()));
                 return;
             }
         } else {
@@ -2159,7 +2162,7 @@ impl Editor {
                 );
             }
             Err(e) => {
-                self.status_message = format!("Quickfix export failed: {e}");
+                self.set_status_error(format!("Quickfix export failed: {e}"));
             }
         }
     }
@@ -2181,7 +2184,7 @@ impl Editor {
         let content = match std::fs::read_to_string(&target) {
             Ok(s) => s,
             Err(e) => {
-                self.status_message = format!("Quickfix import failed: {e}");
+                self.set_status_error(format!("Quickfix import failed: {e}"));
                 return;
             }
         };
@@ -3242,9 +3245,13 @@ impl Editor {
             .resolve_servers_for_buffer(buf.language.as_deref(), &self.languages);
         let spell_exe =
             resolve_restart_exe(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vee")));
-        if let Some(spell_srv) = self.config.spell.resolved_lsp_server(spell_exe)
+        if let Some(mut spell_srv) = self.config.spell.resolved_lsp_server(spell_exe)
             && !servers.iter().any(|s| s.id == spell_srv.id)
         {
+            spell_srv.args.push("--log-level".to_string());
+            spell_srv
+                .args
+                .push(self.config.log.parse_level().0.as_str().to_string());
             servers.push(spell_srv);
         }
         servers
@@ -3351,9 +3358,13 @@ impl Editor {
     /// and pulls diagnostics for servers using LSP 3.17 pull diagnostics.
     fn notify_lsp_did_save(&self, id: BufferId, path: &Path, text: &str) {
         let ver = self.buffers.get(&id).map_or(0, |b| b.version as i64);
-        for (_, client) in self.clients_for_buffer(id) {
-            let _ = client.did_save(path, Some(text));
-            let _ = client.did_change_watched_files(path, 2);
+        for (server_id, client) in self.clients_for_buffer(id) {
+            if let Err(e) = client.did_save(path, Some(text)) {
+                tracing::warn!(target: "vee_editor::lsp", server = %server_id, path = %path.display(), error = %e, "LSP didSave failed");
+            }
+            if let Err(e) = client.did_change_watched_files(path, 2) {
+                tracing::warn!(target: "vee_editor::lsp", server = %server_id, path = %path.display(), error = %e, "LSP didChangeWatchedFiles failed");
+            }
             self.spawn_pull_diagnostics(client, path.to_path_buf(), ver);
         }
     }
@@ -3856,7 +3867,16 @@ impl Editor {
                                     {
                                         let undo_path =
                                             vee_core::undo_file_path_for(&undo_dir, &target);
-                                        let _ = b.undo_tree.save_compressed(&undo_path, &text);
+                                        if let Err(e) =
+                                            b.undo_tree.save_compressed(&undo_path, &text)
+                                        {
+                                            tracing::warn!(
+                                                target: "vee_editor::undo",
+                                                path = %undo_path.display(),
+                                                error = %e,
+                                                "failed to save compressed undo tree"
+                                            );
+                                        }
                                     }
                                 }
                                 if let Ok(meta) = std::fs::metadata(&target)
@@ -3873,7 +3893,7 @@ impl Editor {
                                     text.len()
                                 );
                             }
-                            Err(e) => self.status_message = format!("Write error: {e}"),
+                            Err(e) => self.set_status_error(format!("Write error: {e}")),
                         }
                     } else if !ready.on_save {
                         self.status_message = format!("Formatted with {formatter_name}");
@@ -3883,6 +3903,11 @@ impl Editor {
                 }
             }
             FormatOutcome::Failed(msg) => {
+                tracing::warn!(
+                    target: "vee_editor::format",
+                    on_save = ready.on_save,
+                    "{msg}"
+                );
                 if !ready.on_save {
                     self.status_message = msg;
                 }
@@ -4111,7 +4136,9 @@ impl Editor {
                         .collect();
                     for (path, lang_id, ver, ver_i64, text) in open_targets {
                         if self.lsp_opened_docs.insert((server.clone(), path.clone())) {
-                            let _ = client.did_open(&path, &lang_id, ver, &text);
+                            if let Err(e) = client.did_open(&path, &lang_id, ver, &text) {
+                                tracing::warn!(target: "vee_editor::lsp", server = %server, path = %path.display(), error = %e, "LSP didOpen failed");
+                            }
                             self.spawn_pull_diagnostics(client.clone(), path, ver_i64);
                         }
                     }
@@ -4119,12 +4146,16 @@ impl Editor {
                 }
                 LspEvent::SpawnFailed {
                     server,
-                    language: _,
+                    language,
                     error,
                 } => {
-                    if server == "vee-spell" {
-                        vee_spell::log_error(format!("LSP spawn failed: {error}"));
-                    }
+                    tracing::error!(
+                        target: "vee_editor::lsp",
+                        server = %server,
+                        language = %language,
+                        error = %error,
+                        "LSP server spawn failed"
+                    );
                     self.lsp_spawning.remove(&server);
                     self.lsp_spawn_errors.insert(server, error);
                 }
@@ -4251,15 +4282,16 @@ impl Editor {
                         Err(e) => {
                             let msg = format!("oil error: {e}");
                             self.status_message = msg.clone();
-                            self.overlay = Some(Overlay::Confirm {
-                                title: "Confirm oil.nvim changes (aborted)".into(),
-                                lines: vec![
+                            self.set_confirm_overlay(
+                                "Confirm oil.nvim changes (aborted)",
+                                vec![
                                     format!("Error: {msg}"),
                                     String::new(),
                                     "Operation aborted. Resolve the issue in the buffer and run :w again.".into(),
                                     "Press any key to dismiss.".into(),
                                 ],
-                            });
+                                vee_core::LogLevel::Error,
+                            );
                         }
                     }
                 }
@@ -4526,7 +4558,13 @@ impl Editor {
             return false;
         }
         let text = self.buffers[&id].text();
-        if std::fs::write(&path, &text).is_err() {
+        if let Err(e) = std::fs::write(&path, &text) {
+            tracing::warn!(
+                target: "vee_editor::autosave",
+                path = %path.display(),
+                error = %e,
+                "auto-save write failed"
+            );
             return false;
         }
         if let Some(buf) = self.buffers.get_mut(&id) {
@@ -4539,7 +4577,14 @@ impl Editor {
             && let Some(undo_dir) = self.config.resolved_undo_dir()
         {
             let undo_path = vee_core::undo_file_path_for(&undo_dir, &path);
-            let _ = buf.undo_tree.save_compressed(&undo_path, &text);
+            if let Err(e) = buf.undo_tree.save_compressed(&undo_path, &text) {
+                tracing::warn!(
+                    target: "vee_editor::undo",
+                    path = %undo_path.display(),
+                    error = %e,
+                    "failed to save compressed undo tree during auto-save"
+                );
+            }
         }
         if let Ok(meta) = std::fs::metadata(&path)
             && let Ok(mtime) = meta.modified()
@@ -6871,9 +6916,9 @@ impl Editor {
     }
 
     fn show_oil_help(&mut self) {
-        self.overlay = Some(Overlay::Popup {
-            title: "oil.nvim Help".into(),
-            lines: vec![
+        self.set_popup_overlay(
+            "oil.nvim Help",
+            vec![
                 "<CR> / l  Open file or directory (including ../)".into(),
                 "h / -     Open parent directory".into(),
                 "_         Open workspace cwd".into(),
@@ -6886,7 +6931,7 @@ impl Editor {
                 "<leader>7a Archive file/dir under cursor (:oil archive [7z|zip|tar.gz])".into(),
                 ":w        Preview & apply FS changes (create/rename/copy/move/delete)".into(),
             ],
-        });
+        );
     }
 
     fn undotree_jump_at_cursor(&mut self) {
@@ -6972,7 +7017,7 @@ impl Editor {
                             self.status_message = format!("archive: {inner_path}");
                         }
                         Err(e) => {
-                            self.status_message = format!("archive read failed: {e}");
+                            self.set_status_error(format!("archive read failed: {e}"));
                         }
                     }
                 }
@@ -7006,7 +7051,7 @@ impl Editor {
                     self.open_archive_view(aview);
                 }
                 Err(e) => {
-                    self.status_message = format!("oil: failed to open archive: {e}");
+                    self.set_status_error(format!("oil: failed to open archive: {e}"));
                 }
             }
             return;
@@ -7071,7 +7116,7 @@ impl Editor {
                     let _ = self.open_oil_selecting(&dest_dir, true, Some(&name));
                     self.status_message = format!("oil: unpacked to {}", out_dir.display());
                 }
-                Err(e) => self.status_message = format!("oil: unpack failed: {e}"),
+                Err(e) => self.set_status_error(format!("oil: unpack failed: {e}")),
             }
             return;
         }
@@ -7109,7 +7154,7 @@ impl Editor {
                 let _ = self.open_oil_selecting(&cur_dir, show, Some(&name));
                 self.status_message = format!("oil: unpacked to {}", out_dir.display());
             }
-            Err(e) => self.status_message = format!("oil: unpack failed: {e}"),
+            Err(e) => self.set_status_error(format!("oil: unpack failed: {e}")),
         }
     }
 
@@ -11600,7 +11645,7 @@ impl Editor {
         let output = match shell_cmd.current_dir(&cwd).output().await {
             Ok(out) => out,
             Err(e) => {
-                self.status_message = format!("!{cmd_str} failed to spawn: {e}");
+                self.set_status_error(format!("!{cmd_str} failed to spawn: {e}"));
                 return;
             }
         };
@@ -11824,7 +11869,7 @@ impl Editor {
                     let id = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
                     self.switch_buffer(id);
                 } else if let Err(e) = self.open_path(arg).await {
-                    self.status_message = format!("Error opening {arg}: {e}");
+                    self.set_status_error(format!("Error opening {arg}: {e}"));
                 }
             }
             "vnew" => {
@@ -11833,14 +11878,14 @@ impl Editor {
                     let id = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
                     self.switch_buffer(id);
                 } else if let Err(e) = self.open_path(arg).await {
-                    self.status_message = format!("Error opening {arg}: {e}");
+                    self.set_status_error(format!("Error opening {arg}: {e}"));
                 }
             }
             "sp" | "split" => {
                 self.window_split(SplitDirection::Horizontal, SplitPlacement::After, None);
                 if !arg.is_empty() {
                     if let Err(e) = self.open_path(arg).await {
-                        self.status_message = format!("Error opening {arg}: {e}");
+                        self.set_status_error(format!("Error opening {arg}: {e}"));
                     }
                 }
             }
@@ -11848,7 +11893,7 @@ impl Editor {
                 self.window_split(SplitDirection::Vertical, SplitPlacement::After, None);
                 if !arg.is_empty() {
                     if let Err(e) = self.open_path(arg).await {
-                        self.status_message = format!("Error opening {arg}: {e}");
+                        self.set_status_error(format!("Error opening {arg}: {e}"));
                     }
                 }
             }
@@ -11861,7 +11906,7 @@ impl Editor {
                 if arg.is_empty() {
                     self.reload_buffer(self.active_buffer, false);
                 } else if let Err(e) = self.open_path(arg).await {
-                    self.status_message = format!("Error opening {arg}: {e}");
+                    self.set_status_error(format!("Error opening {arg}: {e}"));
                 }
             }
             "e!" | "edit!" => {
@@ -11872,7 +11917,7 @@ impl Editor {
                         Ok(id) => {
                             self.reload_buffer(id, true);
                         }
-                        Err(e) => self.status_message = format!("Error opening {arg}: {e}"),
+                        Err(e) => self.set_status_error(format!("Error opening {arg}: {e}")),
                     }
                 }
             }
@@ -11900,7 +11945,7 @@ impl Editor {
                             self.theme = t;
                             self.status_message = format!("theme: {arg}");
                         }
-                        Err(e) => self.status_message = format!("theme error: {e}"),
+                        Err(e) => self.set_status_error(format!("theme error: {e}")),
                     }
                 }
             }
@@ -12152,8 +12197,16 @@ impl Editor {
         self.saved_listchars_enabled = cfg.listchars.enabled;
 
         let syntax_cfg = cfg.treesitter.to_syntax_config();
+        let new_log_level = cfg.log.resolved_level();
         self.config = cfg;
         self.languages = langs;
+        vee_core::logging::set_log_level(new_log_level);
+        tracing::info!(
+            target: "vee_editor::config",
+            theme = %self.theme.name,
+            log_level = %new_log_level.as_str(),
+            "applied editor configuration"
+        );
 
         // Reinitialize zen mode cleanly from the reloaded config
         self.zen_mode = false;
@@ -12217,7 +12270,7 @@ impl Editor {
                 self.status_message = format!("Reloaded config (theme: {})", self.theme.name);
             }
             Err(e) => {
-                self.status_message = format!("Config reload error: {e}");
+                self.set_status_error(format!("Config reload error: {e}"));
             }
         }
     }
@@ -12229,7 +12282,7 @@ impl Editor {
                 self.status_message = format!("Reloaded config (theme: {})", self.theme.name);
             }
             Err(e) => {
-                self.status_message = format!("Config reload error: {e}");
+                self.set_status_error(format!("Config reload error: {e}"));
             }
         }
     }
@@ -12570,15 +12623,16 @@ impl Editor {
                         let msg = err.to_string();
                         self.pending_oil_ops = None;
                         self.status_message = msg.clone();
-                        self.overlay = Some(Overlay::Confirm {
-                            title: "Confirm oil.nvim changes (aborted)".into(),
-                            lines: vec![
+                        self.set_confirm_overlay(
+                            "Confirm oil.nvim changes (aborted)",
+                            vec![
                                 format!("Error: {msg}"),
                                 String::new(),
                                 "Operation aborted. Resolve the issue in the buffer and run :w again.".into(),
                                 "Press any key to dismiss.".into(),
                             ],
-                        });
+                            vee_core::LogLevel::Error,
+                        );
                         return;
                     }
                 };
@@ -12603,10 +12657,11 @@ impl Editor {
                 lines.push(String::new());
                 lines.push("Apply these filesystem changes? [y/N]".into());
                 self.pending_oil_ops = Some((id, ops));
-                self.overlay = Some(Overlay::Confirm {
-                    title: "Confirm oil.nvim changes".into(),
+                self.set_confirm_overlay(
+                    "Confirm oil.nvim changes",
                     lines,
-                });
+                    vee_core::LogLevel::Info,
+                );
             }
             BufferKind::File(existing_path) => {
                 match self.save_file_buffer(id, &existing_path, path_override, force) {
@@ -12621,7 +12676,7 @@ impl Editor {
                         });
                     }
                     SaveFileOutcome::Error(e) => {
-                        self.status_message = format!("Write error: {e}");
+                        self.set_status_error(format!("Write error: {e}"));
                     }
                 }
             }
@@ -12641,7 +12696,7 @@ impl Editor {
                             self.status_message = format!("\"{}\" written", target.display());
                         }
                         Err(e) => {
-                            self.status_message = format!("Write error: {e}");
+                            self.set_status_error(format!("Write error: {e}"));
                         }
                     }
                 } else {
@@ -12683,7 +12738,14 @@ impl Editor {
                         && let Some(undo_dir) = self.config.resolved_undo_dir()
                     {
                         let undo_path = vee_core::undo_file_path_for(&undo_dir, &target);
-                        let _ = buf.undo_tree.save_compressed(&undo_path, &text);
+                        if let Err(e) = buf.undo_tree.save_compressed(&undo_path, &text) {
+                            tracing::warn!(
+                                target: "vee_editor::undo",
+                                path = %undo_path.display(),
+                                error = %e,
+                                "failed to save compressed undo tree"
+                            );
+                        }
                     }
                     buf.language.clone()
                 } else {
@@ -13029,6 +13091,12 @@ impl Editor {
         text: String,
         highlights: Vec<HighlightSpan>,
     ) {
+        tracing::info!(
+            target: "vee_editor::popup",
+            kind = ?kind,
+            title = %title,
+            "{text}"
+        );
         self.dismiss_cursor_popup();
         let parent_buffer = self.active_buffer;
         let parent_cursor = self.active().cursors.primary().head;
@@ -13146,10 +13214,14 @@ impl Editor {
             match op {
                 vee_lsp::ResourceOp::Create { path, overwrite } => {
                     if overwrite || !path.exists() {
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                        if let Some(parent) = path.parent()
+                            && let Err(e) = std::fs::create_dir_all(parent)
+                        {
+                            tracing::error!(target: "vee_editor::lsp", path = %parent.display(), error = %e, "workspaceEdit create_dir_all failed");
                         }
-                        let _ = std::fs::write(&path, "");
+                        if let Err(e) = std::fs::write(&path, "") {
+                            tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit create file failed");
+                        }
                     }
                 }
                 vee_lsp::ResourceOp::Rename {
@@ -13158,23 +13230,40 @@ impl Editor {
                     overwrite,
                 } => {
                     if old_path.exists() && (overwrite || !new_path.exists()) {
-                        if let Some(parent) = new_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                        if let Some(parent) = new_path.parent()
+                            && let Err(e) = std::fs::create_dir_all(parent)
+                        {
+                            tracing::error!(target: "vee_editor::lsp", path = %parent.display(), error = %e, "workspaceEdit rename create_dir_all failed");
                         }
-                        if std::fs::rename(&old_path, &new_path).is_ok() {
-                            for buf in self.buffers.values_mut() {
-                                if buf.kind.file_path() == Some(old_path.as_path()) {
-                                    buf.kind = BufferKind::File(new_path.clone());
+                        match std::fs::rename(&old_path, &new_path) {
+                            Ok(()) => {
+                                for buf in self.buffers.values_mut() {
+                                    if buf.kind.file_path() == Some(old_path.as_path()) {
+                                        buf.kind = BufferKind::File(new_path.clone());
+                                    }
                                 }
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    target: "vee_editor::lsp",
+                                    from = %old_path.display(),
+                                    to = %new_path.display(),
+                                    error = %e,
+                                    "workspaceEdit rename failed"
+                                );
                             }
                         }
                     }
                 }
                 vee_lsp::ResourceOp::Delete { path, recursive } => {
                     if path.is_dir() && recursive {
-                        let _ = std::fs::remove_dir_all(&path);
-                    } else if path.is_file() {
-                        let _ = std::fs::remove_file(&path);
+                        if let Err(e) = std::fs::remove_dir_all(&path) {
+                            tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit remove_dir_all failed");
+                        }
+                    } else if path.is_file()
+                        && let Err(e) = std::fs::remove_file(&path)
+                    {
+                        tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit remove_file failed");
                     }
                 }
             }
@@ -13435,10 +13524,7 @@ impl Editor {
         }
         lines.push(String::new());
         lines.push("j/k: navigate · <CR>/1-9: apply · <Esc>/q: cancel".into());
-        self.overlay = Some(Overlay::Popup {
-            title: menu.title.clone(),
-            lines,
-        });
+        self.set_popup_overlay(menu.title.clone(), lines);
     }
 
     async fn handle_code_action_menu_key(&mut self, key: KeyEvent) {
@@ -16108,8 +16194,10 @@ impl Editor {
             let ver = buf.version as i32;
             let ver_i64 = buf.version as i64;
             let text = buf.text();
-            for (_, client) in self.clients_for_buffer(id) {
-                let _ = client.did_change(path, ver, &text);
+            for (server_id, client) in self.clients_for_buffer(id) {
+                if let Err(e) = client.did_change(path, ver, &text) {
+                    tracing::warn!(target: "vee_editor::lsp", server = %server_id, path = %path.display(), error = %e, "LSP didChange failed");
+                }
                 self.spawn_pull_diagnostics(client, path.to_path_buf(), ver_i64);
             }
         }
@@ -16234,10 +16322,7 @@ impl Editor {
             (false, Some(info)) => format!("LSP active: {} | {info}", active_lsps.join(", ")),
             (false, None) => format!("LSP active: {}", active_lsps.join(", ")),
         };
-        self.overlay = Some(Overlay::Popup {
-            title: "LSP Info".into(),
-            lines,
-        });
+        self.set_popup_overlay("LSP Info", lines);
     }
 
     fn restart_lsp_for_active_buffer(&mut self) {
@@ -16876,6 +16961,48 @@ impl Editor {
     // Notifications & Standalone Tree-sitter Manager (`:treesitter`)
     // ========================================================================
 
+    pub(crate) fn set_status_error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::error!(target: "vee_editor::status", "{msg}");
+        self.status_message = msg;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_status_warn(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::warn!(target: "vee_editor::status", "{msg}");
+        self.status_message = msg;
+    }
+
+    pub(crate) fn set_popup_overlay(&mut self, title: impl Into<String>, lines: Vec<String>) {
+        let title = title.into();
+        let body = lines.join("\n");
+        tracing::info!(target: "vee_editor::popup", title = %title, "{body}");
+        self.overlay = Some(Overlay::Popup { title, lines });
+    }
+
+    pub(crate) fn set_confirm_overlay(
+        &mut self,
+        title: impl Into<String>,
+        lines: Vec<String>,
+        level: vee_core::LogLevel,
+    ) {
+        let title = title.into();
+        let body = lines.join("\n");
+        match level {
+            vee_core::LogLevel::Error => {
+                tracing::error!(target: "vee_editor::popup", title = %title, "{body}");
+            }
+            vee_core::LogLevel::Warn => {
+                tracing::warn!(target: "vee_editor::popup", title = %title, "{body}");
+            }
+            _ => {
+                tracing::info!(target: "vee_editor::popup", title = %title, "{body}");
+            }
+        }
+        self.overlay = Some(Overlay::Confirm { title, lines });
+    }
+
     pub fn upsert_notification(
         &mut self,
         key: Option<String>,
@@ -16887,6 +17014,14 @@ impl Editor {
         let expires_at = ttl.map(|d| std::time::Instant::now() + d);
         let title = title.into();
         let message = message.into();
+        match level {
+            NotificationLevel::Error => {
+                tracing::error!(target: "vee_editor::popup", key = ?key, title = %title, "{message}");
+            }
+            NotificationLevel::Info | NotificationLevel::Progress | NotificationLevel::Success => {
+                tracing::info!(target: "vee_editor::popup", key = ?key, title = %title, level = ?level, "{message}");
+            }
+        }
         if let Some(ref k) = key
             && let Some(existing) = self
                 .notifications
@@ -30714,5 +30849,70 @@ display_name = "emmet"
         );
         assert!(!ed.active().is_line_hidden_by_fold(5));
         assert!(ed.active().folded_ranges.is_empty());
+    }
+
+    #[test]
+    fn popup_notifications_and_overlays_are_logged_with_verbosity_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("vee.log");
+        let (sub, level_atomic) = vee_core::logging::FileLogSubscriber::new(
+            log_file.clone(),
+            vee_core::LogLevel::Warn,
+            1024 * 1024,
+        );
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            EditorConfig::default(),
+            LanguagesConfig::default(),
+            false,
+        );
+        tracing::subscriber::with_default(sub, || {
+            // At WARNING: info popups are suppressed, error/warn popups are logged.
+            ed.upsert_notification(
+                Some("info-key".into()),
+                "InfoToast",
+                "info toast message",
+                NotificationLevel::Info,
+                None,
+            );
+            ed.upsert_notification(
+                Some("err-key".into()),
+                "ErrToast",
+                "fatal popup error",
+                NotificationLevel::Error,
+                None,
+            );
+            ed.set_confirm_overlay(
+                "W12",
+                vec!["file changed externally".into()],
+                vee_core::LogLevel::Warn,
+            );
+            ed.set_popup_overlay("HelpPopup", vec!["info help line".into()]);
+
+            // Raise to INFO and confirm info popups + cursor popups are captured too.
+            level_atomic.store(
+                vee_core::LogLevel::Info as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            tracing::callsite::rebuild_interest_cache();
+            ed.open_cursor_popup(
+                CursorPopupKind::LspHover,
+                "Hover".into(),
+                "fn demo() -> usize".into(),
+                Vec::new(),
+            );
+            ed.set_popup_overlay("LSP Info", vec!["rust-analyzer: active".into()]);
+        });
+
+        let contents = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!contents.contains("info toast message"));
+        assert!(!contents.contains("info help line"));
+        assert!(contents.contains("[ERROR]"));
+        assert!(contents.contains("fatal popup error"));
+        assert!(contents.contains("[WARN]"));
+        assert!(contents.contains("file changed externally"));
+        assert!(contents.contains("fn demo() -> usize"));
+        assert!(contents.contains("rust-analyzer: active"));
     }
 }

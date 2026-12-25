@@ -61,3 +61,8 @@ show_listchars = false    # hide invisible whitespace symbols in zen mode; show 
 mode = "on_mode_change"
 delay_ms = 1000
 format_on_auto_save = false
+
+# Persistent file logging (`~/.local/share/vee/vee.log` on Unix, `%LOCALAPPDATA%\vee\vee.log` on Windows)
+# Levels: "off" | "error" | "warning" ("warn") | "info" | "debug" | "trace"
+[log]
+level = "info"

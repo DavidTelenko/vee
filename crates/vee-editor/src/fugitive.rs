@@ -16,7 +16,7 @@ use vee_git::{
     next_item_line, next_section_line, prev_file_line, prev_item_line, prev_section_line,
     rebase_upstream_for_commit, resolve_fugitive_object, run_git, section_first_item_line,
 };
-use vee_ui::{CmdSuggestion, Overlay};
+use vee_ui::CmdSuggestion;
 
 use crate::window::{FocusDir, SplitDirection, SplitPlacement};
 
@@ -3104,16 +3104,16 @@ impl Editor {
             ],
             _ => return self.show_fugitive_help_overlay(),
         };
-        self.overlay = Some(Overlay::Popup {
-            title: format!("vim-fugitive: {section} maps (press Esc/q to close)"),
+        self.set_popup_overlay(
+            format!("vim-fugitive: {section} maps (press Esc/q to close)"),
             lines,
-        });
+        );
     }
 
     pub(crate) fn show_fugitive_help_overlay(&mut self) {
-        self.overlay = Some(Overlay::Popup {
-            title: "vim-fugitive Help (press Esc/q to close)".into(),
-            lines: vec![
+        self.set_popup_overlay(
+            "vim-fugitive Help (press Esc/q to close)",
+            vec![
                 "Staging:   s=stage  u=unstage  -=toggle  U=unstage all  X=discard (2X=ours 3X=theirs)".into(),
                 "Diffs:     ==toggle  >=expand  <=collapse  dd/dv/ds=diff  I=intent-to-add".into(),
                 "Open/Nav:  <CR>/o=open  (/)=prev/next item  [c/]c=prev/next hunk  [[/]]=sections".into(),
@@ -3124,7 +3124,7 @@ impl Editor {
                 "Misc:      gi/gI=exclude(.gitignore with count)  .=cmdline  R=refresh  gq/q=close".into(),
                 "Commands:  :Git [status|diff|blame|log|grep|edit|read|write|move|rename|delete|browse|cd|...]".into(),
             ],
-        });
+        );
     }
 }
 

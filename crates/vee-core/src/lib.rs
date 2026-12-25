@@ -1,5 +1,6 @@
 pub mod buffer;
 pub mod language;
+pub mod logging;
 pub mod motion;
 pub mod registers;
 pub mod selection;
@@ -15,6 +16,7 @@ pub use language::{
     TREESITTER_LANGUAGES, comment_tokens_for_language, detect_language_from_path,
     normalize_language_id, supported_languages,
 };
+pub use logging::{LogLevel, default_log_path, vee_data_dir};
 pub use registers::{RegisterBank, RegisterContent};
 pub use selection::{Cursor, CursorSet};
 pub use transaction::{Assoc, ByteEdit, Change, Transaction};

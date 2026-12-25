@@ -348,9 +348,25 @@ impl UndoTree {
         let bytes = match std::fs::read(undo_path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    target: "vee_core::undotree",
+                    path = %undo_path.display(),
+                    error = %e,
+                    "failed to read undo file"
+                );
+                return Err(e);
+            }
         };
-        Ok(Self::from_compressed_bytes(&bytes, file_text))
+        let tree = Self::from_compressed_bytes(&bytes, file_text);
+        if tree.is_none() {
+            tracing::warn!(
+                target: "vee_core::undotree",
+                path = %undo_path.display(),
+                "discarded invalid or stale persisted undo tree"
+            );
+        }
+        Ok(tree)
     }
 
     fn path_from_root(&self, mut id: UndoNodeId) -> Vec<UndoNodeId> {

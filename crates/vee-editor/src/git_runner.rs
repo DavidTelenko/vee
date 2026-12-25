@@ -43,14 +43,19 @@ impl EditorShimServer {
 fn handle_shim_connection(mut stream: TcpStream, req_tx: UnboundedSender<EditorShimRequest>) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
-        Err(_) => return,
+        Err(e) => {
+            tracing::warn!(target: "vee_editor::git_runner", error = %e, "editor shim failed to clone TCP stream");
+            return;
+        }
     });
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
+    if let Err(e) = reader.read_line(&mut line) {
+        tracing::warn!(target: "vee_editor::git_runner", error = %e, "editor shim failed to read request line");
         return;
     }
     let path_str = line.trim_end_matches(&['\r', '\n'][..]);
     if path_str.is_empty() {
+        tracing::warn!(target: "vee_editor::git_runner", "editor shim received empty path");
         let _ = writeln!(stream, "1");
         let _ = stream.flush();
         return;
@@ -63,11 +68,15 @@ fn handle_shim_connection(mut stream: TcpStream, req_tx: UnboundedSender<EditorS
         })
         .is_err()
     {
+        tracing::warn!(target: "vee_editor::git_runner", path = %path_str, "editor shim request channel closed");
         let _ = writeln!(stream, "1");
         let _ = stream.flush();
         return;
     }
-    let code = reply_rx.recv().unwrap_or(1);
+    let code = reply_rx.recv().unwrap_or_else(|_| {
+        tracing::warn!(target: "vee_editor::git_runner", path = %path_str, "editor shim reply channel dropped");
+        1
+    });
     let _ = writeln!(stream, "{code}");
     let _ = stream.flush();
 }
@@ -82,15 +91,21 @@ pub fn run_editor_shim_client(addr: &str, path: &Path) -> i32 {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let Ok(mut stream) = TcpStream::connect(addr) else {
-        return 1;
+    let mut stream = match TcpStream::connect(addr) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(target: "vee_editor::git_runner", addr = %addr, error = %e, "editor shim client failed to connect");
+            return 1;
+        }
     };
-    if writeln!(stream, "{}", abs.display()).is_err() || stream.flush().is_err() {
+    if let Err(e) = writeln!(stream, "{}", abs.display()).and_then(|()| stream.flush()) {
+        tracing::error!(target: "vee_editor::git_runner", addr = %addr, error = %e, "editor shim client failed to send path");
         return 1;
     }
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
-    if reader.read_line(&mut resp).is_err() {
+    if let Err(e) = reader.read_line(&mut resp) {
+        tracing::error!(target: "vee_editor::git_runner", addr = %addr, error = %e, "editor shim client failed to read exit status");
         return 1;
     }
     resp.trim().parse::<i32>().unwrap_or(1)
@@ -236,6 +251,13 @@ pub fn spawn_git_job(job_id: u64, spec: GitJobSpec, event_tx: UnboundedSender<Gi
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                tracing::error!(
+                    target: "vee_editor::git_runner",
+                    job_id,
+                    title = %spec.title,
+                    error = %e,
+                    "failed to spawn git background job"
+                );
                 let _ = event_tx.send(GitJobEvent::Output {
                     job_id,
                     chunk: format!("Failed to spawn git: {e}\n"),
@@ -269,6 +291,22 @@ pub fn spawn_git_job(job_id: u64, spec: GitJobSpec, event_tx: UnboundedSender<Gi
         });
 
         let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+        if exit_code != 0 {
+            tracing::warn!(
+                target: "vee_editor::git_runner",
+                job_id,
+                title = %spec.title,
+                exit_code,
+                "git background job exited with non-zero status"
+            );
+        } else {
+            tracing::debug!(
+                target: "vee_editor::git_runner",
+                job_id,
+                title = %spec.title,
+                "git background job completed"
+            );
+        }
 
         let _ = out_handle.join();
         let _ = err_handle.join();

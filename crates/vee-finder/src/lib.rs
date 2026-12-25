@@ -614,12 +614,22 @@ impl FffEngine {
             .canonicalize()
             .unwrap_or_else(|_| root.as_ref().to_path_buf());
         if !root.exists() {
+            tracing::warn!(
+                target: "vee_finder",
+                root = %root.display(),
+                "finder root does not exist"
+            );
             return Err(anyhow!("Finder root does not exist: {}", root.display()));
         }
 
         // Filesystem root (`/` or `C:\`): use bounded virtual-FS-safe BFS index so `/proc`, `/sys`,
         // `/dev`, and recursive OS watchers never stall or exhaust inotify limits.
         if is_fs_root(&root) {
+            tracing::info!(
+                target: "vee_finder",
+                root = %root.display(),
+                "using BroadRootIndex for filesystem root"
+            );
             return Ok(Self {
                 root: root.clone(),
                 backend: EngineBackend::BroadRoot(BroadRootIndex::spawn(root)),
@@ -632,12 +642,33 @@ impl FffEngine {
         let shared_query_tracker = SharedQueryTracker::default();
 
         if let Some(base_db) = db_dir {
-            let _ = std::fs::create_dir_all(base_db);
-            if let Ok(frec) = FrecencyTracker::open(base_db.join("frecency")) {
-                let _ = shared_frecency.init(frec);
+            if let Err(e) = std::fs::create_dir_all(base_db) {
+                tracing::warn!(
+                    target: "vee_finder",
+                    dir = %base_db.display(),
+                    error = %e,
+                    "failed to create finder DB directory"
+                );
             }
-            if let Ok(qt) = QueryTracker::open(base_db.join("queries")) {
-                let _ = shared_query_tracker.init(qt);
+            match FrecencyTracker::open(base_db.join("frecency")) {
+                Ok(frec) => {
+                    if let Err(e) = shared_frecency.init(frec) {
+                        tracing::warn!(target: "vee_finder", error = %e, "frecency tracker init failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "vee_finder", error = %e, "failed to open frecency DB");
+                }
+            }
+            match QueryTracker::open(base_db.join("queries")) {
+                Ok(qt) => {
+                    if let Err(e) = shared_query_tracker.init(qt) {
+                        tracing::warn!(target: "vee_finder", error = %e, "query tracker init failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "vee_finder", error = %e, "failed to open query tracker DB");
+                }
             }
         }
 
@@ -657,7 +688,15 @@ impl FffEngine {
                 ..Default::default()
             },
         )
-        .map_err(|e| anyhow!("fff FilePicker init failed: {e}"))?;
+        .map_err(|e| {
+            tracing::error!(
+                target: "vee_finder",
+                root = %root.display(),
+                error = %e,
+                "fff FilePicker initialization failed"
+            );
+            anyhow!("fff FilePicker init failed: {e}")
+        })?;
 
         Ok(Self {
             root,

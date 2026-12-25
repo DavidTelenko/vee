@@ -427,9 +427,16 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let output = cmd
-        .output()
-        .with_context(|| format!("failed to run `{program}`"))?;
+    let output = cmd.output().map_err(|e| {
+        tracing::error!(
+            target: "vee_oil::archive",
+            program = %program,
+            args = ?args,
+            error = %e,
+            "failed to run archive helper command"
+        );
+        anyhow!("failed to run `{program}`: {e}")
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -438,6 +445,14 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
         } else {
             stderr.trim()
         };
+        tracing::warn!(
+            target: "vee_oil::archive",
+            program = %program,
+            args = ?args,
+            status = ?output.status.code(),
+            detail = %msg,
+            "archive helper command failed"
+        );
         bail!("{program} failed: {msg}");
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())

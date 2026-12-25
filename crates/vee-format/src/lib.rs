@@ -66,9 +66,15 @@ pub async fn run_external_formatter_for_path(
         cmd.current_dir(cwd);
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning formatter `{}`", spec.command))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        tracing::error!(
+            target: "vee_format",
+            command = %spec.command,
+            error = %e,
+            "failed to spawn formatter"
+        );
+        anyhow!("spawning formatter `{}`: {e}", spec.command)
+    })?;
 
     let input_bytes = input.as_bytes().to_vec();
     let run_fut = async move {
@@ -112,6 +118,12 @@ pub async fn run_external_formatter_for_path(
     let out = tokio::time::timeout(timeout, run_fut)
         .await
         .map_err(|_| {
+            tracing::warn!(
+                target: "vee_format",
+                command = %spec.command,
+                timeout_ms = spec.timeout_ms,
+                "formatter timed out"
+            );
             anyhow!(
                 "formatter `{}` timed out after {}ms",
                 spec.command,
@@ -121,12 +133,26 @@ pub async fn run_external_formatter_for_path(
         .with_context(|| format!("waiting for formatter `{}`", spec.command))?;
 
     if !out.status.success() {
+        let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        tracing::warn!(
+            target: "vee_format",
+            command = %spec.command,
+            status = ?out.status.code(),
+            stderr = %stderr_msg,
+            "formatter exited with non-zero status"
+        );
         return Err(anyhow!(
             "formatter `{}` failed: {}",
             spec.command,
-            String::from_utf8_lossy(&out.stderr).trim()
+            stderr_msg
         ));
     }
+    tracing::debug!(
+        target: "vee_format",
+        command = %spec.command,
+        path = ?file_path,
+        "formatted buffer with external formatter"
+    );
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 

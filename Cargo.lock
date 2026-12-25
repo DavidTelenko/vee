@@ -2209,6 +2209,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "vee-core",
  "vee-editor",
  "vee-format",
@@ -2228,7 +2229,9 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "tempfile",
  "thiserror 2.0.21",
+ "tracing",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -2282,6 +2285,7 @@ dependencies = [
  "anyhow",
  "similar",
  "tokio",
+ "tracing",
  "vee-core",
  "vee-lsp",
 ]
@@ -2294,6 +2298,7 @@ dependencies = [
  "similar",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
  "vee-core",
 ]
 
@@ -2318,6 +2323,7 @@ dependencies = [
  "anyhow",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
  "vee-core",
 ]
 
@@ -2331,8 +2337,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tracing",
  "ureq",
  "url",
+ "vee-core",
 ]
 
 [[package]]
@@ -2346,6 +2354,7 @@ dependencies = [
  "libc",
  "ropey",
  "tar",
+ "tracing",
  "tree-sitter",
  "tree-sitter-generate",
  "ureq",
@@ -2361,6 +2370,7 @@ dependencies = [
  "crossterm",
  "serde",
  "toml",
+ "tracing",
  "unicode-width",
  "vee-core",
 ]

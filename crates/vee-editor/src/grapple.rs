@@ -137,14 +137,46 @@ impl GrappleStore {
         let tags = save_dir
             .as_deref()
             .map(|dir| scope_save_path(dir, &scope.id))
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<PersistedScope>(&raw).ok())
-            .map(|p| p.tags)
+            .and_then(|p| match std::fs::read_to_string(&p) {
+                Ok(raw) => match serde_json::from_str::<PersistedScope>(&raw) {
+                    Ok(parsed) => Some(parsed.tags),
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "vee_editor::grapple",
+                            path = %p.display(),
+                            error = %e,
+                            "corrupt grapple scope JSON; starting empty"
+                        );
+                        None
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "vee_editor::grapple",
+                        path = %p.display(),
+                        error = %e,
+                        "failed to read grapple scope file"
+                    );
+                    None
+                }
+            })
             .unwrap_or_default();
         Self {
             scope,
             tags,
             save_dir,
+        }
+    }
+
+    fn save_logged(&self) {
+        if let Err(e) = self.save() {
+            tracing::warn!(
+                target: "vee_editor::grapple",
+                scope = %self.scope.id,
+                error = %e,
+                "failed to persist grapple quick list"
+            );
         }
     }
 
@@ -188,7 +220,7 @@ impl GrappleStore {
     pub fn toggle(&mut self, path: &Path, cursor: Option<(usize, usize)>) -> bool {
         if let Some(idx) = self.find_index(path) {
             self.tags.remove(idx);
-            let _ = self.save();
+            self.save_logged();
             false
         } else {
             let norm = Self::normalize(path);
@@ -197,7 +229,7 @@ impl GrappleStore {
                 name: None,
                 cursor,
             });
-            let _ = self.save();
+            self.save_logged();
             true
         }
     }
@@ -218,14 +250,14 @@ impl GrappleStore {
                 cursor,
             });
         }
-        let _ = self.save();
+        self.save_logged();
     }
 
     /// Removes `path` from the quick list if present. Returns `true` if removed.
     pub fn untag(&mut self, path: &Path) -> bool {
         if let Some(idx) = self.find_index(path) {
             self.tags.remove(idx);
-            let _ = self.save();
+            self.save_logged();
             true
         } else {
             false
@@ -236,7 +268,7 @@ impl GrappleStore {
     pub fn remove_at(&mut self, idx: usize) -> Option<GrappleTag> {
         if idx < self.tags.len() {
             let removed = self.tags.remove(idx);
-            let _ = self.save();
+            self.save_logged();
             Some(removed)
         } else {
             None
@@ -254,7 +286,7 @@ impl GrappleStore {
         }
         let target = target as usize;
         self.tags.swap(idx, target);
-        let _ = self.save();
+        self.save_logged();
         Some(target)
     }
 
@@ -302,7 +334,7 @@ impl GrappleStore {
             let next = Some((line_1_based, col_0_based));
             if self.tags[idx].cursor != next {
                 self.tags[idx].cursor = next;
-                let _ = self.save();
+                self.save_logged();
             }
         }
     }
@@ -310,7 +342,7 @@ impl GrappleStore {
     /// Clears all tags in the current scope.
     pub fn reset(&mut self) {
         self.tags.clear();
-        let _ = self.save();
+        self.save_logged();
     }
 
     /// Formats a tag's path relative to `self.scope.base_dir`.

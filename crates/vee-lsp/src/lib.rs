@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -282,15 +282,35 @@ impl LspClient {
         root_dir: &Path,
         events_tx: mpsc::UnboundedSender<LspEvent>,
     ) -> Result<Self> {
+        let server_id = server_id.into();
+        let language = language.into();
+        tracing::info!(
+            target: "vee_lsp",
+            server = %server_id,
+            language = %language,
+            command = %command,
+            args = ?args,
+            root = %root_dir.display(),
+            "spawning LSP server"
+        );
         let mut child = Command::new(command)
             .args(args)
             .current_dir(root_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("spawning LSP server `{command}`"))?;
+            .map_err(|e| {
+                tracing::error!(
+                    target: "vee_lsp",
+                    server = %server_id,
+                    command = %command,
+                    error = %e,
+                    "failed to spawn LSP server"
+                );
+                anyhow!("spawning LSP server `{command}`: {e}")
+            })?;
 
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing stdin"))?;
         let stdout = child
@@ -298,13 +318,63 @@ impl LspClient {
             .take()
             .ok_or_else(|| anyhow!("missing stdout"))?;
 
+        if let Some(stderr) = child.stderr.take() {
+            let stderr_server = server_id.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let msg: &str = if trimmed.len() > 1024 {
+                        &trimmed[..trimmed.floor_char_boundary(1024)]
+                    } else {
+                        trimmed
+                    };
+                    tracing::warn!(target: "vee_lsp::stderr", server = %stderr_server, "{msg}");
+                }
+            });
+        }
+
         // Keep child alive in background task until process exits
+        let exit_server = server_id.clone();
         tokio::spawn(async move {
-            let _ = child.wait().await;
+            match child.wait().await {
+                Ok(status) if status.success() => {
+                    tracing::debug!(target: "vee_lsp", server = %exit_server, "LSP server exited cleanly");
+                }
+                Ok(status) => {
+                    tracing::warn!(
+                        target: "vee_lsp",
+                        server = %exit_server,
+                        code = ?status.code(),
+                        "LSP server exited with non-zero status"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "vee_lsp",
+                        server = %exit_server,
+                        error = %e,
+                        "error waiting for LSP server process"
+                    );
+                }
+            }
         });
 
-        let client = Self::from_streams_named(server_id, language, stdin, stdout, events_tx);
-        client.initialize(root_dir).await?;
+        let client =
+            Self::from_streams_named(server_id.clone(), language, stdin, stdout, events_tx);
+        if let Err(e) = client.initialize(root_dir).await {
+            tracing::error!(
+                target: "vee_lsp",
+                server = %server_id,
+                error = %e,
+                "LSP initialize handshake failed"
+            );
+            return Err(e);
+        }
+        tracing::info!(target: "vee_lsp", server = %server_id, "LSP server initialized");
         Ok(client)
     }
 
@@ -340,16 +410,31 @@ impl LspClient {
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
 
         // Writer task (reuses a single framing buffer to avoid per-message format! allocations)
+        let writer_server_id = server_id.clone();
         tokio::spawn(async move {
             let mut frame_buf: Vec<u8> = Vec::with_capacity(512);
             while let Some(body) = outbound_rx.recv().await {
                 frame_buf.clear();
                 let _ = write!(frame_buf, "Content-Length: {}\r\n\r\n", body.len());
                 frame_buf.extend_from_slice(body.as_bytes());
-                if writer.write_all(&frame_buf).await.is_err() {
+                if let Err(e) = writer.write_all(&frame_buf).await {
+                    tracing::warn!(
+                        target: "vee_lsp",
+                        server = %writer_server_id,
+                        error = %e,
+                        "LSP stdin write failed"
+                    );
                     break;
                 }
-                let _ = writer.flush().await;
+                if let Err(e) = writer.flush().await {
+                    tracing::warn!(
+                        target: "vee_lsp",
+                        server = %writer_server_id,
+                        error = %e,
+                        "LSP stdin flush failed"
+                    );
+                    break;
+                }
             }
         });
 
@@ -362,10 +447,27 @@ impl LspClient {
             let mut header_buf = String::with_capacity(64);
             let mut body_buf = Vec::with_capacity(4096);
             loop {
-                let Ok(Some(msg)) =
-                    read_lsp_message_buf(&mut buf_reader, &mut header_buf, &mut body_buf).await
-                else {
-                    break;
+                let msg = match read_lsp_message_buf(
+                    &mut buf_reader,
+                    &mut header_buf,
+                    &mut body_buf,
+                )
+                .await
+                {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => {
+                        tracing::debug!(target: "vee_lsp", server = %reader_server_id, "LSP stdout closed (EOF)");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "vee_lsp",
+                            server = %reader_server_id,
+                            error = %e,
+                            "LSP message read/parse error; closing reader"
+                        );
+                        break;
+                    }
                 };
                 let has_method = msg.get("method").and_then(|v| v.as_str());
                 let raw_id = msg.get("id");
@@ -377,6 +479,13 @@ impl LspClient {
                             .and_then(|mut map| map.remove(&id));
                         if let Some(tx) = tx {
                             if let Some(err) = msg.get("error") {
+                                tracing::warn!(
+                                    target: "vee_lsp",
+                                    server = %reader_server_id,
+                                    request_id = id,
+                                    error = %err,
+                                    "LSP returned RPC error"
+                                );
                                 let _ = tx.send(Err(anyhow!("LSP error: {err}")));
                             } else {
                                 let _ =
@@ -1308,9 +1417,11 @@ fn handle_notification(
     if method == "textDocument/publishDiagnostics" {
         if let Some(p) = params {
             let Some(uri) = p.get("uri").and_then(|v| v.as_str()) else {
+                tracing::warn!(target: "vee_lsp", server = %server, "publishDiagnostics missing uri");
                 return;
             };
             let Some(path) = uri_to_path(uri) else {
+                tracing::warn!(target: "vee_lsp", server = %server, uri = %uri, "failed to convert diagnostics URI to path");
                 return;
             };
             let diags = p
@@ -1326,12 +1437,33 @@ fn handle_notification(
                 diagnostics: diags,
             });
         }
-    } else if method == "window/showMessage" {
+    } else if method == "window/showMessage" || method == "window/logMessage" {
         if let Some(msg) = params
             .and_then(|p| p.get("message"))
             .and_then(|v| v.as_str())
         {
-            let _ = events_tx.send(LspEvent::LogMessage(msg.to_string()));
+            // LSP MessageType: 1 = Error, 2 = Warning, 3 = Info, 4 = Log
+            let msg_type = params
+                .and_then(|p| p.get("type"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3);
+            match msg_type {
+                1 => {
+                    tracing::error!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
+                }
+                2 => {
+                    tracing::warn!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
+                }
+                3 => {
+                    tracing::info!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
+                }
+                _ => {
+                    tracing::debug!(target: "vee_lsp::server", server = %server, method = %method, "{msg}")
+                }
+            }
+            if method == "window/showMessage" {
+                let _ = events_tx.send(LspEvent::LogMessage(msg.to_string()));
+            }
         }
     }
 }

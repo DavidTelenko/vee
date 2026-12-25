@@ -9,13 +9,11 @@
 
 ### Platform
 
-- [ ] feat: implement log collection for all plugins and core editor. Store logs `~/.local/share/vee` and standard location equivalent for win32. Add config option for log verbosity and in my personal config set log level to `WARNING`. Every message that prints to popup definitely needs to be logged, any error or unexpected thing covered in code branches should be logged in appropriate place.
-
 ### Editor
 
 ### LSP
 
-- [ ] feat(lsp): add automcompletable parameter for `:lsp restart <lsp>`. Since we can have multiple lsps for a buffer we should be able to select which to restart.
+- [ ] feat(lsp): add autocomplete-able parameter for `:lsp restart <lsp>`. Since we can have multiple LSPs for a buffer we should be able to select which to restart.
 - [ ] fix(lsp): emmet language server does not seem to work as expected, it should expand the tag, instead it just prints it.
 
 ### Fuzzy finder
@@ -32,9 +30,7 @@
 
 ### Git integration
 
-- [ ] feat(fugitive): when I peruse git diff (unstaged changes), I want to be able to visually select and stage the hunk.
-
-### Spell checker
+- [!] feat(fugitive): when I peruse git diff (unstaged changes), I want to be able to visually select and stage the hunk.
 
 ### Oil
 

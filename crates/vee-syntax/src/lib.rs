@@ -168,10 +168,30 @@ fn dlopen_language(path: &Path, c_sym: &CString) -> Option<(Language, usize)> {
     unsafe {
         let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
         if handle.is_null() {
+            let err_ptr = libc::dlerror();
+            let err_str = if err_ptr.is_null() {
+                "unknown dlopen error".to_string()
+            } else {
+                std::ffi::CStr::from_ptr(err_ptr)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            tracing::warn!(
+                target: "vee_syntax",
+                path = %path.display(),
+                error = %err_str,
+                "failed to dlopen tree-sitter parser"
+            );
             return None;
         }
         let sym = libc::dlsym(handle, c_sym.as_ptr());
         if sym.is_null() {
+            tracing::warn!(
+                target: "vee_syntax",
+                path = %path.display(),
+                symbol = %c_sym.to_string_lossy(),
+                "tree-sitter parser symbol not found"
+            );
             libc::dlclose(handle);
             return None;
         }
@@ -179,6 +199,11 @@ fn dlopen_language(path: &Path, c_sym: &CString) -> Option<(Language, usize)> {
         let func: LangFn = std::mem::transmute(sym);
         let raw = func();
         if raw.is_null() {
+            tracing::warn!(
+                target: "vee_syntax",
+                path = %path.display(),
+                "tree-sitter parser symbol returned null TSLanguage"
+            );
             libc::dlclose(handle);
             return None;
         }
@@ -187,6 +212,14 @@ fn dlopen_language(path: &Path, c_sym: &CString) -> Option<(Language, usize)> {
         if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION)
             .contains(&abi)
         {
+            tracing::warn!(
+                target: "vee_syntax",
+                path = %path.display(),
+                abi = abi,
+                min_abi = tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION,
+                max_abi = tree_sitter::LANGUAGE_VERSION,
+                "incompatible tree-sitter parser ABI version"
+            );
             libc::dlclose(handle);
             return None;
         }
@@ -238,10 +271,21 @@ fn load_library_language(path: &Path, c_sym: &CString) -> Option<(Language, usiz
     unsafe {
         let handle = LoadLibraryW(wide_path.as_ptr());
         if handle.is_null() {
+            tracing::warn!(
+                target: "vee_syntax",
+                path = %path.display(),
+                "LoadLibraryW failed for tree-sitter parser"
+            );
             return None;
         }
         let sym = GetProcAddress(handle, c_sym.as_ptr());
         if sym.is_null() {
+            tracing::warn!(
+                target: "vee_syntax",
+                path = %path.display(),
+                symbol = %c_sym.to_string_lossy(),
+                "tree-sitter parser symbol not found"
+            );
             FreeLibrary(handle);
             return None;
         }
@@ -249,6 +293,11 @@ fn load_library_language(path: &Path, c_sym: &CString) -> Option<(Language, usiz
         let func: LangFn = std::mem::transmute(sym);
         let raw = func();
         if raw.is_null() {
+            tracing::warn!(
+                target: "vee_syntax",
+                path = %path.display(),
+                "tree-sitter parser symbol returned null TSLanguage"
+            );
             FreeLibrary(handle);
             return None;
         }
@@ -257,6 +306,12 @@ fn load_library_language(path: &Path, c_sym: &CString) -> Option<(Language, usiz
         if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION)
             .contains(&abi)
         {
+            tracing::warn!(
+                target: "vee_syntax",
+                path = %path.display(),
+                abi = abi,
+                "incompatible tree-sitter parser ABI version"
+            );
             FreeLibrary(handle);
             return None;
         }
@@ -984,8 +1039,16 @@ impl SyntaxRegistry {
         let (language, handle) = load_compiled_language(lang, &self.parser_dirs)?;
 
         let highlights_query =
-            compile_query_from_dirs(lang, "highlights.scm", &language, &self.query_dirs)
-                .or_else(|| Query::new(&language, "").ok())?;
+            compile_query_from_dirs(lang, "highlights.scm", &language, &self.query_dirs).or_else(
+                || {
+                    tracing::warn!(
+                        target: "vee_syntax",
+                        language = %lang,
+                        "no valid highlights.scm query found; using empty highlight query"
+                    );
+                    Query::new(&language, "").ok()
+                },
+            )?;
 
         let capture_names_static = highlights_query
             .capture_names()

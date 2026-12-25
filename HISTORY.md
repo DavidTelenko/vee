@@ -5,6 +5,7 @@
 - [x] fix: build takes a lot of time on 315/317 (fff-search)
 - [x] chore: ensure git pre-commit hook is used.
 - [x] feat: refactor HISTORY to match new topic based separation, don't worry about the order, we're still in alpha.
+- [x] feat: implement log collection for all plugins and core editor. Store logs `~/.local/share/vee` and standard location equivalent for win32. Add config option for log verbosity and in my personal config set log level to `WARNING`. Every message that prints to popup definitely needs to be logged, any error or unexpected thing covered in code branches should be logged in appropriate place.
 
 ## Core
 

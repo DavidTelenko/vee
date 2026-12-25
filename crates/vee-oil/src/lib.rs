@@ -444,6 +444,21 @@ fn parse_oil_line(line: &str) -> (Option<u32>, &str, bool, Option<&str>) {
 
 /// Executes a planned sequence of filesystem operations.
 pub fn execute_operations(ops: &[FsOp]) -> Result<()> {
+    tracing::info!(
+        target: "vee_oil",
+        count = ops.len(),
+        "executing oil filesystem operations"
+    );
+    execute_operations_inner(ops).inspect_err(|e| {
+        tracing::error!(
+            target: "vee_oil",
+            error = %e,
+            "oil filesystem operation failed"
+        );
+    })
+}
+
+fn execute_operations_inner(ops: &[FsOp]) -> Result<()> {
     for op in ops {
         match op {
             FsOp::CreateDir(p) => {

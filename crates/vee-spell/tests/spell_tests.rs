@@ -414,7 +414,7 @@ fn lsp_server_end_to_end_diagnostics_code_actions_and_project_word_command() {
 #[test]
 fn spell_logger_writes_timestamped_lines_and_rotates() {
     let default_path = vee_spell::default_log_path().expect("default log path");
-    assert!(default_path.ends_with(std::path::Path::new("vee").join("spell").join("spell.log")));
+    assert!(default_path.ends_with(std::path::Path::new("vee").join("vee.log")));
 
     let dir = tempfile::tempdir().unwrap();
     let log_file = dir.path().join("nested").join("spell.log");

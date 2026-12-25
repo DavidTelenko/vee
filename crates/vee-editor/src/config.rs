@@ -1433,6 +1433,61 @@ pub struct EditorConfig {
     /// Automatic buffer saving configuration (`[auto_save]`).
     #[serde(default)]
     pub auto_save: AutoSaveConfig,
+    /// Persistent file logging configuration (`[log]`).
+    #[serde(default)]
+    pub log: LogConfig,
+}
+
+/// Persistent file logging configuration (`[log]` in `config.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LogConfig {
+    /// Log verbosity (`"off"` | `"error"` | `"warning"` / `"warn"` | `"info"` | `"debug"` | `"trace"`).
+    pub level: String,
+    /// Optional custom log file path (defaults to `~/.local/share/vee/vee.log` or `%LOCALAPPDATA%\vee\vee.log`).
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// Maximum size in bytes before rotating to `<file>.old` (default 5 MiB).
+    pub max_size_bytes: u64,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            file: None,
+            max_size_bytes: vee_core::logging::DEFAULT_MAX_LOG_BYTES,
+        }
+    }
+}
+
+impl LogConfig {
+    /// Parses `self.level`, returning `(resolved_level, was_valid)`.
+    pub fn parse_level(&self) -> (vee_core::LogLevel, bool) {
+        match vee_core::LogLevel::parse(&self.level) {
+            Some(lvl) => (lvl, true),
+            None => (vee_core::LogLevel::Info, false),
+        }
+    }
+
+    pub fn resolved_level(&self) -> vee_core::LogLevel {
+        let (lvl, valid) = self.parse_level();
+        if !valid {
+            tracing::warn!(
+                target: "vee_editor::config",
+                configured = %self.level,
+                "invalid [log].level value; falling back to 'info'"
+            );
+        }
+        lvl
+    }
+
+    pub fn resolved_log_path(&self) -> Option<PathBuf> {
+        self.file
+            .as_deref()
+            .map(expand_path_vars)
+            .or_else(vee_core::default_log_path)
+    }
 }
 
 /// Trigger policy for automatic file saving (`[auto_save].mode`).
@@ -1723,6 +1778,7 @@ impl Default for EditorConfig {
             autopairs: AutopairsConfig::default(),
             autotag: AutotagConfig::default(),
             auto_save: AutoSaveConfig::default(),
+            log: LogConfig::default(),
         }
     }
 }
@@ -1955,6 +2011,11 @@ fn load_toml_table_with_imports(
 ) -> anyhow::Result<toml::Table> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canon) {
+        tracing::warn!(
+            target: "vee_editor::config",
+            path = %path.display(),
+            "detected cyclic config import; skipping"
+        );
         return Ok(toml::Table::new());
     }
 
@@ -1966,6 +2027,11 @@ fn load_toml_table_with_imports(
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         for item in items {
             let Some(rel) = item.as_str() else {
+                tracing::warn!(
+                    target: "vee_editor::config",
+                    path = %path.display(),
+                    "ignoring non-string entry in config imports array"
+                );
                 continue;
             };
             let expanded = expand_tilde(Path::new(rel));
@@ -2037,18 +2103,7 @@ pub fn state_dir() -> Option<PathBuf> {
 }
 
 pub fn data_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("vee"));
-    }
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA")
-        && !local.is_empty()
-    {
-        return Some(PathBuf::from(local).join("vee"));
-    }
-    home_dir().map(|h| h.join(".local/share/vee"))
+    vee_core::vee_data_dir()
 }
 
 pub fn themes_dir() -> Option<PathBuf> {
@@ -2057,7 +2112,15 @@ pub fn themes_dir() -> Option<PathBuf> {
 
 pub fn load_theme(name: &str) -> Theme {
     let dir = themes_dir();
-    Theme::load(name, dir.as_deref()).unwrap_or_else(|_| Theme::gruvbox())
+    Theme::load(name, dir.as_deref()).unwrap_or_else(|err| {
+        tracing::warn!(
+            target: "vee_editor::config",
+            theme = %name,
+            error = %err,
+            "failed to load theme; falling back to built-in 'gruvbox'"
+        );
+        Theme::gruvbox()
+    })
 }
 
 pub fn try_load_config_from_dir(dir: &Path) -> anyhow::Result<(EditorConfig, LanguagesConfig)> {
@@ -2555,5 +2618,33 @@ display_name = "spell"
             std::env::remove_var(var);
         }
         assert_eq!(expanded, home.join("sub").join("file.txt"));
+    }
+
+    #[test]
+    fn log_config_parses_warning_and_falls_back_on_invalid() {
+        let cfg = EditorConfig::from_toml_str(
+            r#"
+[log]
+level = "WARNING"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.log.parse_level(), (vee_core::LogLevel::Warn, true));
+
+        let invalid = EditorConfig::from_toml_str(
+            r#"
+[log]
+level = "super-verbose"
+"#,
+        )
+        .unwrap();
+        assert_eq!(invalid.log.parse_level(), (vee_core::LogLevel::Info, false));
+
+        // Personal config parses cleanly with level = WARNING
+        let personal = PathBuf::from("/home/david/.configs/configs/vee/config.toml");
+        if personal.is_file() {
+            let pcfg = EditorConfig::from_file(&personal).expect("personal config must parse");
+            assert_eq!(pcfg.log.parse_level(), (vee_core::LogLevel::Warn, true));
+        }
     }
 }

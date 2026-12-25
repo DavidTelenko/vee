@@ -148,35 +148,63 @@ fn detect_os_tool() -> OsTool {
 
 #[cfg(not(windows))]
 fn run_write(cmd: &str, args: &[&str], text: &str) -> bool {
-    let Ok(mut child) = Command::new(cmd)
+    let mut child = match Command::new(cmd)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(text.as_bytes()).is_err() {
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(target: "vee_editor::clipboard", command = %cmd, error = %e, "failed to spawn clipboard writer");
             return false;
         }
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(text.as_bytes())
+    {
+        tracing::warn!(target: "vee_editor::clipboard", command = %cmd, error = %e, "failed to write to clipboard stdin");
+        return false;
     }
-    child.wait().is_ok_and(|s| s.success())
+    match child.wait() {
+        Ok(s) if s.success() => true,
+        Ok(s) => {
+            tracing::warn!(target: "vee_editor::clipboard", command = %cmd, code = ?s.code(), "clipboard writer exited non-zero");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(target: "vee_editor::clipboard", command = %cmd, error = %e, "failed waiting on clipboard writer");
+            false
+        }
+    }
 }
 
 #[cfg(not(windows))]
 fn run_read(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd)
+    let out = match Command::new(cmd)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!(target: "vee_editor::clipboard", command = %cmd, error = %e, "failed to spawn clipboard reader");
+            return None;
+        }
+    };
     if !out.status.success() {
+        tracing::debug!(target: "vee_editor::clipboard", command = %cmd, code = ?out.status.code(), "clipboard reader returned non-zero");
         return None;
     }
-    String::from_utf8(out.stdout).ok()
+    match String::from_utf8(out.stdout) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!(target: "vee_editor::clipboard", command = %cmd, error = %e, "clipboard output was not valid UTF-8");
+            None
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -330,7 +358,10 @@ impl ClipboardBackend for SystemClipboard {
             #[cfg(not(windows))]
             OsTool::Wsl => run_write("clip.exe", &[], text),
             #[cfg(not(windows))]
-            OsTool::None => false,
+            OsTool::None => {
+                tracing::warn!(target: "vee_editor::clipboard", "no system clipboard tool available (wl-copy/xclip/xsel/pbcopy)");
+                false
+            }
         }
     }
 }

@@ -48,6 +48,28 @@ pub fn run_git(repo_root: &Path, args: &[&str]) -> Result<String> {
         } else {
             err.trim()
         };
+        // Probing commands like `rev-parse` / `check-ignore` fail normally outside repos or
+        // on untracked refs; log those at DEBUG and operational failures at WARN.
+        if matches!(
+            args.first().copied(),
+            Some("rev-parse" | "check-ignore" | "symbolic-ref" | "show-ref" | "config")
+        ) {
+            tracing::debug!(
+                target: "vee_git",
+                repo = %repo_root.display(),
+                args = ?args,
+                detail = %msg,
+                "git probe exited non-zero"
+            );
+        } else {
+            tracing::warn!(
+                target: "vee_git",
+                repo = %repo_root.display(),
+                args = ?args,
+                detail = %msg,
+                "git command failed"
+            );
+        }
         return Err(anyhow!("git {:?} failed: {}", args, msg));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);

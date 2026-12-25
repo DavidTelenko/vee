@@ -285,9 +285,10 @@ impl GitStatusView {
                 .filter(|v| !v.is_empty())
             });
             (
-                h_status
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("git status panicked"))),
+                h_status.join().unwrap_or_else(|_| {
+                    tracing::error!(target: "vee_git::status", "git status worker thread panicked");
+                    Err(anyhow::anyhow!("git status panicked"))
+                }),
                 h_gdir.join().unwrap_or(None),
                 h_cfg.join().unwrap_or(None),
                 h_push.join().unwrap_or(None),

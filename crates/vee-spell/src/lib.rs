@@ -33,6 +33,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut min_word_length: usize = 4;
     let mut severity = SpellSeverity::Hint;
     let mut user_dict_path: Option<PathBuf> = None;
+    let mut log_level: Option<vee_core::LogLevel> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -74,6 +75,13 @@ pub fn run_cli(args: &[String]) -> i32 {
                     continue;
                 }
             }
+            "--log-level" => {
+                if let Some(val) = args.get(i + 1) {
+                    log_level = vee_core::LogLevel::parse(val);
+                    i += 2;
+                    continue;
+                }
+            }
             "--stdio" => {
                 i += 1;
                 continue;
@@ -81,6 +89,17 @@ pub fn run_cli(args: &[String]) -> i32 {
             _ => {}
         }
         i += 1;
+    }
+
+    if vee_core::logging::active_log_path().is_none() {
+        vee_core::logging::init_file_logger(
+            None,
+            log_level.unwrap_or(vee_core::LogLevel::Info),
+            vee_core::logging::DEFAULT_MAX_LOG_BYTES,
+        );
+        vee_core::logging::install_panic_hook();
+    } else if let Some(lvl) = log_level {
+        vee_core::logging::set_log_level(lvl);
     }
 
     if dict_dirs.is_empty()
