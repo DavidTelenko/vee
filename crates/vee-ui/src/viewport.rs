@@ -2720,6 +2720,27 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     surface.put_str(cx, row_y, &item.detail, detail_st, right_limit);
                 }
             }
+
+            // 4. Visible scrollbar on the right border when items overflow the popup height
+            if items.len() > vis && vis > 0 {
+                let total = items.len();
+                let max_scroll = total - vis;
+                let thumb_len = ((vis * vis) / total).max(1).min(vis);
+                let thumb_top = if max_scroll == 0 {
+                    0
+                } else {
+                    (scroll * (vis - thumb_len) + max_scroll / 2) / max_scroll
+                };
+                let thumb_style = Style {
+                    fg: theme.finder_title.fg,
+                    bg: theme.float_border.bg,
+                    bold: true,
+                    ..Style::default()
+                };
+                for row in thumb_top..(thumb_top + thumb_len).min(vis) {
+                    surface.set(right_limit, y0 + 1 + row as u16, '┃', thumb_style);
+                }
+            }
         }
         Overlay::Grapple {
             title,
@@ -4824,5 +4845,105 @@ mod tests {
                 Some(theme.diag_hint.fg)
             );
         }
+    }
+
+    #[test]
+    fn cmp_overlay_shows_highlighted_thick_scrollbar_only_when_overflowing() {
+        let theme = Theme::gruvbox();
+
+        // 1. Few items (fits in popup): no thick scrollbar symbol `┃`
+        let few_items: Vec<CompletionOverlayItem> = (0..4)
+            .map(|i| CompletionOverlayItem {
+                label: format!("item_{i}"),
+                detail: String::new(),
+                kind: CompletionKind::Variable,
+            })
+            .collect();
+        let mut surface = Surface::new(80, 24);
+        surface.clear(theme.normal);
+        render_overlay(
+            &mut surface,
+            &Overlay::Completion {
+                items: few_items,
+                selected: 0,
+                prefix: String::new(),
+                anchor_x: 2,
+                anchor_y: 2,
+            },
+            &theme,
+        );
+        let has_thumb_when_fits = (0..24)
+            .flat_map(|y| (0..80).map(move |x| (x, y)))
+            .any(|(x, y)| surface.cell_at(x, y).is_some_and(|c| c.ch == '┃'));
+        assert!(
+            !has_thumb_when_fits,
+            "scrollbar must not appear when all items fit"
+        );
+
+        // 2. Many items (overflows 10 visible rows): thick `┃` thumb with distinct highlight color
+        let many_items: Vec<CompletionOverlayItem> = (0..30)
+            .map(|i| CompletionOverlayItem {
+                label: format!("completion_entry_{i:02}"),
+                detail: String::new(),
+                kind: CompletionKind::Function,
+            })
+            .collect();
+
+        // Selected at top (0)
+        let mut s_top = Surface::new(80, 24);
+        s_top.clear(theme.normal);
+        render_overlay(
+            &mut s_top,
+            &Overlay::Completion {
+                items: many_items.clone(),
+                selected: 0,
+                prefix: String::new(),
+                anchor_x: 2,
+                anchor_y: 2,
+            },
+            &theme,
+        );
+        let top_thumbs: Vec<(u16, u16, Style)> = (0..24)
+            .flat_map(|y| (0..80).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                let c = s_top.cell_at(x, y)?;
+                (c.ch == '┃').then_some((x, y, c.style))
+            })
+            .collect();
+        assert!(
+            !top_thumbs.is_empty(),
+            "expected scrollbar thumb when overflowing"
+        );
+        assert_ne!(
+            top_thumbs[0].2.fg, theme.float_border.fg,
+            "scrollbar thumb color must differ from border color"
+        );
+        assert_eq!(top_thumbs[0].2.fg, theme.finder_title.fg);
+
+        // Selected at bottom (29): thumb moves downward
+        let mut s_bot = Surface::new(80, 24);
+        s_bot.clear(theme.normal);
+        render_overlay(
+            &mut s_bot,
+            &Overlay::Completion {
+                items: many_items,
+                selected: 29,
+                prefix: String::new(),
+                anchor_x: 2,
+                anchor_y: 2,
+            },
+            &theme,
+        );
+        let bot_thumbs: Vec<u16> = (0..24)
+            .flat_map(|y| (0..80).map(move |x| (x, y)))
+            .filter_map(|(x, y)| (s_bot.cell_at(x, y)?.ch == '┃').then_some(y))
+            .collect();
+        assert!(!bot_thumbs.is_empty());
+        assert!(
+            bot_thumbs[0] > top_thumbs[0].1,
+            "scrollbar thumb must move down when scrolling to bottom: top={}, bot={}",
+            top_thumbs[0].1,
+            bot_thumbs[0]
+        );
     }
 }

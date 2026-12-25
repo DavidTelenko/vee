@@ -112,6 +112,7 @@
 - [x] cmp: Implement support for inline code completions replicate https://github.com/hrsh7th/nvim-cmp plugin. Implement similar completion source based config. There should be built-in sources - lsp, paths (real path completions), local buffer words. Sources should be ranked based on buffer the completion is currently showed in and where it is relevant.
 - [x] cmp: add colorization, set type of suggestion before the suggestion not after (<type> <suggestion>), add icons, each lsp entity should get it's own and other "sources" should get it too. Review how nvim-cmp works.
 - [x] cmp: change the behavior of selection, if on cmp completion window I press <arrow-down> it should insert the completion i land on right away, if I press tab it should insert first completion.
+- [x] feat(cmp): add visible scrollbar for completions. Use thicker acscii table symbol and color it differently for highlight. Ensure it appears when results does not fit the completion popup.
 
 ## Fuzzy finder
 
