@@ -247,7 +247,7 @@ fn source_context_bonus(
     let prio_base = src.priority as i64 * 100;
 
     match src.name.as_str() {
-        "lsp" | "nvim_lsp" => {
+        "lsp" => {
             if !ctx.has_lsp || !matches!(ctx.buffer_kind, BufferKind::File(_)) {
                 return None;
             }
@@ -305,7 +305,7 @@ pub fn collect_completions(cfg: &CmpConfig, ctx: &CompletionContext<'_>) -> Vec<
         let max_src = src.max_item_count.unwrap_or(cfg.max_items);
 
         let mut produced: Vec<CompletionItem> = match src.name.as_str() {
-            "lsp" | "nvim_lsp" => {
+            "lsp" => {
                 if !ctx.manual && word_len < min_kw && !before_cursor.ends_with(['.', ':', '>']) {
                     continue;
                 }

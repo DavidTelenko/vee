@@ -36,8 +36,8 @@
 
 ### Platform health
 
-- [ ] refactor(editor): editor.rs file is extremely large, refactor it with modular architecture in mind.
-- [ ] refactor(core): ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults. This task also includes proper handling of the whichkey feature, each key must be discoverable automatically by the feature and display actual keys in the popup.
+- [!] refactor(editor): editor.rs file is extremely large, refactor it with modular architecture in mind.
+- [!] refactor(core): ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults. This task also includes proper handling of the whichkey feature, each key must be discoverable automatically by the feature and display actual keys in the popup.
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.
 
 ### Editor

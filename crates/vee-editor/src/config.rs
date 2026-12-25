@@ -666,7 +666,6 @@ pub struct TreeSitterConfig {
     /// Languages whose parsers/queries should be auto-installed on startup when missing from
     /// `parser_dirs`. Never acts as an allowlist: any parser already present in `parser_dirs`
     /// is used even if not listed here.
-    #[serde(alias = "languages")]
     pub ensure_installed: Vec<String>,
     /// Extra directories searched for compiled `<lang>.{so,dylib,dll}` parsers (supports `~/...`).
     pub parser_dirs: Vec<PathBuf>,
@@ -759,7 +758,6 @@ pub struct SpellConfig {
     /// Dictionaries to auto-install on startup when missing from `dict_dir`/`dict_dirs`.
     /// Never acts as an allowlist: any dictionary already present in `dict_dir`/`dict_dirs`
     /// is loaded and used even if not listed here.
-    #[serde(alias = "languages")]
     pub ensure_installed: Vec<String>,
     /// Minimum word length to spell-check (default `4`).
     pub min_word_length: usize,
@@ -1128,7 +1126,7 @@ pub struct LspServerConfig {
     pub root_markers: Vec<String>,
     /// Optional list of filetypes/languages this server attaches to (supports `"*"` for all buffers).
     /// When omitted under `[lsp.servers.<key>]`, `<key>` is treated as the language name.
-    #[serde(default, alias = "languages")]
+    #[serde(default)]
     pub filetypes: Vec<String>,
 }
 
@@ -1943,7 +1941,7 @@ impl AutotagConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CmpSourceConfig {
-    /// Built-in source name: `"lsp"` (or `"nvim_lsp"`), `"path"`, `"buffer"`.
+    /// Built-in source name: `"lsp"`, `"path"`, `"buffer"`, `"spell"`.
     pub name: String,
     /// Source group index (lower = higher priority, matching `nvim-cmp`).
     pub group_index: usize,
@@ -2634,7 +2632,7 @@ enabled = false
     }
 
     #[test]
-    fn treesitter_and_spell_parse_ensure_installed_and_legacy_languages_alias() {
+    fn treesitter_and_spell_parse_ensure_installed_only() {
         let parsed: EditorConfig = toml::from_str(
             r#"
 [treesitter]
@@ -2658,8 +2656,8 @@ languages = ["golang"]
 "#,
         )
         .unwrap();
-        assert_eq!(legacy.treesitter.ensure_installed, vec!["zig"]);
-        assert_eq!(legacy.spell.ensure_installed, vec!["golang"]);
+        assert!(legacy.treesitter.ensure_installed.is_empty());
+        assert!(legacy.spell.ensure_installed.is_empty());
     }
 
     #[test]

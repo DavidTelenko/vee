@@ -14738,7 +14738,7 @@ impl Editor {
             .cmp
             .sources
             .iter()
-            .any(|s| s.enabled && matches!(s.name.as_str(), "lsp" | "nvim_lsp"));
+            .any(|s| s.enabled && s.name == "lsp");
         let spell_source = self
             .config
             .cmp
@@ -18367,10 +18367,6 @@ impl Editor {
             self.install_spell_dictionary(name);
         }
         missing
-    }
-
-    pub fn ensure_starter_spell_dictionaries(&mut self) -> Vec<String> {
-        self.ensure_configured_spell_dictionaries()
     }
 
     pub fn install_spell_dictionary(&mut self, dict: &str) {

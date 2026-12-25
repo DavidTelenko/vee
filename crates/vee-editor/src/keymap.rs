@@ -1168,7 +1168,6 @@ fn load_table_recursive(
 pub struct KeysConfig {
     pub normal: toml::Table,
     pub insert: toml::Table,
-    #[serde(alias = "select")]
     pub visual: toml::Table,
     pub oil: toml::Table,
     pub undotree: toml::Table,
