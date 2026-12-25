@@ -982,3 +982,198 @@ fn live_install_filetypes_and_sql_from_github() {
     assert_eq!(sql_trie.lookup("select"), LookupResult::Valid);
     assert_eq!(sql_trie.lookup("dba"), LookupResult::Valid);
 }
+
+#[test]
+fn lsp_code_action_quickfix_spell_suggests_even_for_correct_words() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(
+        en_dir.join("en.txt"),
+        "hello\ncello\nhells\nhalo\nworld\nwords\n",
+    )
+    .unwrap();
+
+    let root_uri = url::Url::from_directory_path(ws.path())
+        .unwrap()
+        .to_string();
+    let file_uri = url::Url::from_file_path(ws.path().join("notes.md"))
+        .unwrap()
+        .to_string();
+
+    let mut input_bytes = Vec::new();
+    let send = |buf: &mut Vec<u8>, msg: Value| {
+        write_lsp_message(buf, &msg).unwrap();
+    };
+
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": root_uri }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    );
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": file_uri,
+                    "languageId": "markdown",
+                    "version": 1,
+                    "text": "hello world"
+                }
+            }
+        }),
+    );
+    // Request normal code actions (no `only`) on valid word "hello" -> should be empty.
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": file_uri },
+                "range": {
+                    "start": { "line": 0, "character": 1 },
+                    "end": { "line": 0, "character": 1 }
+                },
+                "context": { "diagnostics": [] }
+            }
+        }),
+    );
+    // Request explicit `quickfix.spell` (`z=`) on valid word "hello" -> must return suggestions!
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": file_uri },
+                "range": {
+                    "start": { "line": 0, "character": 1 },
+                    "end": { "line": 0, "character": 1 }
+                },
+                "context": {
+                    "diagnostics": [],
+                    "only": [vee_spell::CODE_ACTION_KIND_SPELL]
+                }
+            }
+        }),
+    );
+    // Request unrelated `refactor.extract` -> must be empty.
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": file_uri },
+                "range": {
+                    "start": { "line": 0, "character": 1 },
+                    "end": { "line": 0, "character": 1 }
+                },
+                "context": {
+                    "diagnostics": [],
+                    "only": ["refactor.extract"]
+                }
+            }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    );
+
+    let options = SpellOptions {
+        dict_dirs: vec![dict_dir.path().to_path_buf()],
+        languages: Vec::new(),
+        min_word_length: 4,
+        severity: SpellSeverity::Hint,
+        user_dict_path: None,
+    };
+
+    let mut output_bytes = Vec::new();
+    run_server_io(Cursor::new(input_bytes), &mut output_bytes, options).unwrap();
+
+    let mut reader = Cursor::new(output_bytes);
+    let mut msgs = Vec::new();
+    while let Some(m) = read_lsp_message(&mut reader).unwrap() {
+        msgs.push(m);
+    }
+
+    // Normal codeAction on valid word returns empty.
+    let resp_normal = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .unwrap();
+    assert_eq!(
+        resp_normal["result"].as_array().unwrap().len(),
+        0,
+        "regular codeAction must not spam suggestions on valid words"
+    );
+
+    // Explicit `quickfix.spell` on valid word returns replacement suggestions (without add-to-dict).
+    let resp_spell = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(3)))
+        .unwrap();
+    let actions = resp_spell["result"].as_array().unwrap();
+    let titles: Vec<&str> = actions
+        .iter()
+        .filter_map(|a| a.get("title").and_then(Value::as_str))
+        .collect();
+    assert!(
+        titles.iter().any(|t| t.contains("cello")),
+        "expected 'cello' suggestion for valid word 'hello', got: {titles:?}"
+    );
+    assert!(
+        titles.iter().any(|t| t.contains("hells")),
+        "expected 'hells' suggestion for valid word 'hello', got: {titles:?}"
+    );
+    assert!(
+        !titles.iter().any(|t| t.contains("Add \"hello\"")),
+        "already-valid word should not offer Add-to-dictionary action: {titles:?}"
+    );
+
+    // Unrelated kind returns empty.
+    let resp_extract = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(4)))
+        .unwrap();
+    assert_eq!(resp_extract["result"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn word_at_position_handles_plain_and_camelcase_words() {
+    let (full, sub) = vee_spell::word_at_position("hello world", 0, 1).unwrap();
+    assert_eq!(full.word, "hello");
+    assert_eq!((full.start_col, full.end_col), (0, 5));
+    assert!(sub.is_none());
+
+    // CamelCase subword selection
+    let (full2, sub2) = vee_spell::word_at_position("helloWorld", 0, 6).unwrap();
+    assert_eq!(full2.word, "helloWorld");
+    let sub2 = sub2.expect("expected camelCase subword");
+    assert_eq!(sub2.word, "World");
+    assert_eq!((sub2.start_col, sub2.end_col), (5, 10));
+
+    // Whitespace returns None
+    assert!(vee_spell::word_at_position("hello world", 0, 5).is_none());
+}

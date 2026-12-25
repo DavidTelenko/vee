@@ -189,3 +189,4 @@
 - [x] feat(spell): Install "starter-pack" default dictionaries when launching editor without it.
 - [x] fix(spell): fall back to `cspell-tools.config.yaml` / `src/` word lists when installing dictionaries without committed `.txt.gz`/`.txt` artifacts (e.g. `filetypes`, `sql`).
 - [x] feat(spell,ui): add `require_root_markers`, `root_markers`, and `always_enabled_filetypes` options to `[spell]`, and add Neovim-compatible `virtual_text` diagnostic options (`enabled`, `current_line`, `prefix`, `spacing`, `severity`, `source`) to `[editor.virtual_text]` / `[virtual_text]`.
+- [x] fix(spell): rebind `z=` to trigger spelling suggestions for the word under cursor (even when already spelled correctly) via `vee-spell` LSP or cached local engine fallback, keeping `za` for fold toggling.

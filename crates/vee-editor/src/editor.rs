@@ -523,6 +523,7 @@ pub struct Editor {
     spell_catalog_loading: bool,
     spell_installing: std::collections::HashSet<String>,
     spell_picker_uninstall_mode: bool,
+    local_spell_engine: Option<vee_spell::SpellEngine>,
     spell_event_tx: mpsc::UnboundedSender<SpellAsyncEvent>,
     spell_event_rx: mpsc::UnboundedReceiver<SpellAsyncEvent>,
 
@@ -726,6 +727,7 @@ impl Editor {
             spell_catalog_loading: false,
             spell_installing: std::collections::HashSet::new(),
             spell_picker_uninstall_mode: false,
+            local_spell_engine: None,
             spell_event_tx,
             spell_event_rx,
             fff,
@@ -5317,6 +5319,7 @@ impl Editor {
                 KeyAction::LspHover => self.lsp_hover().await,
                 KeyAction::LspRename => self.lsp_rename_start().await,
                 KeyAction::LspCodeAction => self.lsp_code_actions(None, is_visual).await,
+                KeyAction::SpellSuggest => self.spell_suggestions(is_visual).await,
                 KeyAction::LspRefactorExtract => {
                     self.lsp_code_actions(Some(&["refactor.extract"]), is_visual)
                         .await
@@ -5707,7 +5710,8 @@ impl Editor {
                     KeyCode::Char('z') => self.scroll_cursor_viewport(0),
                     KeyCode::Char('t') => self.scroll_cursor_viewport(-1),
                     KeyCode::Char('b') => self.scroll_cursor_viewport(1),
-                    KeyCode::Char('=') | KeyCode::Char('a') => self.toggle_fold_at_cursor(),
+                    KeyCode::Char('=') => self.spell_suggestions(false).await,
+                    KeyCode::Char('a') => self.toggle_fold_at_cursor(),
                     KeyCode::Char('c') => self.close_fold_at_cursor(),
                     KeyCode::Char('o') => self.open_fold_at_cursor(),
                     KeyCode::Char('M') => self.close_all_folds(),
@@ -8007,7 +8011,8 @@ impl Editor {
                     KeyCode::Char('z') => self.scroll_cursor_viewport(0),
                     KeyCode::Char('t') => self.scroll_cursor_viewport(-1),
                     KeyCode::Char('b') => self.scroll_cursor_viewport(1),
-                    KeyCode::Char('=') | KeyCode::Char('a') => self.toggle_fold_at_cursor(),
+                    KeyCode::Char('=') => self.spell_suggestions(true).await,
+                    KeyCode::Char('a') => self.toggle_fold_at_cursor(),
                     KeyCode::Char('c') => self.close_fold_at_cursor(),
                     KeyCode::Char('o') => self.open_fold_at_cursor(),
                     KeyCode::Char('M') => self.close_all_folds(),
@@ -12480,6 +12485,7 @@ impl Editor {
         self.lsp_server_display_names.clear();
         self.hover_cache.clear();
         self.hover_in_flight = None;
+        self.local_spell_engine = None;
 
         let buffer_ids: Vec<BufferId> = self.buffer_order.clone();
         for id in &buffer_ids {
@@ -13843,11 +13849,276 @@ impl Editor {
         }
     }
 
+    /// Triggers spelling suggestions (`z=`) for the word under the cursor (or visual selection),
+    /// even when the word is already spelled correctly.
+    ///
+    /// Uses the attached `vee-spell` LSP when available; otherwise falls back to a lazily cached
+    /// in-process `SpellEngine` so `z=` also works in unsaved buffers or buffers without a CSpell
+    /// root marker.
+    async fn spell_suggestions(&mut self, is_visual: bool) {
+        const LOCAL_SPELL_SERVER_ID: &str = "__vee_spell_local__";
+
+        let (sl, sc, el, ec, line_text, lang, file_path, diags) = {
+            let buf = self.active();
+            let (start_pos, end_pos) = if is_visual {
+                let (s, e) = buf.cursors.primary().range();
+                (s, (e + 1).min(buf.rope.len_chars()))
+            } else {
+                let p = buf.cursors.primary().head;
+                (p, p)
+            };
+            let (sl, sc_char) = buf.cursor_line_col(start_pos);
+            let (el, ec_char) = buf.cursor_line_col(end_pos);
+            let sc = Self::char_col_to_utf16(&buf.rope, sl, sc_char);
+            let ec = Self::char_col_to_utf16(&buf.rope, el, ec_char);
+            let line_text = if sl < buf.rope.len_lines() {
+                let raw = buf.rope.line(sl).to_string();
+                raw.trim_end_matches(['\r', '\n']).to_string()
+            } else {
+                String::new()
+            };
+            (
+                sl,
+                sc,
+                el,
+                ec,
+                line_text,
+                buf.language.clone(),
+                buf.kind.file_path().map(Path::to_path_buf),
+                buf.diagnostics.clone(),
+            )
+        };
+
+        if is_visual {
+            self.mode = Mode::Normal;
+            self.active_mut().cursors.collapse_selections();
+        }
+
+        // 1. Prefer attached `vee-spell` LSP client when present for this file buffer.
+        if let Some(path) = file_path.as_deref()
+            && let Some((server_id, client)) = self
+                .clients_for_buffer(self.active_buffer)
+                .into_iter()
+                .find(|(sid, c)| sid == "vee-spell" && c.supports_code_action())
+        {
+            match client
+                .code_actions(
+                    path,
+                    sl,
+                    sc,
+                    el,
+                    ec,
+                    Some(&[vee_spell::CODE_ACTION_KIND_SPELL]),
+                    &diags,
+                )
+                .await
+            {
+                Ok(items) if !items.is_empty() => {
+                    let collected = items
+                        .into_iter()
+                        .map(|item| (server_id.clone(), item))
+                        .collect();
+                    self.open_code_action_menu("Spell Suggestions".to_string(), collected);
+                    return;
+                }
+                Ok(_) => {
+                    self.status_message = "Spell: no suggestions for word under cursor".into();
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "vee_editor::spell",
+                        error = %err,
+                        "vee-spell LSP codeAction failed; falling back to local spell engine"
+                    );
+                }
+            }
+        }
+
+        // 2. Fallback: lazily load local in-process `SpellEngine` using configured dict dirs.
+        if sl != el {
+            self.status_message = "Spell: select a single-line word".into();
+            return;
+        }
+        if self.local_spell_engine.is_none() {
+            let options = vee_spell::SpellOptions {
+                dict_dirs: self.config.spell.effective_search_dirs(),
+                languages: self.config.spell.languages.clone(),
+                min_word_length: self.config.spell.min_word_length.max(1),
+                severity: vee_spell::SpellSeverity::parse(&self.config.spell.severity),
+                user_dict_path: vee_spell::default_user_dict_path(),
+            };
+            self.local_spell_engine = Some(vee_spell::SpellEngine::load(
+                options,
+                Some(self.workspace_root.clone()),
+            ));
+        }
+
+        let Some(engine) = self.local_spell_engine.as_ref() else {
+            return;
+        };
+        if !engine.has_dictionaries() {
+            self.status_message = "Spell: no dictionaries installed (run :spell install)".into();
+            return;
+        }
+
+        let Some(span) = engine.word_span_at_line(&line_text, sl, sc, ec, lang.as_deref()) else {
+            self.status_message = "Spell: no word under cursor".into();
+            return;
+        };
+
+        let suggestions = engine.suggest(&span.word, lang.as_deref(), 9);
+        let target_path = file_path.unwrap_or_default();
+        let mut collected: Vec<(String, vee_lsp::CodeActionItem)> = Vec::new();
+        for (idx, sugg) in suggestions.into_iter().enumerate() {
+            let edit = vee_lsp::WorkspaceEdit {
+                file_edits: vec![(
+                    target_path.clone(),
+                    vec![vee_lsp::LspTextEdit {
+                        start_line: span.line,
+                        start_col: span.start_col,
+                        end_line: span.line,
+                        end_col: span.end_col,
+                        new_text: sugg.clone(),
+                    }],
+                )],
+                resource_ops: Vec::new(),
+            };
+            collected.push((
+                LOCAL_SPELL_SERVER_ID.to_string(),
+                vee_lsp::CodeActionItem {
+                    title: format!("Change \"{}\" to \"{}\"", span.word, sugg),
+                    kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
+                    is_preferred: idx == 0,
+                    edit: Some(edit),
+                    command: None,
+                    raw: serde_json::Value::Null,
+                },
+            ));
+        }
+
+        if engine.check_word(&span.word, lang.as_deref()) != vee_spell::LookupResult::Valid {
+            collected.push((
+                LOCAL_SPELL_SERVER_ID.to_string(),
+                vee_lsp::CodeActionItem {
+                    title: format!("Add \"{}\" to user dictionary", span.word),
+                    kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
+                    is_preferred: false,
+                    edit: None,
+                    command: Some((
+                        vee_spell::CMD_ADD_USER_WORD.to_string(),
+                        vec![serde_json::Value::String(span.word.clone())],
+                    )),
+                    raw: serde_json::Value::Null,
+                },
+            ));
+            collected.push((
+                LOCAL_SPELL_SERVER_ID.to_string(),
+                vee_lsp::CodeActionItem {
+                    title: format!("Add \"{}\" to project cspell.json", span.word),
+                    kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
+                    is_preferred: false,
+                    edit: None,
+                    command: Some((
+                        vee_spell::CMD_ADD_PROJECT_WORD.to_string(),
+                        vec![serde_json::Value::String(span.word.clone())],
+                    )),
+                    raw: serde_json::Value::Null,
+                },
+            ));
+        }
+
+        if collected.is_empty() {
+            self.status_message = format!("Spell: no suggestions for \"{}\"", span.word);
+        } else {
+            self.open_code_action_menu(format!("Spell Suggestions: {}", span.word), collected);
+        }
+    }
+
     async fn execute_code_action_item(
         &mut self,
         server_id: &str,
         mut item: vee_lsp::CodeActionItem,
     ) {
+        if server_id == "__vee_spell_local__" {
+            let title = item.title.clone();
+            if let Some(edit) = item.edit {
+                if edit.file_edits.len() == 1 && edit.file_edits[0].0.as_os_str().is_empty() {
+                    let changes: Vec<Change> = {
+                        let rope = &self.active().rope;
+                        edit.file_edits[0]
+                            .1
+                            .iter()
+                            .map(|e| {
+                                let from =
+                                    Self::utf16_col_to_char_offset(rope, e.start_line, e.start_col);
+                                let to =
+                                    Self::utf16_col_to_char_offset(rope, e.end_line, e.end_col);
+                                Change::new(from.min(to), from.max(to), e.new_text.clone())
+                            })
+                            .collect()
+                    };
+                    if !changes.is_empty() {
+                        let buf_id = self.active_buffer;
+                        self.apply_tx_to_buffer(
+                            buf_id,
+                            Transaction::from_changes(changes),
+                            &title,
+                            Assoc::Before,
+                        );
+                    }
+                } else {
+                    self.apply_workspace_edit(edit, &title);
+                }
+            }
+            if let Some((cmd, args)) = item.command
+                && let Some(word) = args.first().and_then(|v| v.as_str())
+            {
+                match cmd.as_str() {
+                    vee_spell::CMD_ADD_USER_WORD => {
+                        if let Some(user_path) = vee_spell::default_user_dict_path() {
+                            if let Err(err) = vee_spell::add_word_to_user_dict(&user_path, word) {
+                                self.set_status_error(format!("Spell: failed to save word: {err}"));
+                            } else {
+                                self.status_message =
+                                    format!("Spell: added \"{word}\" to user dictionary");
+                            }
+                        }
+                        if let Some(eng) = self.local_spell_engine.as_mut() {
+                            eng.add_user_word_in_memory(word);
+                        }
+                    }
+                    vee_spell::CMD_ADD_PROJECT_WORD => {
+                        let existing = self
+                            .local_spell_engine
+                            .as_ref()
+                            .and_then(|e| e.project_config.path.clone());
+                        match vee_spell::add_word_to_project_config(
+                            existing.as_deref(),
+                            &self.workspace_root,
+                            word,
+                        ) {
+                            Ok(cfg_path) => {
+                                if let Some(eng) = self.local_spell_engine.as_mut() {
+                                    eng.project_config.path = Some(cfg_path);
+                                    eng.add_project_word_in_memory(word);
+                                }
+                                self.status_message =
+                                    format!("Spell: added \"{word}\" to project dictionary");
+                            }
+                            Err(err) => {
+                                self.set_status_error(format!(
+                                    "Spell: failed to update project dictionary: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+
         let client = self.lsp_clients.get(server_id).cloned();
         if item.edit.is_none()
             && let Some(c) = &client
@@ -13862,10 +14133,9 @@ impl Editor {
         }
         if let Some((cmd, args)) = item.command
             && let Some(c) = client
+            && let Err(err) = c.execute_command(&cmd, args).await
         {
-            if let Err(err) = c.execute_command(&cmd, args).await {
-                self.status_message = format!("LSP executeCommand error: {err}");
-            }
+            self.status_message = format!("LSP executeCommand error: {err}");
         }
     }
 
@@ -18154,6 +18424,7 @@ impl Editor {
 
     fn restart_spell_lsp(&mut self) {
         let sid = "vee-spell";
+        self.local_spell_engine = None;
         self.lsp_clients.remove(sid);
         self.lsp_spawning.remove(sid);
         self.lsp_spawn_errors.remove(sid);
@@ -30846,7 +31117,7 @@ display_name = "emmet"
     }
 
     #[tokio::test]
-    async fn folds_z_equal_toggle_and_navigation_skip_hidden_lines() {
+    async fn folds_za_toggle_and_navigation_skip_hidden_lines() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fold.rs");
         let src =
@@ -30863,8 +31134,8 @@ display_name = "emmet"
         );
         ed.open_path(&path).await.unwrap();
 
-        // `z=` on line 0 folds lines 0..=3
-        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        // `za` on line 0 folds lines 0..=3
+        send_keys(&mut ed, &[key('z'), key('a')]).await;
         assert_eq!(ed.active().folded_ranges, vec![(0, 3)]);
 
         // `j` from line 0 skips hidden lines 1..=3 and lands on line 4 (blank line)
@@ -30883,8 +31154,8 @@ display_name = "emmet"
             .0;
         assert_eq!(line_after_k, 0);
 
-        // `z=` again opens the fold
-        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        // `za` again opens the fold
+        send_keys(&mut ed, &[key('z'), key('a')]).await;
         assert!(ed.active().folded_ranges.is_empty());
 
         // `zM` folds all top-level blocks, `zR` opens all
@@ -30901,8 +31172,97 @@ display_name = "emmet"
         )
         .unwrap();
         ed.open_path(&md_path).await.unwrap();
-        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        send_keys(&mut ed, &[key('z'), key('a')]).await;
         assert_eq!(ed.active().folded_ranges, vec![(0, 2)]);
+    }
+
+    #[tokio::test]
+    async fn spell_z_equal_triggers_suggestions_for_correct_and_misspelled_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let dict_dir = dir.path().join("dicts");
+        let en_dir = dict_dir.join("en_US");
+        std::fs::create_dir_all(&en_dir).unwrap();
+        std::fs::write(en_dir.join("en.txt"), "hello\ncello\nhells\nworld\n").unwrap();
+
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "hello wrold\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.spell.dict_dir = Some(dict_dir);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&path).await.unwrap();
+
+        // 1. Cursor is on correctly spelled word "hello" -> `z=` must open suggestions menu
+        //    (and must NOT toggle folds!).
+        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        assert!(ed.active().folded_ranges.is_empty());
+        let menu = ed
+            .code_action_menu
+            .as_ref()
+            .expect("z= should open spell suggestion menu even for a correctly spelled word");
+        assert!(
+            menu.items.iter().any(|(_, it)| it.title.contains("cello")),
+            "expected 'cello' suggestion for 'hello', got: {:?}",
+            menu.items
+                .iter()
+                .map(|(_, it)| &it.title)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !menu
+                .items
+                .iter()
+                .any(|(_, it)| it.title.contains("Add \"hello\"")),
+            "correctly spelled word should not offer Add-to-dictionary"
+        );
+        // Apply suggestion '1' ("cello") via digit shortcut.
+        send_keys(&mut ed, &[key('1')]).await;
+        assert!(ed.code_action_menu.is_none());
+        assert_eq!(ed.active().text(), "cello wrold\n");
+
+        // 2. Move cursor onto misspelled word "wrold" -> `z=` opens menu with "world" + Add actions.
+        send_keys(&mut ed, &[key('w'), key('z'), key('=')]).await;
+        let menu2 = ed
+            .code_action_menu
+            .as_ref()
+            .expect("z= should open spell suggestion menu for misspelled word");
+        assert!(
+            menu2.items.iter().any(|(_, it)| it.title.contains("world")),
+            "expected 'world' suggestion for 'wrold'"
+        );
+        assert!(
+            menu2
+                .items
+                .iter()
+                .any(|(_, it)| it.title.contains("Add \"wrold\" to user dictionary"))
+        );
+        // Pick the first suggestion ("world").
+        send_keys(&mut ed, &[key('1')]).await;
+        assert_eq!(ed.active().text(), "cello world\n");
+
+        // 3. Unnamed `:new` buffer (no file path) still supports `z=` replacement!
+        ed.execute_ex_command("new").await;
+        let buf_id = ed.active_buffer;
+        ed.buffers.get_mut(&buf_id).unwrap().rope = ropey::Rope::from_str("hello\n");
+        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        assert!(ed.code_action_menu.is_some());
+        send_keys(&mut ed, &[key('1')]).await;
+        assert_eq!(ed.active().text(), "cello\n");
+
+        // 4. Visual mode selection with `z=` works and returns to Normal mode.
+        ed.buffers.get_mut(&buf_id).unwrap().rope = ropey::Rope::from_str("wrold\n");
+        ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(0));
+        send_keys(&mut ed, &[key('v'), key('e'), key('z'), key('=')]).await;
+        assert_eq!(ed.mode, Mode::Normal);
+        assert!(ed.code_action_menu.is_some());
+        send_keys(&mut ed, &[key('1')]).await;
+        assert_eq!(ed.active().text(), "world\n");
     }
 
     #[tokio::test]

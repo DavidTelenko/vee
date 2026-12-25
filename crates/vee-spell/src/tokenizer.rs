@@ -818,3 +818,152 @@ fn make_word_span(
         end_col,
     })
 }
+
+/// Extracts the word under UTF-16 column `utf16_col` on a single line (without filtering
+/// by `min_word_length`, acronyms, or inline ignore directives — intended for explicit `z=`
+/// suggestion requests even on short or already-valid words).
+///
+/// Returns `(full_word, optional_camel_subword)` so callers can prefer a whole dictionary
+/// match like `JavaScript` while still handling camelCase parts like `helloWorld`.
+pub fn word_at_position(
+    line: &str,
+    line_idx: usize,
+    utf16_col: usize,
+) -> Option<(WordSpan, Option<WordSpan>)> {
+    let chars: Vec<(usize, char, usize)> = {
+        let mut v = Vec::with_capacity(line.len());
+        let mut utf16 = 0usize;
+        for (byte_idx, ch) in line.char_indices() {
+            v.push((byte_idx, ch, utf16));
+            utf16 += ch.len_utf16();
+        }
+        v
+    };
+    if chars.is_empty() {
+        return None;
+    }
+
+    let cursor_idx = chars
+        .iter()
+        .position(|&(_, ch, col)| utf16_col >= col && utf16_col < col + ch.len_utf16())?;
+    if !is_word_char(chars[cursor_idx].1) {
+        return None;
+    }
+
+    let mut seg_start = cursor_idx;
+    while seg_start > 0 && is_word_char(chars[seg_start - 1].1) {
+        seg_start -= 1;
+    }
+    let mut seg_end = cursor_idx + 1;
+    while seg_end < chars.len() && is_word_char(chars[seg_end].1) {
+        seg_end += 1;
+    }
+
+    let seg = &chars[seg_start..seg_end];
+    let full = raw_word_span(seg, line_idx)?;
+
+    // Check camelCase / PascalCase sub-words within `seg`.
+    let rel_cursor = cursor_idx - seg_start;
+    let mut part_start = 0usize;
+    let mut sub_spans: Vec<(usize, usize, WordSpan)> = Vec::new();
+    for idx in 1..seg.len() {
+        let prev = seg[idx - 1].1;
+        let curr = seg[idx].1;
+        let next = seg.get(idx + 1).map(|x| x.1);
+        let boundary = (prev.is_lowercase() && curr.is_uppercase())
+            || (prev.is_uppercase() && curr.is_uppercase() && next.is_some_and(char::is_lowercase));
+        if boundary {
+            if let Some(span) = raw_word_span(&seg[part_start..idx], line_idx) {
+                sub_spans.push((part_start, idx, span));
+            }
+            part_start = idx;
+        }
+    }
+    if let Some(span) = raw_word_span(&seg[part_start..seg.len()], line_idx) {
+        sub_spans.push((part_start, seg.len(), span));
+    }
+
+    let sub_span = if sub_spans.len() > 1 {
+        sub_spans
+            .into_iter()
+            .find(|(s, e, _)| rel_cursor >= *s && rel_cursor < *e)
+            .map(|(_, _, span)| span)
+    } else {
+        None
+    };
+
+    Some((full, sub_span))
+}
+
+/// Extracts an explicit single-line UTF-16 column range `[start_col, end_col)` as a [`WordSpan`],
+/// trimming surrounding whitespace (used for Visual-mode `z=`).
+pub fn word_at_range(
+    line: &str,
+    line_idx: usize,
+    start_col: usize,
+    end_col: usize,
+) -> Option<WordSpan> {
+    if start_col >= end_col {
+        return None;
+    }
+    let mut utf16 = 0usize;
+    let mut selected: Vec<(usize, char, usize)> = Vec::new();
+    for (byte_idx, ch) in line.char_indices() {
+        let ch_end = utf16 + ch.len_utf16();
+        if ch_end > start_col && utf16 < end_col {
+            selected.push((byte_idx, ch, utf16));
+        }
+        utf16 = ch_end;
+    }
+    let mut s = 0;
+    let mut e = selected.len();
+    while s < e && selected[s].1.is_whitespace() {
+        s += 1;
+    }
+    while e > s && selected[e - 1].1.is_whitespace() {
+        e -= 1;
+    }
+    if s >= e {
+        return None;
+    }
+    let word: String = selected[s..e]
+        .iter()
+        .map(|&(_, c, _)| if c == '’' { '\'' } else { c })
+        .collect();
+    let span_start = selected[s].2;
+    let last = selected[e - 1];
+    let span_end = last.2 + last.1.len_utf16();
+    Some(WordSpan {
+        word,
+        line: line_idx,
+        start_col: span_start,
+        end_col: span_end,
+    })
+}
+
+fn raw_word_span(slice: &[(usize, char, usize)], line_idx: usize) -> Option<WordSpan> {
+    let mut s = 0;
+    let mut e = slice.len();
+    while s < e && matches!(slice[s].1, '\'' | '’') {
+        s += 1;
+    }
+    while e > s && matches!(slice[e - 1].1, '\'' | '’') {
+        e -= 1;
+    }
+    if s >= e {
+        return None;
+    }
+    let word: String = slice[s..e]
+        .iter()
+        .map(|&(_, c, _)| if c == '’' { '\'' } else { c })
+        .collect();
+    let start_col = slice[s].2;
+    let last = slice[e - 1];
+    let end_col = last.2 + last.1.len_utf16();
+    Some(WordSpan {
+        word,
+        line: line_idx,
+        start_col,
+        end_col,
+    })
+}

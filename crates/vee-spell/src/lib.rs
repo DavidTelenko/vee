@@ -11,6 +11,7 @@ pub use config::{
 };
 pub use engine::{SpellEngine, SpellIssue, SpellOptions, SpellSeverity};
 pub use log::{default_log_path, log_error, log_info, log_warn};
+pub use lsp::{CMD_ADD_PROJECT_WORD, CMD_ADD_USER_WORD, CODE_ACTION_KIND_SPELL};
 pub use manager::{
     DEFAULT_BUNDLE_DICTS, DEFAULT_DICTS_BRANCH, DEFAULT_DICTS_REPO, DictFileEntry, DictSpec,
     InstalledDictionary, SpellInstallEvent, default_cache_dir, default_dict_install_dir,
@@ -20,7 +21,7 @@ pub use manager::{
 };
 pub use tokenizer::{
     TokenGroup, TokenizeOptions, WordSpan, is_random_string, tokenize_document,
-    tokenize_document_groups,
+    tokenize_document_groups, word_at_position, word_at_range,
 };
 pub use trie::{LookupResult, Trie};
 

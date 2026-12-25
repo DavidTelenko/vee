@@ -8,9 +8,11 @@ use url::Url;
 
 use crate::config::{add_word_to_project_config, add_word_to_user_dict};
 use crate::engine::{SpellEngine, SpellIssue, SpellOptions};
+use crate::trie::LookupResult;
 
-const CMD_ADD_USER_WORD: &str = "vee-spell.addToUserDictionary";
-const CMD_ADD_PROJECT_WORD: &str = "vee-spell.addToProjectDictionary";
+pub const CODE_ACTION_KIND_SPELL: &str = "quickfix.spell";
+pub const CMD_ADD_USER_WORD: &str = "vee-spell.addToUserDictionary";
+pub const CMD_ADD_PROJECT_WORD: &str = "vee-spell.addToProjectDictionary";
 
 struct OpenDocument {
     uri: String,
@@ -374,6 +376,23 @@ fn build_code_actions(
         return Vec::new();
     };
 
+    let only_kinds: Vec<&str> = params
+        .pointer("/context/only")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    let explicit_spell = only_kinds.contains(&CODE_ACTION_KIND_SPELL);
+    if !only_kinds.is_empty()
+        && !only_kinds.iter().any(|k| {
+            *k == "quickfix"
+                || *k == CODE_ACTION_KIND_SPELL
+                || CODE_ACTION_KIND_SPELL.starts_with(&format!("{k}."))
+        })
+    {
+        return Vec::new();
+    }
+
     let req_start_line = params
         .pointer("/range/start/line")
         .and_then(Value::as_u64)
@@ -391,6 +410,13 @@ fn build_code_actions(
         .and_then(Value::as_u64)
         .unwrap_or(req_start_col as u64) as usize;
 
+    let sugg_limit = if explicit_spell { 9 } else { 5 };
+    let action_kind = if explicit_spell {
+        CODE_ACTION_KIND_SPELL
+    } else {
+        "quickfix"
+    };
+
     let mut actions = Vec::new();
     let mut handled_words = std::collections::HashSet::new();
 
@@ -407,11 +433,11 @@ fn build_code_actions(
             continue;
         }
 
-        let suggestions = engine.suggest(&issue.word, doc.language_id.as_deref(), 5);
+        let suggestions = engine.suggest(&issue.word, doc.language_id.as_deref(), sugg_limit);
         for (idx, sugg) in suggestions.into_iter().enumerate() {
             actions.push(json!({
                 "title": format!("Change \"{}\" to \"{}\"", issue.word, sugg),
-                "kind": "quickfix",
+                "kind": action_kind,
                 "isPreferred": idx == 0,
                 "edit": {
                     "changes": {
@@ -429,7 +455,7 @@ fn build_code_actions(
 
         actions.push(json!({
             "title": format!("Add \"{}\" to user dictionary", issue.word),
-            "kind": "quickfix",
+            "kind": action_kind,
             "command": {
                 "title": "Add to user dictionary",
                 "command": CMD_ADD_USER_WORD,
@@ -440,13 +466,71 @@ fn build_code_actions(
         if engine.workspace_root.is_some() {
             actions.push(json!({
                 "title": format!("Add \"{}\" to project cspell.json", issue.word),
-                "kind": "quickfix",
+                "kind": action_kind,
                 "command": {
                     "title": "Add to project cspell.json",
                     "command": CMD_ADD_PROJECT_WORD,
                     "arguments": [issue.word]
                 }
             }));
+        }
+    }
+
+    // Explicit `z=` spell suggestion request: suggest alternatives for the word under
+    // the cursor (or visual selection) even when it has no diagnostic (already correct).
+    if explicit_spell
+        && actions.is_empty()
+        && req_start_line == req_end_line
+        && let Some(raw_line) = doc.text.split('\n').nth(req_start_line)
+        && let Some(span) = engine.word_span_at_line(
+            raw_line,
+            req_start_line,
+            req_start_col,
+            req_end_col,
+            doc.language_id.as_deref(),
+        )
+    {
+        let suggestions = engine.suggest(&span.word, doc.language_id.as_deref(), sugg_limit);
+        for (idx, sugg) in suggestions.into_iter().enumerate() {
+            actions.push(json!({
+                "title": format!("Change \"{}\" to \"{}\"", span.word, sugg),
+                "kind": CODE_ACTION_KIND_SPELL,
+                "isPreferred": idx == 0,
+                "edit": {
+                    "changes": {
+                        uri: [{
+                            "range": {
+                                "start": { "line": span.line, "character": span.start_col },
+                                "end": { "line": span.line, "character": span.end_col }
+                            },
+                            "newText": sugg
+                        }]
+                    }
+                }
+            }));
+        }
+
+        if engine.check_word(&span.word, doc.language_id.as_deref()) != LookupResult::Valid {
+            actions.push(json!({
+                "title": format!("Add \"{}\" to user dictionary", span.word),
+                "kind": CODE_ACTION_KIND_SPELL,
+                "command": {
+                    "title": "Add to user dictionary",
+                    "command": CMD_ADD_USER_WORD,
+                    "arguments": [span.word]
+                }
+            }));
+            if engine.workspace_root.is_some() {
+                actions.push(json!({
+                    "title": format!("Add \"{}\" to project cspell.json", span.word),
+                    "kind": CODE_ACTION_KIND_SPELL,
+                    "command": {
+                        "title": "Add to project cspell.json",
+                        "command": CMD_ADD_PROJECT_WORD,
+                        "arguments": [span.word]
+                    }
+                }));
+            }
         }
     }
 

@@ -6,6 +6,7 @@ use crate::config::CspellProjectConfig;
 use crate::manager::{InstalledDictionary, discover_installed_dictionaries, normalize_dict_id};
 use crate::tokenizer::{
     DEFAULT_MIN_RANDOM_LENGTH, TokenizeOptions, WordSpan, tokenize_document_groups,
+    word_at_position, word_at_range,
 };
 use crate::trie::{LookupResult, Trie};
 
@@ -421,28 +422,57 @@ impl SpellEngine {
         issues
     }
 
-    /// Generates up to `limit` spelling suggestions for `word` across active dictionaries.
+    /// Resolves the best target word span at a single-line cursor position or UTF-16 range,
+    /// preferring a camelCase sub-word when the full identifier is not itself a valid word.
+    pub fn word_span_at_line(
+        &self,
+        line_text: &str,
+        line_idx: usize,
+        start_col: usize,
+        end_col: usize,
+        language_id: Option<&str>,
+    ) -> Option<WordSpan> {
+        let line = line_text.strip_suffix('\r').unwrap_or(line_text);
+        if start_col < end_col {
+            return word_at_range(line, line_idx, start_col, end_col);
+        }
+        let (full, sub) = word_at_position(line, line_idx, start_col)?;
+        if let Some(sub_span) = sub {
+            if self.check_word(&full.word, language_id) != LookupResult::Valid {
+                return Some(sub_span);
+            }
+            if self.suggest(&full.word, language_id, 1).is_empty() {
+                return Some(sub_span);
+            }
+        }
+        Some(full)
+    }
+
+    /// Generates up to `limit` spelling suggestions for `word` across active dictionaries
+    /// (works even when `word` is already spelled correctly).
     pub fn suggest(&self, word: &str, language_id: Option<&str>, limit: usize) -> Vec<String> {
         if word.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let max_dist = if word.chars().count() <= 4 { 1 } else { 2 };
+        let initial_max_dist = if word.chars().count() <= 4 { 1 } else { 2 };
         let (enabled_overrides, disabled_overrides) = self.dict_overrides(language_id);
-        let mut candidates: Vec<(usize, String)> = Vec::new();
-
-        for dict in &self.dictionaries {
-            for entry in &dict.entries {
-                if !Self::is_entry_active(
-                    &dict.name_norm,
-                    entry,
-                    language_id,
-                    &enabled_overrides,
-                    &disabled_overrides,
-                ) {
-                    continue;
-                }
-                candidates.extend(entry.trie.suggest(word, max_dist, limit));
-            }
+        let mut candidates = self.collect_suggestions(
+            word,
+            language_id,
+            initial_max_dist,
+            limit,
+            &enabled_overrides,
+            &disabled_overrides,
+        );
+        if candidates.is_empty() && initial_max_dist < 2 {
+            candidates = self.collect_suggestions(
+                word,
+                language_id,
+                2,
+                limit,
+                &enabled_overrides,
+                &disabled_overrides,
+            );
         }
 
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -457,6 +487,33 @@ impl SpellEngine {
             }
         }
         out
+    }
+
+    fn collect_suggestions(
+        &self,
+        word: &str,
+        language_id: Option<&str>,
+        max_dist: usize,
+        limit: usize,
+        enabled_overrides: &HashSet<String>,
+        disabled_overrides: &HashSet<String>,
+    ) -> Vec<(usize, String)> {
+        let mut candidates = Vec::new();
+        for dict in &self.dictionaries {
+            for entry in &dict.entries {
+                if !Self::is_entry_active(
+                    &dict.name_norm,
+                    entry,
+                    language_id,
+                    enabled_overrides,
+                    disabled_overrides,
+                ) {
+                    continue;
+                }
+                candidates.extend(entry.trie.suggest(word, max_dist, limit));
+            }
+        }
+        candidates
     }
 
     /// Generates up to `limit` autocompletion candidates for `prefix` across user words,
