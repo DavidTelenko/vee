@@ -13045,6 +13045,35 @@ impl Editor {
     }
 
     fn git_stage_current_hunk(&mut self) {
+        let id = self.active_buffer;
+        let is_visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
+        match self.active().kind {
+            BufferKind::GitDiff { .. } | BufferKind::GitStatus(_) => {
+                if is_visual {
+                    self.execute_fugitive_visual_action(
+                        id,
+                        crate::keymap::FugitiveAction::VisualStage,
+                    );
+                } else if matches!(self.active().kind, BufferKind::GitDiff { .. }) {
+                    self.fugitive_diff_stage_action(id, crate::keymap::FugitiveAction::Stage, None);
+                } else {
+                    let line = self
+                        .active()
+                        .cursor_line_col(self.active().cursors.primary().head)
+                        .0;
+                    let li = self
+                        .git_status_views
+                        .get(&id)
+                        .and_then(|(_, info)| info.get(line).cloned());
+                    self.fugitive_stage_at_line(id, li);
+                }
+                return;
+            }
+            _ => {}
+        }
         let Some(hunk) = self.current_hunk() else {
             self.status_message = "No git hunk at cursor".into();
             return;
@@ -13058,7 +13087,7 @@ impl Editor {
                     self.reload_git_base_and_signs(self.active_buffer);
                     self.status_message = "Staged hunk".into();
                 }
-                Err(e) => self.status_message = format!("Stage hunk failed: {e}"),
+                Err(e) => self.set_status_error(format!("Stage hunk failed: {e}")),
             }
         }
     }

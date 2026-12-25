@@ -4,10 +4,11 @@ use anyhow::Result;
 use vee_core::{Assoc, BufferId, BufferKind, Cursor, CursorSet, RegisterContent};
 use vee_git::{
     CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
-    StatusLineInfo, StatusSection, append_to_exclude, build_browse_url, extract_blame_hash,
-    git_blame_at, git_checkout, git_commit_amend_no_edit, git_commit_fixup,
-    git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged, git_dir,
-    git_exclude_path, git_grep, git_log_args, git_move_force, git_read, git_rebase_abort,
+    StatusLineInfo, StatusSection, append_to_exclude, apply_patch, build_browse_url,
+    build_new_file_patch, combine_file_hunk_patches, extract_blame_hash, extract_diff_hunk_at_line,
+    extract_diff_patch_for_range, git_blame_at, git_checkout, git_commit_amend_no_edit,
+    git_commit_fixup, git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged,
+    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_read, git_rebase_abort,
     git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit, git_rebase_skip,
     git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push, git_stash_show,
     git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
@@ -1359,9 +1360,27 @@ impl Editor {
 
         match action {
             // ---------------- Status staging / discard / inline diff ----------------
-            F::Stage => self.fugitive_stage_at_line(id, line_info),
-            F::Unstage => self.fugitive_unstage_at_line(id, line_info),
-            F::ToggleStage => self.fugitive_toggle_stage_at_line(id, line_info),
+            F::Stage => {
+                if matches!(kind, BufferKind::GitDiff { .. }) {
+                    self.fugitive_diff_stage_action(id, F::Stage, None);
+                } else {
+                    self.fugitive_stage_at_line(id, line_info);
+                }
+            }
+            F::Unstage => {
+                if matches!(kind, BufferKind::GitDiff { .. }) {
+                    self.fugitive_diff_stage_action(id, F::Unstage, None);
+                } else {
+                    self.fugitive_unstage_at_line(id, line_info);
+                }
+            }
+            F::ToggleStage => {
+                if matches!(kind, BufferKind::GitDiff { .. }) {
+                    self.fugitive_diff_stage_action(id, F::ToggleStage, None);
+                } else {
+                    self.fugitive_toggle_stage_at_line(id, line_info);
+                }
+            }
             F::UnstageAll => {
                 if let Ok(root) = self.resolve_git_root() {
                     match git_unstage_all(&root) {
@@ -1369,13 +1388,17 @@ impl Editor {
                             self.refresh_fugitive_status_buffer(id);
                             self.status_message = "Unstaged all changes".into();
                         }
-                        Err(e) => self.status_message = format!("Unstage all failed: {e}"),
+                        Err(e) => self.set_status_error(format!("Unstage all failed: {e}")),
                     }
                 }
             }
             F::Discard => {
                 let raw_count = self.count.take();
-                self.fugitive_discard_at_line(id, line_info, raw_count);
+                if matches!(kind, BufferKind::GitDiff { .. }) {
+                    self.fugitive_diff_stage_action(id, F::Discard, None);
+                } else {
+                    self.fugitive_discard_at_line(id, line_info, raw_count);
+                }
             }
             F::InlineDiffToggle => self.fugitive_inline_diff_at_line(id, line_info, None),
             F::InlineDiffExpand => self.fugitive_inline_diff_at_line(id, line_info, Some(true)),
@@ -1407,8 +1430,12 @@ impl Editor {
             }
             F::OpenItem => self.fugitive_open_line_info(line_info).await,
             F::Refresh => {
-                self.refresh_fugitive_status_buffer(id);
-                self.status_message = "Refreshed git status".into();
+                if matches!(kind, BufferKind::GitDiff { .. }) {
+                    let _ = self.reload_fugitive_buffer(id);
+                } else {
+                    self.refresh_fugitive_status_buffer(id);
+                    self.status_message = "Refreshed git status".into();
+                }
             }
             F::CmdlinePrepopulate => {
                 if let Some(li) = line_info {
@@ -1448,8 +1475,20 @@ impl Editor {
                     self.move_cursor_to_line(id, target);
                 }
             }
-            F::NextHunkAutoExpand => self.fugitive_next_hunk_auto_expand(id, line),
-            F::PrevHunkAutoExpand => self.fugitive_prev_hunk_auto_expand(id, line),
+            F::NextHunkAutoExpand => {
+                if matches!(kind, BufferKind::GitDiff { .. }) {
+                    self.jump_git_diff_hunk(id, line, true);
+                } else {
+                    self.fugitive_next_hunk_auto_expand(id, line);
+                }
+            }
+            F::PrevHunkAutoExpand => {
+                if matches!(kind, BufferKind::GitDiff { .. }) {
+                    self.jump_git_diff_hunk(id, line, false);
+                } else {
+                    self.fugitive_prev_hunk_auto_expand(id, line);
+                }
+            }
             F::PrevFile => {
                 let count = self.take_count();
                 if let Some(target) = self
@@ -2074,21 +2113,28 @@ impl Editor {
                     && let Some(e) = li.file_entry()
                 {
                     let full_path = root.join(&e.path);
-                    let diff = match e.section {
-                        StatusSection::Staged => {
-                            git_diff_staged(&root, Some(&full_path)).unwrap_or_default()
-                        }
-                        StatusSection::Untracked => std::fs::read_to_string(&full_path)
-                            .map(|c| {
-                                c.lines()
-                                    .map(|l| format!("+{l}"))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                            .unwrap_or_default(),
-                        _ => git_diff(&root, Some(&full_path)).unwrap_or_default(),
+                    let (title, diff) = match e.section {
+                        StatusSection::Staged => (
+                            format!("--cached -- {}", e.path),
+                            git_diff_staged(&root, Some(&full_path)).unwrap_or_default(),
+                        ),
+                        StatusSection::Untracked => (
+                            e.path.clone(),
+                            std::fs::read_to_string(&full_path)
+                                .map(|c| {
+                                    c.lines()
+                                        .map(|l| format!("+{l}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default(),
+                        ),
+                        _ => (
+                            e.path.clone(),
+                            git_diff(&root, Some(&full_path)).unwrap_or_default(),
+                        ),
                     };
-                    self.open_git_diff_buffer(root, e.path.clone(), &diff);
+                    self.open_git_diff_buffer(root, title, &diff);
                 }
             }
             F::DiffClose => {
@@ -2209,58 +2255,403 @@ impl Editor {
         }
     }
 
-    fn execute_fugitive_visual_action(&mut self, id: BufferId, action: FugitiveAction) {
+    fn collapse_active_selection_to_normal(&mut self) {
+        self.mode = Mode::Normal;
+        let head = self.active().cursors.primary().head;
+        self.active_mut().cursors = CursorSet::single(Cursor::point(head));
+    }
+
+    fn sync_open_buffers_after_git_change(&mut self, skip_buf: BufferId) {
+        let status_ids: Vec<BufferId> = self
+            .buffers
+            .iter()
+            .filter_map(|(&bid, b)| {
+                (bid != skip_buf && matches!(b.kind, BufferKind::GitStatus(_))).then_some(bid)
+            })
+            .collect();
+        for sid in status_ids {
+            self.refresh_fugitive_status_buffer(sid);
+        }
+
+        let diff_ids: Vec<BufferId> = self
+            .buffers
+            .iter()
+            .filter_map(|(&bid, b)| {
+                (bid != skip_buf && matches!(b.kind, BufferKind::GitDiff { .. })).then_some(bid)
+            })
+            .collect();
+        for did in diff_ids {
+            let _ = self.reload_fugitive_buffer(did);
+        }
+
+        let file_ids: Vec<BufferId> = self
+            .buffers
+            .iter()
+            .filter_map(|(&bid, b)| matches!(b.kind, BufferKind::File(_)).then_some(bid))
+            .collect();
+        for fid in file_ids {
+            self.reload_git_base_and_signs(fid);
+        }
+    }
+
+    fn jump_git_diff_hunk(&mut self, id: BufferId, cur_line: usize, forward: bool) {
+        let Some(buf) = self.buffers.get(&id) else {
+            return;
+        };
+        let total = buf.rope.len_lines();
+        let target = if forward {
+            ((cur_line + 1)..total).find(|&l| buf.rope.line(l).to_string().starts_with("@@ "))
+        } else {
+            (0..cur_line)
+                .rev()
+                .find(|&l| buf.rope.line(l).to_string().starts_with("@@ "))
+        };
+        if let Some(t) = target {
+            self.move_cursor_to_line(id, t);
+        }
+    }
+
+    pub(crate) fn fugitive_diff_stage_action(
+        &mut self,
+        id: BufferId,
+        action: FugitiveAction,
+        visual_range: Option<(usize, usize)>,
+    ) {
+        use FugitiveAction as F;
+        let Some((title, repo_root)) = self.buffers.get(&id).and_then(|b| match &b.kind {
+            BufferKind::GitDiff { title, repo_root } => Some((title.clone(), repo_root.clone())),
+            _ => None,
+        }) else {
+            return;
+        };
+
+        let is_staged_diff = title
+            .split_whitespace()
+            .any(|tok| matches!(tok, "--cached" | "--staged"));
+        let diff_text = self.buffers.get(&id).map(|b| b.text()).unwrap_or_default();
+        let cur_line = self
+            .active()
+            .cursor_line_col(self.active().cursors.primary().head)
+            .0;
+
+        enum Op {
+            Stage,
+            Unstage,
+            Discard,
+        }
+
+        let op = match action {
+            F::Stage | F::VisualStage => Op::Stage,
+            F::Unstage | F::VisualUnstage => Op::Unstage,
+            F::ToggleStage | F::VisualToggleStage => {
+                if is_staged_diff {
+                    Op::Unstage
+                } else {
+                    Op::Stage
+                }
+            }
+            F::Discard | F::VisualDiscard => Op::Discard,
+            _ => return,
+        };
+
+        let (cached, reverse, verb_ok, verb_err) = match op {
+            Op::Stage => {
+                if is_staged_diff {
+                    if visual_range.is_some() {
+                        self.collapse_active_selection_to_normal();
+                    }
+                    self.status_message = "Diff is already staged (use u to unstage)".into();
+                    return;
+                }
+                (true, false, "Staged", "Stage")
+            }
+            Op::Unstage => {
+                if !is_staged_diff {
+                    if visual_range.is_some() {
+                        self.collapse_active_selection_to_normal();
+                    }
+                    self.status_message = "Diff is unstaged (use s to stage)".into();
+                    return;
+                }
+                (true, true, "Unstaged", "Unstage")
+            }
+            Op::Discard => (is_staged_diff, true, "Discarded", "Discard"),
+        };
+
+        let patch = if let Some((sl, el)) = visual_range {
+            extract_diff_patch_for_range(&diff_text, sl, el, reverse)
+        } else {
+            extract_diff_hunk_at_line(&diff_text, cur_line)
+        };
+
+        let Some(patch) = patch else {
+            if visual_range.is_some() {
+                self.collapse_active_selection_to_normal();
+                self.status_message = "No changed lines selected".into();
+            } else {
+                self.status_message = "No diff hunk at cursor".into();
+            }
+            return;
+        };
+
+        if visual_range.is_some() {
+            self.collapse_active_selection_to_normal();
+        }
+
+        match apply_patch(&repo_root, &patch, cached, reverse) {
+            Ok(()) => {
+                let _ = self.reload_fugitive_buffer(id);
+                self.sync_open_buffers_after_git_change(id);
+                self.status_message = if visual_range.is_some() {
+                    format!("{verb_ok} selected diff lines")
+                } else {
+                    format!("{verb_ok} hunk")
+                };
+            }
+            Err(e) => {
+                self.set_status_error(format!("{verb_err} hunk failed: {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn execute_fugitive_visual_action(&mut self, id: BufferId, action: FugitiveAction) {
         use FugitiveAction as F;
         let (start_char, end_char) = self.active().cursors.primary().range();
         let len = self.active().rope.len_chars();
         let start_line = self.active().rope.char_to_line(start_char.min(len));
         let end_line = self.active().rope.char_to_line(end_char.min(len));
 
-        let entries: Vec<vee_git::StatusEntry> = {
-            let mut seen = std::collections::HashSet::new();
-            let mut list = Vec::new();
-            if let Some((_, info)) = self.git_status_views.get(&id) {
-                for l in start_line..=end_line {
-                    if let Some(Some(e)) = info.get(l).map(|i| i.file_entry()) {
+        if matches!(
+            self.buffers.get(&id).map(|b| &b.kind),
+            Some(BufferKind::GitDiff { .. })
+        ) {
+            self.fugitive_diff_stage_action(id, action, Some((start_line, end_line)));
+            return;
+        }
+
+        // Partition selected lines into whole-file entries (where the `File` header line itself
+        // is selected) vs. inline-diff hunk selections (where only `DiffHunkHeader`/`DiffLine`
+        // lines of a file are selected).
+        struct FileHunkSelection {
+            entry: vee_git::StatusEntry,
+            /// `hunk_index -> (raw_patch, selected_body_line_indices, selected_text_lines)`
+            /// Empty `selected_body_line_indices` means only the `@@` header was selected -> full hunk.
+            hunks: std::collections::BTreeMap<
+                usize,
+                (String, std::collections::BTreeSet<usize>, Vec<String>),
+            >,
+        }
+
+        let mut whole_file_keys = std::collections::HashSet::new();
+        let mut whole_files: Vec<vee_git::StatusEntry> = Vec::new();
+        let mut all_file_entries: Vec<vee_git::StatusEntry> = Vec::new();
+        let mut all_seen = std::collections::HashSet::new();
+        let mut hunk_order: Vec<(StatusSection, String)> = Vec::new();
+        let mut hunk_map: std::collections::HashMap<(StatusSection, String), FileHunkSelection> =
+            std::collections::HashMap::new();
+
+        if let Some((_, info)) = self.git_status_views.get(&id) {
+            let buf_rope = self.buffers.get(&id).map(|b| &b.rope);
+            for l in start_line..=end_line {
+                let Some(li) = info.get(l) else {
+                    continue;
+                };
+                if let Some(e) = li.file_entry() {
+                    let key = (e.section, e.path.clone());
+                    if all_seen.insert(key) {
+                        all_file_entries.push(e.clone());
+                    }
+                }
+                match li {
+                    StatusLineInfo::File(e) => {
                         let key = (e.section, e.path.clone());
-                        if seen.insert(key) {
-                            list.push(e.clone());
+                        if whole_file_keys.insert(key) {
+                            whole_files.push(e.clone());
+                        }
+                    }
+                    StatusLineInfo::DiffHunkHeader {
+                        entry,
+                        hunk_index,
+                        patch,
+                    } => {
+                        let key = (entry.section, entry.path.clone());
+                        if !hunk_map.contains_key(&key) {
+                            hunk_order.push(key.clone());
+                        }
+                        let sel = hunk_map.entry(key).or_insert_with(|| FileHunkSelection {
+                            entry: entry.clone(),
+                            hunks: std::collections::BTreeMap::new(),
+                        });
+                        sel.hunks.entry(*hunk_index).or_insert_with(|| {
+                            (patch.clone(), std::collections::BTreeSet::new(), Vec::new())
+                        });
+                    }
+                    StatusLineInfo::DiffLine {
+                        entry,
+                        hunk_index,
+                        line_index,
+                        patch,
+                    } => {
+                        let key = (entry.section, entry.path.clone());
+                        if !hunk_map.contains_key(&key) {
+                            hunk_order.push(key.clone());
+                        }
+                        let sel = hunk_map.entry(key).or_insert_with(|| FileHunkSelection {
+                            entry: entry.clone(),
+                            hunks: std::collections::BTreeMap::new(),
+                        });
+                        let h = sel.hunks.entry(*hunk_index).or_insert_with(|| {
+                            (patch.clone(), std::collections::BTreeSet::new(), Vec::new())
+                        });
+                        h.1.insert(*line_index);
+                        if let Some(rope) = buf_rope
+                            && l < rope.len_lines()
+                        {
+                            let raw_line = rope.line(l).to_string();
+                            h.2.push(raw_line.trim_end_matches(&['\r', '\n'][..]).to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Remove any file from `hunk_map` if its `File` header line was also selected
+        // (whole-file selection takes precedence for that file).
+        hunk_order.retain(|k| !whole_file_keys.contains(k));
+
+        match action {
+            F::VisualStage | F::VisualUnstage | F::VisualToggleStage => {
+                let mut files_done = 0usize;
+                let mut hunks_done = 0usize;
+                let mut last_err: Option<String> = None;
+
+                for e in &whole_files {
+                    if let Some((view, _)) = self.git_status_views.get_mut(&id) {
+                        let res = match action {
+                            F::VisualStage => view.stage_entry(e),
+                            F::VisualUnstage => view.unstage_entry(e),
+                            F::VisualToggleStage => view.toggle_stage(e),
+                            _ => Ok(()),
+                        };
+                        match res {
+                            Ok(()) => files_done += 1,
+                            Err(err) => last_err = Some(err.to_string()),
                         }
                     }
                 }
-            }
-            list
-        };
 
-        match action {
-            F::VisualStage => {
-                for e in &entries {
+                for key in &hunk_order {
+                    let Some(sel) = hunk_map.get(key) else {
+                        continue;
+                    };
+                    let do_unstage = match action {
+                        F::VisualStage => {
+                            if sel.entry.section == StatusSection::Staged {
+                                continue;
+                            }
+                            false
+                        }
+                        F::VisualUnstage => {
+                            if sel.entry.section != StatusSection::Staged {
+                                continue;
+                            }
+                            true
+                        }
+                        F::VisualToggleStage => sel.entry.section == StatusSection::Staged,
+                        _ => false,
+                    };
+
+                    // Untracked inline diff (empty `patch`): build a new-file patch for selected
+                    // lines, or stage the full file when only the `@@` header is selected.
+                    if sel.entry.section == StatusSection::Untracked {
+                        let all_selected_lines: Vec<&str> = sel
+                            .hunks
+                            .values()
+                            .flat_map(|(_, _, text_lines)| text_lines.iter().map(String::as_str))
+                            .collect();
+                        let res = if all_selected_lines.is_empty() {
+                            if let Some((view, _)) = self.git_status_views.get_mut(&id) {
+                                view.stage_entry(&sel.entry)
+                            } else {
+                                Ok(())
+                            }
+                        } else if let Some(patch) =
+                            build_new_file_patch(&sel.entry.path, &all_selected_lines)
+                        {
+                            if let Some((view, _)) = self.git_status_views.get_mut(&id) {
+                                view.stage_hunk_patch(&sel.entry, &patch)
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            continue;
+                        };
+                        match res {
+                            Ok(()) => hunks_done += 1,
+                            Err(err) => last_err = Some(err.to_string()),
+                        }
+                        continue;
+                    }
+
+                    let specs: Vec<(&str, Option<std::collections::BTreeSet<usize>>)> = sel
+                        .hunks
+                        .values()
+                        .map(|(raw, indices, _)| {
+                            let filter = if indices.is_empty() {
+                                None
+                            } else {
+                                Some(indices.clone())
+                            };
+                            (raw.as_str(), filter)
+                        })
+                        .collect();
+
+                    let Some(combined_patch) = combine_file_hunk_patches(&specs, do_unstage) else {
+                        continue;
+                    };
+
                     if let Some((view, _)) = self.git_status_views.get_mut(&id) {
-                        let _ = view.stage_entry(e);
+                        let res = if do_unstage {
+                            view.unstage_hunk_patch(&sel.entry, &combined_patch)
+                        } else {
+                            view.stage_hunk_patch(&sel.entry, &combined_patch)
+                        };
+                        match res {
+                            Ok(()) => hunks_done += 1,
+                            Err(err) => last_err = Some(err.to_string()),
+                        }
                     }
                 }
-                self.rerender_fugitive_status_buffer(id, Some(start_line));
-                self.mode = Mode::Normal;
-                self.status_message = format!("Staged {} file(s)", entries.len());
-            }
-            F::VisualUnstage => {
-                for e in &entries {
-                    if let Some((view, _)) = self.git_status_views.get_mut(&id) {
-                        let _ = view.unstage_entry(e);
-                    }
+
+                if let Some(err) = last_err {
+                    self.rerender_fugitive_status_buffer(id, Some(start_line));
+                    self.collapse_active_selection_to_normal();
+                    self.sync_open_buffers_after_git_change(id);
+                    let verb = match action {
+                        F::VisualUnstage => "Unstage",
+                        _ => "Stage",
+                    };
+                    self.set_status_error(format!("{verb} failed: {err}"));
+                } else if files_done == 0 && hunks_done == 0 {
+                    self.collapse_active_selection_to_normal();
+                    self.status_message = "No changed lines selected".into();
+                } else {
+                    self.rerender_fugitive_status_buffer(id, Some(start_line));
+                    self.collapse_active_selection_to_normal();
+                    self.sync_open_buffers_after_git_change(id);
+                    let verb = match action {
+                        F::VisualStage => "Staged",
+                        F::VisualUnstage => "Unstaged",
+                        _ => "Updated",
+                    };
+                    self.status_message = match (files_done, hunks_done) {
+                        (f, 0) => format!("{verb} {f} file(s)"),
+                        (0, 1) => format!("{verb} selected hunk"),
+                        (0, h) => format!("{verb} hunks in {h} file(s)"),
+                        (f, h) => format!("{verb} {f} file(s) and hunks in {h} file(s)"),
+                    };
                 }
-                self.rerender_fugitive_status_buffer(id, Some(start_line));
-                self.mode = Mode::Normal;
-                self.status_message = format!("Unstaged {} file(s)", entries.len());
-            }
-            F::VisualToggleStage => {
-                for e in &entries {
-                    if let Some((view, _)) = self.git_status_views.get_mut(&id) {
-                        let _ = view.toggle_stage(e);
-                    }
-                }
-                self.rerender_fugitive_status_buffer(id, Some(start_line));
-                self.mode = Mode::Normal;
             }
             F::VisualInlineDiffToggle | F::VisualInlineDiffExpand | F::VisualInlineDiffCollapse => {
                 let mode = match action {
@@ -2269,7 +2660,7 @@ impl Editor {
                     _ => None,
                 };
                 if let Some((view, _)) = self.git_status_views.get_mut(&id) {
-                    for e in &entries {
+                    for e in &all_file_entries {
                         match mode {
                             Some(true) => view.expand_inline_diff(e),
                             Some(false) => view.collapse_inline_diff(e),
@@ -2278,11 +2669,11 @@ impl Editor {
                     }
                 }
                 self.rerender_fugitive_status_buffer(id, Some(start_line));
-                self.mode = Mode::Normal;
+                self.collapse_active_selection_to_normal();
             }
             F::VisualDiscard => {
                 let raw_count = self.count.take();
-                if entries.is_empty() {
+                if whole_files.is_empty() && hunk_order.is_empty() {
                     let reset_commit = self.git_status_views.get(&id).and_then(|(_, info)| {
                         (start_line..=end_line)
                             .filter_map(|l| match info.get(l)? {
@@ -2291,20 +2682,61 @@ impl Editor {
                             })
                             .last()
                     });
-                    self.mode = Mode::Normal;
+                    self.collapse_active_selection_to_normal();
                     if let Some(target) = reset_commit {
                         self.populate_ex_cmdline(&format!("git reset {target}"));
                     }
                     return;
                 }
-                for e in &entries {
+                let mut files_done = 0usize;
+                let mut hunks_done = 0usize;
+                let mut last_err: Option<String> = None;
+                for e in &whole_files {
                     if let Some((view, _)) = self.git_status_views.get_mut(&id) {
-                        let _ = view.discard_entry_with_count(e, raw_count);
+                        match view.discard_entry_with_count(e, raw_count) {
+                            Ok(()) => files_done += 1,
+                            Err(err) => last_err = Some(err.to_string()),
+                        }
+                    }
+                }
+                for key in &hunk_order {
+                    let Some(sel) = hunk_map.get(key) else {
+                        continue;
+                    };
+                    let specs: Vec<(&str, Option<std::collections::BTreeSet<usize>>)> = sel
+                        .hunks
+                        .values()
+                        .map(|(raw, indices, _)| {
+                            let filter = if indices.is_empty() {
+                                None
+                            } else {
+                                Some(indices.clone())
+                            };
+                            (raw.as_str(), filter)
+                        })
+                        .collect();
+                    let Some(combined_patch) = combine_file_hunk_patches(&specs, true) else {
+                        continue;
+                    };
+                    if let Some((view, _)) = self.git_status_views.get_mut(&id) {
+                        match view.discard_hunk_patch(&sel.entry, &combined_patch) {
+                            Ok(()) => hunks_done += 1,
+                            Err(err) => last_err = Some(err.to_string()),
+                        }
                     }
                 }
                 self.rerender_fugitive_status_buffer(id, Some(start_line));
-                self.mode = Mode::Normal;
-                self.status_message = format!("Discarded {} file(s)", entries.len());
+                self.collapse_active_selection_to_normal();
+                self.sync_open_buffers_after_git_change(id);
+                if let Some(err) = last_err {
+                    self.set_status_error(format!("Discard failed: {err}"));
+                } else if files_done == 0 && hunks_done == 0 {
+                    self.status_message = "No changed lines selected".into();
+                } else if hunks_done > 0 && files_done == 0 {
+                    self.status_message = "Discarded selected hunk".into();
+                } else {
+                    self.status_message = format!("Discarded {files_done} file(s)");
+                }
             }
             _ => {}
         }
@@ -2621,20 +3053,33 @@ impl Editor {
                     match git_diff(&root, path.as_deref()) {
                         Ok(out) => {
                             let title = path
-                                .and_then(|p| {
-                                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                                .as_deref()
+                                .map(|p| {
+                                    let canon_root = std::fs::canonicalize(&root)
+                                        .unwrap_or_else(|_| root.clone());
+                                    let canon_p = std::fs::canonicalize(p)
+                                        .unwrap_or_else(|_| p.to_path_buf());
+                                    canon_p
+                                        .strip_prefix(&canon_root)
+                                        .or_else(|_| p.strip_prefix(&root))
+                                        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                                        .unwrap_or_else(|_| {
+                                            p.file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| "repo".into())
+                                        })
                                 })
                                 .unwrap_or_else(|| "repo".into());
                             self.open_git_diff_buffer(root, title, &out);
                         }
-                        Err(e) => self.status_message = format!("Git diff error: {e}"),
+                        Err(e) => self.set_status_error(format!("Git diff error: {e}")),
                     }
                 } else {
                     let mut diff_args = vec!["diff"];
                     diff_args.extend_from_slice(rest);
                     match run_git(&root, &diff_args) {
                         Ok(out) => self.open_git_diff_buffer(root, rest.join(" "), &out),
-                        Err(e) => self.status_message = format!("{e}"),
+                        Err(e) => self.set_status_error(format!("{e}")),
                     }
                 }
             }
@@ -2710,7 +3155,11 @@ impl Editor {
         self.spawn_git_command(root, args, label, Some(true), false);
     }
 
-    fn fugitive_stage_at_line(&mut self, id: BufferId, line_info: Option<StatusLineInfo>) {
+    pub(crate) fn fugitive_stage_at_line(
+        &mut self,
+        id: BufferId,
+        line_info: Option<StatusLineInfo>,
+    ) {
         let Some(li) = line_info else { return };
         match li {
             StatusLineInfo::SectionHeading { section, .. } => {
@@ -2728,9 +3177,10 @@ impl Editor {
                         match view.stage_hunk_patch(&entry, &patch) {
                             Ok(()) => {
                                 self.rerender_fugitive_status_buffer(id, None);
+                                self.sync_open_buffers_after_git_change(id);
                                 self.status_message = format!("Staged hunk in {}", entry.path);
                             }
-                            Err(e) => self.status_message = format!("Stage hunk failed: {e}"),
+                            Err(e) => self.set_status_error(format!("Stage hunk failed: {e}")),
                         }
                     }
                 }
@@ -2765,9 +3215,10 @@ impl Editor {
                         match view.unstage_hunk_patch(&entry, &patch) {
                             Ok(()) => {
                                 self.rerender_fugitive_status_buffer(id, None);
+                                self.sync_open_buffers_after_git_change(id);
                                 self.status_message = format!("Unstaged hunk in {}", entry.path);
                             }
-                            Err(e) => self.status_message = format!("Unstage hunk failed: {e}"),
+                            Err(e) => self.set_status_error(format!("Unstage hunk failed: {e}")),
                         }
                     }
                 }

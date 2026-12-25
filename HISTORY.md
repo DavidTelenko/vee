@@ -150,6 +150,7 @@
 - [x] feat: Improve git signs, check my nvim config, instead of lines, use + - ~ symbols.
 - [x] fugitive: After COMMIT_EDITMSG is closed and commit is successful delete this buffer.
 - [x] fix: don't show gitsigns in gitignored directories/files.
+- [x] feat(fugitive): when I peruse git diff (unstaged changes), I want to be able to visually select and stage the hunk.
 
 ## Oil
 

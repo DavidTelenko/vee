@@ -596,13 +596,24 @@ impl FugitiveDiffSpecialBuffer {
     pub fn new(leader: char) -> Self {
         use FugitiveAction as F;
         let mut normal = KeyTrie::default();
+        normal.bind("s", leader, KeyAction::Fugitive(F::Stage));
+        normal.bind("u", leader, KeyAction::Fugitive(F::Unstage));
+        normal.bind("-", leader, KeyAction::Fugitive(F::ToggleStage));
+        normal.bind("X", leader, KeyAction::Fugitive(F::Discard));
+        normal.bind("R", leader, KeyAction::Fugitive(F::Refresh));
+        normal.bind("]c", leader, KeyAction::Fugitive(F::NextHunkAutoExpand));
+        normal.bind("[c", leader, KeyAction::Fugitive(F::PrevHunkAutoExpand));
         normal.bind("q", leader, KeyAction::Fugitive(F::Close));
         normal.bind("gq", leader, KeyAction::Fugitive(F::Close));
         normal.bind("g?", leader, KeyAction::Fugitive(F::Help));
-        Self {
-            normal,
-            visual: KeyTrie::default(),
-        }
+
+        let mut visual = KeyTrie::default();
+        visual.bind("s", leader, KeyAction::Fugitive(F::VisualStage));
+        visual.bind("u", leader, KeyAction::Fugitive(F::VisualUnstage));
+        visual.bind("-", leader, KeyAction::Fugitive(F::VisualToggleStage));
+        visual.bind("X", leader, KeyAction::Fugitive(F::VisualDiscard));
+
+        Self { normal, visual }
     }
 }
 

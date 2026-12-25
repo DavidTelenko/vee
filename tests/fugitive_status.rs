@@ -177,3 +177,130 @@ async fn non_modifiable_fugitive_and_undotree_buffers_block_paste_and_edits() {
     assert_eq!(ed.active().text(), before_ut);
     assert_eq!(ed.mode, vee_editor::editor::Mode::Normal);
 }
+
+#[tokio::test]
+async fn visual_select_and_stage_partial_hunk_in_status_inline_diff_and_git_diff() {
+    let dir = init_repo();
+    let root = dir.path();
+    let f = root.join("src").join("demo.txt");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+    vee_git::run_git(root, &["add", "."]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "init"]).unwrap();
+
+    // Two distinct changes inside a SINGLE hunk
+    std::fs::write(&f, "line1\nline2_mod\nline3\nline4\nline4_extra\nline5\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+    ed.open_path(&f).await.unwrap();
+
+    // -------------------------------------------------------------------------
+    // Part 1: Standalone `:Git diff` (BufferKind::GitDiff) visual partial-hunk staging
+    // -------------------------------------------------------------------------
+    ed.execute_ex_command("git diff").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
+    let diff_text = ed.active().text();
+    assert!(diff_text.contains("+line2_mod"));
+    assert!(diff_text.contains("+line4_extra"));
+
+    // First verify selecting ONLY a context line does not stage anything
+    let ctx_line = diff_text
+        .lines()
+        .position(|l| l == " line3")
+        .expect("context line");
+    let ctx_pos = ed.active().rope.line_to_char(ctx_line);
+    ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(ctx_pos));
+    send_keys(&mut ed, &[key('V'), key('s')]).await;
+    assert_eq!(ed.mode, vee_editor::editor::Mode::Normal);
+    assert!(
+        vee_git::run_git(root, &["diff", "--cached"])
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "context-only selection must not stage anything"
+    );
+
+    // Now visually select `-line2` and `+line2_mod` and press `s`
+    let minus_line = ed
+        .active()
+        .text()
+        .lines()
+        .position(|l| l == "-line2")
+        .expect("-line2");
+    let start_pos = ed.active().rope.line_to_char(minus_line);
+    ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(start_pos));
+    send_keys(&mut ed, &[key('V'), key('j'), key('s')]).await;
+
+    assert_eq!(ed.mode, vee_editor::editor::Mode::Normal);
+    let staged = vee_git::run_git(root, &["diff", "--cached"]).unwrap();
+    let unstaged = vee_git::run_git(root, &["diff"]).unwrap();
+    assert!(
+        staged.contains("-line2") && staged.contains("+line2_mod"),
+        "staged:\n{staged}"
+    );
+    assert!(!staged.contains("+line4_extra"), "staged:\n{staged}");
+    assert!(unstaged.contains("+line4_extra"), "unstaged:\n{unstaged}");
+    assert!(!unstaged.contains("+line2_mod"), "unstaged:\n{unstaged}");
+    // GitDiff buffer auto-refreshed to show only remaining unstaged diff
+    assert!(ed.active().text().contains("+line4_extra"));
+    assert!(!ed.active().text().contains("+line2_mod"));
+
+    // Unstage everything to test Part 2 cleanly
+    vee_git::run_git(root, &["reset", "HEAD"]).unwrap();
+
+    // -------------------------------------------------------------------------
+    // Part 2: Fugitive `:Git` status inline diff (`=`) visual partial-hunk staging
+    // -------------------------------------------------------------------------
+    ed.execute_ex_command("git").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+    send_keys(&mut ed, &[key('g'), key('U'), key('=')]).await;
+    let status_text = ed.active().text();
+    assert!(status_text.contains("-line2"));
+    assert!(status_text.contains("+line4_extra"));
+
+    // Visually select ONLY `+line4_extra` inside the inline diff and press `s`
+    let extra_line = status_text
+        .lines()
+        .position(|l| l == "+line4_extra")
+        .expect("+line4_extra in inline diff");
+    let extra_pos = ed.active().rope.line_to_char(extra_line);
+    ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(extra_pos));
+    send_keys(&mut ed, &[key('V'), key('s')]).await;
+
+    assert_eq!(ed.mode, vee_editor::editor::Mode::Normal);
+    let staged2 = vee_git::run_git(root, &["diff", "--cached"]).unwrap();
+    let unstaged2 = vee_git::run_git(root, &["diff"]).unwrap();
+    assert!(staged2.contains("+line4_extra"), "staged2:\n{staged2}");
+    assert!(!staged2.contains("+line2_mod"), "staged2:\n{staged2}");
+    assert!(unstaged2.contains("+line2_mod"), "unstaged2:\n{unstaged2}");
+    assert!(
+        !unstaged2.contains("+line4_extra"),
+        "unstaged2:\n{unstaged2}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 3: `:Git diff --cached` visual unstage (`u`) unstages only selected lines
+    // -------------------------------------------------------------------------
+    ed.execute_ex_command("git diff --cached").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
+    let cached_extra_line = ed
+        .active()
+        .text()
+        .lines()
+        .position(|l| l == "+line4_extra")
+        .expect("+line4_extra in staged diff");
+    let cached_pos = ed.active().rope.line_to_char(cached_extra_line);
+    ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(cached_pos));
+    send_keys(&mut ed, &[key('V'), key('u')]).await;
+
+    assert_eq!(ed.mode, vee_editor::editor::Mode::Normal);
+    assert!(
+        vee_git::run_git(root, &["diff", "--cached"])
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "expected staged diff to be empty after visually unstaging +line4_extra"
+    );
+}

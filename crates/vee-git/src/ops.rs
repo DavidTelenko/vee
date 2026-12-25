@@ -44,7 +44,7 @@ pub fn run_git_with_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) 
 
 /// Applies a unified diff patch via `git apply`.
 pub fn apply_patch(repo_root: &Path, patch: &str, cached: bool, reverse: bool) -> Result<()> {
-    let mut args = vec!["apply", "--unidiff-zero"];
+    let mut args = vec!["apply", "--unidiff-zero", "--recount"];
     if cached {
         args.push("--cached");
     }
@@ -867,4 +867,537 @@ pub fn list_git_files(repo_root: &Path, limit: usize) -> Vec<String> {
         .take(limit)
         .map(String::from)
         .collect()
+}
+
+// ============================================================================
+// Unified diff range & partial-hunk patch slicing (vim-fugitive semantics)
+// ============================================================================
+
+/// Parses `@@ -old_start[,old_count] +new_start[,new_count] @@[suffix]` into
+/// `(old_start, new_start, suffix)`.
+fn parse_hunk_header_starts(header: &str) -> Option<(usize, usize, &str)> {
+    let rest = header.strip_prefix("@@ ")?;
+    let end_idx = rest.find(" @@")?;
+    let range_spec = &rest[..end_idx];
+    let suffix = &rest[end_idx..]; // starts with " @@"
+
+    let mut parts = range_spec.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+
+    let old_start = old_part
+        .split_once(',')
+        .map_or(old_part, |(s, _)| s)
+        .parse::<usize>()
+        .ok()?;
+    let new_start = new_part
+        .split_once(',')
+        .map_or(new_part, |(s, _)| s)
+        .parse::<usize>()
+        .ok()?;
+
+    Some((old_start, new_start, suffix))
+}
+
+/// Reconstructs a single unified diff hunk keeping only changes in `selected` (or all changes
+/// when `selected` is `None`).
+///
+/// Mirrors `vim-fugitive`'s `s:StageApply`:
+/// - `reverse = false` (staging unstaged -> index): unselected `-` lines become context `' '`;
+///   unselected `+` lines are omitted.
+/// - `reverse = true` (unstaging staged -> index or discarding unstaged -> worktree): unselected
+///   `+` lines become context `' '`; unselected `-` lines are omitted.
+///
+/// Returns `Some((hunk_text, hunk_delta))` when at least one `+` or `-` line survives, or `None`
+/// if the selection contains only unchanged context lines.
+fn slice_hunk_lines(
+    header: &str,
+    body: &[&str],
+    selected: Option<&std::collections::BTreeSet<usize>>,
+    reverse: bool,
+    cumulative_delta: isize,
+) -> Option<(String, isize)> {
+    let (orig_old_start, orig_new_start, suffix) = parse_hunk_header_starts(header)?;
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(body.len());
+    let mut old_count: usize = 0;
+    let mut new_count: usize = 0;
+    let mut has_change = false;
+    let mut prev_kept = true;
+
+    for (idx, &line) in body.iter().enumerate() {
+        let is_sel = selected.is_none_or(|set| set.contains(&idx));
+        if line.starts_with('\\') {
+            if prev_kept {
+                out_lines.push(line.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            if is_sel {
+                out_lines.push(line.to_string());
+                new_count += 1;
+                has_change = true;
+                prev_kept = true;
+            } else if reverse {
+                // Unselected addition in reverse mode stays as context
+                out_lines.push(format!(" {rest}"));
+                old_count += 1;
+                new_count += 1;
+                prev_kept = true;
+            } else {
+                // Unselected addition in forward mode is omitted
+                prev_kept = false;
+            }
+        } else if let Some(rest) = line.strip_prefix('-') {
+            if is_sel {
+                out_lines.push(line.to_string());
+                old_count += 1;
+                has_change = true;
+                prev_kept = true;
+            } else if reverse {
+                // Unselected deletion in reverse mode is omitted
+                prev_kept = false;
+            } else {
+                // Unselected deletion in forward mode stays as context
+                out_lines.push(format!(" {rest}"));
+                old_count += 1;
+                new_count += 1;
+                prev_kept = true;
+            }
+        } else {
+            // Context line (starting with ' ' or empty line treated as blank context)
+            if line.is_empty() {
+                out_lines.push(" ".to_string());
+            } else {
+                out_lines.push(line.to_string());
+            }
+            old_count += 1;
+            new_count += 1;
+            prev_kept = true;
+        }
+    }
+
+    if !has_change {
+        return None;
+    }
+
+    let (old_start, new_start, delta) = if reverse {
+        let adj_old = if orig_new_start == 0 {
+            orig_old_start
+        } else {
+            (orig_new_start as isize + cumulative_delta).max(0) as usize
+        };
+        let d = old_count as isize - new_count as isize;
+        (adj_old, orig_new_start, d)
+    } else {
+        let adj_new = if orig_old_start == 0 {
+            orig_new_start
+        } else {
+            (orig_old_start as isize + cumulative_delta).max(0) as usize
+        };
+        let d = new_count as isize - old_count as isize;
+        (orig_old_start, adj_new, d)
+    };
+
+    let mut out = format!("@@ -{old_start},{old_count} +{new_start},{new_count}{suffix}\n");
+    for l in &out_lines {
+        out.push_str(l);
+        out.push('\n');
+    }
+    Some((out, delta))
+}
+
+fn is_file_diff_header_line(line: &str) -> bool {
+    line.starts_with("diff --git ")
+        || line.starts_with("index ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+        || line.starts_with("new file mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("rename ")
+        || line.starts_with("copy ")
+        || line.starts_with("similarity ")
+        || line.starts_with("dissimilarity ")
+}
+
+struct ParsedDiffHunk<'a> {
+    header_line: usize,
+    header: &'a str,
+    body_start: usize,
+    body: Vec<&'a str>,
+}
+
+struct ParsedDiffFile<'a> {
+    headers: Vec<&'a str>,
+    hunks: Vec<ParsedDiffHunk<'a>>,
+}
+
+fn parse_unified_diff_files<'a>(diff_text: &'a str) -> Vec<ParsedDiffFile<'a>> {
+    let mut files: Vec<ParsedDiffFile<'a>> = Vec::new();
+    let mut current_file: Option<ParsedDiffFile<'a>> = None;
+    let mut current_hunk: Option<ParsedDiffHunk<'a>> = None;
+
+    let flush_hunk = |file: &mut Option<ParsedDiffFile<'a>>,
+                      hunk: &mut Option<ParsedDiffHunk<'a>>| {
+        if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
+            f.hunks.push(h);
+        }
+    };
+    let flush_file = |files: &mut Vec<ParsedDiffFile<'a>>,
+                      file: &mut Option<ParsedDiffFile<'a>>,
+                      hunk: &mut Option<ParsedDiffHunk<'a>>| {
+        flush_hunk(file, hunk);
+        if let Some(f) = file.take() {
+            files.push(f);
+        }
+    };
+
+    for (line_idx, line) in diff_text.lines().enumerate() {
+        if line.starts_with("diff --git ") {
+            flush_file(&mut files, &mut current_file, &mut current_hunk);
+            current_file = Some(ParsedDiffFile {
+                headers: vec![line],
+                hunks: Vec::new(),
+            });
+        } else if line.starts_with("@@ ") {
+            flush_hunk(&mut current_file, &mut current_hunk);
+            if current_file.is_none() {
+                current_file = Some(ParsedDiffFile {
+                    headers: Vec::new(),
+                    hunks: Vec::new(),
+                });
+            }
+            current_hunk = Some(ParsedDiffHunk {
+                header_line: line_idx,
+                header: line,
+                body_start: line_idx + 1,
+                body: Vec::new(),
+            });
+        } else if let Some(hunk) = current_hunk.as_mut() {
+            if line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with(' ')
+                || line.starts_with('\\')
+                || line.is_empty()
+            {
+                hunk.body.push(line);
+            } else {
+                flush_hunk(&mut current_file, &mut current_hunk);
+                if is_file_diff_header_line(line)
+                    && let Some(f) = current_file.as_mut()
+                {
+                    f.headers.push(line);
+                }
+            }
+        } else if is_file_diff_header_line(line) {
+            if current_file.is_none() {
+                current_file = Some(ParsedDiffFile {
+                    headers: Vec::new(),
+                    hunks: Vec::new(),
+                });
+            }
+            if let Some(f) = current_file.as_mut() {
+                f.headers.push(line);
+            }
+        }
+    }
+    flush_file(&mut files, &mut current_file, &mut current_hunk);
+    files
+}
+
+/// Extracts a valid unified diff patch covering only the lines in `start_line..=end_line`
+/// (0-based line indices into `diff_text`).
+///
+/// - If a hunk's body lines overlap `start_line..=end_line`, only those overlapping lines are
+///   applied (partial-hunk staging/unstaging).
+/// - If only the `@@ ... @@` hunk header line is selected (no body lines), the full hunk is
+///   included.
+/// - Returns `None` if no `+`/`-` changes are selected.
+pub fn extract_diff_patch_for_range(
+    diff_text: &str,
+    start_line: usize,
+    end_line: usize,
+    reverse: bool,
+) -> Option<String> {
+    let (sel_start, sel_end) = if start_line <= end_line {
+        (start_line, end_line)
+    } else {
+        (end_line, start_line)
+    };
+
+    let files = parse_unified_diff_files(diff_text);
+    let mut out = String::new();
+
+    for file in files {
+        let mut file_hunks = String::new();
+        let mut cumulative_delta: isize = 0;
+
+        for hunk in file.hunks {
+            let hunk_end = if hunk.body.is_empty() {
+                hunk.header_line
+            } else {
+                hunk.body_start + hunk.body.len() - 1
+            };
+            if sel_end < hunk.header_line || sel_start > hunk_end {
+                continue;
+            }
+
+            let selected_set = if !hunk.body.is_empty() && sel_end >= hunk.body_start {
+                let mut set = std::collections::BTreeSet::new();
+                let lo = sel_start.max(hunk.body_start);
+                let hi = sel_end.min(hunk_end);
+                for abs_line in lo..=hi {
+                    set.insert(abs_line - hunk.body_start);
+                }
+                Some(set)
+            } else {
+                // Only the `@@` hunk header line was selected -> full hunk
+                None
+            };
+
+            if let Some((sliced, delta)) = slice_hunk_lines(
+                hunk.header,
+                &hunk.body,
+                selected_set.as_ref(),
+                reverse,
+                cumulative_delta,
+            ) {
+                file_hunks.push_str(&sliced);
+                cumulative_delta += delta;
+            }
+        }
+
+        if !file_hunks.is_empty() {
+            for h in &file.headers {
+                out.push_str(h);
+                out.push('\n');
+            }
+            out.push_str(&file_hunks);
+        }
+    }
+
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Extracts a complete single-hunk patch for the hunk containing 0-based `line` in `diff_text`.
+pub fn extract_diff_hunk_at_line(diff_text: &str, line: usize) -> Option<String> {
+    let files = parse_unified_diff_files(diff_text);
+    for file in files {
+        for hunk in file.hunks {
+            let hunk_end = if hunk.body.is_empty() {
+                hunk.header_line
+            } else {
+                hunk.body_start + hunk.body.len() - 1
+            };
+            if line >= hunk.header_line && line <= hunk_end {
+                let (sliced, _) = slice_hunk_lines(hunk.header, &hunk.body, None, false, 0)?;
+                let mut out = String::new();
+                for h in &file.headers {
+                    out.push_str(h);
+                    out.push('\n');
+                }
+                out.push_str(&sliced);
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+/// Slices a single-hunk unified diff patch to keep only `selected_body_lines` (0-based indices
+/// into the hunk body lines after `@@ ... @@`).
+pub fn slice_hunk_patch(
+    hunk_patch: &str,
+    selected_body_lines: &std::collections::BTreeSet<usize>,
+    reverse: bool,
+) -> Option<String> {
+    combine_file_hunk_patches(&[(hunk_patch, Some(selected_body_lines.clone()))], reverse)
+}
+
+/// Combines one or more single-hunk patches belonging to the same file (each with an optional
+/// subset of selected 0-based body line indices, or `None` for the entire hunk) into a single
+/// atomic unified diff patch with adjusted hunk offsets.
+pub fn combine_file_hunk_patches(
+    hunks: &[(&str, Option<std::collections::BTreeSet<usize>>)],
+    reverse: bool,
+) -> Option<String> {
+    let mut file_headers: Vec<&str> = Vec::new();
+    let mut hunks_out = String::new();
+    let mut cumulative_delta: isize = 0;
+
+    for (raw_patch, selected) in hunks {
+        let parsed = parse_unified_diff_files(raw_patch);
+        let Some(file) = parsed.into_iter().next() else {
+            continue;
+        };
+        if file_headers.is_empty() {
+            file_headers = file.headers;
+        }
+        for hunk in file.hunks {
+            if let Some((sliced, delta)) = slice_hunk_lines(
+                hunk.header,
+                &hunk.body,
+                selected.as_ref(),
+                reverse,
+                cumulative_delta,
+            ) {
+                hunks_out.push_str(&sliced);
+                cumulative_delta += delta;
+            }
+        }
+    }
+
+    if hunks_out.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    for h in &file_headers {
+        out.push_str(h);
+        out.push('\n');
+    }
+    out.push_str(&hunks_out);
+    Some(out)
+}
+
+/// Builds a new-file unified diff patch from selected `+...` lines of an untracked file.
+pub fn build_new_file_patch(rel_path: &str, selected_added_lines: &[&str]) -> Option<String> {
+    let additions: Vec<&str> = selected_added_lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with('+'))
+        .collect();
+    if additions.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{} @@\n",
+        additions.len()
+    );
+    for l in additions {
+        out.push_str(l);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod diff_slice_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tempfile::tempdir;
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn partial_hunk_forward_and_reverse_apply_cleanly_in_real_git_repo() {
+        let dir = init_repo();
+        let root = dir.path();
+        let f = root.join("demo.txt");
+        std::fs::write(&f, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+        run_git(root, &["add", "demo.txt"]).unwrap();
+        run_git(root, &["commit", "-m", "init"]).unwrap();
+
+        // Single hunk with two independent changes: replace line2 and insert line4_extra
+        std::fs::write(&f, "line1\nline2_mod\nline3\nline4\nline4_extra\nline5\n").unwrap();
+        let diff = run_git(root, &["diff", "--", "demo.txt"]).unwrap();
+        let lines: Vec<&str> = diff.lines().collect();
+        let minus_line2 = lines.iter().position(|l| *l == "-line2").unwrap();
+        let plus_line2 = lines.iter().position(|l| *l == "+line2_mod").unwrap();
+
+        // 1. Stage ONLY `-line2` / `+line2_mod`
+        let patch = extract_diff_patch_for_range(&diff, minus_line2, plus_line2, false)
+            .expect("should build partial-hunk patch");
+        apply_patch(root, &patch, true, false).unwrap();
+
+        let staged = run_git(root, &["diff", "--cached", "--", "demo.txt"]).unwrap();
+        let unstaged = run_git(root, &["diff", "--", "demo.txt"]).unwrap();
+        assert!(staged.contains("+line2_mod"), "staged:\n{staged}");
+        assert!(!staged.contains("+line4_extra"), "staged:\n{staged}");
+        assert!(unstaged.contains("+line4_extra"), "unstaged:\n{unstaged}");
+        assert!(!unstaged.contains("+line2_mod"), "unstaged:\n{unstaged}");
+
+        // 2. Context-only selection returns None
+        let ctx_line = lines.iter().position(|l| *l == " line3").unwrap();
+        assert!(extract_diff_patch_for_range(&diff, ctx_line, ctx_line, false).is_none());
+
+        // 3. Stage remaining hunk by selecting only its `@@` header line
+        let rem_lines: Vec<&str> = unstaged.lines().collect();
+        let hdr_line = rem_lines.iter().position(|l| l.starts_with("@@ ")).unwrap();
+        let hdr_patch = extract_diff_patch_for_range(&unstaged, hdr_line, hdr_line, false)
+            .expect("header-only selection should stage full hunk");
+        apply_patch(root, &hdr_patch, true, false).unwrap();
+        assert!(
+            run_git(root, &["diff", "--", "demo.txt"])
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+
+        // 4. Unstage ONLY `+line4_extra` from staged diff (reverse = true)
+        let full_staged = run_git(root, &["diff", "--cached", "--", "demo.txt"]).unwrap();
+        let staged_lines: Vec<&str> = full_staged.lines().collect();
+        let extra_idx = staged_lines
+            .iter()
+            .position(|l| *l == "+line4_extra")
+            .unwrap();
+        let rev_patch = extract_diff_patch_for_range(&full_staged, extra_idx, extra_idx, true)
+            .expect("should build reverse partial-hunk patch");
+        apply_patch(root, &rev_patch, true, true).unwrap();
+
+        let staged_after = run_git(root, &["diff", "--cached", "--", "demo.txt"]).unwrap();
+        let unstaged_after = run_git(root, &["diff", "--", "demo.txt"]).unwrap();
+        assert!(staged_after.contains("+line2_mod"));
+        assert!(!staged_after.contains("+line4_extra"));
+        assert!(unstaged_after.contains("+line4_extra"));
+    }
+
+    #[test]
+    fn multi_hunk_selection_in_same_file_applies_atomically_without_offset_drift() {
+        let dir = init_repo();
+        let root = dir.path();
+        let f = root.join("multi.txt");
+        let orig: String = (1..=30).map(|i| format!("row_{i}\n")).collect();
+        std::fs::write(&f, &orig).unwrap();
+        run_git(root, &["add", "multi.txt"]).unwrap();
+        run_git(root, &["commit", "-m", "init"]).unwrap();
+
+        // Two well-separated hunks (row 2 and row 28)
+        let mut modified = orig.replace("row_2\n", "row_2\nadded_top_1\nadded_top_2\n");
+        modified = modified.replace("row_28\n", "row_28\nadded_bot_1\nadded_bot_2\n");
+        std::fs::write(&f, &modified).unwrap();
+
+        let diff = run_git(root, &["diff", "--", "multi.txt"]).unwrap();
+        let lines: Vec<&str> = diff.lines().collect();
+        let top1 = lines.iter().position(|l| *l == "+added_top_1").unwrap();
+        let bot1 = lines.iter().position(|l| *l == "+added_bot_1").unwrap();
+
+        // Select from +added_top_1 through +added_bot_1 (includes +added_top_2, excludes +added_bot_2)
+        let patch = extract_diff_patch_for_range(&diff, top1, bot1, false).unwrap();
+        apply_patch(root, &patch, true, false).unwrap();
+
+        let staged = run_git(root, &["diff", "--cached", "--", "multi.txt"]).unwrap();
+        let unstaged = run_git(root, &["diff", "--", "multi.txt"]).unwrap();
+        assert!(staged.contains("+added_top_1"));
+        assert!(staged.contains("+added_top_2"));
+        assert!(staged.contains("+added_bot_1"));
+        assert!(!staged.contains("+added_bot_2"));
+        assert!(unstaged.contains("+added_bot_2"));
+        assert!(!unstaged.contains("+added_top_1"));
+
+        // Also pin slice_hunk_patch directly
+        let mut set = BTreeSet::new();
+        set.insert(3usize);
+        assert!(slice_hunk_patch(&unstaged, &set, false).is_some());
+    }
 }

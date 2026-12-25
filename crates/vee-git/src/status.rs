@@ -72,6 +72,7 @@ pub enum StatusLineInfo {
     DiffLine {
         entry: StatusEntry,
         hunk_index: usize,
+        line_index: usize,
         patch: String,
     },
     Commit(CommitEntry),
@@ -670,11 +671,12 @@ impl GitStatusView {
                             hunk_index: h_idx,
                             patch: hunk.patch.clone(),
                         });
-                        for dl in hunk.lines {
+                        for (l_idx, dl) in hunk.lines.into_iter().enumerate() {
                             lines.push(dl);
                             info.push(StatusLineInfo::DiffLine {
                                 entry: entry.clone(),
                                 hunk_index: h_idx,
+                                line_index: l_idx,
                                 patch: hunk.patch.clone(),
                             });
                         }

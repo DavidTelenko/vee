@@ -30,8 +30,6 @@
 
 ### Git integration
 
-- [!] feat(fugitive): when I peruse git diff (unstaged changes), I want to be able to visually select and stage the hunk.
-
 ### Oil
 
 ## Medium
