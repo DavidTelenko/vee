@@ -241,6 +241,7 @@ impl Editor {
                     item("d", "Goto definition"),
                     item("R", "References"),
                     item("f", "Open file under cursor"),
+                    item("x", "Open URL/file/dir externally"),
                     item("e", "Word end backward"),
                     item("-", "Undo earlier"),
                     item("+", "Undo later"),

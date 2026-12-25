@@ -5612,6 +5612,7 @@ impl Editor {
                     KeyCode::Char('x' | 'X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         self.increment_numbers(-1, true);
                     }
+                    KeyCode::Char('x') => self.open_target_externally(),
                     // Neovim multicursor `gA` -> match all occurrences of word under cursor
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     // Neovim multicursor `gV` -> restore previously cleared cursors
@@ -7812,6 +7813,7 @@ impl Editor {
                         self.count = Some(count);
                         self.increment_numbers(-1, true);
                     }
+                    KeyCode::Char('x') => self.open_target_externally(),
                     KeyCode::Char('A') => self.multicursor_add_all_occurrences(),
                     KeyCode::Char('a') => self.multicursor_add_for_visual_selection(),
                     KeyCode::Char('V') => self.multicursor_restore(),
@@ -14889,6 +14891,102 @@ impl Editor {
         buf.cursors = CursorSet::single(Cursor::point(pos));
     }
 
+    /// Opens URL, file, or directory under cursor (or visual selection) using the OS default
+    /// handler (`start` on Windows, `open` on macOS, `xdg-open` on Linux).
+    fn open_target_externally(&mut self) {
+        let selection = if matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) {
+            let text = self.visual_primary_selection_text();
+            self.mode = Mode::Normal;
+            self.active_mut().cursors.collapse_selections();
+            Some(text)
+        } else {
+            None
+        };
+
+        let Some(target) = self.resolve_gx_target(selection.as_deref()) else {
+            self.status_message = "gx: no URL, file, or directory under cursor".into();
+            return;
+        };
+
+        let (prog, args) = os_open_command(&target);
+        match std::process::Command::new(prog)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                self.status_message = format!("Opened: {target}");
+            }
+            Err(e) => {
+                self.status_message = format!("gx failed ({prog}): {e}");
+            }
+        }
+    }
+
+    fn resolve_gx_target(&self, selection: Option<&str>) -> Option<String> {
+        let base = self
+            .active()
+            .kind
+            .file_path()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| self.workspace_root.clone());
+
+        if let Some(sel) = selection {
+            let trimmed = strip_matching_quotes(sel.trim());
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(url) = normalize_url_candidate(trimmed) {
+                return Some(url);
+            }
+            let expanded = crate::config::expand_path_vars(Path::new(trimmed));
+            if let Some(existing) = resolve_existing_gf_path(&expanded, &base, &self.workspace_root)
+            {
+                return Some(existing.to_string_lossy().into_owned());
+            }
+            return None;
+        }
+
+        let buf = self.active();
+        let pos = buf.cursors.primary().head.min(buf.rope.len_chars());
+        let line_idx = buf.rope.char_to_line(pos);
+        let line_start = buf.rope.line_to_char(line_idx);
+        let line_str = buf.rope.line(line_idx).to_string();
+        let col = pos.saturating_sub(line_start);
+
+        if let Some(url) = extract_url_at(&line_str, col) {
+            return Some(url);
+        }
+
+        let (candidates, _) = extract_gf_candidates(&line_str, col);
+        for raw in &candidates {
+            if let Some(url) = normalize_url_candidate(raw) {
+                return Some(url);
+            }
+            let exact_expanded = crate::config::expand_path_vars(Path::new(raw));
+            if let Some(target) =
+                resolve_existing_gf_path(&exact_expanded, &base, &self.workspace_root)
+            {
+                return Some(target.to_string_lossy().into_owned());
+            }
+            let (path_part, _) = split_path_and_location(raw);
+            if path_part != raw {
+                let expanded = crate::config::expand_path_vars(Path::new(path_part));
+                if let Some(target) =
+                    resolve_existing_gf_path(&expanded, &base, &self.workspace_root)
+                {
+                    return Some(target.to_string_lossy().into_owned());
+                }
+            }
+        }
+        None
+    }
+
     async fn open_file_under_cursor(&mut self) {
         let is_visual = matches!(
             self.mode,
@@ -18113,6 +18211,135 @@ struct SubstituteSpec {
 
 /// Parses `:[range]s<delim>pat[<delim>rep[<delim>flags]]` (e.g. `:s/a/b/g`, `:%s/a/b/g`,
 /// `:'<,'>s/a/b/g`, `:3,10s/a/b/g`), including partial input while typing for live highlighting.
+fn os_open_command(target: &str) -> (&'static str, Vec<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        (
+            "cmd",
+            vec![
+                "/C".into(),
+                "start".into(),
+                String::new(),
+                target.to_string(),
+            ],
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ("open", vec![target.to_string()])
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        ("xdg-open", vec![target.to_string()])
+    }
+}
+
+fn normalize_url_candidate(raw: &str) -> Option<String> {
+    let trimmed = strip_matching_quotes(raw.trim());
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("ftp://")
+        || trimmed.starts_with("mailto:")
+        || trimmed.starts_with("file://")
+    {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with("www.") && trimmed.len() > 4 {
+        Some(format!("https://{trimmed}"))
+    } else {
+        None
+    }
+}
+
+/// Extracts a URL under character column `col` in `line`, supporting plain URLs,
+/// `www.*` links, balanced parentheses inside URLs, and Markdown `[label](url)` links.
+fn extract_url_at(line: &str, col: usize) -> Option<String> {
+    let line_clean = line.trim_end_matches(&['\r', '\n'][..]);
+    let chars: Vec<(usize, char)> = line_clean.char_indices().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let byte_col = chars
+        .get(col.min(chars.len() - 1))
+        .map(|&(b, _)| b)
+        .unwrap_or(0);
+
+    // 1. Markdown link `[label](target)` containing cursor anywhere on `[label](target)`
+    let mut search = 0usize;
+    while let Some(rel_lb) = line_clean[search..].find('[') {
+        let lb = search + rel_lb;
+        if let Some(rel_mid) = line_clean[lb + 1..].find("](") {
+            let mid = lb + 1 + rel_mid;
+            let url_start = mid + 2;
+            let mut depth = 1usize;
+            let mut url_end = None;
+            for (off, ch) in line_clean[url_start..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            url_end = Some(url_start + off);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ue) = url_end {
+                if byte_col >= lb && byte_col <= ue {
+                    let inner = line_clean[url_start..ue].trim();
+                    if let Some(url) = normalize_url_candidate(inner) {
+                        return Some(url);
+                    }
+                }
+                search = ue + 1;
+                continue;
+            }
+        }
+        search = lb + 1;
+    }
+
+    // 2. Scan whitespace/delimiter-bounded token around `col` for a URL prefix
+    let is_url_break = |c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}')
+    };
+    let mut start_ci = col.min(chars.len() - 1);
+    while start_ci > 0 && !is_url_break(chars[start_ci - 1].1) {
+        start_ci -= 1;
+    }
+    let mut end_ci = col.min(chars.len() - 1);
+    while end_ci + 1 < chars.len() && !is_url_break(chars[end_ci + 1].1) {
+        end_ci += 1;
+    }
+    let tok_start = chars[start_ci].0;
+    let tok_end = chars[end_ci].0 + chars[end_ci].1.len_utf8();
+    let mut token = &line_clean[tok_start..tok_end];
+    // Strip leading `(` if URL is wrapped like `(https://example.com)`
+    while let Some(rest) = token.strip_prefix('(') {
+        token = rest;
+    }
+    // Trim trailing sentence punctuation and unmatched `)`
+    loop {
+        if let Some(rest) = token.strip_suffix(')') {
+            let opens = rest.chars().filter(|&c| c == '(').count();
+            let closes = rest.chars().filter(|&c| c == ')').count();
+            if closes >= opens {
+                token = rest;
+                continue;
+            }
+        }
+        if let Some(rest) =
+            token.strip_suffix(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+        {
+            token = rest;
+            continue;
+        }
+        break;
+    }
+
+    normalize_url_candidate(token)
+}
+
 fn leading_indent_cols(line: &str, tab_size: usize) -> usize {
     let mut cols = 0usize;
     for ch in line.chars() {
@@ -29172,5 +29399,78 @@ display_name = "emmet"
         assert_eq!(ed.mode, Mode::Normal);
         assert_eq!(ed.active().rope.line(1).to_string(), "    let x = 1;\n");
         assert_eq!(ed.active().rope.line(2).to_string(), "    if x > 0 {\n");
+    }
+
+    #[tokio::test]
+    async fn gx_resolves_urls_markdown_links_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("docs");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let doc_file = subdir.join("guide.md");
+        std::fs::write(&doc_file, "# Guide\n").unwrap();
+
+        let note = dir.path().join("notes.md");
+        let content = concat!(
+            "Visit https://example.com/wiki/Rust_(lang). for info\n",
+            "See [Neovim](https://neovim.io/doc/) here\n",
+            "Check www.rust-lang.org,\n",
+            "Open docs/guide.md or docs\n",
+        );
+        std::fs::write(&note, content).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&note).await.unwrap();
+
+        // 1. Plain URL with balanced parens and trailing period stripped
+        let p1 = content.find("example.com").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p1));
+        assert_eq!(
+            ed.resolve_gx_target(None).as_deref(),
+            Some("https://example.com/wiki/Rust_(lang)")
+        );
+
+        // 2. Markdown link when cursor is on the label
+        let p2 = content.find("Neovim").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p2));
+        assert_eq!(
+            ed.resolve_gx_target(None).as_deref(),
+            Some("https://neovim.io/doc/")
+        );
+
+        // 3. www.* link normalized to https://
+        let p3 = content.find("rust-lang").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p3));
+        assert_eq!(
+            ed.resolve_gx_target(None).as_deref(),
+            Some("https://www.rust-lang.org")
+        );
+
+        // 4. Relative file path resolves to existing file
+        let p4 = content.find("docs/guide.md").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p4));
+        assert_eq!(
+            ed.resolve_gx_target(None).as_deref(),
+            Some(doc_file.to_string_lossy().as_ref())
+        );
+
+        // 5. Relative directory path resolves to existing directory
+        let p5 = content.rfind("docs").unwrap();
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(p5));
+        assert_eq!(
+            ed.resolve_gx_target(None).as_deref(),
+            Some(subdir.to_string_lossy().as_ref())
+        );
+
+        // 6. OS opener command produces a valid program and includes the target
+        let (prog, args) = os_open_command("https://example.com");
+        assert!(!prog.is_empty());
+        assert!(args.iter().any(|a| a == "https://example.com"));
     }
 }
