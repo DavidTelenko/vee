@@ -232,18 +232,33 @@ impl Editor {
             self.current_edit_keys.push(key);
         }
 
-        // Check layered keymap overlays (user buffer-local -> special buffer -> user global)
-        // before built-in dispatch. Allow count-prefixed non-digit keys to hit Fugitive overlays
-        // (e.g. `2~`, `3)`, `2X`) while digits continue accumulating `self.count`.
-        let count_allows_overlay = self.count.is_none()
-            || (self.is_fugitive_buffer()
-                && !matches!(key.code, KeyCode::Char('0'..='9'))
-                && self.pending_custom_keys.is_empty());
+        // Accumulate numeric count prefix in Normal/Visual mode before keymap lookup
+        // (unless mid-sequence like `<leader>7u`, or `0` with no count yet which is `goto_line_start`).
         if self.pending == Pending::None
-            && count_allows_overlay
-            && self.active_register.is_none()
-            && self.has_custom_keymaps_for_current_mode()
+            && self.pending_custom_keys.is_empty()
+            && matches!(
+                self.mode,
+                Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+            )
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && let KeyCode::Char(d @ '0'..='9') = key.code
+            && (d != '0' || self.count.is_some())
         {
+            let digit = (d as u8 - b'0') as usize;
+            let next = self
+                .count
+                .unwrap_or(0)
+                .saturating_mul(10)
+                .saturating_add(digit);
+            self.count = Some(next);
+            return;
+        }
+
+        // Resolve keys through layered config keymaps (user buffer-local -> default buffer-local
+        // -> user global -> default global) when no argument-taking `Pending` state is active.
+        if self.pending == Pending::None && self.has_custom_keymaps_for_current_mode() {
             if !self.pending_custom_keys.is_empty()
                 && key.code == KeyCode::Esc
                 && key.modifiers.is_empty()
@@ -257,8 +272,13 @@ impl Editor {
             let combos: Vec<KeyCombo> = self.pending_custom_keys.iter().map(|(c, _)| *c).collect();
             match self.lookup_custom_keymap(&combos) {
                 LookupResult::Matched(action) => {
+                    let trigger = self
+                        .pending_custom_keys
+                        .last()
+                        .map(|(_, ev)| *ev)
+                        .unwrap_or(key);
                     self.pending_custom_keys.clear();
-                    self.execute_key_action(action).await;
+                    self.run_key_action(action, trigger).await;
                     self.update_pending_timestamp();
                     self.clamp_oil_cursors();
                     self.maybe_auto_dismiss_cursor_popup();
@@ -269,12 +289,25 @@ impl Editor {
                     return;
                 }
                 LookupResult::NoMatch => {
-                    let buffered: Vec<KeyEvent> = self
-                        .pending_custom_keys
-                        .drain(..)
-                        .map(|(_, ev)| ev)
-                        .collect();
-                    for ev in buffered {
+                    let buffered: Vec<(KeyCombo, KeyEvent)> =
+                        self.pending_custom_keys.drain(..).collect();
+                    let buf_combos: Vec<KeyCombo> = buffered.iter().map(|(c, _)| *c).collect();
+                    if let Some((prefix_len, action)) =
+                        self.longest_prefix_custom_keymap(&buf_combos)
+                    {
+                        let trigger = buffered[prefix_len - 1].1;
+                        self.run_key_action(action, trigger).await;
+                        self.update_pending_timestamp();
+                        self.clamp_oil_cursors();
+                        for (_, ev) in buffered.into_iter().skip(prefix_len) {
+                            Box::pin(self.handle_key_resolved(ev)).await;
+                        }
+                        self.maybe_auto_dismiss_cursor_popup();
+                        return;
+                    }
+                    // No bound keymap matched: only literal text input in Insert/Replace/Command
+                    // falls through to `dispatch_builtin_key`.
+                    for (_, ev) in buffered {
                         self.dispatch_builtin_key(ev).await;
                         self.clamp_oil_cursors();
                     }
@@ -287,6 +320,19 @@ impl Editor {
         self.dispatch_builtin_key(key).await;
         self.clamp_oil_cursors();
         self.maybe_auto_dismiss_cursor_popup();
+    }
+
+    async fn run_key_action(&mut self, action: KeyAction, trigger: KeyEvent) {
+        let prev_mode = self.mode;
+        self.last_action_trigger = Some(trigger);
+        self.execute_key_action(action).await;
+        if matches!(self.mode, Mode::Insert | Mode::Replace) && !self.active().is_modifiable() {
+            self.mode = Mode::Normal;
+            self.status_message = "Cannot make changes, buffer is not modifiable".into();
+        }
+        if self.mode != prev_mode {
+            self.on_mode_changed(prev_mode, self.mode);
+        }
     }
 
     pub(super) async fn dispatch_builtin_key(&mut self, key: KeyEvent) {
@@ -321,14 +367,13 @@ impl Editor {
         }
     }
 
-    /// Returns the prioritized keymap overlay layers active for the current mode and buffer
-    /// (highest priority first: user buffer-local override -> built-in special buffer overlay
-    /// -> user global override).
+    /// Returns the prioritized keymap layers active for the current mode and buffer
+    /// (highest priority first: user buffer-local -> default buffer-local -> user global -> default global).
     pub(super) fn active_keymap_layers(
         &self,
         seq: Option<&[KeyCombo]>,
-    ) -> ([Option<&KeyTrie>; 3], usize) {
-        let mut layers: [Option<&KeyTrie>; 3] = [None, None, None];
+    ) -> ([Option<&KeyTrie>; 4], usize) {
+        let mut layers: [Option<&KeyTrie>; 4] = [None, None, None, None];
         let mut len = 0;
 
         let active = self.active();
@@ -343,8 +388,10 @@ impl Editor {
                 if !bypassed {
                     let user_buf = match active.kind.special_type() {
                         Some(SpecialBufferType::Oil) => Some(&self.keymaps.oil),
+                        Some(SpecialBufferType::Image) => Some(&self.keymaps.image),
                         Some(SpecialBufferType::UndoTree) => Some(&self.keymaps.undotree),
                         Some(SpecialBufferType::Quickfix) => Some(&self.keymaps.quickfix),
+                        Some(SpecialBufferType::GitOutput) => Some(&self.keymaps.git_output),
                         Some(
                             SpecialBufferType::GitStatus
                             | SpecialBufferType::GitDiff
@@ -372,23 +419,49 @@ impl Editor {
                     layers[len] = Some(&self.keymaps.normal);
                     len += 1;
                 }
+                if !self.default_keymaps.normal.is_empty() {
+                    layers[len] = Some(&self.default_keymaps.normal);
+                    len += 1;
+                }
             }
             Mode::Insert => {
                 if !self.keymaps.insert.is_empty() {
                     layers[len] = Some(&self.keymaps.insert);
                     len += 1;
                 }
+                if !self.default_keymaps.insert.is_empty() {
+                    layers[len] = Some(&self.default_keymaps.insert);
+                    len += 1;
+                }
             }
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-                if !bypassed
-                    && let Some(s) = spec
-                    && !s.visual_keymap().is_empty()
-                {
-                    layers[len] = Some(s.visual_keymap());
-                    len += 1;
+                if !bypassed {
+                    let user_buf = match active.kind.special_type() {
+                        Some(SpecialBufferType::GitStatus) => Some(&self.keymaps.fugitive_visual),
+                        Some(SpecialBufferType::GitDiff) => {
+                            Some(&self.keymaps.fugitive_diff_visual)
+                        }
+                        _ => None,
+                    };
+                    if let Some(t) = user_buf
+                        && !t.is_empty()
+                    {
+                        layers[len] = Some(t);
+                        len += 1;
+                    }
+                    if let Some(s) = spec
+                        && !s.visual_keymap().is_empty()
+                    {
+                        layers[len] = Some(s.visual_keymap());
+                        len += 1;
+                    }
                 }
                 if !self.keymaps.visual.is_empty() {
                     layers[len] = Some(&self.keymaps.visual);
+                    len += 1;
+                }
+                if !self.default_keymaps.visual.is_empty() {
+                    layers[len] = Some(&self.default_keymaps.visual);
                     len += 1;
                 }
             }
@@ -402,11 +475,21 @@ impl Editor {
         prefix: &[KeyCombo],
     ) -> Vec<(KeyCombo, Option<KeyAction>)> {
         let (layers, len) = self.active_keymap_layers(Some(prefix));
-        let mut refs: [&KeyTrie; 3] = [&self.keymaps.normal; 3];
+        let mut refs: [&KeyTrie; 4] = [&self.default_keymaps.normal; 4];
         for i in 0..len {
             refs[i] = layers[i].unwrap();
         }
         KeyTrie::children_layered(&refs[..len], prefix)
+    }
+
+    pub(crate) fn exact_custom_keymap_action(&self, seq: &[KeyCombo]) -> Option<KeyAction> {
+        let (layers, len) = self.active_keymap_layers(Some(seq));
+        for i in 0..len {
+            if let Some(act) = layers[i].unwrap().exact_action(seq) {
+                return Some(act);
+            }
+        }
+        None
     }
 
     pub(super) fn has_custom_keymaps_for_current_mode(&self) -> bool {
@@ -414,12 +497,27 @@ impl Editor {
         len > 0
     }
 
+    pub(super) fn longest_prefix_custom_keymap(
+        &self,
+        seq: &[KeyCombo],
+    ) -> Option<(usize, KeyAction)> {
+        let (layers, len) = self.active_keymap_layers(Some(seq));
+        if len == 0 {
+            return None;
+        }
+        let mut refs: [&KeyTrie; 4] = [&self.default_keymaps.normal; 4];
+        for i in 0..len {
+            refs[i] = layers[i].unwrap();
+        }
+        KeyTrie::longest_prefix_action_layered(&refs[..len], seq)
+    }
+
     pub(super) fn lookup_custom_keymap(&self, seq: &[KeyCombo]) -> LookupResult {
         let (layers, len) = self.active_keymap_layers(Some(seq));
         if len == 0 {
             return LookupResult::NoMatch;
         }
-        let mut refs: [&KeyTrie; 3] = [&self.keymaps.normal; 3];
+        let mut refs: [&KeyTrie; 4] = [&self.default_keymaps.normal; 4];
         for i in 0..len {
             refs[i] = layers[i].unwrap();
         }
@@ -435,8 +533,6 @@ impl Editor {
                 && (tpl.contains('<') || tpl.contains('{'))
                 && self.expand_fugitive_template(tpl).is_err()
             {
-                // Template doesn't apply on this line (e.g. `<commit>` on a file line):
-                // fall through to built-in SpecialBuffer overlay & global layers.
                 start += 1;
                 continue;
             }
@@ -455,6 +551,17 @@ impl Editor {
                 Mode::Visual | Mode::VisualLine | Mode::VisualBlock
             );
             let is_insert = self.mode == Mode::Insert;
+            if is_visual
+                && !matches!(
+                    action,
+                    KeyAction::VisualTextObjInner | KeyAction::VisualTextObjAround
+                )
+            {
+                self.visual_tag_selected = false;
+            }
+            let trigger = self
+                .last_action_trigger
+                .unwrap_or_else(|| KeyEvent::new(KeyCode::Null, KeyModifiers::NONE));
             match action {
                 KeyAction::NoOp => {}
                 KeyAction::ExCommand(cmd) => {
@@ -480,16 +587,95 @@ impl Editor {
                 }
                 KeyAction::Fugitive(act) => self.execute_fugitive_action(act).await,
                 KeyAction::NormalMode => {
-                    if self.mode == Mode::Insert {
-                        self.active_mut().end_undo_group();
-                        self.mode = Mode::Normal;
-                        self.finish_edit_recording();
-                        self.cmp = None;
-                        self.overlay = None;
-                        self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
-                    } else {
+                    if is_insert {
+                        self.leave_insert_mode();
+                    } else if is_visual {
                         self.mode = Mode::Normal;
                         self.active_mut().cursors.collapse_selections();
+                    } else {
+                        if self.active().cursors.is_multi() {
+                            self.saved_multicursors =
+                                Some((self.active_buffer, self.active().cursors.clone()));
+                        }
+                        self.active_mut().cursors.collapse_to_primary();
+                        self.status_message.clear();
+                    }
+                }
+                KeyAction::EnterInsert => {
+                    self.action_enter_insert(trigger, super::normal::InsertEntry::Here);
+                }
+                KeyAction::EnterInsertLineStart => {
+                    self.action_enter_insert(trigger, super::normal::InsertEntry::LineStart);
+                }
+                KeyAction::EnterInsertAfter => {
+                    self.action_enter_insert(trigger, super::normal::InsertEntry::After);
+                }
+                KeyAction::EnterInsertLineEnd => {
+                    self.action_enter_insert(trigger, super::normal::InsertEntry::LineEnd);
+                }
+                KeyAction::OpenLineBelow => {
+                    self.action_enter_insert(trigger, super::normal::InsertEntry::OpenBelow);
+                }
+                KeyAction::OpenLineAbove => {
+                    self.action_enter_insert(trigger, super::normal::InsertEntry::OpenAbove);
+                }
+                KeyAction::EnterReplace => {
+                    if self.guard_modifiable() {
+                        self.mode = Mode::Replace;
+                    }
+                }
+                KeyAction::EnterVisual => {
+                    if self.mode == Mode::Visual {
+                        self.mode = Mode::Normal;
+                        self.active_mut().cursors.collapse_selections();
+                    } else if is_visual {
+                        self.mode = Mode::Visual;
+                    } else {
+                        self.active_mut().cursors.collapse_selections();
+                        self.mode = Mode::Visual;
+                    }
+                }
+                KeyAction::EnterVisualLine => {
+                    if self.mode == Mode::VisualLine {
+                        self.mode = Mode::Normal;
+                        self.active_mut().cursors.collapse_selections();
+                    } else if is_visual {
+                        self.mode = Mode::VisualLine;
+                    } else {
+                        self.active_mut().cursors.collapse_selections();
+                        self.mode = Mode::VisualLine;
+                    }
+                }
+                KeyAction::EnterVisualBlock => {
+                    if self.mode == Mode::VisualBlock {
+                        self.mode = Mode::Normal;
+                        self.active_mut().cursors.collapse_selections();
+                    } else if is_visual {
+                        self.mode = Mode::VisualBlock;
+                    } else {
+                        self.active_mut().cursors.collapse_selections();
+                        self.mode = Mode::VisualBlock;
+                    }
+                }
+                KeyAction::EnterCommand => {
+                    if is_visual {
+                        self.record_visual_marks();
+                        self.mode = Mode::Normal;
+                        self.active_mut().cursors.collapse_selections();
+                        self.cmd_set_input("'<,'>".into());
+                    } else {
+                        self.cmd_clear_input();
+                    }
+                    self.mode = Mode::Command(CmdKind::Ex);
+                }
+                KeyAction::OpenCommandWindow => {
+                    if is_visual {
+                        self.record_visual_marks();
+                        self.mode = Mode::Normal;
+                        self.active_mut().cursors.collapse_selections();
+                        self.open_command_window(Some("'<,'>"));
+                    } else {
+                        self.open_command_window(None);
                     }
                 }
                 KeyAction::SaveIfModified => {
@@ -497,10 +683,32 @@ impl Editor {
                         self.save_active_buffer(None).await;
                     }
                 }
-                KeyAction::Quit => self.execute_ex_command("q").await,
+                KeyAction::Quit => {
+                    if is_insert {
+                        self.active_mut().end_undo_group();
+                        self.mode = Mode::Normal;
+                    }
+                    self.execute_ex_command("q").await;
+                }
                 KeyAction::Undo => {
                     if !self.active_mut().undo() {
                         self.status_message = "Already at oldest change".into();
+                    } else {
+                        self.resync_after_undo();
+                    }
+                }
+                KeyAction::UndoEarlier => {
+                    let count = self.take_count();
+                    if !self.active_mut().earlier(count) {
+                        self.status_message = "Already at oldest state".into();
+                    } else {
+                        self.resync_after_undo();
+                    }
+                }
+                KeyAction::UndoLater => {
+                    let count = self.take_count();
+                    if !self.active_mut().later(count) {
+                        self.status_message = "Already at newest state".into();
                     } else {
                         self.resync_after_undo();
                     }
@@ -512,50 +720,266 @@ impl Editor {
                         self.resync_after_undo();
                     }
                 }
-                KeyAction::MoveLeft => {
-                    if is_visual {
-                        self.move_visual_heads(|rope, c| motion::move_left(rope, c.head, 1));
-                    } else {
-                        self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
+                KeyAction::RepeatLastEdit => {
+                    let count = self.take_count();
+                    for _ in 0..count {
+                        self.replay_dot_repeat().await;
                     }
                 }
-                KeyAction::MoveRight => {
+                KeyAction::MoveLeft => {
+                    let count = self.take_count();
+                    if is_insert {
+                        self.active_mut().break_undo_group();
+                    }
                     if is_visual {
                         self.move_visual_heads(|rope, c| {
-                            motion::move_right(rope, c.head, 1, false)
+                            c.sticky_col = None;
+                            motion::move_left(rope, c.head, count)
                         });
                     } else {
                         self.move_all_cursors(|rope, c| {
-                            motion::move_right(rope, c.head, 1, is_insert)
+                            c.sticky_col = None;
+                            motion::move_left(rope, c.head, count)
+                        });
+                    }
+                }
+                KeyAction::MoveRight => {
+                    let count = self.take_count();
+                    if is_insert {
+                        self.active_mut().break_undo_group();
+                    }
+                    if is_visual {
+                        self.move_visual_heads(|rope, c| {
+                            c.sticky_col = None;
+                            motion::move_right(rope, c.head, count, false)
+                        });
+                    } else {
+                        self.move_all_cursors(|rope, c| {
+                            c.sticky_col = None;
+                            motion::move_right(rope, c.head, count, is_insert)
                         });
                     }
                 }
                 KeyAction::MoveUp => {
-                    self.move_vertical(false, 1, is_visual, is_insert && !is_visual, true);
+                    let count = self.take_count();
+                    if is_insert {
+                        self.active_mut().break_undo_group();
+                    }
+                    self.move_vertical(false, count, is_visual, is_insert && !is_visual, true);
                 }
                 KeyAction::MoveDown => {
-                    self.move_vertical(true, 1, is_visual, is_insert && !is_visual, true);
+                    let count = self.take_count();
+                    if is_insert {
+                        self.active_mut().break_undo_group();
+                    }
+                    self.move_vertical(true, count, is_visual, is_insert && !is_visual, true);
                 }
-                KeyAction::MoveWordForward => {
-                    if is_visual {
-                        self.move_visual_heads(|rope, c| {
-                            motion::move_word_forward(rope, c.head, 1, false)
-                        });
+                KeyAction::MoveLeftOrMulticursorPrev => {
+                    if self.active().cursors.is_multi() {
+                        self.multicursor_cycle_primary(-1);
                     } else {
+                        let count = self.take_count();
                         self.move_all_cursors(|rope, c| {
-                            motion::move_word_forward(rope, c.head, 1, false)
+                            c.sticky_col = None;
+                            motion::move_left(rope, c.head, count)
                         });
                     }
                 }
-                KeyAction::MoveWordBackward => {
-                    if is_visual {
-                        self.move_visual_heads(|rope, c| {
-                            motion::move_word_backward(rope, c.head, 1, false)
+                KeyAction::MoveRightOrMulticursorNext => {
+                    if self.active().cursors.is_multi() {
+                        self.multicursor_cycle_primary(1);
+                    } else {
+                        let count = self.take_count();
+                        self.move_all_cursors(|rope, c| {
+                            c.sticky_col = None;
+                            motion::move_right(rope, c.head, count, false)
+                        });
+                    }
+                }
+                KeyAction::MoveUpOrMulticursorAbove => {
+                    if self.active().cursors.is_multi() {
+                        self.multicursor_add_vertical(-1);
+                    } else {
+                        let count = self.take_count();
+                        self.move_vertical(false, count, false, false, true);
+                    }
+                }
+                KeyAction::MoveDownOrMulticursorBelow => {
+                    if self.active().cursors.is_multi() {
+                        self.multicursor_add_vertical(1);
+                    } else {
+                        let count = self.take_count();
+                        self.move_vertical(true, count, false, false, true);
+                    }
+                }
+                KeyAction::MoveWordForward => {
+                    let count = self.take_count();
+                    if is_insert {
+                        self.active_mut().break_undo_group();
+                        self.move_all_cursors(|rope, c| {
+                            motion::move_word_forward(rope, c.head, count, false)
                         });
                     } else {
+                        let spider = self.config.spider.enabled;
+                        let opts = self.config.spider.to_options();
+                        let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                            c.sticky_col = None;
+                            if spider {
+                                motion::spider_move_w(rope, c.head, count, opts)
+                            } else {
+                                motion::move_word_forward(rope, c.head, count, false)
+                            }
+                        };
+                        if is_visual {
+                            self.move_visual_heads(f);
+                        } else {
+                            self.move_all_cursors(f);
+                        }
+                    }
+                }
+                KeyAction::MoveWordEnd => {
+                    let count = self.take_count();
+                    let spider = self.config.spider.enabled;
+                    let opts = self.config.spider.to_options();
+                    let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        let target = if spider {
+                            motion::spider_move_e(rope, c.head, count, opts)
+                        } else {
+                            motion::move_word_end(rope, c.head, count, false)
+                        };
+                        if is_visual {
+                            target
+                        } else {
+                            Self::oil_adjust_word_end_forward(
+                                rope,
+                                is_oil,
+                                target,
+                                false,
+                                spider.then_some(opts),
+                            )
+                        }
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::MoveWordBackward => {
+                    let count = self.take_count();
+                    if is_insert {
+                        self.active_mut().break_undo_group();
                         self.move_all_cursors(|rope, c| {
-                            motion::move_word_backward(rope, c.head, 1, false)
+                            motion::move_word_backward(rope, c.head, count, false)
                         });
+                    } else {
+                        let spider = self.config.spider.enabled;
+                        let opts = self.config.spider.to_options();
+                        let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
+                        let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                            c.sticky_col = None;
+                            let start = if is_visual {
+                                c.head
+                            } else {
+                                Self::oil_backward_word_start(rope, is_oil, c.head)
+                            };
+                            if spider {
+                                motion::spider_move_b(rope, start, count, opts)
+                            } else {
+                                motion::move_word_backward(rope, start, count, false)
+                            }
+                        };
+                        if is_visual {
+                            self.move_visual_heads(f);
+                        } else {
+                            self.move_all_cursors(f);
+                        }
+                    }
+                }
+                KeyAction::MoveWordEndBackward => {
+                    let count = self.take_count();
+                    let spider = self.config.spider.enabled;
+                    let opts = self.config.spider.to_options();
+                    let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        let start = if is_visual {
+                            c.head
+                        } else {
+                            Self::oil_backward_word_start(rope, is_oil, c.head)
+                        };
+                        if spider {
+                            motion::spider_move_ge(rope, start, count, opts)
+                        } else {
+                            motion::move_word_end_backward(rope, start, count, false)
+                        }
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::MoveBigWordForward => {
+                    let count = self.take_count();
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        motion::move_word_forward(rope, c.head, count, true)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::MoveBigWordEnd => {
+                    let count = self.take_count();
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        motion::move_word_end(rope, c.head, count, true)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::MoveBigWordBackward => {
+                    let count = self.take_count();
+                    let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        let start = if is_visual {
+                            c.head
+                        } else {
+                            Self::oil_backward_word_start(rope, is_oil, c.head)
+                        };
+                        motion::move_word_backward(rope, start, count, true)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::MoveBigWordEndBackward => {
+                    let count = self.take_count();
+                    let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        let start = if is_visual {
+                            c.head
+                        } else {
+                            Self::oil_backward_word_start(rope, is_oil, c.head)
+                        };
+                        motion::move_word_end_backward(rope, start, count, true)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
                     }
                 }
                 KeyAction::SpiderW => {
@@ -606,21 +1030,36 @@ impl Editor {
                         });
                     }
                 }
-                KeyAction::HopWord => self.start_hop_word(is_visual),
-                KeyAction::HopChar1 => {
-                    self.pending = Pending::HopChar1 {
-                        for_visual: is_visual,
-                    };
-                    self.status_message = "Hop char: ".into();
+                KeyAction::HopWord => {
+                    if self.config.hop.enabled {
+                        self.start_hop_word(is_visual);
+                    }
                 }
-                KeyAction::HopLine => self.start_hop_lines(is_visual),
+                KeyAction::HopChar1 => {
+                    if self.config.hop.enabled {
+                        self.pending = Pending::HopChar1 {
+                            for_visual: is_visual,
+                        };
+                        self.status_message = "Hop char: ".into();
+                    }
+                }
+                KeyAction::HopLine => {
+                    if self.config.hop.enabled {
+                        self.start_hop_lines(is_visual);
+                    }
+                }
                 KeyAction::HopPattern => {
-                    self.cmd_clear_input();
-                    self.mode = Mode::Command(CmdKind::HopPattern {
-                        for_visual: is_visual,
-                    });
+                    if self.config.hop.enabled {
+                        self.cmd_clear_input();
+                        self.mode = Mode::Command(CmdKind::HopPattern {
+                            for_visual: is_visual,
+                        });
+                    }
                 }
                 KeyAction::GotoLineStart => {
+                    if is_insert {
+                        self.active_mut().break_undo_group();
+                    }
                     let f = |rope: &ropey::Rope, c: &mut Cursor| {
                         c.sticky_col = None;
                         let l = rope.char_to_line(c.head.min(rope.len_chars()));
@@ -645,6 +1084,9 @@ impl Editor {
                     }
                 }
                 KeyAction::GotoLineEnd => {
+                    if is_insert {
+                        self.active_mut().break_undo_group();
+                    }
                     let f = |rope: &ropey::Rope, c: &mut Cursor| {
                         c.sticky_col = None;
                         let l = rope.char_to_line(c.head.min(rope.len_chars()));
@@ -656,17 +1098,294 @@ impl Editor {
                         self.move_all_cursors(f);
                     }
                 }
+                KeyAction::GotoLastNonBlank => {
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                        motion::line_last_non_blank(rope, l)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::GotoFirstLine => self.action_goto_first_line(is_visual),
+                KeyAction::GotoLastLine => self.action_goto_last_line(is_visual),
                 KeyAction::MatchBracket => {
                     self.move_cursors_to_matching_bracket(is_visual);
+                }
+                KeyAction::MoveParagraphNext => {
+                    let count = self.take_count();
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        motion::move_paragraph(rope, c.head, true, count)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
+                }
+                KeyAction::MoveParagraphPrev => {
+                    let count = self.take_count();
+                    let f = |rope: &ropey::Rope, c: &mut Cursor| {
+                        c.sticky_col = None;
+                        motion::move_paragraph(rope, c.head, false, count)
+                    };
+                    if is_visual {
+                        self.move_visual_heads(f);
+                    } else {
+                        self.move_all_cursors(f);
+                    }
                 }
                 KeyAction::HalfPageUp => self.half_page_scroll(false, is_visual),
                 KeyAction::HalfPageDown => self.half_page_scroll(true, is_visual),
                 KeyAction::CenterCursor => self.scroll_cursor_viewport(0),
+                KeyAction::ScrollCursorTop => self.scroll_cursor_viewport(-1),
+                KeyAction::ScrollCursorBottom => self.scroll_cursor_viewport(1),
+                KeyAction::FindCharForward => {
+                    self.pending = Pending::FindChar {
+                        forward: true,
+                        till: false,
+                    };
+                }
+                KeyAction::FindCharBackward => {
+                    self.pending = Pending::FindChar {
+                        forward: false,
+                        till: false,
+                    };
+                }
+                KeyAction::TillCharForward => {
+                    self.pending = Pending::FindChar {
+                        forward: true,
+                        till: true,
+                    };
+                }
+                KeyAction::TillCharBackward => {
+                    self.pending = Pending::FindChar {
+                        forward: false,
+                        till: true,
+                    };
+                }
+                KeyAction::RepeatFindChar => self.action_repeat_find_char(false, is_visual),
+                KeyAction::RepeatFindCharReverse => self.action_repeat_find_char(true, is_visual),
                 KeyAction::JumpBack => self.jump_back(),
                 KeyAction::JumpForward => self.jump_forward(),
                 KeyAction::BufferPrev => self.buffer_prev(),
                 KeyAction::BufferNext => self.buffer_next(),
                 KeyAction::OpenFileUnderCursor => self.open_file_under_cursor().await,
+                KeyAction::SearchForward => {
+                    self.cmd_clear_input();
+                    self.begin_incsearch();
+                    self.mode = Mode::Command(CmdKind::SearchForward);
+                }
+                KeyAction::SearchBackward => {
+                    self.cmd_clear_input();
+                    self.begin_incsearch();
+                    self.mode = Mode::Command(CmdKind::SearchBackward);
+                }
+                KeyAction::SearchNext => {
+                    let count = self.take_count();
+                    for _ in 0..count {
+                        self.search_next(true);
+                    }
+                }
+                KeyAction::SearchPrev => {
+                    let count = self.take_count();
+                    for _ in 0..count {
+                        self.search_next(false);
+                    }
+                }
+                KeyAction::SearchWordForward => self.search_word_under_cursor(true),
+                KeyAction::SearchWordBackward => self.search_word_under_cursor(false),
+                KeyAction::FoldToggle => self.toggle_fold_at_cursor(),
+                KeyAction::FoldClose => self.close_fold_at_cursor(),
+                KeyAction::FoldOpen => self.open_fold_at_cursor(),
+                KeyAction::FoldCloseAll => self.close_all_folds(),
+                KeyAction::FoldOpenAll => self.open_all_folds(),
+                KeyAction::DeleteChar => self.action_delete_char(true),
+                KeyAction::DeleteCharBackward => self.action_delete_char(false),
+                KeyAction::DeleteToEol => {
+                    let count = self.take_count();
+                    self.apply_operator_to_eol(Operator::Delete, count);
+                }
+                KeyAction::ChangeToEol => {
+                    let count = self.take_count();
+                    self.apply_operator_to_eol(Operator::Change, count);
+                }
+                KeyAction::YankToEol => {
+                    let count = self.take_count();
+                    self.apply_operator_to_eol(Operator::Yank, count);
+                }
+                KeyAction::SubstituteLine => {
+                    let count = self.take_count();
+                    self.apply_linewise_operator(Operator::Change, count);
+                }
+                KeyAction::ReplaceChar => self.pending = Pending::ReplaceChar,
+                KeyAction::PasteAfter => {
+                    let count = self.take_count();
+                    self.paste(true, count);
+                }
+                KeyAction::PasteBefore => {
+                    let count = self.take_count();
+                    self.paste(false, count);
+                }
+                KeyAction::JoinLines => {
+                    if is_visual {
+                        self.visual_join_lines(true);
+                    } else {
+                        let count = self.count.take().unwrap_or(1);
+                        self.record_join_dot_repeat(count, true);
+                        self.join_lines(count, true);
+                    }
+                }
+                KeyAction::JoinLinesNoSpace => {
+                    if is_visual {
+                        self.visual_join_lines(false);
+                    } else {
+                        let count = self.count.take().unwrap_or(1);
+                        self.record_join_dot_repeat(count, false);
+                        self.join_lines(count, false);
+                    }
+                }
+                KeyAction::ToggleCharCase => self.action_toggle_char_case(),
+                KeyAction::IncrementNumber => {
+                    self.increment_numbers(1, false);
+                }
+                KeyAction::DecrementNumber => {
+                    self.increment_numbers(-1, false);
+                }
+                KeyAction::IncrementNumbersSequential => {
+                    self.increment_numbers(1, true);
+                }
+                KeyAction::DecrementNumbersSequential => {
+                    self.increment_numbers(-1, true);
+                }
+                KeyAction::SelectRegister => self.pending = Pending::Register,
+                KeyAction::OperatorDelete => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Delete,
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorChange => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Change,
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorYank => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Yank,
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorIndent => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Indent,
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorOutdent => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Outdent,
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorAutoIndent => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::AutoIndent,
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorComment => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Comment,
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorLowercase => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Case(motion::CaseOp::Lower),
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorUppercase => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Case(motion::CaseOp::Upper),
+                        op_count,
+                    };
+                }
+                KeyAction::OperatorToggleCase => {
+                    let op_count = self.count.take();
+                    self.pending = Pending::Operator {
+                        op: Operator::Case(motion::CaseOp::Toggle),
+                        op_count,
+                    };
+                }
+                KeyAction::VisualSwapAnchor => {
+                    for c in self.active_mut().cursors.cursors_mut() {
+                        std::mem::swap(&mut c.anchor, &mut c.head);
+                    }
+                }
+                KeyAction::VisualDelete => self.apply_visual_operator(Operator::Delete),
+                KeyAction::VisualChange => self.apply_visual_operator(Operator::Change),
+                KeyAction::VisualYank => self.apply_visual_operator(Operator::Yank),
+                KeyAction::VisualPaste => self.visual_paste_no_yank(),
+                KeyAction::VisualIndent => {
+                    let count = self.take_count();
+                    self.apply_visual_indent(true, count);
+                }
+                KeyAction::VisualOutdent => {
+                    let count = self.take_count();
+                    self.apply_visual_indent(false, count);
+                }
+                KeyAction::VisualAutoIndent => {
+                    let ranges = self.visual_selected_line_ranges();
+                    self.apply_auto_indent_line_ranges(ranges);
+                    self.mode = Mode::Normal;
+                    self.active_mut().cursors.collapse_selections();
+                }
+                KeyAction::VisualComment => self.apply_visual_comment(),
+                KeyAction::VisualLowercase => self.apply_visual_case(motion::CaseOp::Lower),
+                KeyAction::VisualUppercase => self.apply_visual_case(motion::CaseOp::Upper),
+                KeyAction::VisualToggleCase => self.apply_visual_case(motion::CaseOp::Toggle),
+                KeyAction::VisualTextObjInner => self.pending = Pending::VisualTextObj(true),
+                KeyAction::VisualTextObjAround => self.pending = Pending::VisualTextObj(false),
+                KeyAction::VisualInsertStart => {
+                    if self.mode == Mode::VisualBlock {
+                        self.spawn_visual_block_cursors(false);
+                        self.mode = Mode::Insert;
+                        self.active_mut().begin_undo_group();
+                    } else {
+                        self.multicursor_visual_insert(false);
+                    }
+                }
+                KeyAction::VisualInsertEnd => {
+                    if self.mode == Mode::VisualBlock {
+                        self.spawn_visual_block_cursors(true);
+                        self.mode = Mode::Insert;
+                        self.active_mut().begin_undo_group();
+                    } else {
+                        self.multicursor_visual_insert(true);
+                    }
+                }
+                KeyAction::InsertNewline => self.insert_newline_at_cursors("autopair enter"),
+                KeyAction::InsertBackspace => self.insert_backspace_at_cursors().await,
+                KeyAction::InsertDelete => self.insert_delete_at_cursors().await,
+                KeyAction::InsertTab => self.insert_tab_at_cursors(),
+                KeyAction::InsertTriggerCompletion => self.trigger_cmp(true).await,
+                KeyAction::InsertBreakUndoGroup => self.active_mut().break_undo_group(),
                 KeyAction::DeleteWordBackward => self.delete_word_backward_insert(),
                 KeyAction::DeleteWordForward => self.delete_word_forward_insert(),
                 KeyAction::VisualPasteNoYank => self.visual_paste_no_yank(),
@@ -897,28 +1616,74 @@ impl Editor {
                 KeyAction::WindowPrev => self.window_focus_prev(),
                 KeyAction::WindowEqualize => self.window_equalize(),
                 KeyAction::WindowSwap => self.window_swap(),
+                KeyAction::WindowHeightIncrease => {
+                    self.window_resize(SplitDirection::Horizontal, 0.05);
+                }
+                KeyAction::WindowHeightDecrease => {
+                    self.window_resize(SplitDirection::Horizontal, -0.05);
+                }
+                KeyAction::WindowWidthIncrease => {
+                    self.window_resize(SplitDirection::Vertical, 0.05);
+                }
+                KeyAction::WindowWidthDecrease => {
+                    self.window_resize(SplitDirection::Vertical, -0.05);
+                }
                 KeyAction::SurroundNormal => {
-                    self.pending = Pending::SurroundAddMotion { linewise: false };
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundAddMotion { linewise: false };
+                    }
                 }
                 KeyAction::SurroundNormalCur => {
-                    let ranges = self.surround_current_line_ranges();
-                    self.pending = Pending::SurroundAddChar {
-                        ranges,
-                        linewise: false,
-                    };
+                    if self.config.surround.enabled {
+                        let ranges = self.surround_current_line_ranges();
+                        self.pending = Pending::SurroundAddChar {
+                            ranges,
+                            linewise: false,
+                        };
+                    }
                 }
                 KeyAction::SurroundNormalLine => {
-                    self.pending = Pending::SurroundAddMotion { linewise: true };
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundAddMotion { linewise: true };
+                    }
                 }
                 KeyAction::SurroundNormalCurLine => {
-                    let ranges = self.surround_current_line_ranges();
-                    self.pending = Pending::SurroundAddChar {
-                        ranges,
-                        linewise: true,
-                    };
+                    if self.config.surround.enabled {
+                        let ranges = self.surround_current_line_ranges();
+                        self.pending = Pending::SurroundAddChar {
+                            ranges,
+                            linewise: true,
+                        };
+                    }
                 }
                 KeyAction::SurroundDelete => {
-                    self.pending = Pending::SurroundDelete;
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundDelete;
+                    }
+                }
+                KeyAction::JumpTextObjectNextStart(cap) => {
+                    self.jump_ts_text_object(&cap, true, false, is_visual);
+                }
+                KeyAction::JumpTextObjectNextEnd(cap) => {
+                    self.jump_ts_text_object(&cap, true, true, is_visual);
+                }
+                KeyAction::JumpTextObjectPrevStart(cap) => {
+                    self.jump_ts_text_object(&cap, false, false, is_visual);
+                }
+                KeyAction::JumpTextObjectPrevEnd(cap) => {
+                    self.jump_ts_text_object(&cap, false, true, is_visual);
+                }
+                KeyAction::NextTag => self.jump_tag(true, is_visual),
+                KeyAction::PrevTag => self.jump_tag(false, is_visual),
+                KeyAction::NextGitHunkOrClass => {
+                    if !self.jump_git_hunk(true) {
+                        self.jump_ts_text_object("class.outer", true, false, is_visual);
+                    }
+                }
+                KeyAction::PrevGitHunkOrClass => {
+                    if !self.jump_git_hunk(false) {
+                        self.jump_ts_text_object("class.outer", false, false, is_visual);
+                    }
                 }
                 KeyAction::SwapTextObjectNext(cap) => {
                     self.swap_ts_text_object(&cap, true);
@@ -927,22 +1692,34 @@ impl Editor {
                     self.swap_ts_text_object(&cap, false);
                 }
                 KeyAction::SurroundChange => {
-                    self.pending = Pending::SurroundChangeTarget { linewise: false };
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundChangeTarget { linewise: false };
+                    }
                 }
                 KeyAction::SurroundChangeLine => {
-                    self.pending = Pending::SurroundChangeTarget { linewise: true };
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundChangeTarget { linewise: true };
+                    }
                 }
                 KeyAction::SurroundVisual => {
-                    self.pending = Pending::SurroundVisual { linewise: false };
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundVisual { linewise: false };
+                    }
                 }
                 KeyAction::SurroundVisualLine => {
-                    self.pending = Pending::SurroundVisual { linewise: true };
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundVisual { linewise: true };
+                    }
                 }
                 KeyAction::SurroundInsert => {
-                    self.pending = Pending::SurroundInsert { linewise: false };
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundInsert { linewise: false };
+                    }
                 }
                 KeyAction::SurroundInsertLine => {
-                    self.pending = Pending::SurroundInsert { linewise: true };
+                    if self.config.surround.enabled {
+                        self.pending = Pending::SurroundInsert { linewise: true };
+                    }
                 }
             }
         })

@@ -1173,15 +1173,28 @@ pub struct WhichKeyConfig {
     pub preset: String,
     /// Border style: `"rounded"` | `"plain"` | `"double"` | `"none"`.
     pub border: String,
+    /// Group labels shown in which-key popups for key prefixes (e.g. `"<leader>s" = "Search"`).
+    pub groups: HashMap<String, String>,
 }
 
 impl Default for WhichKeyConfig {
     fn default() -> Self {
+        let groups = crate::defaults::bundled_default_settings_table()
+            .get("which_key")
+            .and_then(|v| v.get("groups"))
+            .and_then(|v| v.as_table())
+            .map(|tbl| {
+                tbl.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             enabled: true,
             delay_ms: 200,
             preset: "helix".to_string(),
             border: "rounded".to_string(),
+            groups,
         }
     }
 }
@@ -2147,14 +2160,25 @@ impl EditorConfig {
 
     /// Parses `config.toml` supporting both flat fields and Helix-style `[editor]` + `[keys.*]`.
     pub fn from_toml_str(s: &str) -> anyhow::Result<Self> {
-        let mut cfg: Self = toml::from_str(s)?;
-        cfg.apply_editor_overrides();
-        Ok(cfg)
+        let overlay: toml::Table = toml::from_str(s)?;
+        Self::from_toml_table(overlay)
     }
 
-    /// Deserializes an `EditorConfig` from a merged `toml::Table`.
+    /// Deserializes an `EditorConfig` from a merged `toml::Table`, overlaying user settings
+    /// on top of the bundled `defaults/` settings table.
     fn from_toml_table(table: toml::Table) -> anyhow::Result<Self> {
-        let mut cfg: Self = toml::Value::Table(table).try_into()?;
+        let mut base = crate::defaults::bundled_default_settings_table().clone();
+        if table.contains_key("virtual_text")
+            && !table
+                .get("editor")
+                .and_then(|v| v.as_table())
+                .is_some_and(|e| e.contains_key("virtual_text"))
+            && let Some(toml::Value::Table(ed)) = base.get_mut("editor")
+        {
+            ed.remove("virtual_text");
+        }
+        merge_toml_tables(&mut base, table);
+        let mut cfg: Self = toml::Value::Table(base).try_into()?;
         cfg.apply_editor_overrides();
         Ok(cfg)
     }
@@ -2523,9 +2547,9 @@ enabled = false
 
     #[test]
     fn runtime_config_toml_parses_cleanly() {
-        let example_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/config");
-        let path = example_root.join("config.toml");
-        let cfg = EditorConfig::from_file(&path).expect("examples/config/config.toml must parse");
+        let defaults_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        let path = defaults_root.join("config.toml");
+        let cfg = EditorConfig::from_file(&path).expect("defaults/config.toml must parse");
         let defaults = EditorConfig::default();
 
         // Drop-in defaults: no machine-specific or Neovim/Mason paths configured
@@ -2561,36 +2585,27 @@ enabled = false
         assert_eq!(cfg.indent, defaults.indent);
         assert!(cfg.surround.char_aliases().contains_key(&'j'));
 
-        // All built-in default LSP servers and formatters are represented in example config
+        // All built-in default LSP servers and formatters are represented in bundled defaults
         for lang in LspConfig::default_servers().keys() {
             assert!(
                 cfg.lsp.servers.contains_key(lang),
-                "examples/config/config/lsp.toml missing default server for '{lang}'"
+                "defaults/config/lsp.toml missing default server for '{lang}'"
             );
         }
         for lang in FormatConfig::default_formatters().keys() {
             assert!(
                 cfg.format.formatters.contains_key(lang),
-                "examples/config/config/format.toml missing default formatter for '{lang}'"
+                "defaults/config/format.toml missing default formatter for '{lang}'"
             );
         }
 
-        // Every keybinding entry in examples/config/config/keymaps.toml parses cleanly
+        // Every keybinding entry in defaults/config/keymaps.toml parses cleanly
         assert!(cfg.keys.normal.contains_key("H"));
-        for (mode_name, tbl) in [
-            ("keys.normal", &cfg.keys.normal),
-            ("keys.insert", &cfg.keys.insert),
-            ("keys.visual", &cfg.keys.visual),
-            ("keys.oil", &cfg.keys.oil),
-            ("keys.undotree", &cfg.keys.undotree),
-            ("keys.fugitive", &cfg.keys.fugitive),
-            ("keys.quickfix", &cfg.keys.quickfix),
-            ("keys.finder", &cfg.keys.finder),
-        ] {
+        for (mode_name, tbl) in cfg.keys.all_sections() {
             assert_all_keymaps_valid(tbl, cfg.leader, mode_name);
         }
 
-        // Ensure no personal/machine-specific references remain anywhere in examples/config/
+        // Ensure no personal/machine-specific references remain anywhere in defaults/
         let forbidden = [
             "~/.configs",
             "/home/",
@@ -2602,7 +2617,7 @@ enabled = false
             "restack",
         ];
         let mut toml_files = vec![path];
-        for entry in std::fs::read_dir(example_root.join("config")).unwrap() {
+        for entry in std::fs::read_dir(defaults_root.join("config")).unwrap() {
             let p = entry.unwrap().path();
             if p.extension().and_then(|s| s.to_str()) == Some("toml") {
                 toml_files.push(p);

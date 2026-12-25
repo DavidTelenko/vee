@@ -11,6 +11,7 @@
 - [x] chore(config): rename `languages` key to `ensure_installed` in `[treesitter]` and `[spell]` and remove obvious/redundant comments from `examples/config/` and local `~/.config/vee/` configs.
 - [x] chore(config): remove alpha backwards-compatibility aliases and unused forwarding shims (`languages` serde aliases, `[keys.select]` alias, `"nvim_lsp"` cmp source alias, `ensure_starter_spell_dictionaries`).
 - [x] refactor(editor): split monolithic `editor.rs` (~32k lines) into cohesive modular architecture under `crates/vee-editor/src/editor/` (20 domain submodules + 8 thematic test modules, all under 2k lines).
+- [x] refactor(core): eliminate all hardcoded keybindings from editor source code (`normal.rs`, `visual.rs`, `insert.rs`, `special_buffer.rs`, `keymap.rs`, `which_key.rs`), replace `examples/config/` with bundled `defaults/` config as the single source of truth, and make `which-key` automatically discover actual configured keys and groups from the resolved keymap tries.
 
 ## Core
 

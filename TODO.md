@@ -36,7 +36,6 @@
 
 ### Platform health
 
-- [!] refactor(core): ensure _none of the keybindings_ are hardcoded in editor source code, it only reads config and maps them from there. Config should be the only source of truth. Defaults should be provided in bundled "default" config, so instead of `examples/config` we get a clean defaults. This task also includes proper handling of the whichkey feature, each key must be discoverable automatically by the feature and display actual keys in the popup.
 - [!] refactor: clean the repository code, eliminate duplication, dead code, simplify comments, remove all tech debt where possible, if something is too complicated just for the sake of it - simplify it.
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.
 

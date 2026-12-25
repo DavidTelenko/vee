@@ -198,25 +198,12 @@ pub enum Pending {
         till: bool,
     },
     VisualTextObj(bool), // inner = true
-    G,
-    Z,
-    Q,
     FindChar {
         forward: bool,
         till: bool,
     },
     ReplaceChar,
     Register,
-    Leader,
-    LeaderSearch,
-    LeaderGit,
-    LeaderRefactor,
-    LeaderFile,
-    LeaderGrapple,
-    LeaderArchive,
-    BracketNext,
-    BracketPrev,
-    HopPrefix,
     HopChar1 {
         for_visual: bool,
     },
@@ -243,11 +230,9 @@ pub enum Pending {
     SurroundVisual {
         linewise: bool,
     },
-    InsertCtrlG,
     SurroundInsert {
         linewise: bool,
     },
-    CtrlW,
 }
 
 /// A single jump target in an active `hop.nvim` session.
@@ -460,9 +445,11 @@ pub struct Editor {
     pub should_restart: bool,
     pub restart_args: Vec<String>,
     pub theme: Theme,
+    pub default_keymaps: Keymaps,
     pub keymaps: Keymaps,
     pub special_buffers: SpecialBufferRegistry,
     pub(crate) pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
+    pub(super) last_action_trigger: Option<KeyEvent>,
     pub(crate) pending_since: Option<std::time::Instant>,
     pub overlay: Option<Overlay>,
     pub cursor_popup: Option<CursorPopupState>,
@@ -641,8 +628,9 @@ impl Editor {
         };
 
         let theme = crate::config::load_theme(&config.theme);
+        let default_keymaps = crate::defaults::bundled_default_keys().compile(config.leader);
         let keymaps = config.keys.compile(config.leader);
-        let special_buffers = SpecialBufferRegistry::new(config.leader);
+        let special_buffers = SpecialBufferRegistry::from_keymaps(&default_keymaps);
         let saved_line_numbers = config.show_line_numbers;
         let saved_signcolumn = config.show_signcolumn;
         let saved_listchars_enabled = config.listchars.enabled;
@@ -688,9 +676,11 @@ impl Editor {
             should_restart: false,
             restart_args: Vec::new(),
             theme,
+            default_keymaps,
             keymaps,
             special_buffers,
             pending_custom_keys: Vec::new(),
+            last_action_trigger: None,
             pending_since: None,
             overlay: None,
             cursor_popup: None,

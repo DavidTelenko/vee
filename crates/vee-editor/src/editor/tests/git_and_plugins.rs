@@ -68,7 +68,7 @@ async fn e2e_simultaneous_multicursor_and_nonlinear_undotree() {
 async fn e2e_spider_hop_and_zen_signcolumn() {
     let dir = tempdir().unwrap();
     let runtime_cfg_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/config/config.toml");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/config.toml");
     let mut cfg = EditorConfig::from_file(&runtime_cfg_path).unwrap();
     cfg.enable_lsp = false;
     assert!(cfg.spider.enabled);
@@ -892,13 +892,94 @@ async fn e2e_nvim_surround_add_delete_change_visual_insert_and_keybinds() {
     .await;
     assert_eq!(ed.active().text(), "(x)");
 
-    // 9. Verify reference `examples/config/config.toml` parses cleanly with surround keybindings & aliases
-    let ref_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/config/config.toml");
-    let parsed =
-        EditorConfig::from_file(&ref_path).expect("examples/config/config.toml must parse");
+    // 9. Verify bundled `defaults/config.toml` parses cleanly with surround keybindings & aliases
+    let ref_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/config.toml");
+    let parsed = EditorConfig::from_file(&ref_path).expect("defaults/config.toml must parse");
     assert!(parsed.surround.enabled);
     assert!(parsed.surround.char_aliases().contains_key(&'j'));
+}
+
+#[tokio::test]
+async fn config_driven_keybindings_and_automatic_which_key_discovery() {
+    let dir = tempdir().unwrap();
+    let toml_cfg = r#"
+[which_key]
+enabled = true
+delay_ms = 0
+
+[which_key.groups]
+"<leader>m" = "Custom Menu"
+
+[keys.normal]
+j = "no_op"
+"<leader>sf" = "no_op"
+"<leader>sk" = "find_files"
+"<leader>ma" = "save_if_modified"
+"#;
+    let mut cfg = EditorConfig::from_toml_str(toml_cfg).unwrap();
+    cfg.enable_lsp = false;
+
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    let id = ed.create_buffer(BufferKind::Scratch("wk".into()), "line1\nline2\nline3\n");
+    ed.switch_buffer(id);
+
+    // 1. Disabling `j` via `"no_op"` proves there is NO hardcoded fallback in normal.rs
+    send_keys(&mut ed, &[key('j')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        0,
+        "unbound/no_op 'j' must not fall back to hardcoded movement"
+    );
+
+    // 2. Which-key automatically discovers actual bound keys under `<leader>s`:
+    //    `f` (set to no_op) is hidden, `k` (rebound to find_files) is shown!
+    send_keys(&mut ed, &[key(' '), key('s')]).await;
+    let wk_s = ed
+        .active_which_key()
+        .expect("which-key popup should appear for <leader>s");
+    assert!(wk_s.title.contains("+Search"));
+    assert!(
+        !wk_s.items.iter().any(|it| it.key == "f"),
+        "disabled key 'f' must not appear in which-key"
+    );
+    assert!(
+        wk_s.items
+            .iter()
+            .any(|it| it.key == "k" && it.desc == "Find files"),
+        "rebound key 'k' -> Find files must be automatically discovered by which-key"
+    );
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+    // 3. Custom prefix `<leader>m` automatically shows in `<leader>` with its configured group name
+    send_keys(&mut ed, &[key(' ')]).await;
+    let wk_leader = ed
+        .active_which_key()
+        .expect("which-key popup should appear for <leader>");
+    assert!(
+        wk_leader
+            .items
+            .iter()
+            .any(|it| it.key == "m" && it.is_group && it.desc == "+Custom Menu"),
+        "custom group '<leader>m' must appear in <leader> which-key"
+    );
+    send_keys(&mut ed, &[key('m')]).await;
+    let wk_m = ed
+        .active_which_key()
+        .expect("which-key popup should appear for <leader>m");
+    assert!(wk_m.title.contains("+Custom Menu"));
+    assert!(
+        wk_m.items
+            .iter()
+            .any(|it| it.key == "a" && it.desc == "Save buffer")
+    );
 }
 
 #[tokio::test]

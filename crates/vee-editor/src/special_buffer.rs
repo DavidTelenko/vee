@@ -3,19 +3,19 @@ use std::collections::HashMap;
 use crossterm::event::{KeyCode, KeyModifiers};
 use vee_core::{Buffer, BufferKind, BufferTraits, SpecialBufferType};
 
-use crate::keymap::{FugitiveAction, KeyAction, KeyCombo, KeyTrie};
+use crate::keymap::{KeyCombo, KeyTrie, Keymaps};
 
 /// Trait implemented by special (non-regular) buffer types that provide
-/// behavioral traits and contextual Normal/Visual keymap overlays.
+/// behavioral traits and config-driven contextual Normal/Visual keymap overlays.
 pub trait SpecialBuffer: Send + Sync {
     fn buffer_type(&self) -> SpecialBufferType;
 
     fn traits(&self) -> BufferTraits;
 
-    /// Built-in contextual Normal-mode keymap overlay for this buffer type.
+    /// Default contextual Normal-mode keymap overlay loaded from bundled config.
     fn normal_keymap(&self) -> &KeyTrie;
 
-    /// Built-in contextual Visual-mode keymap overlay for this buffer type.
+    /// Default contextual Visual-mode keymap overlay loaded from bundled config.
     fn visual_keymap(&self) -> &KeyTrie;
 
     /// Dynamic guard allowing a special buffer to yield a key sequence back to
@@ -26,43 +26,21 @@ pub trait SpecialBuffer: Send + Sync {
     }
 }
 
-/// Special buffer descriptor for `oil.nvim` directory buffers (`BufferKind::Oil`).
-pub struct OilSpecialBuffer {
+struct ConfiguredSpecialBuffer {
+    ty: SpecialBufferType,
+    traits: BufferTraits,
     normal: KeyTrie,
     visual: KeyTrie,
+    bypass_oil_multicursor_hl: bool,
 }
 
-impl OilSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        let mut normal = KeyTrie::default();
-        normal.bind("<CR>", leader, KeyAction::OilSelect);
-        normal.bind("l", leader, KeyAction::OilSelect);
-        normal.bind("h", leader, KeyAction::OilParent);
-        normal.bind("-", leader, KeyAction::OilParent);
-        normal.bind("_", leader, KeyAction::OilOpenCwd);
-        normal.bind("~", leader, KeyAction::OilCd);
-        normal.bind("?", leader, KeyAction::OilHelp);
-        normal.bind("g?", leader, KeyAction::OilHelp);
-        normal.bind("g.", leader, KeyAction::OilToggleHidden);
-        normal.bind("gx", leader, KeyAction::OpenExternal);
-        normal.bind("<C-l>", leader, KeyAction::OilRefresh);
-        normal.bind("<C-c>", leader, KeyAction::OilClose);
-        normal.bind("<C-s>", leader, KeyAction::OilSelectVsplit);
-        normal.bind("<C-h>", leader, KeyAction::OilSelectSplit);
-        Self {
-            normal,
-            visual: KeyTrie::default(),
-        }
-    }
-}
-
-impl SpecialBuffer for OilSpecialBuffer {
+impl SpecialBuffer for ConfiguredSpecialBuffer {
     fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::Oil
+        self.ty
     }
 
     fn traits(&self) -> BufferTraits {
-        BufferKind::Oil(Default::default()).traits()
+        self.traits
     }
 
     fn normal_keymap(&self) -> &KeyTrie {
@@ -74,7 +52,8 @@ impl SpecialBuffer for OilSpecialBuffer {
     }
 
     fn should_bypass_key(&self, seq: &[KeyCombo], buf: &Buffer) -> bool {
-        buf.cursors.len() > 1
+        self.bypass_oil_multicursor_hl
+            && buf.cursors.len() > 1
             && matches!(
                 seq,
                 [KeyCombo {
@@ -85,672 +64,136 @@ impl SpecialBuffer for OilSpecialBuffer {
     }
 }
 
-/// Special buffer descriptor for image viewer buffers (`BufferKind::Image`).
-/// Preserves `-` for navigating back to the parent Oil directory.
-pub struct ImageSpecialBuffer {
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl ImageSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        let mut normal = KeyTrie::default();
-        normal.bind("+", leader, KeyAction::ImageZoomIn);
-        normal.bind("=", leader, KeyAction::ImageZoomIn);
-        normal.bind("_", leader, KeyAction::ImageZoomOut);
-        normal.bind("0", leader, KeyAction::ImageZoomReset);
-        normal.bind("r", leader, KeyAction::ImageReload);
-        normal.bind("q", leader, KeyAction::ImageClose);
-        normal.bind("gx", leader, KeyAction::OpenExternal);
-        Self {
-            normal,
-            visual: KeyTrie::default(),
-        }
-    }
-}
-
-impl SpecialBuffer for ImageSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::Image
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::Image(Default::default()).traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-/// Special buffer descriptor for `:Undotree` buffers (`BufferKind::UndoTree`).
-pub struct UndoTreeSpecialBuffer {
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl UndoTreeSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        let mut normal = KeyTrie::default();
-        normal.bind("<CR>", leader, KeyAction::UndoTreeJump);
-        normal.bind("q", leader, KeyAction::UndoTreeClose);
-        Self {
-            normal,
-            visual: KeyTrie::default(),
-        }
-    }
-}
-
-impl SpecialBuffer for UndoTreeSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::UndoTree
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::UndoTree {
-            target: vee_core::BufferId(0),
-        }
-        .traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-/// Special buffer descriptor for `:qopen` / `<leader>q` quickfix list buffers (`BufferKind::Quickfix`).
-pub struct QuickfixSpecialBuffer {
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl QuickfixSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        let mut normal = KeyTrie::default();
-        normal.bind("<CR>", leader, KeyAction::QuickfixSelect);
-        normal.bind("q", leader, KeyAction::QuickfixClose);
-        Self {
-            normal,
-            visual: KeyTrie::default(),
-        }
-    }
-}
-
-impl SpecialBuffer for QuickfixSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::Quickfix
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::Quickfix.traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-/// Special buffer descriptor for `:Git` streaming output splits (`BufferKind::GitOutput`).
-pub struct GitOutputSpecialBuffer {
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl GitOutputSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        let mut normal = KeyTrie::default();
-        normal.bind("q", leader, KeyAction::WindowClose);
-        normal.bind("gq", leader, KeyAction::WindowClose);
-        Self {
-            normal,
-            visual: KeyTrie::default(),
-        }
-    }
-}
-
-impl SpecialBuffer for GitOutputSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::GitOutput
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::GitOutput {
-            title: String::new(),
-            repo_root: Default::default(),
-        }
-        .traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-fn bind_fugitive_commit_and_rebase(normal: &mut KeyTrie, leader: char) {
-    use FugitiveAction as F;
-    // Commit (`c*`)
-    normal.bind("cc", leader, KeyAction::Fugitive(F::Commit));
-    normal.bind("c<CR>", leader, KeyAction::Fugitive(F::Commit));
-    normal.bind("ca", leader, KeyAction::Fugitive(F::CommitAmend));
-    normal.bind("ce", leader, KeyAction::Fugitive(F::CommitAmendNoEdit));
-    normal.bind("cw", leader, KeyAction::Fugitive(F::CommitReword));
-    normal.bind("cW", leader, KeyAction::Fugitive(F::CommitRewordTarget));
-    normal.bind("cf", leader, KeyAction::Fugitive(F::CommitFixup));
-    normal.bind("cF", leader, KeyAction::Fugitive(F::CommitFixupRebase));
-    normal.bind("cs", leader, KeyAction::Fugitive(F::CommitSquash));
-    normal.bind("cS", leader, KeyAction::Fugitive(F::CommitSquashRebase));
-    normal.bind("cn", leader, KeyAction::Fugitive(F::CommitInstantFixup));
-    normal.bind(
-        "c<Space>",
-        leader,
-        KeyAction::CmdlinePrefill("git commit ".into()),
-    );
-    normal.bind("c?", leader, KeyAction::Fugitive(F::HelpCommit));
-
-    // Verbose commit (`cv*`)
-    normal.bind("cvc", leader, KeyAction::Fugitive(F::CommitVerbose));
-    normal.bind("cv<CR>", leader, KeyAction::Fugitive(F::CommitVerbose));
-    normal.bind("cva", leader, KeyAction::Fugitive(F::CommitVerboseAmend));
-    normal.bind(
-        "cv<Space>",
-        leader,
-        KeyAction::CmdlinePrefill("git commit -v ".into()),
-    );
-
-    // Reset-author commit (`cR*`)
-    normal.bind(
-        "cRa",
-        leader,
-        KeyAction::Fugitive(F::CommitResetAuthorAmend),
-    );
-    normal.bind(
-        "cRe",
-        leader,
-        KeyAction::Fugitive(F::CommitResetAuthorNoEdit),
-    );
-    normal.bind(
-        "cRw",
-        leader,
-        KeyAction::Fugitive(F::CommitResetAuthorReword),
-    );
-
-    // Revert (`cr*`)
-    normal.bind("crc", leader, KeyAction::Fugitive(F::RevertCommit));
-    normal.bind("crn", leader, KeyAction::Fugitive(F::RevertCommitNoCommit));
-    normal.bind(
-        "cr<Space>",
-        leader,
-        KeyAction::CmdlinePrefill("git revert ".into()),
-    );
-    normal.bind(
-        "cr<CR>",
-        leader,
-        KeyAction::CmdlinePrefill("git revert ".into()),
-    );
-    normal.bind("cr?", leader, KeyAction::Fugitive(F::HelpRevert));
-
-    // Merge / Branch / Checkout (`cm*`, `cb*`, `co*`)
-    normal.bind(
-        "cm<Space>",
-        leader,
-        KeyAction::CmdlinePrefill("git merge ".into()),
-    );
-    normal.bind(
-        "cm<CR>",
-        leader,
-        KeyAction::CmdlinePrefill("git merge ".into()),
-    );
-    normal.bind("cmt", leader, KeyAction::ExCommand("git mergetool".into()));
-    normal.bind("cm?", leader, KeyAction::Fugitive(F::HelpMerge));
-
-    normal.bind(
-        "cb<Space>",
-        leader,
-        KeyAction::CmdlinePrefill("git branch ".into()),
-    );
-    normal.bind(
-        "cb<CR>",
-        leader,
-        KeyAction::CmdlinePrefill("git branch ".into()),
-    );
-    normal.bind("cb?", leader, KeyAction::Fugitive(F::HelpBranch));
-
-    normal.bind("coo", leader, KeyAction::Fugitive(F::CheckoutCommit));
-    normal.bind(
-        "co<Space>",
-        leader,
-        KeyAction::CmdlinePrefill("git checkout ".into()),
-    );
-    normal.bind(
-        "co<CR>",
-        leader,
-        KeyAction::CmdlinePrefill("git checkout ".into()),
-    );
-    normal.bind("co?", leader, KeyAction::Fugitive(F::HelpBranch));
-
-    // Stash (`cz*`)
-    normal.bind("czz", leader, KeyAction::Fugitive(F::StashPush));
-    normal.bind("czw", leader, KeyAction::Fugitive(F::StashPushWorktree));
-    normal.bind("czA", leader, KeyAction::Fugitive(F::StashPushAll));
-    normal.bind("czp", leader, KeyAction::Fugitive(F::StashPop));
-    normal.bind("cza", leader, KeyAction::Fugitive(F::StashApply));
-    normal.bind("czs", leader, KeyAction::Fugitive(F::StashShow));
-    normal.bind("czd", leader, KeyAction::Fugitive(F::StashDrop));
-    normal.bind(
-        "cz<Space>",
-        leader,
-        KeyAction::CmdlinePrefill("git stash ".into()),
-    );
-    normal.bind("cz?", leader, KeyAction::Fugitive(F::HelpStash));
-
-    // Rebase (`r*`)
-    normal.bind("rr", leader, KeyAction::Fugitive(F::RebaseContinue));
-    normal.bind("rs", leader, KeyAction::Fugitive(F::RebaseSkip));
-    normal.bind("ra", leader, KeyAction::Fugitive(F::RebaseAbort));
-    normal.bind("re", leader, KeyAction::Fugitive(F::RebaseEditTodo));
-    normal.bind("rf", leader, KeyAction::Fugitive(F::RebaseAutosquash));
-    normal.bind("rd", leader, KeyAction::Fugitive(F::RebaseDrop));
-    normal.bind("rk", leader, KeyAction::Fugitive(F::RebaseDrop));
-    normal.bind("rx", leader, KeyAction::Fugitive(F::RebaseDrop));
-    normal.bind("ri", leader, KeyAction::Fugitive(F::RebaseInteractive));
-    normal.bind(
-        "ru",
-        leader,
-        KeyAction::CmdlinePrefill("git rebase -i @{upstream}".into()),
-    );
-    normal.bind(
-        "rp",
-        leader,
-        KeyAction::CmdlinePrefill("git rebase -i @{push}".into()),
-    );
-    normal.bind(
-        "rw",
-        leader,
-        KeyAction::Fugitive(F::RebaseInteractiveReword),
-    );
-    normal.bind(
-        "rm",
-        leader,
-        KeyAction::Fugitive(F::RebaseInteractiveModify),
-    );
-    normal.bind(
-        "r<Space>",
-        leader,
-        KeyAction::CmdlinePrefill("git rebase ".into()),
-    );
-    normal.bind(
-        "r<CR>",
-        leader,
-        KeyAction::CmdlinePrefill("git rebase ".into()),
-    );
-    normal.bind("r?", leader, KeyAction::Fugitive(F::HelpRebase));
-}
-
-/// Special buffer descriptor for `:Git` status buffers (`BufferKind::GitStatus`).
-pub struct FugitiveStatusSpecialBuffer {
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl FugitiveStatusSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        use FugitiveAction as F;
-        let mut normal = KeyTrie::default();
-
-        // Staging / unstaging / discarding
-        normal.bind("s", leader, KeyAction::Fugitive(F::Stage));
-        normal.bind("u", leader, KeyAction::Fugitive(F::Unstage));
-        normal.bind("-", leader, KeyAction::Fugitive(F::ToggleStage));
-        normal.bind("U", leader, KeyAction::Fugitive(F::UnstageAll));
-        normal.bind("X", leader, KeyAction::Fugitive(F::Discard));
-
-        // Inline diffs
-        normal.bind("=", leader, KeyAction::Fugitive(F::InlineDiffToggle));
-        normal.bind(">", leader, KeyAction::Fugitive(F::InlineDiffExpand));
-        normal.bind("<", leader, KeyAction::Fugitive(F::InlineDiffCollapse));
-        normal.bind("I", leader, KeyAction::Fugitive(F::IntentToAddOrExpand));
-        normal.bind("P", leader, KeyAction::Fugitive(F::IntentToAddOrExpand));
-
-        // Open item / refresh / cmdline / close
-        normal.bind("<CR>", leader, KeyAction::Fugitive(F::OpenItem));
-        normal.bind("o", leader, KeyAction::Fugitive(F::OpenItem));
-        normal.bind("O", leader, KeyAction::Fugitive(F::OpenItem));
-        normal.bind("gO", leader, KeyAction::Fugitive(F::OpenItem));
-        normal.bind("R", leader, KeyAction::Fugitive(F::Refresh));
-        normal.bind(".", leader, KeyAction::Fugitive(F::CmdlinePrepopulate));
-        normal.bind("q", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("gq", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("g?", leader, KeyAction::Fugitive(F::Help));
-
-        // Navigation
-        normal.bind("<C-p>", leader, KeyAction::Fugitive(F::PrevItem));
-        normal.bind("<C-n>", leader, KeyAction::Fugitive(F::NextItem));
-        normal.bind("(", leader, KeyAction::Fugitive(F::PrevItem));
-        normal.bind(")", leader, KeyAction::Fugitive(F::NextItem));
-        normal.bind("i", leader, KeyAction::Fugitive(F::NextHunkAutoExpand));
-        normal.bind("J", leader, KeyAction::Fugitive(F::NextHunkAutoExpand));
-        normal.bind("K", leader, KeyAction::Fugitive(F::PrevHunkAutoExpand));
-        normal.bind("[c", leader, KeyAction::Fugitive(F::PrevHunkAutoExpand));
-        normal.bind("]c", leader, KeyAction::Fugitive(F::NextHunkAutoExpand));
-        normal.bind("[/", leader, KeyAction::Fugitive(F::PrevFile));
-        normal.bind("[m", leader, KeyAction::Fugitive(F::PrevFile));
-        normal.bind("]/", leader, KeyAction::Fugitive(F::NextFile));
-        normal.bind("]m", leader, KeyAction::Fugitive(F::NextFile));
-        normal.bind("[[", leader, KeyAction::Fugitive(F::PrevSection));
-        normal.bind("]]", leader, KeyAction::Fugitive(F::NextSection));
-
-        // Section jumps & exclude (`g*`) — `gg` is NOT bound so it falls through cleanly!
-        normal.bind("gu", leader, KeyAction::Fugitive(F::GotoUntracked));
-        normal.bind("gU", leader, KeyAction::Fugitive(F::GotoUnstaged));
-        normal.bind("gs", leader, KeyAction::Fugitive(F::GotoStaged));
-        normal.bind("gp", leader, KeyAction::Fugitive(F::GotoUnpushed));
-        normal.bind("gP", leader, KeyAction::Fugitive(F::GotoUnpulled));
-        normal.bind("gr", leader, KeyAction::Fugitive(F::GotoRecent));
-        normal.bind("gi", leader, KeyAction::Fugitive(F::OpenGitignore));
-        normal.bind("gI", leader, KeyAction::Fugitive(F::AddToExclude));
-
-        // Push (`p*`)
-        normal.bind("pp", leader, KeyAction::Fugitive(F::Push));
-        normal.bind("p<CR>", leader, KeyAction::Fugitive(F::Push));
-        normal.bind("pu", leader, KeyAction::Fugitive(F::PushSetUpstream));
-        normal.bind("pf", leader, KeyAction::Fugitive(F::PushForceWithLease));
-        normal.bind("pF", leader, KeyAction::Fugitive(F::PushForce));
-        normal.bind("pt", leader, KeyAction::Fugitive(F::PushTags));
-        normal.bind(
-            "p<Space>",
-            leader,
-            KeyAction::CmdlinePrefill("git push ".into()),
-        );
-        normal.bind("p?", leader, KeyAction::Fugitive(F::HelpPush));
-
-        // Diff (`d*`)
-        normal.bind("dd", leader, KeyAction::Fugitive(F::DiffOpen));
-        normal.bind("dv", leader, KeyAction::Fugitive(F::DiffOpen));
-        normal.bind("ds", leader, KeyAction::Fugitive(F::DiffOpen));
-        normal.bind("dh", leader, KeyAction::Fugitive(F::DiffOpen));
-        normal.bind("dp", leader, KeyAction::Fugitive(F::DiffOpen));
-        normal.bind("dq", leader, KeyAction::Fugitive(F::DiffClose));
-        normal.bind("d?", leader, KeyAction::Fugitive(F::HelpDiff));
-
-        // Commit / Revert / Merge / Branch / Checkout / Stash / Rebase
-        bind_fugitive_commit_and_rebase(&mut normal, leader);
-
-        let mut visual = KeyTrie::default();
-        visual.bind("s", leader, KeyAction::Fugitive(F::VisualStage));
-        visual.bind("u", leader, KeyAction::Fugitive(F::VisualUnstage));
-        visual.bind("-", leader, KeyAction::Fugitive(F::VisualToggleStage));
-        visual.bind("X", leader, KeyAction::Fugitive(F::VisualDiscard));
-        visual.bind("=", leader, KeyAction::Fugitive(F::VisualInlineDiffToggle));
-        visual.bind(">", leader, KeyAction::Fugitive(F::VisualInlineDiffExpand));
-        visual.bind(
-            "<",
-            leader,
-            KeyAction::Fugitive(F::VisualInlineDiffCollapse),
-        );
-
-        Self { normal, visual }
-    }
-}
-
-impl SpecialBuffer for FugitiveStatusSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::GitStatus
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::GitStatus(Default::default()).traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-/// Special buffer descriptor for `:Git blame` buffers (`BufferKind::GitBlame`).
-pub struct FugitiveBlameSpecialBuffer {
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl FugitiveBlameSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        use FugitiveAction as F;
-        let mut normal = KeyTrie::default();
-        normal.bind("<CR>", leader, KeyAction::Fugitive(F::BlameOpenCommit));
-        normal.bind("o", leader, KeyAction::Fugitive(F::BlameOpenCommit));
-        normal.bind("O", leader, KeyAction::Fugitive(F::BlameOpenCommit));
-        normal.bind("gO", leader, KeyAction::Fugitive(F::BlameOpenCommit));
-        normal.bind("-", leader, KeyAction::Fugitive(F::BlameReblame));
-        normal.bind("s", leader, KeyAction::Fugitive(F::BlameReblame));
-        normal.bind("u", leader, KeyAction::Fugitive(F::BlameReblame));
-        normal.bind("~", leader, KeyAction::Fugitive(F::BlameParentTilde));
-        normal.bind("P", leader, KeyAction::Fugitive(F::BlameParentCaret));
-        normal.bind(".", leader, KeyAction::Fugitive(F::BlameCmdlinePrepopulate));
-        normal.bind("X", leader, KeyAction::Fugitive(F::BlameResetParent));
-        normal.bind("q", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("gq", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("g?", leader, KeyAction::Fugitive(F::Help));
-        bind_fugitive_commit_and_rebase(&mut normal, leader);
-        Self {
-            normal,
-            visual: KeyTrie::default(),
-        }
-    }
-}
-
-impl SpecialBuffer for FugitiveBlameSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::GitBlame
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::GitBlame {
-            path: Default::default(),
-            repo_root: Default::default(),
-            rev: None,
-        }
-        .traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-/// Special buffer descriptor for `:Git log` and `fugitive://` object buffers.
-pub struct FugitiveLogSpecialBuffer {
-    ty: SpecialBufferType,
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl FugitiveLogSpecialBuffer {
-    pub fn new(ty: SpecialBufferType, leader: char) -> Self {
-        use FugitiveAction as F;
-        let mut normal = KeyTrie::default();
-        normal.bind("<CR>", leader, KeyAction::Fugitive(F::LogOpenCommit));
-        normal.bind("o", leader, KeyAction::Fugitive(F::LogOpenCommit));
-        normal.bind("X", leader, KeyAction::Fugitive(F::LogResetParent));
-        normal.bind("q", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("gq", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("g?", leader, KeyAction::Fugitive(F::Help));
-        bind_fugitive_commit_and_rebase(&mut normal, leader);
-        Self {
-            ty,
-            normal,
-            visual: KeyTrie::default(),
-        }
-    }
-}
-
-impl SpecialBuffer for FugitiveLogSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        self.ty
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::GitLog {
-            repo_root: Default::default(),
-        }
-        .traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-/// Special buffer descriptor for `:Git diff` buffers (`BufferKind::GitDiff`).
-pub struct FugitiveDiffSpecialBuffer {
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl FugitiveDiffSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        use FugitiveAction as F;
-        let mut normal = KeyTrie::default();
-        normal.bind("s", leader, KeyAction::Fugitive(F::Stage));
-        normal.bind("u", leader, KeyAction::Fugitive(F::Unstage));
-        normal.bind("-", leader, KeyAction::Fugitive(F::ToggleStage));
-        normal.bind("X", leader, KeyAction::Fugitive(F::Discard));
-        normal.bind("R", leader, KeyAction::Fugitive(F::Refresh));
-        normal.bind("]c", leader, KeyAction::Fugitive(F::NextHunkAutoExpand));
-        normal.bind("[c", leader, KeyAction::Fugitive(F::PrevHunkAutoExpand));
-        normal.bind("q", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("gq", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("g?", leader, KeyAction::Fugitive(F::Help));
-
-        let mut visual = KeyTrie::default();
-        visual.bind("s", leader, KeyAction::Fugitive(F::VisualStage));
-        visual.bind("u", leader, KeyAction::Fugitive(F::VisualUnstage));
-        visual.bind("-", leader, KeyAction::Fugitive(F::VisualToggleStage));
-        visual.bind("X", leader, KeyAction::Fugitive(F::VisualDiscard));
-
-        Self { normal, visual }
-    }
-}
-
-impl SpecialBuffer for FugitiveDiffSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::GitDiff
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::GitDiff {
-            title: String::new(),
-            repo_root: Default::default(),
-        }
-        .traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-/// Special buffer descriptor for `:Git grep` buffers (`BufferKind::GitGrep`).
-pub struct FugitiveGrepSpecialBuffer {
-    normal: KeyTrie,
-    visual: KeyTrie,
-}
-
-impl FugitiveGrepSpecialBuffer {
-    pub fn new(leader: char) -> Self {
-        use FugitiveAction as F;
-        let mut normal = KeyTrie::default();
-        normal.bind("<CR>", leader, KeyAction::Fugitive(F::GrepOpenLocation));
-        normal.bind("o", leader, KeyAction::Fugitive(F::GrepOpenLocation));
-        normal.bind("q", leader, KeyAction::Fugitive(F::Close));
-        normal.bind("gq", leader, KeyAction::Fugitive(F::Close));
-        Self {
-            normal,
-            visual: KeyTrie::default(),
-        }
-    }
-}
-
-impl SpecialBuffer for FugitiveGrepSpecialBuffer {
-    fn buffer_type(&self) -> SpecialBufferType {
-        SpecialBufferType::GitGrep
-    }
-
-    fn traits(&self) -> BufferTraits {
-        BufferKind::GitGrep {
-            query: String::new(),
-            repo_root: Default::default(),
-        }
-        .traits()
-    }
-
-    fn normal_keymap(&self) -> &KeyTrie {
-        &self.normal
-    }
-
-    fn visual_keymap(&self) -> &KeyTrie {
-        &self.visual
-    }
-}
-
-/// Registry of built-in `SpecialBuffer` descriptors owned by `Editor`.
+/// Registry of `SpecialBuffer` descriptors owned by `Editor`, populated entirely from
+/// the bundled default keymaps config (zero hardcoded keybindings).
 pub struct SpecialBufferRegistry {
     entries: HashMap<SpecialBufferType, Box<dyn SpecialBuffer>>,
 }
 
 impl SpecialBufferRegistry {
     pub fn new(leader: char) -> Self {
+        let defaults = crate::defaults::bundled_default_keys().compile(leader);
+        Self::from_keymaps(&defaults)
+    }
+
+    pub fn from_keymaps(defaults: &Keymaps) -> Self {
         let mut reg = Self {
             entries: HashMap::new(),
         };
-        reg.register(Box::new(OilSpecialBuffer::new(leader)));
-        reg.register(Box::new(ImageSpecialBuffer::new(leader)));
-        reg.register(Box::new(UndoTreeSpecialBuffer::new(leader)));
-        reg.register(Box::new(QuickfixSpecialBuffer::new(leader)));
-        reg.register(Box::new(GitOutputSpecialBuffer::new(leader)));
-        reg.register(Box::new(FugitiveStatusSpecialBuffer::new(leader)));
-        reg.register(Box::new(FugitiveBlameSpecialBuffer::new(leader)));
-        reg.register(Box::new(FugitiveLogSpecialBuffer::new(
-            SpecialBufferType::GitLog,
-            leader,
-        )));
-        reg.register(Box::new(FugitiveLogSpecialBuffer::new(
-            SpecialBufferType::GitObject,
-            leader,
-        )));
-        reg.register(Box::new(FugitiveDiffSpecialBuffer::new(leader)));
-        reg.register(Box::new(FugitiveGrepSpecialBuffer::new(leader)));
+        let specs: [(SpecialBufferType, BufferTraits, KeyTrie, KeyTrie, bool); 10] = [
+            (
+                SpecialBufferType::Oil,
+                BufferKind::Oil(Default::default()).traits(),
+                defaults.oil.clone(),
+                KeyTrie::default(),
+                true,
+            ),
+            (
+                SpecialBufferType::Image,
+                BufferKind::Image(Default::default()).traits(),
+                defaults.image.clone(),
+                KeyTrie::default(),
+                false,
+            ),
+            (
+                SpecialBufferType::UndoTree,
+                BufferKind::UndoTree {
+                    target: vee_core::BufferId(0),
+                }
+                .traits(),
+                defaults.undotree.clone(),
+                KeyTrie::default(),
+                false,
+            ),
+            (
+                SpecialBufferType::Quickfix,
+                BufferKind::Quickfix.traits(),
+                defaults.quickfix.clone(),
+                KeyTrie::default(),
+                false,
+            ),
+            (
+                SpecialBufferType::GitOutput,
+                BufferKind::GitOutput {
+                    title: String::new(),
+                    repo_root: Default::default(),
+                }
+                .traits(),
+                defaults.git_output.clone(),
+                KeyTrie::default(),
+                false,
+            ),
+            (
+                SpecialBufferType::GitStatus,
+                BufferKind::GitStatus(Default::default()).traits(),
+                defaults.fugitive.clone(),
+                defaults.fugitive_visual.clone(),
+                false,
+            ),
+            (
+                SpecialBufferType::GitBlame,
+                BufferKind::GitBlame {
+                    path: Default::default(),
+                    repo_root: Default::default(),
+                    rev: None,
+                }
+                .traits(),
+                defaults.fugitive_blame.clone(),
+                KeyTrie::default(),
+                false,
+            ),
+            (
+                SpecialBufferType::GitLog,
+                BufferKind::GitLog {
+                    repo_root: Default::default(),
+                }
+                .traits(),
+                defaults.fugitive_log.clone(),
+                KeyTrie::default(),
+                false,
+            ),
+            (
+                SpecialBufferType::GitObject,
+                BufferKind::GitLog {
+                    repo_root: Default::default(),
+                }
+                .traits(),
+                defaults.fugitive_object.clone(),
+                KeyTrie::default(),
+                false,
+            ),
+            (
+                SpecialBufferType::GitDiff,
+                BufferKind::GitDiff {
+                    title: String::new(),
+                    repo_root: Default::default(),
+                }
+                .traits(),
+                defaults.fugitive_diff.clone(),
+                defaults.fugitive_diff_visual.clone(),
+                false,
+            ),
+        ];
+        for (ty, traits, normal, visual, bypass_oil_multicursor_hl) in specs {
+            reg.register(Box::new(ConfiguredSpecialBuffer {
+                ty,
+                traits,
+                normal,
+                visual,
+                bypass_oil_multicursor_hl,
+            }));
+        }
+        reg.register(Box::new(ConfiguredSpecialBuffer {
+            ty: SpecialBufferType::GitGrep,
+            traits: BufferKind::GitGrep {
+                query: String::new(),
+                repo_root: Default::default(),
+            }
+            .traits(),
+            normal: defaults.fugitive_grep.clone(),
+            visual: KeyTrie::default(),
+            bypass_oil_multicursor_hl: false,
+        }));
         reg
     }
 
@@ -772,7 +215,7 @@ mod tests {
     use super::*;
     use crate::config::{EditorConfig, LanguagesConfig};
     use crate::editor::Editor;
-    use crate::keymap::{KeysConfig, LookupResult};
+    use crate::keymap::{KeyAction, KeysConfig, LookupResult};
     use crossterm::event::KeyEvent;
     use tempfile::tempdir;
     use vee_core::{BufferId, Cursor};
@@ -851,12 +294,10 @@ mod tests {
         let m = KeyCombo::new(KeyCode::Char('m'), KeyModifiers::NONE);
         let z = KeyCombo::new(KeyCode::Char('z'), KeyModifiers::NONE);
 
-        // User buffer-local overrides built-in buffer-local
         assert_eq!(
             KeyTrie::lookup_layered(&layers, &[q]),
             LookupResult::Matched(KeyAction::NoOp)
         );
-        // Shared prefix `g` is Pending and resolves across all three layers
         assert_eq!(
             KeyTrie::lookup_layered(&layers, &[g]),
             LookupResult::Pending
@@ -873,7 +314,6 @@ mod tests {
             KeyTrie::lookup_layered(&layers, &[g, m]),
             LookupResult::Matched(KeyAction::MatchBracket)
         );
-        // Unmatched sequence returns NoMatch so built-in dispatch handles it (e.g. `gg`)
         assert_eq!(
             KeyTrie::lookup_layered(&layers, &[g, g]),
             LookupResult::NoMatch
@@ -883,7 +323,6 @@ mod tests {
             LookupResult::NoMatch
         );
 
-        // Layered children merge keys across all layers with higher priority winning
         let children = KeyTrie::children_layered(&layers, &[g]);
         assert_eq!(children.len(), 3);
     }
@@ -914,12 +353,10 @@ mod tests {
         assert!(matches!(ed.active().kind, BufferKind::Oil(_)));
         assert!(!ed.active().text().contains(".hidden"));
 
-        // User `[keys.oil]` override (`?` = no_op) beats built-in Oil `?` -> help
         ed.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE))
             .await;
         assert!(ed.overlay.is_none());
 
-        // Built-in Oil multi-key `g.` toggles hidden files, and `g` triggers which-key
         ed.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
             .await;
         let wk = ed
@@ -930,7 +367,6 @@ mod tests {
             .await;
         assert!(ed.active().text().contains(".hidden"));
 
-        // Unmatched `gg` falls through to built-in goto-top motion
         ed.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
             .await;
         ed.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
@@ -973,7 +409,6 @@ mod tests {
         ed.open_undotree();
         assert!(matches!(ed.active().kind, BufferKind::UndoTree { .. }));
 
-        // Custom `[keys.undotree]` binding `x` closes undotree and returns to target buffer
         ed.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
             .await;
         assert_eq!(ed.active_buffer, buf_id);

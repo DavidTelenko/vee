@@ -28,335 +28,186 @@ impl Editor {
     }
 
     pub(super) async fn handle_insert_key(&mut self, key: KeyEvent) {
-        // Handle pending insert-mode surround (`<C-g>s{ch}`, `<C-g>S{ch}`)
-        match self.pending.clone() {
-            Pending::InsertCtrlG => {
-                self.pending = Pending::None;
-                match key.code {
-                    KeyCode::Char('u') => {
-                        // Neovim `<C-g>u`: break current undo sequence inside Insert mode
-                        self.active_mut().break_undo_group();
-                        return;
-                    }
-                    KeyCode::Char('s') if self.config.surround.enabled => {
-                        self.pending = Pending::SurroundInsert { linewise: false };
-                        return;
-                    }
-                    KeyCode::Char('S') if self.config.surround.enabled => {
-                        self.pending = Pending::SurroundInsert { linewise: true };
-                        return;
-                    }
-                    _ => {}
-                }
-                return;
+        if let Pending::SurroundInsert { linewise } = self.pending.clone() {
+            self.pending = Pending::None;
+            if let KeyCode::Char(ch) = key.code {
+                self.apply_surround_insert(ch, linewise);
             }
-            Pending::SurroundInsert { linewise } => {
-                self.pending = Pending::None;
-                if let KeyCode::Char(ch) = key.code {
-                    self.apply_surround_insert(ch, linewise);
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        // Unmapped in Neovim config (`<F1>`, `<C-k>`, `<C-j>`)
-        if key.code == KeyCode::F(1) {
             return;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == KeyCode::Char('g') {
-                self.pending = Pending::InsertCtrlG;
-                return;
-            }
-            if key.modifiers.contains(KeyModifiers::SHIFT)
-                && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
-            {
-                self.active_mut().end_undo_group();
-                self.mode = Mode::Normal;
-                self.execute_ex_command("q").await;
-                return;
-            }
-            match key.code {
-                KeyCode::Char('k') | KeyCode::Char('j') => return,
-                KeyCode::Char('W') => {
-                    self.active_mut().end_undo_group();
-                    self.mode = Mode::Normal;
-                    self.execute_ex_command("q").await;
-                    return;
-                }
-                // `<C-h>` / `<C-BS>` / `<C-w>` -> delete word backward (Neovim `i_CTRL-W`)
-                KeyCode::Char('h')
-                | KeyCode::Char('H')
-                | KeyCode::Backspace
-                | KeyCode::Char('w') => {
-                    self.delete_word_backward_insert();
-                    return;
-                }
-                // `<C-d>` -> delete word forward (keymaps.lua)
-                KeyCode::Char('d') | KeyCode::Char('D') => {
-                    self.delete_word_forward_insert();
-                    return;
-                }
-                KeyCode::Char(' ') => {
-                    self.trigger_cmp(true).await;
-                    return;
-                }
-                KeyCode::Left => {
-                    self.active_mut().break_undo_group();
-                    self.move_all_cursors(|rope, c| {
-                        motion::move_word_backward(rope, c.head, 1, false)
-                    });
-                    return;
-                }
-                KeyCode::Right => {
-                    self.active_mut().break_undo_group();
-                    self.move_all_cursors(|rope, c| {
-                        motion::move_word_forward(rope, c.head, 1, false)
-                    });
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            match key.code {
-                // Insert-mode navigation (keymaps.lua) — breaks undo sequence per `:help ins-undo`
-                KeyCode::Char('h') => {
-                    self.active_mut().break_undo_group();
-                    self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
-                    return;
-                }
-                KeyCode::Char('l') => {
-                    self.active_mut().break_undo_group();
-                    self.move_all_cursors(|rope, c| motion::move_right(rope, c.head, 1, true));
-                    return;
-                }
-                KeyCode::Char('k') => {
-                    self.active_mut().break_undo_group();
-                    self.move_vertical(false, 1, false, true, true);
-                    return;
-                }
-                KeyCode::Char('j') => {
-                    self.active_mut().break_undo_group();
-                    self.move_vertical(true, 1, false, true, true);
-                    return;
-                }
-                KeyCode::Char('b') => {
-                    self.active_mut().break_undo_group();
-                    self.move_all_cursors(|rope, c| {
-                        motion::move_word_backward(rope, c.head, 1, false)
-                    });
-                    return;
-                }
-                KeyCode::Char('w') => {
-                    self.active_mut().break_undo_group();
-                    self.move_all_cursors(|rope, c| {
-                        motion::move_word_forward(rope, c.head, 1, false)
-                    });
-                    return;
-                }
-                // `<A-BS>` -> delete word backward
-                KeyCode::Backspace => {
-                    self.delete_word_backward_insert();
-                    return;
-                }
-                // `<A-i>` -> manually trigger inline completion (cmp.lua)
-                KeyCode::Char('i') => {
-                    self.trigger_cmp(true).await;
-                    return;
-                }
-                // `<A-s>` -> save (noa update)
-                KeyCode::Char('s') => {
-                    if self.active().dirty {
-                        self.save_active_buffer(None).await;
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
 
-        match (key.modifiers, key.code) {
-            (_, KeyCode::Esc) => {
-                self.active_mut().end_undo_group();
-                self.mode = Mode::Normal;
-                self.finish_edit_recording();
-                self.cmp = None;
-                self.overlay = None;
-                // Neovim convention: leaving Insert mode steps cursor 1 left if not at line start
-                self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
-                self.clamp_normal_cursors();
-            }
-            (_, KeyCode::Left) => {
-                self.active_mut().break_undo_group();
-                self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
-            }
-            (_, KeyCode::Right) => {
-                self.active_mut().break_undo_group();
-                self.move_all_cursors(|rope, c| motion::move_right(rope, c.head, 1, true));
-            }
-            (_, KeyCode::Up) => {
-                self.active_mut().break_undo_group();
-                self.move_vertical(false, 1, false, true, true);
-            }
-            (_, KeyCode::Down) => {
-                self.active_mut().break_undo_group();
-                self.move_vertical(true, 1, false, true, true);
-            }
-            (_, KeyCode::Home) => {
-                self.active_mut().break_undo_group();
-                self.move_all_cursors(|rope, c| {
-                    let line = rope.char_to_line(c.head.min(rope.len_chars()));
-                    motion::line_start_char(rope, line)
-                });
-            }
-            (_, KeyCode::End) => {
-                self.active_mut().break_undo_group();
-                self.move_all_cursors(|rope, c| {
-                    let line = rope.char_to_line(c.head.min(rope.len_chars()));
-                    motion::line_last_char(rope, line, true)
-                });
-            }
-            (_, KeyCode::Enter) => {
-                self.insert_newline_at_cursors("autopair enter");
-            }
-            (_, KeyCode::Tab) => {
-                let spaces = " ".repeat(self.config.tab_size);
-                self.insert_text_at_all_cursors(&spaces);
-            }
-            (_, KeyCode::Backspace) => {
-                let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
-                let pair_tx = if self.autopairs_active() && self.config.autopairs.map_bs {
-                    let rope = &self.active().rope;
-                    let cursors = self.active().cursors.cursors();
-                    crate::autopairs::plan_backspace_pair(rope, cursors, |line| {
-                        if is_oil {
-                            let prefix = Self::oil_line_prefix_len(rope, line);
-                            if prefix > 0 {
-                                rope.line_to_char(line) + prefix
-                            } else {
-                                0
-                            }
-                        } else {
-                            0
-                        }
-                    })
-                } else {
-                    None
-                };
-                if let Some(tx) = pair_tx {
-                    self.apply_tx(tx, "autopair backspace", Assoc::Before);
-                } else {
-                    let rope = &self.active().rope;
-                    let indent_unit =
-                        crate::autopairs::detect_indent_unit(rope, self.config.tab_size);
-                    let soft_tab_w = if indent_unit == "\t" {
-                        1
+        // Only literal printable characters (no Ctrl/Alt modifiers) are handled as text input;
+        // all Insert-mode keybindings come from `[keys.insert]` in config.
+        if !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && let KeyCode::Char(c) = key.code
+        {
+            self.insert_literal_char(c).await;
+        }
+    }
+
+    pub(super) fn leave_insert_mode(&mut self) {
+        self.active_mut().end_undo_group();
+        self.mode = Mode::Normal;
+        self.finish_edit_recording();
+        self.cmp = None;
+        self.cmp_lsp_pending = None;
+        self.overlay = None;
+        self.move_all_cursors(|rope, c| motion::move_left(rope, c.head, 1));
+        self.clamp_normal_cursors();
+    }
+
+    pub(super) async fn insert_backspace_at_cursors(&mut self) {
+        let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
+        let pair_tx = if self.autopairs_active() && self.config.autopairs.map_bs {
+            let rope = &self.active().rope;
+            let cursors = self.active().cursors.cursors();
+            crate::autopairs::plan_backspace_pair(rope, cursors, |line| {
+                if is_oil {
+                    let prefix = Self::oil_line_prefix_len(rope, line);
+                    if prefix > 0 {
+                        rope.line_to_char(line) + prefix
                     } else {
-                        indent_unit.len().max(1)
+                        0
+                    }
+                } else {
+                    0
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(tx) = pair_tx {
+            self.apply_tx(tx, "autopair backspace", Assoc::Before);
+        } else {
+            let rope = &self.active().rope;
+            let indent_unit = crate::autopairs::detect_indent_unit(rope, self.config.tab_size);
+            let soft_tab_w = if indent_unit == "\t" {
+                1
+            } else {
+                indent_unit.len().max(1)
+            };
+            let changes: Vec<Change> = self
+                .active()
+                .cursors
+                .cursors()
+                .iter()
+                .filter_map(|c| {
+                    if c.head == 0 {
+                        return None;
+                    }
+                    let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                    let line_start = rope.line_to_char(line);
+                    let prefix_len = if is_oil {
+                        Self::oil_line_prefix_len(rope, line)
+                    } else {
+                        0
                     };
-                    let changes: Vec<Change> = self
-                        .active()
-                        .cursors
-                        .cursors()
-                        .iter()
-                        .filter_map(|c| {
-                            if c.head == 0 {
-                                return None;
-                            }
-                            let line = rope.char_to_line(c.head.min(rope.len_chars()));
-                            let line_start = rope.line_to_char(line);
-                            let prefix_len = if is_oil {
-                                Self::oil_line_prefix_len(rope, line)
-                            } else {
-                                0
-                            };
-                            let min_pos = if prefix_len > 0 {
-                                line_start + prefix_len
-                            } else {
-                                0
-                            };
-                            if c.head <= min_pos {
-                                return None;
-                            }
-                            let del = Self::soft_tab_backspace_len(
-                                rope, c.head, line_start, min_pos, soft_tab_w,
-                            );
-                            Some(Change::delete(c.head - del, c.head))
-                        })
-                        .collect();
-                    self.apply_tx(
-                        Transaction::from_changes(changes),
-                        "backspace",
-                        Assoc::Before,
-                    );
-                }
-                if self.cmp.is_some() && self.config.cmp.enabled && self.config.cmp.auto_trigger {
-                    self.trigger_cmp(false).await;
-                }
-            }
-            (_, KeyCode::Char(c)) => {
-                let autotag_plan = if c == '>' && self.autotag_active() {
-                    let id = self.active_buffer;
-                    let buf = self.active();
-                    let rope = buf.rope.clone();
-                    let cursors: Vec<Cursor> = buf.cursors.cursors().to_vec();
-                    let is_html = buf.language.as_deref() == Some("html");
-                    let allow_jsx_fragment =
-                        matches!(buf.language.as_deref(), Some("tsx" | "jsx" | "javascript"))
-                            || buf
-                                .kind
-                                .file_path()
-                                .and_then(|p| p.extension())
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| {
-                                    e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx")
-                                });
-                    crate::autopairs::plan_autotag_close(
-                        &rope,
-                        &cursors,
-                        is_html,
-                        allow_jsx_fragment,
-                        |char_pos| {
-                            let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
-                            self.syntax_states
-                                .get(&id)
-                                .is_some_and(|st| st.is_in_string_or_comment(byte_pos))
-                        },
-                    )
+                    let min_pos = if prefix_len > 0 {
+                        line_start + prefix_len
+                    } else {
+                        0
+                    };
+                    if c.head <= min_pos {
+                        return None;
+                    }
+                    let del =
+                        Self::soft_tab_backspace_len(rope, c.head, line_start, min_pos, soft_tab_w);
+                    Some(Change::delete(c.head - del, c.head))
+                })
+                .collect();
+            self.apply_tx(
+                Transaction::from_changes(changes),
+                "backspace",
+                Assoc::Before,
+            );
+        }
+        if self.cmp.is_some() && self.config.cmp.enabled && self.config.cmp.auto_trigger {
+            self.trigger_cmp(false).await;
+        }
+    }
+
+    pub(super) async fn insert_delete_at_cursors(&mut self) {
+        let changes: Vec<Change> = self
+            .active()
+            .cursors
+            .cursors()
+            .iter()
+            .filter_map(|c| {
+                let len = self.active().rope.len_chars();
+                if c.head < len {
+                    Some(Change::delete(c.head, c.head + 1))
                 } else {
                     None
-                };
+                }
+            })
+            .collect();
+        self.apply_tx(Transaction::from_changes(changes), "delete", Assoc::Before);
+    }
 
-                if let Some(plan) = autotag_plan {
-                    self.apply_autopair_plan(plan, "autotag");
-                } else if self.autopairs_active() {
-                    let id = self.active_buffer;
-                    let rope = self.active().rope.clone();
-                    let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
-                    let cfg = self.config.autopairs.clone();
-                    let plan =
-                        crate::autopairs::plan_char_input(&rope, &cursors, c, &cfg, |char_pos| {
-                            let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
-                            self.syntax_states
-                                .get(&id)
-                                .is_some_and(|st| st.is_in_string_or_comment(byte_pos))
+    pub(super) fn insert_tab_at_cursors(&mut self) {
+        let spaces = " ".repeat(self.config.tab_size);
+        self.insert_text_at_all_cursors(&spaces);
+    }
+
+    pub(super) async fn insert_literal_char(&mut self, c: char) {
+        let autotag_plan = if c == '>' && self.autotag_active() {
+            let id = self.active_buffer;
+            let buf = self.active();
+            let rope = buf.rope.clone();
+            let cursors: Vec<Cursor> = buf.cursors.cursors().to_vec();
+            let is_html = buf.language.as_deref() == Some("html");
+            let allow_jsx_fragment =
+                matches!(buf.language.as_deref(), Some("tsx" | "jsx" | "javascript"))
+                    || buf
+                        .kind
+                        .file_path()
+                        .and_then(|p| p.extension())
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx")
                         });
-                    self.apply_autopair_plan(plan, "insert");
-                } else {
-                    let s = c.to_string();
-                    self.insert_text_at_all_cursors(&s);
-                }
-                if self.config.cmp.enabled && self.config.cmp.auto_trigger {
-                    if c.is_alphanumeric() || matches!(c, '_' | '/' | '.' | ':' | '-' | '~') {
-                        self.trigger_cmp(false).await;
-                    } else {
-                        self.cmp = None;
-                    }
-                }
+            crate::autopairs::plan_autotag_close(
+                &rope,
+                &cursors,
+                is_html,
+                allow_jsx_fragment,
+                |char_pos| {
+                    let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
+                    self.syntax_states
+                        .get(&id)
+                        .is_some_and(|st| st.is_in_string_or_comment(byte_pos))
+                },
+            )
+        } else {
+            None
+        };
+
+        if let Some(plan) = autotag_plan {
+            self.apply_autopair_plan(plan, "autotag");
+        } else if self.autopairs_active() {
+            let id = self.active_buffer;
+            let rope = self.active().rope.clone();
+            let cursors: Vec<Cursor> = self.active().cursors.cursors().to_vec();
+            let cfg = self.config.autopairs.clone();
+            let plan = crate::autopairs::plan_char_input(&rope, &cursors, c, &cfg, |char_pos| {
+                let byte_pos = rope.char_to_byte(char_pos.min(rope.len_chars()));
+                self.syntax_states
+                    .get(&id)
+                    .is_some_and(|st| st.is_in_string_or_comment(byte_pos))
+            });
+            self.apply_autopair_plan(plan, "insert");
+        } else {
+            let s = c.to_string();
+            self.insert_text_at_all_cursors(&s);
+        }
+        if self.config.cmp.enabled && self.config.cmp.auto_trigger {
+            if c.is_alphanumeric() || matches!(c, '_' | '/' | '.' | ':' | '-' | '~') {
+                self.trigger_cmp(false).await;
+            } else {
+                self.cmp = None;
             }
-            _ => {}
         }
     }
 

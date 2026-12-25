@@ -2,6 +2,7 @@ pub mod autopairs;
 pub mod clipboard;
 pub mod cmp;
 pub mod config;
+pub mod defaults;
 pub mod editor;
 pub mod fugitive;
 pub mod git_runner;

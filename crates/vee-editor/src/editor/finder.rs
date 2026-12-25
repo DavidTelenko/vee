@@ -660,7 +660,8 @@ impl Editor {
 
     pub(super) async fn handle_finder_key(&mut self, key: KeyEvent) {
         let combo = KeyCombo::from_event(key);
-        if let LookupResult::Matched(action) = self.keymaps.finder.lookup(&[combo]) {
+        let finder_layers = [&self.keymaps.finder, &self.default_keymaps.finder];
+        if let LookupResult::Matched(action) = KeyTrie::lookup_layered(&finder_layers, &[combo]) {
             self.execute_key_action(action).await;
             return;
         }

@@ -201,6 +201,107 @@ pub enum FugitiveAction {
 }
 
 impl FugitiveAction {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "fugitive_stage" => Self::Stage,
+            "fugitive_unstage" => Self::Unstage,
+            "fugitive_toggle_stage" => Self::ToggleStage,
+            "fugitive_unstage_all" => Self::UnstageAll,
+            "fugitive_discard" => Self::Discard,
+            "fugitive_inline_diff_toggle" => Self::InlineDiffToggle,
+            "fugitive_inline_diff_expand" => Self::InlineDiffExpand,
+            "fugitive_inline_diff_collapse" => Self::InlineDiffCollapse,
+            "fugitive_intent_to_add_or_expand" => Self::IntentToAddOrExpand,
+            "fugitive_open_item" => Self::OpenItem,
+            "fugitive_refresh" => Self::Refresh,
+            "fugitive_cmdline_prepopulate" => Self::CmdlinePrepopulate,
+            "fugitive_close" => Self::Close,
+            "fugitive_prev_item" => Self::PrevItem,
+            "fugitive_next_item" => Self::NextItem,
+            "fugitive_next_hunk" => Self::NextHunkAutoExpand,
+            "fugitive_prev_hunk" => Self::PrevHunkAutoExpand,
+            "fugitive_prev_file" => Self::PrevFile,
+            "fugitive_next_file" => Self::NextFile,
+            "fugitive_prev_section" => Self::PrevSection,
+            "fugitive_next_section" => Self::NextSection,
+            "fugitive_goto_untracked" => Self::GotoUntracked,
+            "fugitive_goto_unstaged" => Self::GotoUnstaged,
+            "fugitive_goto_staged" => Self::GotoStaged,
+            "fugitive_goto_unpushed" => Self::GotoUnpushed,
+            "fugitive_goto_unpulled" => Self::GotoUnpulled,
+            "fugitive_goto_recent" => Self::GotoRecent,
+            "fugitive_open_gitignore" => Self::OpenGitignore,
+            "fugitive_add_to_exclude" => Self::AddToExclude,
+            "fugitive_help" => Self::Help,
+            "fugitive_help_commit" => Self::HelpCommit,
+            "fugitive_help_revert" => Self::HelpRevert,
+            "fugitive_help_merge" => Self::HelpMerge,
+            "fugitive_help_branch" => Self::HelpBranch,
+            "fugitive_help_push" => Self::HelpPush,
+            "fugitive_help_rebase" => Self::HelpRebase,
+            "fugitive_help_diff" => Self::HelpDiff,
+            "fugitive_help_stash" => Self::HelpStash,
+            "fugitive_commit" => Self::Commit,
+            "fugitive_commit_amend" => Self::CommitAmend,
+            "fugitive_commit_amend_no_edit" => Self::CommitAmendNoEdit,
+            "fugitive_commit_reword" => Self::CommitReword,
+            "fugitive_commit_reword_target" => Self::CommitRewordTarget,
+            "fugitive_commit_fixup" => Self::CommitFixup,
+            "fugitive_commit_fixup_rebase" => Self::CommitFixupRebase,
+            "fugitive_commit_squash" => Self::CommitSquash,
+            "fugitive_commit_squash_rebase" => Self::CommitSquashRebase,
+            "fugitive_commit_instant_fixup" => Self::CommitInstantFixup,
+            "fugitive_commit_verbose" => Self::CommitVerbose,
+            "fugitive_commit_verbose_amend" => Self::CommitVerboseAmend,
+            "fugitive_commit_reset_author_amend" => Self::CommitResetAuthorAmend,
+            "fugitive_commit_reset_author_no_edit" => Self::CommitResetAuthorNoEdit,
+            "fugitive_commit_reset_author_reword" => Self::CommitResetAuthorReword,
+            "fugitive_revert_commit" => Self::RevertCommit,
+            "fugitive_revert_commit_no_commit" => Self::RevertCommitNoCommit,
+            "fugitive_checkout_commit" => Self::CheckoutCommit,
+            "fugitive_stash_push" => Self::StashPush,
+            "fugitive_stash_push_worktree" => Self::StashPushWorktree,
+            "fugitive_stash_push_all" => Self::StashPushAll,
+            "fugitive_stash_pop" => Self::StashPop,
+            "fugitive_stash_apply" => Self::StashApply,
+            "fugitive_stash_show" => Self::StashShow,
+            "fugitive_stash_drop" => Self::StashDrop,
+            "fugitive_push" => Self::Push,
+            "fugitive_push_set_upstream" => Self::PushSetUpstream,
+            "fugitive_push_force_with_lease" => Self::PushForceWithLease,
+            "fugitive_push_force" => Self::PushForce,
+            "fugitive_push_tags" => Self::PushTags,
+            "fugitive_rebase_continue" => Self::RebaseContinue,
+            "fugitive_rebase_skip" => Self::RebaseSkip,
+            "fugitive_rebase_abort" => Self::RebaseAbort,
+            "fugitive_rebase_edit_todo" => Self::RebaseEditTodo,
+            "fugitive_rebase_autosquash" => Self::RebaseAutosquash,
+            "fugitive_rebase_drop" => Self::RebaseDrop,
+            "fugitive_rebase_interactive" => Self::RebaseInteractive,
+            "fugitive_rebase_interactive_reword" => Self::RebaseInteractiveReword,
+            "fugitive_rebase_interactive_modify" => Self::RebaseInteractiveModify,
+            "fugitive_diff_open" => Self::DiffOpen,
+            "fugitive_diff_close" => Self::DiffClose,
+            "fugitive_visual_stage" => Self::VisualStage,
+            "fugitive_visual_unstage" => Self::VisualUnstage,
+            "fugitive_visual_toggle_stage" => Self::VisualToggleStage,
+            "fugitive_visual_discard" => Self::VisualDiscard,
+            "fugitive_visual_inline_diff_toggle" => Self::VisualInlineDiffToggle,
+            "fugitive_visual_inline_diff_expand" => Self::VisualInlineDiffExpand,
+            "fugitive_visual_inline_diff_collapse" => Self::VisualInlineDiffCollapse,
+            "fugitive_blame_open_commit" => Self::BlameOpenCommit,
+            "fugitive_blame_reblame" => Self::BlameReblame,
+            "fugitive_blame_parent_tilde" => Self::BlameParentTilde,
+            "fugitive_blame_parent_caret" => Self::BlameParentCaret,
+            "fugitive_blame_cmdline_prepopulate" => Self::BlameCmdlinePrepopulate,
+            "fugitive_blame_reset_parent" => Self::BlameResetParent,
+            "fugitive_log_open_commit" => Self::LogOpenCommit,
+            "fugitive_log_reset_parent" => Self::LogResetParent,
+            "fugitive_grep_open_location" => Self::GrepOpenLocation,
+            _ => return None,
+        })
+    }
+
     pub fn description(self) -> &'static str {
         match self {
             Self::Stage | Self::VisualStage => "Stage",
@@ -307,18 +408,43 @@ pub enum KeyAction {
 
     // Mode / basic actions
     NormalMode,
+    EnterInsert,
+    EnterInsertLineStart,
+    EnterInsertAfter,
+    EnterInsertLineEnd,
+    OpenLineBelow,
+    OpenLineAbove,
+    EnterReplace,
+    EnterVisual,
+    EnterVisualLine,
+    EnterVisualBlock,
+    EnterCommand,
+    OpenCommandWindow,
     SaveIfModified,
     Quit,
     Undo,
+    UndoEarlier,
+    UndoLater,
     Redo,
+    RepeatLastEdit,
 
     // Motions & Jumps
     MoveLeft,
     MoveRight,
     MoveUp,
     MoveDown,
+    MoveLeftOrMulticursorPrev,
+    MoveRightOrMulticursorNext,
+    MoveUpOrMulticursorAbove,
+    MoveDownOrMulticursorBelow,
     MoveWordForward,
+    MoveWordEnd,
     MoveWordBackward,
+    MoveWordEndBackward,
+    MoveBigWordForward,
+    MoveBigWordEnd,
+    MoveBigWordBackward,
+    MoveBigWordEndBackward,
     SpiderW,
     SpiderE,
     SpiderB,
@@ -330,17 +456,98 @@ pub enum KeyAction {
     GotoLineStart,
     GotoFirstNonBlank,
     GotoLineEnd,
+    GotoLastNonBlank,
+    GotoFirstLine,
+    GotoLastLine,
     MatchBracket,
+    MoveParagraphNext,
+    MoveParagraphPrev,
     HalfPageUp,
     HalfPageDown,
     CenterCursor,
+    ScrollCursorTop,
+    ScrollCursorBottom,
+    FindCharForward,
+    FindCharBackward,
+    TillCharForward,
+    TillCharBackward,
+    RepeatFindChar,
+    RepeatFindCharReverse,
     JumpBack,
     JumpForward,
     BufferPrev,
     BufferNext,
     OpenFileUnderCursor,
 
+    // Search
+    SearchForward,
+    SearchBackward,
+    SearchNext,
+    SearchPrev,
+    SearchWordForward,
+    SearchWordBackward,
+
+    // Folds
+    FoldToggle,
+    FoldClose,
+    FoldOpen,
+    FoldCloseAll,
+    FoldOpenAll,
+
+    // Normal/Visual editing & operators
+    DeleteChar,
+    DeleteCharBackward,
+    DeleteToEol,
+    ChangeToEol,
+    YankToEol,
+    SubstituteLine,
+    ReplaceChar,
+    PasteAfter,
+    PasteBefore,
+    JoinLines,
+    JoinLinesNoSpace,
+    ToggleCharCase,
+    IncrementNumber,
+    DecrementNumber,
+    IncrementNumbersSequential,
+    DecrementNumbersSequential,
+    SelectRegister,
+    OperatorDelete,
+    OperatorChange,
+    OperatorYank,
+    OperatorIndent,
+    OperatorOutdent,
+    OperatorAutoIndent,
+    OperatorComment,
+    OperatorLowercase,
+    OperatorUppercase,
+    OperatorToggleCase,
+
+    // Visual-specific actions
+    VisualSwapAnchor,
+    VisualDelete,
+    VisualChange,
+    VisualYank,
+    VisualPaste,
+    VisualIndent,
+    VisualOutdent,
+    VisualAutoIndent,
+    VisualComment,
+    VisualLowercase,
+    VisualUppercase,
+    VisualToggleCase,
+    VisualTextObjInner,
+    VisualTextObjAround,
+    VisualInsertStart,
+    VisualInsertEnd,
+
     // Insert / Edit helpers
+    InsertNewline,
+    InsertBackspace,
+    InsertDelete,
+    InsertTab,
+    InsertTriggerCompletion,
+    InsertBreakUndoGroup,
     DeleteWordBackward,
     DeleteWordForward,
     VisualPasteNoYank,
@@ -464,6 +671,10 @@ pub enum KeyAction {
     WindowPrev,
     WindowEqualize,
     WindowSwap,
+    WindowHeightIncrease,
+    WindowHeightDecrease,
+    WindowWidthIncrease,
+    WindowWidthDecrease,
 
     // nvim-surround
     SurroundNormal,
@@ -478,21 +689,30 @@ pub enum KeyAction {
     SurroundInsert,
     SurroundInsertLine,
 
-    // Treesitter text objects swap
+    // Treesitter text objects jump & swap
+    JumpTextObjectNextStart(String),
+    JumpTextObjectNextEnd(String),
+    JumpTextObjectPrevStart(String),
+    JumpTextObjectPrevEnd(String),
+    NextTag,
+    PrevTag,
+    NextGitHunkOrClass,
+    PrevGitHunkOrClass,
     SwapTextObjectNext(String),
     SwapTextObjectPrev(String),
 }
 
 impl KeyAction {
     pub fn parse(raw: &str) -> Result<Self> {
-        let s = raw.trim();
-        if let Some(rest) = s
+        let trimmed_start = raw.trim_start();
+        if let Some(rest) = trimmed_start
             .strip_prefix("prompt:")
-            .or_else(|| s.strip_prefix("cmdline:"))
+            .or_else(|| trimmed_start.strip_prefix("cmdline:"))
         {
             let cmd = rest.trim_start().trim_start_matches(':');
             return Ok(Self::CmdlinePrefill(cmd.to_string()));
         }
+        let s = trimmed_start.trim_end();
         if let Some(cmd) = s.strip_prefix(':') {
             let trimmed = cmd.trim();
             let stripped = trimmed
@@ -502,20 +722,48 @@ impl KeyAction {
             return Ok(Self::ExCommand(stripped.trim().to_string()));
         }
         let lower = s.to_ascii_lowercase();
+        if let Some(fugitive) = FugitiveAction::parse(&lower) {
+            return Ok(Self::Fugitive(fugitive));
+        }
         let action = match lower.as_str() {
             "no_op" | "nop" | "<nop>" | "none" => Self::NoOp,
             "normal_mode" => Self::NormalMode,
+            "enter_insert" => Self::EnterInsert,
+            "enter_insert_line_start" => Self::EnterInsertLineStart,
+            "enter_insert_after" => Self::EnterInsertAfter,
+            "enter_insert_line_end" => Self::EnterInsertLineEnd,
+            "open_line_below" => Self::OpenLineBelow,
+            "open_line_above" => Self::OpenLineAbove,
+            "enter_replace" => Self::EnterReplace,
+            "enter_visual" => Self::EnterVisual,
+            "enter_visual_line" => Self::EnterVisualLine,
+            "enter_visual_block" => Self::EnterVisualBlock,
+            "enter_command" => Self::EnterCommand,
+            "open_command_window" => Self::OpenCommandWindow,
             "save" | "update" | "save_if_modified" => Self::SaveIfModified,
             "quit" => Self::Quit,
             "undo" => Self::Undo,
+            "undo_earlier" => Self::UndoEarlier,
+            "undo_later" => Self::UndoLater,
             "redo" => Self::Redo,
+            "repeat_last_edit" => Self::RepeatLastEdit,
 
             "move_left" | "move_char_left" => Self::MoveLeft,
             "move_right" | "move_char_right" => Self::MoveRight,
             "move_up" | "move_line_up" => Self::MoveUp,
             "move_down" | "move_line_down" => Self::MoveDown,
+            "move_left_or_multicursor_prev" => Self::MoveLeftOrMulticursorPrev,
+            "move_right_or_multicursor_next" => Self::MoveRightOrMulticursorNext,
+            "move_up_or_multicursor_above" => Self::MoveUpOrMulticursorAbove,
+            "move_down_or_multicursor_below" => Self::MoveDownOrMulticursorBelow,
             "move_word_forward" | "move_next_word_start" => Self::MoveWordForward,
+            "move_word_end" => Self::MoveWordEnd,
             "move_word_backward" | "move_prev_word_start" => Self::MoveWordBackward,
+            "move_word_end_backward" => Self::MoveWordEndBackward,
+            "move_big_word_forward" => Self::MoveBigWordForward,
+            "move_big_word_end" => Self::MoveBigWordEnd,
+            "move_big_word_backward" => Self::MoveBigWordBackward,
+            "move_big_word_end_backward" => Self::MoveBigWordEndBackward,
             "spider_w" => Self::SpiderW,
             "spider_e" => Self::SpiderE,
             "spider_b" => Self::SpiderB,
@@ -527,16 +775,93 @@ impl KeyAction {
             "goto_line_start" => Self::GotoLineStart,
             "goto_first_nonwhitespace" | "goto_first_non_blank" => Self::GotoFirstNonBlank,
             "goto_line_end" => Self::GotoLineEnd,
+            "goto_last_nonwhitespace" | "goto_last_non_blank" => Self::GotoLastNonBlank,
+            "goto_first_line" => Self::GotoFirstLine,
+            "goto_last_line" => Self::GotoLastLine,
             "match_brackets" | "match_bracket" => Self::MatchBracket,
+            "move_paragraph_next" => Self::MoveParagraphNext,
+            "move_paragraph_prev" => Self::MoveParagraphPrev,
             "half_page_up" | "page_cursor_half_up" => Self::HalfPageUp,
             "half_page_down" | "page_cursor_half_down" => Self::HalfPageDown,
             "center_cursor" => Self::CenterCursor,
+            "scroll_cursor_top" => Self::ScrollCursorTop,
+            "scroll_cursor_bottom" => Self::ScrollCursorBottom,
+            "find_char_forward" => Self::FindCharForward,
+            "find_char_backward" => Self::FindCharBackward,
+            "till_char_forward" => Self::TillCharForward,
+            "till_char_backward" => Self::TillCharBackward,
+            "repeat_find_char" => Self::RepeatFindChar,
+            "repeat_find_char_reverse" => Self::RepeatFindCharReverse,
             "jump_backward" | "jump_back" => Self::JumpBack,
             "jump_forward" => Self::JumpForward,
             "buffer_prev" | "prev_buffer" => Self::BufferPrev,
             "buffer_next" | "next_buffer" => Self::BufferNext,
             "open_file_under_cursor" | "goto_file" => Self::OpenFileUnderCursor,
 
+            "search_forward" => Self::SearchForward,
+            "search_backward" => Self::SearchBackward,
+            "search_next" => Self::SearchNext,
+            "search_prev" => Self::SearchPrev,
+            "search_word_forward" => Self::SearchWordForward,
+            "search_word_backward" => Self::SearchWordBackward,
+
+            "fold_toggle" => Self::FoldToggle,
+            "fold_close" => Self::FoldClose,
+            "fold_open" => Self::FoldOpen,
+            "fold_close_all" => Self::FoldCloseAll,
+            "fold_open_all" => Self::FoldOpenAll,
+
+            "delete_char" => Self::DeleteChar,
+            "delete_char_backward" => Self::DeleteCharBackward,
+            "delete_to_eol" => Self::DeleteToEol,
+            "change_to_eol" => Self::ChangeToEol,
+            "yank_to_eol" => Self::YankToEol,
+            "substitute_line" => Self::SubstituteLine,
+            "replace_char" => Self::ReplaceChar,
+            "paste_after" => Self::PasteAfter,
+            "paste_before" => Self::PasteBefore,
+            "join_lines" => Self::JoinLines,
+            "join_lines_no_space" => Self::JoinLinesNoSpace,
+            "toggle_char_case" => Self::ToggleCharCase,
+            "increment_number" => Self::IncrementNumber,
+            "decrement_number" => Self::DecrementNumber,
+            "increment_numbers_sequential" => Self::IncrementNumbersSequential,
+            "decrement_numbers_sequential" => Self::DecrementNumbersSequential,
+            "select_register" => Self::SelectRegister,
+            "operator_delete" => Self::OperatorDelete,
+            "operator_change" => Self::OperatorChange,
+            "operator_yank" => Self::OperatorYank,
+            "operator_indent" => Self::OperatorIndent,
+            "operator_outdent" => Self::OperatorOutdent,
+            "operator_auto_indent" => Self::OperatorAutoIndent,
+            "operator_comment" => Self::OperatorComment,
+            "operator_lowercase" => Self::OperatorLowercase,
+            "operator_uppercase" => Self::OperatorUppercase,
+            "operator_toggle_case" => Self::OperatorToggleCase,
+
+            "visual_swap_anchor" => Self::VisualSwapAnchor,
+            "visual_delete" => Self::VisualDelete,
+            "visual_change" => Self::VisualChange,
+            "visual_yank" => Self::VisualYank,
+            "visual_paste" => Self::VisualPaste,
+            "visual_indent" => Self::VisualIndent,
+            "visual_outdent" => Self::VisualOutdent,
+            "visual_auto_indent" => Self::VisualAutoIndent,
+            "visual_comment" => Self::VisualComment,
+            "visual_lowercase" => Self::VisualLowercase,
+            "visual_uppercase" => Self::VisualUppercase,
+            "visual_toggle_case" => Self::VisualToggleCase,
+            "visual_textobj_inner" => Self::VisualTextObjInner,
+            "visual_textobj_around" => Self::VisualTextObjAround,
+            "visual_insert_start" => Self::VisualInsertStart,
+            "visual_insert_end" => Self::VisualInsertEnd,
+
+            "insert_newline" => Self::InsertNewline,
+            "insert_backspace" => Self::InsertBackspace,
+            "insert_delete" => Self::InsertDelete,
+            "insert_tab" => Self::InsertTab,
+            "insert_trigger_completion" | "trigger_completion" => Self::InsertTriggerCompletion,
+            "insert_break_undo_group" | "break_undo_group" => Self::InsertBreakUndoGroup,
             "delete_word_backward" => Self::DeleteWordBackward,
             "delete_word_forward" => Self::DeleteWordForward,
             "visual_paste_no_yank" | "replace_selections_with_clipboard" => Self::VisualPasteNoYank,
@@ -652,6 +977,10 @@ impl KeyAction {
             "window_prev" | "wincmd_W" => Self::WindowPrev,
             "window_equalize" => Self::WindowEqualize,
             "window_swap" => Self::WindowSwap,
+            "window_height_increase" => Self::WindowHeightIncrease,
+            "window_height_decrease" => Self::WindowHeightDecrease,
+            "window_width_increase" => Self::WindowWidthIncrease,
+            "window_width_decrease" => Self::WindowWidthDecrease,
 
             "surround_normal" => Self::SurroundNormal,
             "surround_normal_cur" => Self::SurroundNormalCur,
@@ -664,6 +993,26 @@ impl KeyAction {
             "surround_visual_line" => Self::SurroundVisualLine,
             "surround_insert" => Self::SurroundInsert,
             "surround_insert_line" => Self::SurroundInsertLine,
+            "next_function_start" => Self::JumpTextObjectNextStart("function.outer".into()),
+            "next_function_end" => Self::JumpTextObjectNextEnd("function.outer".into()),
+            "prev_function_start" => Self::JumpTextObjectPrevStart("function.outer".into()),
+            "prev_function_end" => Self::JumpTextObjectPrevEnd("function.outer".into()),
+            "next_class_start" => Self::JumpTextObjectNextStart("class.outer".into()),
+            "next_class_end" => Self::JumpTextObjectNextEnd("class.outer".into()),
+            "prev_class_start" => Self::JumpTextObjectPrevStart("class.outer".into()),
+            "prev_class_end" => Self::JumpTextObjectPrevEnd("class.outer".into()),
+            "next_parameter_start" => Self::JumpTextObjectNextStart("parameter.outer".into()),
+            "next_parameter_end" => Self::JumpTextObjectNextEnd("parameter.outer".into()),
+            "prev_parameter_start" => Self::JumpTextObjectPrevStart("parameter.outer".into()),
+            "prev_parameter_end" => Self::JumpTextObjectPrevEnd("parameter.outer".into()),
+            "next_block_start" => Self::JumpTextObjectNextStart("block.outer".into()),
+            "next_block_end" => Self::JumpTextObjectNextEnd("block.outer".into()),
+            "prev_block_start" => Self::JumpTextObjectPrevStart("block.outer".into()),
+            "prev_block_end" => Self::JumpTextObjectPrevEnd("block.outer".into()),
+            "next_tag" => Self::NextTag,
+            "prev_tag" => Self::PrevTag,
+            "next_git_hunk_or_class" => Self::NextGitHunkOrClass,
+            "prev_git_hunk_or_class" => Self::PrevGitHunkOrClass,
             "swap_parameter_next" => Self::SwapTextObjectNext("parameter.inner".into()),
             "swap_parameter_prev" => Self::SwapTextObjectPrev("parameter.inner".into()),
             "swap_function_next" => Self::SwapTextObjectNext("function.inner".into()),
@@ -753,10 +1102,122 @@ impl KeyAction {
                 .collect::<Vec<_>>()
                 .join(", "),
             Self::NormalMode => "Normal mode".into(),
+            Self::EnterInsert => "Insert mode".into(),
+            Self::EnterInsertLineStart => "Insert at line start".into(),
+            Self::EnterInsertAfter => "Append after cursor".into(),
+            Self::EnterInsertLineEnd => "Append at line end".into(),
+            Self::OpenLineBelow => "Open line below".into(),
+            Self::OpenLineAbove => "Open line above".into(),
+            Self::EnterReplace => "Replace mode".into(),
+            Self::EnterVisual => "Visual mode".into(),
+            Self::EnterVisualLine => "Visual line mode".into(),
+            Self::EnterVisualBlock => "Visual block mode".into(),
+            Self::EnterCommand => "Command line".into(),
+            Self::OpenCommandWindow => "Extended command window".into(),
             Self::SaveIfModified => "Save buffer".into(),
             Self::Quit => "Quit / Close split".into(),
             Self::Undo => "Undo".into(),
+            Self::UndoEarlier => "Undo earlier".into(),
+            Self::UndoLater => "Undo later".into(),
             Self::Redo => "Redo".into(),
+            Self::RepeatLastEdit => "Repeat last edit".into(),
+            Self::MoveLeft | Self::MoveLeftOrMulticursorPrev => "Move left".into(),
+            Self::MoveRight | Self::MoveRightOrMulticursorNext => "Move right".into(),
+            Self::MoveUp | Self::MoveUpOrMulticursorAbove => "Move up".into(),
+            Self::MoveDown | Self::MoveDownOrMulticursorBelow => "Move down".into(),
+            Self::MoveWordForward => "Next word".into(),
+            Self::MoveWordEnd => "End of word".into(),
+            Self::MoveWordBackward => "Previous word".into(),
+            Self::MoveWordEndBackward => "Word end backward".into(),
+            Self::MoveBigWordForward => "Next WORD".into(),
+            Self::MoveBigWordEnd => "End of WORD".into(),
+            Self::MoveBigWordBackward => "Previous WORD".into(),
+            Self::MoveBigWordEndBackward => "WORD end backward".into(),
+            Self::GotoLineStart => "Start of line".into(),
+            Self::GotoFirstNonBlank => "First non-blank".into(),
+            Self::GotoLineEnd => "End of line".into(),
+            Self::GotoLastNonBlank => "Last non-blank".into(),
+            Self::GotoFirstLine => "First line".into(),
+            Self::GotoLastLine => "Last line".into(),
+            Self::MoveParagraphNext => "Next paragraph".into(),
+            Self::MoveParagraphPrev => "Previous paragraph".into(),
+            Self::HalfPageUp => "Half page up".into(),
+            Self::HalfPageDown => "Half page down".into(),
+            Self::CenterCursor => "Center cursor line".into(),
+            Self::ScrollCursorTop => "Cursor line to top".into(),
+            Self::ScrollCursorBottom => "Cursor line to bottom".into(),
+            Self::FindCharForward => "Find char forward".into(),
+            Self::FindCharBackward => "Find char backward".into(),
+            Self::TillCharForward => "Till char forward".into(),
+            Self::TillCharBackward => "Till char backward".into(),
+            Self::RepeatFindChar => "Repeat find char".into(),
+            Self::RepeatFindCharReverse => "Repeat find char reverse".into(),
+            Self::JumpBack => "Jump backward".into(),
+            Self::JumpForward => "Jump forward".into(),
+            Self::BufferPrev => "Previous buffer".into(),
+            Self::BufferNext => "Next buffer".into(),
+            Self::SearchForward => "Search forward".into(),
+            Self::SearchBackward => "Search backward".into(),
+            Self::SearchNext => "Next search match".into(),
+            Self::SearchPrev => "Previous search match".into(),
+            Self::SearchWordForward => "Search word forward".into(),
+            Self::SearchWordBackward => "Search word backward".into(),
+            Self::FoldToggle => "Toggle fold".into(),
+            Self::FoldClose => "Close fold".into(),
+            Self::FoldOpen => "Open fold".into(),
+            Self::FoldCloseAll => "Close all folds".into(),
+            Self::FoldOpenAll => "Open all folds".into(),
+            Self::DeleteChar => "Delete character".into(),
+            Self::DeleteCharBackward => "Delete char backward".into(),
+            Self::DeleteToEol => "Delete to end of line".into(),
+            Self::ChangeToEol => "Change to end of line".into(),
+            Self::YankToEol => "Yank to end of line".into(),
+            Self::SubstituteLine => "Substitute line".into(),
+            Self::ReplaceChar => "Replace character".into(),
+            Self::PasteAfter => "Paste after".into(),
+            Self::PasteBefore => "Paste before".into(),
+            Self::JoinLines => "Join lines".into(),
+            Self::JoinLinesNoSpace => "Join lines (no space)".into(),
+            Self::ToggleCharCase => "Toggle case".into(),
+            Self::IncrementNumber => "Increment number".into(),
+            Self::DecrementNumber => "Decrement number".into(),
+            Self::IncrementNumbersSequential => "Increment numbers sequentially".into(),
+            Self::DecrementNumbersSequential => "Decrement numbers sequentially".into(),
+            Self::SelectRegister => "Select register".into(),
+            Self::OperatorDelete => "Delete".into(),
+            Self::OperatorChange => "Change".into(),
+            Self::OperatorYank => "Yank".into(),
+            Self::OperatorIndent => "Indent".into(),
+            Self::OperatorOutdent => "Outdent".into(),
+            Self::OperatorAutoIndent => "Auto-indent".into(),
+            Self::OperatorComment => "Comment".into(),
+            Self::OperatorLowercase => "Lowercase".into(),
+            Self::OperatorUppercase => "Uppercase".into(),
+            Self::OperatorToggleCase => "Switch case".into(),
+            Self::VisualSwapAnchor => "Swap visual anchor".into(),
+            Self::VisualDelete => "Delete selection".into(),
+            Self::VisualChange => "Change selection".into(),
+            Self::VisualYank => "Yank selection".into(),
+            Self::VisualPaste | Self::VisualPasteNoYank => "Paste over selection".into(),
+            Self::VisualIndent => "Indent selection".into(),
+            Self::VisualOutdent => "Outdent selection".into(),
+            Self::VisualAutoIndent => "Auto-indent selection".into(),
+            Self::VisualComment => "Comment selection".into(),
+            Self::VisualLowercase => "Lowercase selection".into(),
+            Self::VisualUppercase => "Uppercase selection".into(),
+            Self::VisualToggleCase => "Toggle case selection".into(),
+            Self::VisualTextObjInner => "Inside text object".into(),
+            Self::VisualTextObjAround => "Around text object".into(),
+            Self::VisualInsertStart => "Insert at selection start".into(),
+            Self::VisualInsertEnd => "Append at selection end".into(),
+            Self::InsertNewline => "Insert newline".into(),
+            Self::InsertBackspace => "Backspace".into(),
+            Self::InsertDelete => "Delete forward".into(),
+            Self::InsertTab => "Insert tab".into(),
+            Self::InsertTriggerCompletion => "Trigger completion".into(),
+            Self::InsertBreakUndoGroup => "Break undo group".into(),
+            Self::DeleteWordBackward => "Delete word backward".into(),
+            Self::DeleteWordForward => "Delete word forward".into(),
             Self::OpenOil => "Open parent dir (Oil)".into(),
             Self::OilSelect => "Open entry".into(),
             Self::OilSelectVsplit => "Open in vsplit".into(),
@@ -846,6 +1307,30 @@ impl KeyAction {
             Self::WindowPrev => "Prev window".into(),
             Self::WindowEqualize => "Equalize windows".into(),
             Self::WindowSwap => "Swap windows".into(),
+            Self::WindowHeightIncrease => "Increase window height".into(),
+            Self::WindowHeightDecrease => "Decrease window height".into(),
+            Self::WindowWidthIncrease => "Increase window width".into(),
+            Self::WindowWidthDecrease => "Decrease window width".into(),
+            Self::MulticursorAddNext => "Multicursor add next".into(),
+            Self::MulticursorAddPrev => "Multicursor add prev".into(),
+            Self::MulticursorSkipNext => "Multicursor skip next".into(),
+            Self::MulticursorSkipPrev => "Multicursor skip prev".into(),
+            Self::MulticursorAddAll => "Multicursor all".into(),
+            Self::MulticursorAddVisual => "Multicursor visual".into(),
+            Self::MulticursorMatch => "Multicursor regex match".into(),
+            Self::MulticursorRestore => "Restore multicursors".into(),
+            Self::MulticursorAlign => "Align multicursors".into(),
+            Self::MulticursorDeletePrimary => "Remove primary cursor".into(),
+            Self::MulticursorAddAbove => "Add cursor above".into(),
+            Self::MulticursorAddBelow => "Add cursor below".into(),
+            Self::JumpTextObjectNextStart(cap) => format!("Next {cap} start"),
+            Self::JumpTextObjectNextEnd(cap) => format!("Next {cap} end"),
+            Self::JumpTextObjectPrevStart(cap) => format!("Prev {cap} start"),
+            Self::JumpTextObjectPrevEnd(cap) => format!("Prev {cap} end"),
+            Self::NextTag => "End of tag".into(),
+            Self::PrevTag => "Start of tag".into(),
+            Self::NextGitHunkOrClass => "Next git hunk / class".into(),
+            Self::PrevGitHunkOrClass => "Prev git hunk / class".into(),
             Self::MatchBracket => "Matching bracket".into(),
             Self::OpenFileUnderCursor => "Open file under cursor".into(),
             Self::HopWord => "Hop word".into(),
@@ -989,10 +1474,10 @@ pub fn parse_key_sequence(spec: &str, leader: char) -> Result<Vec<KeyCombo>> {
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
-enum KeyNode {
-    Action(KeyAction),
-    Prefix(HashMap<KeyCombo, KeyNode>),
+#[derive(Debug, Clone, Default)]
+struct KeyNode {
+    action: Option<KeyAction>,
+    children: HashMap<KeyCombo, KeyNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1054,6 +1539,40 @@ impl KeyTrie {
         }
     }
 
+    /// Returns the longest prefix of `seq` that has a bound action (ignoring pending children)
+    /// across prioritized tries. Used when an ambiguous prefix (e.g. `d` vs `ds`) receives
+    /// a non-matching follow-up key (e.g. `dw` -> executes `d` then replays `w`).
+    pub fn longest_prefix_action_layered(
+        tries: &[&KeyTrie],
+        seq: &[KeyCombo],
+    ) -> Option<(usize, KeyAction)> {
+        for len in (1..seq.len()).rev() {
+            let prefix = &seq[..len];
+            for trie in tries {
+                if let Some(act) = trie.exact_action(prefix) {
+                    return Some((len, act));
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the action bound directly at `prefix` (even if `prefix` also has children).
+    pub fn exact_action(&self, seq: &[KeyCombo]) -> Option<KeyAction> {
+        if seq.is_empty() {
+            return None;
+        }
+        let mut map = &self.root;
+        for (i, combo) in seq.iter().enumerate() {
+            let node = map.get(combo)?;
+            if i + 1 == seq.len() {
+                return node.action.clone();
+            }
+            map = &node.children;
+        }
+        None
+    }
+
     /// Collects merged immediate children under `prefix` across prioritized tries
     /// (for which-key guides). Earlier tries win on duplicate key combos.
     pub fn children_layered(
@@ -1075,22 +1594,19 @@ impl KeyTrie {
         }
         let mut map = &self.root;
         for (i, combo) in seq.iter().enumerate() {
-            match map.get(combo) {
-                Some(KeyNode::Action(act)) => {
-                    if i + 1 == seq.len() {
-                        return LookupResult::Matched(act.clone());
-                    } else {
-                        return LookupResult::NoMatch;
-                    }
+            let Some(node) = map.get(combo) else {
+                return LookupResult::NoMatch;
+            };
+            if i + 1 == seq.len() {
+                if !node.children.is_empty() {
+                    return LookupResult::Pending;
                 }
-                Some(KeyNode::Prefix(next)) => {
-                    if i + 1 == seq.len() {
-                        return LookupResult::Pending;
-                    }
-                    map = next;
-                }
-                None => return LookupResult::NoMatch,
+                return match &node.action {
+                    Some(act) => LookupResult::Matched(act.clone()),
+                    None => LookupResult::NoMatch,
+                };
             }
+            map = &node.children;
         }
         LookupResult::NoMatch
     }
@@ -1101,14 +1617,17 @@ impl KeyTrie {
         let mut map = &self.root;
         for combo in prefix {
             match map.get(combo) {
-                Some(KeyNode::Prefix(next)) => map = next,
+                Some(node) if !node.children.is_empty() => map = &node.children,
                 _ => return Vec::new(),
             }
         }
         map.iter()
-            .map(|(&combo, node)| match node {
-                KeyNode::Action(act) => (combo, Some(act.clone())),
-                KeyNode::Prefix(_) => (combo, None),
+            .filter_map(|(&combo, node)| {
+                if !node.children.is_empty() {
+                    Some((combo, None))
+                } else {
+                    node.action.as_ref().map(|act| (combo, Some(act.clone())))
+                }
             })
             .collect()
     }
@@ -1122,19 +1641,12 @@ impl KeyTrie {
 
 fn insert_into(map: &mut HashMap<KeyCombo, KeyNode>, seq: &[KeyCombo], action: KeyAction) {
     let first = seq[0];
+    let entry = map.entry(first).or_default();
     if seq.len() == 1 {
-        map.insert(first, KeyNode::Action(action));
+        entry.action = Some(action);
         return;
     }
-    let entry = map
-        .entry(first)
-        .or_insert_with(|| KeyNode::Prefix(HashMap::new()));
-    if !matches!(entry, KeyNode::Prefix(_)) {
-        *entry = KeyNode::Prefix(HashMap::new());
-    }
-    if let KeyNode::Prefix(child) = entry {
-        insert_into(child, &seq[1..], action);
-    }
+    insert_into(&mut entry.children, &seq[1..], action);
 }
 
 fn load_table_recursive(
@@ -1170,90 +1682,106 @@ pub struct KeysConfig {
     pub insert: toml::Table,
     pub visual: toml::Table,
     pub oil: toml::Table,
+    pub image: toml::Table,
     pub undotree: toml::Table,
-    pub fugitive: toml::Table,
     pub quickfix: toml::Table,
+    pub git_output: toml::Table,
+    pub fugitive_common: toml::Table,
+    pub fugitive: toml::Table,
+    pub fugitive_visual: toml::Table,
+    pub fugitive_diff: toml::Table,
+    pub fugitive_diff_visual: toml::Table,
+    pub fugitive_blame: toml::Table,
+    pub fugitive_log: toml::Table,
+    pub fugitive_object: toml::Table,
+    pub fugitive_grep: toml::Table,
     pub finder: toml::Table,
 }
 
-/// Compiled user keybinding overrides per mode.
+/// Compiled keybindings per mode and special buffer type.
 #[derive(Debug, Clone, Default)]
 pub struct Keymaps {
     pub normal: KeyTrie,
     pub insert: KeyTrie,
     pub visual: KeyTrie,
     pub oil: KeyTrie,
+    pub image: KeyTrie,
     pub undotree: KeyTrie,
-    pub fugitive: KeyTrie,
     pub quickfix: KeyTrie,
+    pub git_output: KeyTrie,
+    pub fugitive_common: KeyTrie,
+    pub fugitive: KeyTrie,
+    pub fugitive_visual: KeyTrie,
+    pub fugitive_diff: KeyTrie,
+    pub fugitive_diff_visual: KeyTrie,
+    pub fugitive_blame: KeyTrie,
+    pub fugitive_log: KeyTrie,
+    pub fugitive_object: KeyTrie,
+    pub fugitive_grep: KeyTrie,
     pub finder: KeyTrie,
 }
 
 impl KeysConfig {
+    /// Compiles only the keymaps explicitly present in this `KeysConfig` (no hardcoded defaults).
     pub fn compile(&self, leader: char) -> Keymaps {
         let mut km = Keymaps::default();
-        // Seed configurable defaults first so user `[keys.*]` tables always override them.
-        km.normal
-            .bind("<leader>q", leader, KeyAction::QuickfixToggle);
-        km.normal.bind("]q", leader, KeyAction::QuickfixNext);
-        km.normal.bind("[q", leader, KeyAction::QuickfixPrev);
-        km.normal
-            .bind("<leader>Qs", leader, KeyAction::QuickfixExport);
-        km.normal
-            .bind("<leader>Ql", leader, KeyAction::QuickfixImport);
-        km.finder
-            .bind("<C-q>", leader, KeyAction::FinderSendToQuickfix);
-        // Treesitter text object swaps (matching nvim-treesitter-textobjects config)
-        km.normal.bind(
-            "<leader>Sa",
-            leader,
-            KeyAction::SwapTextObjectNext("parameter.inner".into()),
-        );
-        km.normal.bind(
-            "<leader>SA",
-            leader,
-            KeyAction::SwapTextObjectPrev("parameter.inner".into()),
-        );
-        km.normal.bind(
-            "<leader>Sf",
-            leader,
-            KeyAction::SwapTextObjectNext("function.inner".into()),
-        );
-        km.normal.bind(
-            "<leader>SF",
-            leader,
-            KeyAction::SwapTextObjectPrev("function.inner".into()),
-        );
-        km.normal.bind(
-            "<leader>Sc",
-            leader,
-            KeyAction::SwapTextObjectNext("class.inner".into()),
-        );
-        km.normal.bind(
-            "<leader>SC",
-            leader,
-            KeyAction::SwapTextObjectPrev("class.inner".into()),
-        );
-        km.normal.bind(
-            "<leader>Sb",
-            leader,
-            KeyAction::SwapTextObjectNext("block.inner".into()),
-        );
-        km.normal.bind(
-            "<leader>SB",
-            leader,
-            KeyAction::SwapTextObjectPrev("block.inner".into()),
-        );
-
         km.normal.load_toml_table(&self.normal, leader);
         km.insert.load_toml_table(&self.insert, leader);
         km.visual.load_toml_table(&self.visual, leader);
         km.oil.load_toml_table(&self.oil, leader);
+        km.image.load_toml_table(&self.image, leader);
         km.undotree.load_toml_table(&self.undotree, leader);
-        km.fugitive.load_toml_table(&self.fugitive, leader);
         km.quickfix.load_toml_table(&self.quickfix, leader);
+        km.git_output.load_toml_table(&self.git_output, leader);
+        km.fugitive_common
+            .load_toml_table(&self.fugitive_common, leader);
+        km.fugitive.load_toml_table(&self.fugitive_common, leader);
+        km.fugitive.load_toml_table(&self.fugitive, leader);
+        km.fugitive_visual
+            .load_toml_table(&self.fugitive_visual, leader);
+        km.fugitive_diff
+            .load_toml_table(&self.fugitive_diff, leader);
+        km.fugitive_diff_visual
+            .load_toml_table(&self.fugitive_diff_visual, leader);
+        km.fugitive_blame
+            .load_toml_table(&self.fugitive_common, leader);
+        km.fugitive_blame
+            .load_toml_table(&self.fugitive_blame, leader);
+        km.fugitive_log
+            .load_toml_table(&self.fugitive_common, leader);
+        km.fugitive_log.load_toml_table(&self.fugitive_log, leader);
+        km.fugitive_object
+            .load_toml_table(&self.fugitive_common, leader);
+        km.fugitive_object
+            .load_toml_table(&self.fugitive_object, leader);
+        km.fugitive_grep
+            .load_toml_table(&self.fugitive_grep, leader);
         km.finder.load_toml_table(&self.finder, leader);
         km
+    }
+
+    /// Returns all non-empty mode/buffer tables with their section name for validation.
+    pub fn all_sections(&self) -> [(&'static str, &toml::Table); 18] {
+        [
+            ("normal", &self.normal),
+            ("insert", &self.insert),
+            ("visual", &self.visual),
+            ("oil", &self.oil),
+            ("image", &self.image),
+            ("undotree", &self.undotree),
+            ("quickfix", &self.quickfix),
+            ("git_output", &self.git_output),
+            ("fugitive_common", &self.fugitive_common),
+            ("fugitive", &self.fugitive),
+            ("fugitive_visual", &self.fugitive_visual),
+            ("fugitive_diff", &self.fugitive_diff),
+            ("fugitive_diff_visual", &self.fugitive_diff_visual),
+            ("fugitive_blame", &self.fugitive_blame),
+            ("fugitive_log", &self.fugitive_log),
+            ("fugitive_object", &self.fugitive_object),
+            ("fugitive_grep", &self.fugitive_grep),
+            ("finder", &self.finder),
+        ]
     }
 }
 
