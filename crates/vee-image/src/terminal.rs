@@ -249,9 +249,184 @@ pub fn resolve_capabilities(
     }
 }
 
+/// Information queried from a running `tmux` server for the active pane/client.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TmuxInfo {
+    pub client_termname: String,
+    pub client_termtype: String,
+    pub allow_passthrough: bool,
+    pub cell_width_px: Option<f64>,
+    pub cell_height_px: Option<f64>,
+    /// Outer terminal column offset of the active tmux pane (0-based).
+    pub pane_offset_x: u16,
+    /// Outer terminal row offset of the active tmux pane (0-based, including top status bar).
+    pub pane_offset_y: u16,
+}
+
+fn parse_status_rows(status: &str, status_position: &str) -> u16 {
+    if !status_position.trim().eq_ignore_ascii_case("top") {
+        return 0;
+    }
+    let s = status.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "off" | "0" => 0,
+        "on" => 1,
+        other => other.parse::<u16>().unwrap_or(1),
+    }
+}
+
+fn identify_kitty_compatible_name(s: &str) -> Option<&'static str> {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("kitty") {
+        Some("kitty")
+    } else if lower.contains("ghostty") {
+        Some("ghostty")
+    } else if lower.contains("wezterm") {
+        Some("wezterm")
+    } else if lower.contains("konsole") {
+        Some("konsole")
+    } else {
+        None
+    }
+}
+
+fn is_passthrough_enabled(val: &str) -> bool {
+    matches!(val.trim().to_ascii_lowercase().as_str(), "on" | "all")
+}
+
+/// Parses tab-separated output from
+/// `tmux display-message -p "#{client_termname}\t#{client_termtype}\t#{client_cell_width}\t#{client_cell_height}\t#{allow-passthrough}"`.
+pub fn parse_tmux_display_output(output: &str, fallback_passthrough: Option<&str>) -> TmuxInfo {
+    let line = output.lines().next().unwrap_or("").trim_end_matches('\r');
+    let mut fields = line.split('\t');
+    let client_termname = fields.next().unwrap_or("").trim().to_string();
+    let client_termtype = fields.next().unwrap_or("").trim().to_string();
+    let cell_width_px = fields
+        .next()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|&v| v > 0.0);
+    let cell_height_px = fields
+        .next()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|&v| v > 0.0);
+    let passthrough_field = fields.next().map(str::trim).filter(|s| !s.is_empty());
+    let allow_passthrough = passthrough_field
+        .or(fallback_passthrough)
+        .is_some_and(is_passthrough_enabled);
+    let pane_left = fields
+        .next()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let pane_top = fields
+        .next()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let status = fields.next().unwrap_or("");
+    let status_pos = fields.next().unwrap_or("");
+    let top_bar_rows = parse_status_rows(status, status_pos);
+
+    TmuxInfo {
+        client_termname,
+        client_termtype,
+        allow_passthrough,
+        cell_width_px,
+        cell_height_px,
+        pane_offset_x: pane_left,
+        pane_offset_y: pane_top.saturating_add(top_bar_rows),
+    }
+}
+
+/// Queries the active `tmux` server for the attached outer terminal identity,
+/// cell pixel dimensions, effective `allow-passthrough` setting, and outer pane offset.
+pub fn query_tmux_info() -> Option<TmuxInfo> {
+    let out = std::process::Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "#{client_termname}\t#{client_termtype}\t#{client_cell_width}\t#{client_cell_height}\t#{allow-passthrough}\t#{pane_left}\t#{pane_top}\t#{status}\t#{status-position}",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let has_passthrough_field = text
+        .lines()
+        .next()
+        .and_then(|l| l.split('\t').nth(4))
+        .is_some_and(|s| !s.trim().is_empty());
+    let fallback = if has_passthrough_field {
+        None
+    } else {
+        // Older tmux versions (< 3.4) don't expand `#{allow-passthrough}` in format strings;
+        // query pane -> window -> global option explicitly.
+        ["-pv", "-wv", "-gv"].iter().find_map(|flag| {
+            let opt = std::process::Command::new("tmux")
+                .args(["show-options", flag, "allow-passthrough"])
+                .output()
+                .ok()?;
+            if !opt.status.success() {
+                return None;
+            }
+            let val = String::from_utf8_lossy(&opt.stdout).trim().to_string();
+            (!val.is_empty()).then_some(val)
+        })
+    };
+    Some(parse_tmux_display_output(&text, fallback.as_deref()))
+}
+
+/// Resolves terminal image capabilities when running inside `tmux`.
+///
+/// `tmux` consumes inbound APC replies from the outer terminal and answers DA1 (`CSI c`)
+/// itself, so active APC probing cannot succeed through `tmux`. Instead we combine
+/// environment indicators with `tmux`'s reported outer client terminal and `allow-passthrough`.
+pub fn detect_tmux_capabilities(
+    env_caps: TerminalCapabilities,
+    tmux: &TmuxInfo,
+) -> TerminalCapabilities {
+    if matches!(
+        env_caps.terminal_name.as_deref(),
+        Some("override" | "disabled" | "zellij" | "dumb")
+    ) {
+        return env_caps;
+    }
+
+    let outer_kitty_name = identify_kitty_compatible_name(&tmux.client_termtype)
+        .or_else(|| identify_kitty_compatible_name(&tmux.client_termname));
+
+    let outer_supported = outer_kitty_name.is_some() || env_caps.supports_images();
+    let terminal_name = outer_kitty_name
+        .map(str::to_string)
+        .or(env_caps.terminal_name)
+        .or_else(|| {
+            (!tmux.client_termtype.is_empty())
+                .then(|| tmux.client_termtype.clone())
+                .or_else(|| {
+                    (!tmux.client_termname.is_empty()).then(|| tmux.client_termname.clone())
+                })
+        });
+
+    if outer_supported && tmux.allow_passthrough {
+        TerminalCapabilities::kitty(true, terminal_name)
+    } else {
+        TerminalCapabilities {
+            protocol: GraphicsProtocol::None,
+            in_tmux: true,
+            terminal_name,
+        }
+    }
+}
+
 /// Queries the terminal's character cell pixel geometry via Unix `TIOCGWINSZ`,
 /// falling back to a standard 8×16 cell aspect ratio when pixel dimensions are unavailable.
 pub fn query_terminal_cell_size() -> TerminalCellSize {
+    query_terminal_cell_size_with_tmux(None)
+}
+
+/// Queries character cell pixel dimensions via `TIOCGWINSZ`, falling back to `tmux`'s
+/// `#{client_cell_width}x#{client_cell_height}` when `TIOCGWINSZ` reports zero pixels.
+pub fn query_terminal_cell_size_with_tmux(tmux: Option<&TmuxInfo>) -> TerminalCellSize {
     #[cfg(unix)]
     {
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -262,6 +437,9 @@ pub fn query_terminal_cell_size() -> TerminalCellSize {
                     ws.ws_xpixel as f64 / ws.ws_col as f64,
                     ws.ws_ypixel as f64 / ws.ws_row as f64,
                 )
+            } else if let Some((cw, ch)) = tmux.and_then(|t| t.cell_width_px.zip(t.cell_height_px))
+            {
+                (cw, ch)
             } else {
                 (8.0, 16.0)
             };
@@ -272,6 +450,13 @@ pub fn query_terminal_cell_size() -> TerminalCellSize {
                 rows: ws.ws_row,
             };
         }
+    }
+    if let Some((cw, ch)) = tmux.and_then(|t| t.cell_width_px.zip(t.cell_height_px)) {
+        return TerminalCellSize {
+            cell_width_px: cw.max(1.0),
+            cell_height_px: ch.max(1.0),
+            ..TerminalCellSize::default()
+        };
     }
     TerminalCellSize::default()
 }
@@ -365,5 +550,50 @@ mod tests {
         let raw = b"\x1b_Ga=d,d=a,q=2\x1b\\";
         let wrapped = wrap_tmux_passthrough(raw);
         assert_eq!(wrapped, b"\x1bPtmux;\x1b\x1b_Ga=d,d=a,q=2\x1b\x1b\\\x1b\\");
+    }
+
+    #[test]
+    fn parses_tmux_info_and_detects_ghostty_with_passthrough() {
+        let info = parse_tmux_display_output(
+            "xterm-ghostty\tghostty 1.3.1\t29\t63\ton\t10\t2\ton\ttop\n",
+            None,
+        );
+        assert_eq!(info.client_termname, "xterm-ghostty");
+        assert_eq!(info.client_termtype, "ghostty 1.3.1");
+        assert!(info.allow_passthrough);
+        assert_eq!(info.cell_width_px, Some(29.0));
+        assert_eq!(info.cell_height_px, Some(63.0));
+        assert_eq!(info.pane_offset_x, 10);
+        assert_eq!(info.pane_offset_y, 3); // pane_top (2) + top status bar (1)
+
+        let bottom_bar = parse_tmux_display_output(
+            "xterm-ghostty\tghostty 1.3.1\t29\t63\ton\t0\t0\ton\tbottom\n",
+            None,
+        );
+        assert_eq!(bottom_bar.pane_offset_y, 0);
+
+        // Even when outer env vars are absent (e.g. reattached session), tmux client_termtype enables Kitty graphics
+        let env_caps = detect_from_env(env_map(&[
+            ("TMUX", "/tmp/tmux-1000/default,1,0"),
+            ("TERM", "tmux-256color"),
+        ]));
+        let caps = detect_tmux_capabilities(env_caps.clone(), &info);
+        assert!(caps.supports_images());
+        assert!(caps.in_tmux);
+        assert_eq!(caps.terminal_name.as_deref(), Some("ghostty"));
+
+        // When allow-passthrough is off, tmux images are disabled cleanly
+        let off_info =
+            parse_tmux_display_output("xterm-ghostty\tghostty 1.3.1\t29\t63\toff\n", None);
+        let disabled = detect_tmux_capabilities(env_caps.clone(), &off_info);
+        assert!(!disabled.supports_images());
+        assert!(disabled.in_tmux);
+
+        // Older tmux without `#{allow-passthrough}` falls back to `show-options` value
+        let legacy_info =
+            parse_tmux_display_output("xterm-kitty\tkitty 0.36\t10\t20\t\n", Some("all"));
+        let legacy_caps = detect_tmux_capabilities(env_caps, &legacy_info);
+        assert!(legacy_caps.supports_images());
+        assert_eq!(legacy_caps.terminal_name.as_deref(), Some("kitty"));
     }
 }

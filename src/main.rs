@@ -16,14 +16,16 @@ use vee_editor::keyboard::KeyInput;
 #[cfg(unix)]
 use vee_editor::keyboard::{TerminalEvent, parse_next_terminal_event};
 use vee_image::{
-    ImageManager, ProbeOutcome, TerminalCapabilities, detect_from_env, kitty_graphics_query_bytes,
-    parse_kitty_graphics_probe, query_terminal_cell_size, resolve_capabilities, write_delete_all,
+    ImageManager, ProbeOutcome, TerminalCapabilities, TmuxInfo, detect_from_env,
+    detect_tmux_capabilities, kitty_graphics_query_bytes, parse_kitty_graphics_probe,
+    query_terminal_cell_size_with_tmux, query_tmux_info, resolve_capabilities, write_delete_all,
 };
 use vee_ui::Surface;
 
 struct TerminalGuard {
     kitty_keyboard: bool,
     image_caps: TerminalCapabilities,
+    tmux_info: Option<TmuxInfo>,
 }
 
 impl TerminalGuard {
@@ -36,7 +38,7 @@ impl TerminalGuard {
             event::EnableFocusChange,
             cursor::Hide
         )?;
-        let (kitty_keyboard, image_caps) = probe_terminal_capabilities(&mut out);
+        let (kitty_keyboard, image_caps, tmux_info) = probe_terminal_capabilities(&mut out);
         if kitty_keyboard {
             // Enable Kitty Keyboard Protocol:
             // 1 (DISAMBIGUATE_ESCAPE_CODES) | 4 (REPORT_ALTERNATE_KEYS) | 8 (REPORT_ALL_KEYS_AS_ESCAPE_CODES) = 13
@@ -47,6 +49,7 @@ impl TerminalGuard {
         Ok(Self {
             kitty_keyboard,
             image_caps,
+            tmux_info,
         })
     }
 }
@@ -89,26 +92,37 @@ fn contains_da1_reply(resp: &[u8]) -> bool {
 
 /// Fast non-blocking batched probe for Kitty Keyboard Protocol (`CSI ? u`) and
 /// Kitty Graphics Protocol (`_Gi=31,...,a=q` + DA1 `CSI c` terminator).
-/// Uses a single <= 25ms poll window so startup latency is never increased on non-Kitty PTYs.
-fn probe_terminal_capabilities(out: &mut std::io::Stdout) -> (bool, TerminalCapabilities) {
+/// Inside `tmux`, queries `tmux` directly instead of APC probing because `tmux`
+/// drops inbound APC replies and answers DA1 itself.
+fn probe_terminal_capabilities(
+    out: &mut std::io::Stdout,
+) -> (bool, TerminalCapabilities, Option<TmuxInfo>) {
     let env_caps = detect_from_env(|k| std::env::var(k).ok());
+    let tmux_info = if env_caps.in_tmux {
+        query_tmux_info()
+    } else {
+        None
+    };
+
     #[cfg(unix)]
     {
-        let should_probe_graphics = !matches!(
-            env_caps.terminal_name.as_deref(),
-            Some("override" | "disabled" | "zellij" | "dumb")
-        );
+        let should_probe_graphics = !env_caps.in_tmux
+            && !matches!(
+                env_caps.terminal_name.as_deref(),
+                Some("override" | "disabled" | "zellij" | "dumb")
+            );
         let mut query = Vec::with_capacity(96);
         query.extend_from_slice(b"\x1b[?u");
         if should_probe_graphics {
-            query.extend_from_slice(&kitty_graphics_query_bytes(env_caps.in_tmux));
+            query.extend_from_slice(&kitty_graphics_query_bytes(false));
             query.extend_from_slice(b"\x1b[c");
         }
         if out.write_all(&query).is_err() || out.flush().is_err() {
-            return (
-                false,
-                resolve_capabilities(env_caps, ProbeOutcome::Inconclusive),
-            );
+            let caps = match &tmux_info {
+                Some(info) => detect_tmux_capabilities(env_caps, info),
+                None => resolve_capabilities(env_caps, ProbeOutcome::Inconclusive),
+            };
+            return (false, caps, tmux_info);
         }
 
         let mut resp = Vec::with_capacity(128);
@@ -135,20 +149,28 @@ fn probe_terminal_capabilities(out: &mut std::io::Stdout) -> (bool, TerminalCapa
         }
 
         let kitty_keyboard = contains_kitty_keyboard_reply(&resp);
-        let probe = if should_probe_graphics {
-            parse_kitty_graphics_probe(&resp)
+        let image_caps = if let Some(ref info) = tmux_info {
+            detect_tmux_capabilities(env_caps, info)
         } else {
-            ProbeOutcome::Inconclusive
+            let probe = if should_probe_graphics {
+                parse_kitty_graphics_probe(&resp)
+            } else {
+                ProbeOutcome::Inconclusive
+            };
+            resolve_capabilities(env_caps, probe)
         };
-        let image_caps = resolve_capabilities(env_caps, probe);
-        (kitty_keyboard, image_caps)
+        (kitty_keyboard, image_caps, tmux_info)
     }
     #[cfg(not(unix))]
     {
         // On Windows, crossterm reads native Win32 console KEY_EVENT_RECORDs via
         // ReadConsoleInputW, so we must not push raw Kitty CSI >13u mode onto stdout.
         let _ = out;
-        (false, env_caps)
+        let image_caps = match &tmux_info {
+            Some(info) => detect_tmux_capabilities(env_caps, info),
+            None => env_caps,
+        };
+        (false, image_caps, tmux_info)
     }
 }
 
@@ -278,8 +300,15 @@ async fn main() -> Result<()> {
         let _guard = &guard;
         let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
         editor.set_image_capabilities(guard.image_caps.clone());
-        let mut image_manager =
-            ImageManager::new(guard.image_caps.clone(), query_terminal_cell_size());
+        let mut image_manager = ImageManager::new(
+            guard.image_caps.clone(),
+            query_terminal_cell_size_with_tmux(guard.tmux_info.as_ref()),
+        );
+        if let Some(ref info) = guard.tmux_info {
+            image_manager.set_pane_offset((info.pane_offset_x, info.pane_offset_y));
+        }
+        let mut tmux_info = guard.tmux_info.clone();
+        let sync_graphics = !guard.image_caps.in_tmux;
         let mut images_dirty = false;
         tracing::info!(
             target: "vee",
@@ -331,6 +360,7 @@ async fn main() -> Result<()> {
                 cursor_pos,
                 shape_update,
                 pos_changed,
+                sync_graphics,
                 |gfx_buf, cells_changed| {
                     let wrote = image_manager.sync_frame(
                         gfx_buf,
@@ -359,7 +389,14 @@ async fn main() -> Result<()> {
                     && (nw != surface.width || nh != surface.height)
                 {
                     surface.resize(nw, nh);
-                    image_manager.set_cell_size(query_terminal_cell_size());
+                    if guard.image_caps.in_tmux {
+                        tmux_info = query_tmux_info();
+                        if let Some(ref info) = tmux_info {
+                            image_manager.set_pane_offset((info.pane_offset_x, info.pane_offset_y));
+                        }
+                    }
+                    image_manager
+                        .set_cell_size(query_terminal_cell_size_with_tmux(tmux_info.as_ref()));
                     images_dirty = true;
                 }
                 if stdin_buf.is_empty() {
@@ -375,6 +412,14 @@ async fn main() -> Result<()> {
                         }
                         Ok(Some(TerminalEvent::FocusGained)) => {
                             editor.set_terminal_focused(true);
+                            if guard.image_caps.in_tmux {
+                                tmux_info = query_tmux_info();
+                                if let Some(ref info) = tmux_info {
+                                    image_manager
+                                        .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
+                                }
+                                images_dirty = true;
+                            }
                         }
                         Ok(Some(TerminalEvent::FocusLost)) => {
                             editor.set_terminal_focused(false);
@@ -408,11 +453,27 @@ async fn main() -> Result<()> {
                     }
                     Event::Resize(nw, nh) => {
                         surface.resize(nw, nh);
-                        image_manager.set_cell_size(query_terminal_cell_size());
+                        if guard.image_caps.in_tmux {
+                            tmux_info = query_tmux_info();
+                            if let Some(ref info) = tmux_info {
+                                image_manager
+                                    .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
+                            }
+                        }
+                        image_manager
+                            .set_cell_size(query_terminal_cell_size_with_tmux(tmux_info.as_ref()));
                         images_dirty = true;
                     }
                     Event::FocusGained => {
                         editor.set_terminal_focused(true);
+                        if guard.image_caps.in_tmux {
+                            tmux_info = query_tmux_info();
+                            if let Some(ref info) = tmux_info {
+                                image_manager
+                                    .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
+                            }
+                            images_dirty = true;
+                        }
                     }
                     Event::FocusLost => {
                         editor.set_terminal_focused(false);

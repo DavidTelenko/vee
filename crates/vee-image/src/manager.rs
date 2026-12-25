@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use crate::formats::{ImageInfo, prepare_image};
 use crate::kitty::{
-    write_delete_all, write_delete_image, write_delete_placement, write_place_image,
+    write_delete_all, write_delete_image, write_delete_placement, write_place_image_with_offset,
     write_transmit_png,
 };
 use crate::layout::{CellRect, fit_image_rect};
@@ -32,6 +32,7 @@ struct ActivePlacement {
     kitty_id: u32,
     placement_id: u32,
     rect: CellRect,
+    pane_offset: (u16, u16),
 }
 
 struct CachedImage {
@@ -47,6 +48,7 @@ struct CachedImage {
 pub struct ImageManager {
     capabilities: TerminalCapabilities,
     cell_size: TerminalCellSize,
+    pane_offset: (u16, u16),
     next_kitty_id: u32,
     next_placement_id: u32,
     use_clock: u64,
@@ -62,6 +64,7 @@ impl ImageManager {
         Self {
             capabilities,
             cell_size,
+            pane_offset: (0, 0),
             next_kitty_id: FIRST_KITTY_IMAGE_ID,
             next_placement_id: 1,
             use_clock: 0,
@@ -83,6 +86,10 @@ impl ImageManager {
 
     pub fn set_cell_size(&mut self, cell_size: TerminalCellSize) {
         self.cell_size = cell_size;
+    }
+
+    pub fn set_pane_offset(&mut self, pane_offset: (u16, u16)) {
+        self.pane_offset = pane_offset;
     }
 
     /// Invalidates any cached/transmitted image data for `path` (e.g. on `:e!` / `r` reload).
@@ -203,6 +210,7 @@ impl ImageManager {
                 kitty_id,
                 placement_id,
                 rect,
+                pane_offset: self.pane_offset,
             });
         }
 
@@ -249,7 +257,14 @@ impl ImageManager {
         for cur in &resolved {
             let was_identical = self.active_placements.iter().any(|prev| prev == cur);
             if force_redraw || !was_identical {
-                write_place_image(out, cur.kitty_id, cur.placement_id, cur.rect, in_tmux)?;
+                write_place_image_with_offset(
+                    out,
+                    cur.kitty_id,
+                    cur.placement_id,
+                    cur.rect,
+                    cur.pane_offset,
+                    in_tmux,
+                )?;
                 wrote_any = true;
             }
         }

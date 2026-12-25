@@ -65,8 +65,34 @@ pub fn write_place_image<W: Write>(
     rect: CellRect,
     in_tmux: bool,
 ) -> Result<()> {
+    write_place_image_with_offset(out, kitty_id, placement_id, rect, (0, 0), in_tmux)
+}
+
+/// Like [`write_place_image`], applying an outer-terminal `(col, row)` pane offset.
+///
+/// Inside `tmux`, `tty_cmd_rawstring` forwards DCS passthrough verbatim without syncing
+/// the outer cursor to the pane's virtual cursor; therefore we save the outer cursor (`ESC 7`),
+/// position it at `(pane_offset_y + rect.y + 1, pane_offset_x + rect.x + 1)`, place the image,
+/// and restore the outer cursor (`ESC 8`) all inside a single tmux passthrough sequence.
+pub fn write_place_image_with_offset<W: Write>(
+    out: &mut W,
+    kitty_id: u32,
+    placement_id: u32,
+    rect: CellRect,
+    pane_offset: (u16, u16),
+    in_tmux: bool,
+) -> Result<()> {
     if rect.is_empty() {
         return Ok(());
+    }
+    if in_tmux {
+        let outer_row = pane_offset.1.saturating_add(rect.y).saturating_add(1);
+        let outer_col = pane_offset.0.saturating_add(rect.x).saturating_add(1);
+        let seq = format!(
+            "\x1b7\x1b[{outer_row};{outer_col}H\x1b_Ga=p,i={kitty_id},p={placement_id},c={},r={},C=1,q=2\x1b\\\x1b8",
+            rect.width, rect.height
+        );
+        return write_apc(out, seq.as_bytes(), true);
     }
     // CUP uses 1-based row;col coordinates.
     write!(out, "\x1b[{};{}H", rect.y + 1, rect.x + 1)?;
@@ -74,7 +100,7 @@ pub fn write_place_image<W: Write>(
         "\x1b_Ga=p,i={kitty_id},p={placement_id},c={},r={},C=1,q=2\x1b\\",
         rect.width, rect.height
     );
-    write_apc(out, apc.as_bytes(), in_tmux)
+    write_apc(out, apc.as_bytes(), false)
 }
 
 /// Deletes a single placement (`placement_id`) of `kitty_id` without freeing the image data.
@@ -134,6 +160,21 @@ mod tests {
         assert_eq!(
             String::from_utf8(del).unwrap(),
             "\x1bPtmux;\x1b\x1b_Ga=d,d=i,i=101,p=7,q=2\x1b\x1b\\\x1b\\"
+        );
+
+        let mut tmux_place = Vec::new();
+        write_place_image_with_offset(
+            &mut tmux_place,
+            101,
+            7,
+            CellRect::new(4, 2, 20, 10),
+            (10, 1),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(tmux_place).unwrap(),
+            "\x1bPtmux;\x1b\x1b7\x1b\x1b[4;15H\x1b\x1b_Ga=p,i=101,p=7,c=20,r=10,C=1,q=2\x1b\x1b\\\x1b\x1b8\x1b\\"
         );
     }
 }

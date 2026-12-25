@@ -331,19 +331,26 @@ impl Surface {
             cursor_pos,
             cursor_shape,
             update_cursor_pos,
+            true,
             |_, _| Ok(false),
         )
     }
 
     /// Like [`Self::flush_with_cursor`], also running `render_graphics(buf, cells_changed)`
-    /// inside the same DEC 2026 synchronized update (`?2026h`..`?2026l`) right after cell diffs
-    /// and before restoring the hardware cursor.
+    /// after cell diffs and before restoring the hardware cursor.
+    ///
+    /// When `sync_graphics` is `true` (direct terminals like Ghostty/Kitty), cell diffs,
+    /// graphics, and cursor restoration are wrapped in a single DEC 2026 sync frame.
+    /// When `sync_graphics` is `false` (e.g. inside `tmux`), cell diffs close `?2026l`
+    /// BEFORE graphics passthrough sequences are emitted so `tmux` commits cleared cells
+    /// before forwarding DCS passthrough to the outer terminal.
     pub fn flush_with_cursor_and_graphics<W, F>(
         &mut self,
         out: &mut W,
         cursor_pos: Option<(u16, u16)>,
         cursor_shape: Option<cursor::SetCursorStyle>,
         update_cursor_pos: bool,
+        sync_graphics: bool,
         render_graphics: F,
     ) -> Result<bool>
     where
@@ -356,23 +363,44 @@ impl Surface {
         if !any_changed && !gfx_changed && cursor_shape.is_none() && !update_cursor_pos {
             return Ok(false);
         }
-        if !any_changed {
-            out.write_all(b"\x1b[?2026h")?;
-        }
-        if gfx_changed && !gfx_buf.is_empty() {
-            out.write_all(&gfx_buf)?;
-        }
-        if let Some(shape) = cursor_shape {
-            queue!(out, shape)?;
-        }
-        if any_changed || gfx_changed || update_cursor_pos {
-            if let Some((cx, cy)) = cursor_pos {
-                queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
-            } else if !any_changed {
-                queue!(out, cursor::Hide)?;
+        if sync_graphics {
+            if !any_changed {
+                out.write_all(b"\x1b[?2026h")?;
+            }
+            if gfx_changed && !gfx_buf.is_empty() {
+                out.write_all(&gfx_buf)?;
+            }
+            if let Some(shape) = cursor_shape {
+                queue!(out, shape)?;
+            }
+            if any_changed || gfx_changed || update_cursor_pos {
+                if let Some((cx, cy)) = cursor_pos {
+                    queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+                } else if !any_changed {
+                    queue!(out, cursor::Hide)?;
+                }
+            }
+            out.write_all(b"\x1b[?2026l")?;
+        } else {
+            // Commit buffered cell updates first so multiplexers (tmux) flush text cells
+            // before emitting DCS passthrough graphics sequences.
+            if any_changed {
+                out.write_all(b"\x1b[?2026l")?;
+            }
+            if gfx_changed && !gfx_buf.is_empty() {
+                out.write_all(&gfx_buf)?;
+            }
+            if let Some(shape) = cursor_shape {
+                queue!(out, shape)?;
+            }
+            if any_changed || gfx_changed || update_cursor_pos {
+                if let Some((cx, cy)) = cursor_pos {
+                    queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+                } else {
+                    queue!(out, cursor::Hide)?;
+                }
             }
         }
-        out.write_all(b"\x1b[?2026l")?;
         out.flush()?;
         Ok(true)
     }
@@ -560,6 +588,7 @@ mod tests {
                 Some((4, 1)),
                 None,
                 false,
+                true,
                 |buf, changed| {
                     assert!(!changed);
                     buf.extend_from_slice(b"\x1b_Ga=p,i=100,p=1,c=5,r=2,C=1,q=2\x1b\\");
@@ -576,6 +605,33 @@ mod tests {
         assert!(
             gfx_idx < cur_idx,
             "graphics must precede cursor restore: {ansi:?}"
+        );
+
+        // Unsynced mode (tmux): cell diff closes ?2026l BEFORE passthrough graphics are emitted.
+        s.put_str(0, 0, "abc", st, 10);
+        let mut out3 = Vec::new();
+        assert!(
+            s.flush_with_cursor_and_graphics(
+                &mut out3,
+                Some((2, 0)),
+                None,
+                true,
+                false,
+                |buf, changed| {
+                    assert!(changed);
+                    buf.extend_from_slice(b"\x1bPtmux;\x1b\x1b_Ga=p,i=100,p=1\x1b\x1b\\\x1b\\");
+                    Ok(true)
+                }
+            )
+            .unwrap()
+        );
+        let ansi3 = String::from_utf8_lossy(&out3);
+        let sync_end = ansi3.find("\x1b[?2026l").expect("cell sync end");
+        let tmux_gfx = ansi3.find("\x1bPtmux;").expect("tmux graphics");
+        let cur3 = ansi3.rfind("\x1b[1;3H\x1b[?25h").expect("cursor restore");
+        assert!(
+            sync_end < tmux_gfx && tmux_gfx < cur3,
+            "expected ?2026l before tmux passthrough and cursor restore last: {ansi3:?}"
         );
     }
 }

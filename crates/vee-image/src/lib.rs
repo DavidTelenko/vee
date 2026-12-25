@@ -16,12 +16,14 @@ pub use formats::{
 };
 pub use kitty::{
     KITTY_CHUNK_SIZE, write_delete_all, write_delete_image, write_delete_placement,
-    write_place_image, write_transmit_png,
+    write_place_image, write_place_image_with_offset, write_transmit_png,
 };
 pub use layout::{CellRect, MAX_ZOOM, MIN_ZOOM, clamp_zoom, fit_image_rect};
 pub use manager::{ImageManager, ImagePlacementRequest};
 pub use terminal::{
     GraphicsProtocol, KITTY_QUERY_IMAGE_ID, ProbeOutcome, TerminalCapabilities, TerminalCellSize,
-    detect_from_env, kitty_graphics_query_bytes, parse_kitty_graphics_probe,
-    query_terminal_cell_size, resolve_capabilities, wrap_tmux_passthrough,
+    TmuxInfo, detect_from_env, detect_tmux_capabilities, kitty_graphics_query_bytes,
+    parse_kitty_graphics_probe, parse_tmux_display_output, query_terminal_cell_size,
+    query_terminal_cell_size_with_tmux, query_tmux_info, resolve_capabilities,
+    wrap_tmux_passthrough,
 };
