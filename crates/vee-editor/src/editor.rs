@@ -365,6 +365,16 @@ enum SaveFileOutcome {
     Error(String),
 }
 
+#[derive(Debug, Clone)]
+struct SearchOrigin {
+    buffer: BufferId,
+    cursors: CursorSet,
+    scroll_line: usize,
+    scroll_sub_row: usize,
+    scroll_col: usize,
+    folded_ranges: Vec<(usize, usize)>,
+}
+
 pub struct Editor {
     pub config: EditorConfig,
     pub languages: LanguagesConfig,
@@ -436,8 +446,8 @@ pub struct Editor {
     last_viewport_text_width: usize,
     /// Temporary highlight-on-yank overlay: `(buffer_id, char_ranges, expires_at)`.
     pub yank_highlight: Option<(BufferId, Vec<(usize, usize)>, std::time::Instant)>,
-    /// Saved cursor & scroll position before incremental search (`/` or `?`) for Esc restoration.
-    search_origin: Option<(BufferId, CursorSet, usize, usize, usize)>,
+    /// Saved cursor, scroll & fold state before incremental search (`/` or `?`) for Esc restoration.
+    search_origin: Option<SearchOrigin>,
     /// Live match char ranges highlighted while typing a `/` or `?` search query.
     pub incsearch_matches: Vec<(usize, usize)>,
 
@@ -799,11 +809,7 @@ impl Editor {
         {
             self.yank_highlight = None;
         }
-        if self
-            .search_origin
-            .as_ref()
-            .is_some_and(|(b, _, _, _, _)| *b == id)
-        {
+        if self.search_origin.as_ref().is_some_and(|o| o.buffer == id) {
             self.search_origin = None;
         }
         self.oil_views.remove(&id);
@@ -15643,26 +15649,31 @@ impl Editor {
     fn begin_incsearch(&mut self) {
         let id = self.active_buffer;
         let buf = self.active();
-        self.search_origin = Some((
-            id,
-            buf.cursors.clone(),
-            buf.scroll_line,
-            buf.scroll_sub_row,
-            buf.scroll_col,
-        ));
+        self.search_origin = Some(SearchOrigin {
+            buffer: id,
+            cursors: buf.cursors.clone(),
+            scroll_line: buf.scroll_line,
+            scroll_sub_row: buf.scroll_sub_row,
+            scroll_col: buf.scroll_col,
+            folded_ranges: buf.folded_ranges.clone(),
+        });
         self.incsearch_matches.clear();
+    }
+
+    fn restore_search_origin(&mut self, origin: &SearchOrigin) {
+        if let Some(buf) = self.buffers.get_mut(&origin.buffer) {
+            buf.cursors = origin.cursors.clone();
+            buf.scroll_line = origin.scroll_line;
+            buf.scroll_sub_row = origin.scroll_sub_row;
+            buf.scroll_col = origin.scroll_col;
+            buf.folded_ranges = origin.folded_ranges.clone();
+        }
     }
 
     fn cancel_incsearch(&mut self) {
         self.incsearch_matches.clear();
-        if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) =
-            self.search_origin.take()
-            && let Some(buf) = self.buffers.get_mut(&bid)
-        {
-            buf.cursors = cursors;
-            buf.scroll_line = scroll_line;
-            buf.scroll_sub_row = scroll_sub_row;
-            buf.scroll_col = scroll_col;
+        if let Some(origin) = self.search_origin.take() {
+            self.restore_search_origin(&origin);
         }
     }
 
@@ -15677,14 +15688,8 @@ impl Editor {
     fn update_incsearch(&mut self, forward: bool) {
         self.incsearch_matches.clear();
         if self.cmd_input.is_empty() {
-            if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) =
-                &self.search_origin
-                && let Some(buf) = self.buffers.get_mut(bid)
-            {
-                buf.cursors = cursors.clone();
-                buf.scroll_line = *scroll_line;
-                buf.scroll_sub_row = *scroll_sub_row;
-                buf.scroll_col = *scroll_col;
+            if let Some(origin) = self.search_origin.clone() {
+                self.restore_search_origin(&origin);
             }
             return;
         }
@@ -15696,14 +15701,8 @@ impl Editor {
         ) {
             Ok(m) => m,
             Err(_) => {
-                if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) =
-                    &self.search_origin
-                    && let Some(buf) = self.buffers.get_mut(bid)
-                {
-                    buf.cursors = cursors.clone();
-                    buf.scroll_line = *scroll_line;
-                    buf.scroll_sub_row = *scroll_sub_row;
-                    buf.scroll_col = *scroll_col;
+                if let Some(origin) = self.search_origin.clone() {
+                    self.restore_search_origin(&origin);
                 }
                 return;
             }
@@ -15711,8 +15710,8 @@ impl Editor {
         let origin_pos = self
             .search_origin
             .as_ref()
-            .filter(|(bid, _, _, _, _)| *bid == self.active_buffer)
-            .map(|(_, cs, _, _, _)| cs.primary().head)
+            .filter(|o| o.buffer == self.active_buffer)
+            .map(|o| o.cursors.primary().head)
             .unwrap_or_else(|| self.active().cursors.primary().head);
 
         let target = if forward {
@@ -15732,15 +15731,20 @@ impl Editor {
 
         self.incsearch_matches = matches;
         if let Some((s, _)) = target {
-            self.active_mut().cursors = CursorSet::single(Cursor::point(s));
-        } else if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) =
-            &self.search_origin
-            && let Some(buf) = self.buffers.get_mut(bid)
-        {
-            buf.cursors = cursors.clone();
-            buf.scroll_line = *scroll_line;
-            buf.scroll_sub_row = *scroll_sub_row;
-            buf.scroll_col = *scroll_col;
+            if let Some(origin) = self.search_origin.as_ref()
+                && origin.buffer == self.active_buffer
+            {
+                let orig_folds = origin.folded_ranges.clone();
+                self.active_mut().folded_ranges = orig_folds;
+            }
+            let buf = self.active_mut();
+            buf.cursors = CursorSet::single(Cursor::point(s));
+            let line = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
+            if buf.is_line_hidden_by_fold(line) {
+                buf.unfold_line(line);
+            }
+        } else if let Some(origin) = self.search_origin.clone() {
+            self.restore_search_origin(&origin);
         }
     }
 
@@ -15748,24 +15752,14 @@ impl Editor {
         let origin = self.search_origin.take();
         self.incsearch_matches.clear();
         if input.is_empty() {
-            if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) = origin
-                && let Some(buf) = self.buffers.get_mut(&bid)
-            {
-                buf.cursors = cursors;
-                buf.scroll_line = scroll_line;
-                buf.scroll_sub_row = scroll_sub_row;
-                buf.scroll_col = scroll_col;
+            if let Some(origin) = origin {
+                self.restore_search_origin(&origin);
             }
             return;
         }
         // Restore origin momentarily so `search_next` records jump from origin and advances from it
-        if let Some((bid, cursors, scroll_line, scroll_sub_row, scroll_col)) = origin
-            && let Some(buf) = self.buffers.get_mut(&bid)
-        {
-            buf.cursors = cursors;
-            buf.scroll_line = scroll_line;
-            buf.scroll_sub_row = scroll_sub_row;
-            buf.scroll_col = scroll_col;
+        if let Some(origin) = origin {
+            self.restore_search_origin(&origin);
         }
         self.last_search = input;
         self.last_search_forward = forward;
@@ -15806,7 +15800,12 @@ impl Editor {
                 .or_else(|| matches.last())
         };
         if let Some(&(s, _)) = next {
-            self.active_mut().cursors = CursorSet::single(Cursor::point(s));
+            let buf = self.active_mut();
+            buf.cursors = CursorSet::single(Cursor::point(s));
+            let line = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
+            if buf.is_line_hidden_by_fold(line) {
+                buf.unfold_line(line);
+            }
         }
     }
 
@@ -29914,5 +29913,107 @@ display_name = "emmet"
                 assert_eq!(ed.active().scroll_line, 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn search_unfolds_hidden_folded_lines_for_incsearch_confirm_and_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search_folds.rs");
+        let src = concat!(
+            "fn top() {}\n",         // 0
+            "fn first() {\n",        // 1 (fold 1..=3)
+            "    let needle = 1;\n", // 2
+            "}\n",                   // 3
+            "fn second() {\n",       // 4 (fold 4..=6)
+            "    let needle = 2;\n", // 5
+            "}\n",                   // 6
+        );
+        std::fs::write(&path, src).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&path).await.unwrap();
+        ed.active_mut().add_fold(1, 3);
+        ed.active_mut().add_fold(4, 6);
+        assert_eq!(ed.active().folded_ranges, vec![(1, 3), (4, 6)]);
+
+        // 1. Live incsearch `/needle` unfolds fold (1, 3) to show the match while typing
+        send_keys(
+            &mut ed,
+            &[
+                key('/'),
+                key('n'),
+                key('e'),
+                key('e'),
+                key('d'),
+                key('l'),
+                key('e'),
+            ],
+        )
+        .await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            2
+        );
+        assert!(
+            !ed.active().is_line_hidden_by_fold(2),
+            "live incsearch must unfold the matched line"
+        );
+        assert_eq!(ed.active().folded_ranges, vec![(4, 6)]);
+
+        // 2. Cancelling with <Esc> restores the original folds
+        ed.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ))
+        .await;
+        assert_eq!(ed.active().folded_ranges, vec![(1, 3), (4, 6)]);
+
+        // 3. Confirming `/needle<CR>` lands on line 2 and keeps fold (1, 3) unfolded
+        send_keys(
+            &mut ed,
+            &[
+                key('/'),
+                key('n'),
+                key('e'),
+                key('e'),
+                key('d'),
+                key('l'),
+                key('e'),
+            ],
+        )
+        .await;
+        ed.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ))
+        .await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            2
+        );
+        assert!(!ed.active().is_line_hidden_by_fold(2));
+        assert_eq!(ed.active().folded_ranges, vec![(4, 6)]);
+
+        // 4. Pressing `n` jumps to line 5 inside fold (4, 6) and unfolds it too
+        send_keys(&mut ed, &[key('n')]).await;
+        assert_eq!(
+            ed.active()
+                .cursor_line_col(ed.active().cursors.primary().head)
+                .0,
+            5
+        );
+        assert!(!ed.active().is_line_hidden_by_fold(5));
+        assert!(ed.active().folded_ranges.is_empty());
     }
 }
