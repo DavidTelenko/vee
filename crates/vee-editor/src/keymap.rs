@@ -359,6 +359,7 @@ pub enum KeyAction {
     OilClose,
     OilToggleHidden,
     OilHelp,
+    OpenExternal,
 
     // Finder / Search
     FindFiles,
@@ -545,6 +546,7 @@ impl KeyAction {
             "oil_close" => Self::OilClose,
             "oil_toggle_hidden" => Self::OilToggleHidden,
             "oil_help" => Self::OilHelp,
+            "open_external" | "oil_open_external" => Self::OpenExternal,
 
             "find_files" | "file_picker" => Self::FindFiles,
             "live_grep" | "global_search" => Self::LiveGrep,
@@ -753,6 +755,7 @@ impl KeyAction {
             Self::OilClose => "Close Oil".into(),
             Self::OilToggleHidden => "Toggle hidden files".into(),
             Self::OilHelp => "Oil help".into(),
+            Self::OpenExternal => "Open externally".into(),
             Self::FindFiles => "Find files".into(),
             Self::LiveGrep => "Live grep".into(),
             Self::LiveGrepSelection => "Live grep selection".into(),

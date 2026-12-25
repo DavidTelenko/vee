@@ -31,8 +31,6 @@
 
 ### Oil
 
-- [!] feat(oil): enable `gx` for files in oil buffer, to open them with default `start`.
-
 ## Medium
 
 ### Platform health

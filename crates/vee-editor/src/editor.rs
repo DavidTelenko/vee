@@ -4937,6 +4937,7 @@ impl Editor {
                     }
                 }
                 KeyAction::OilHelp => self.show_oil_help(),
+                KeyAction::OpenExternal => self.open_target_externally(),
                 KeyAction::FindFiles => self.open_finder(PickerKind::FindFiles),
                 KeyAction::LiveGrep => self.open_finder(PickerKind::LiveGrep),
                 KeyAction::LiveGrepSelection => {
@@ -6805,6 +6806,7 @@ impl Editor {
                 "_         Open workspace cwd".into(),
                 "~         Set current directory as root".into(),
                 "g.        Toggle hidden files".into(),
+                "gx        Open file or directory with OS default app".into(),
                 "<C-l>     Refresh directory".into(),
                 "<C-c>     Close oil".into(),
                 "<leader>7u Unpack archive under cursor (:oil unpack)".into(),
@@ -14966,6 +14968,21 @@ impl Editor {
     }
 
     fn resolve_gx_target(&self, selection: Option<&str>) -> Option<String> {
+        if selection.is_none() && matches!(self.active().kind, BufferKind::Oil(_)) {
+            if self.archive_views.contains_key(&self.active_buffer) {
+                return None;
+            }
+            let buf = self.active();
+            let pos = buf.cursors.primary().head.min(buf.rope.len_chars());
+            let line_idx = buf.rope.char_to_line(pos);
+            let text = buf.text();
+            let (path, _) = self
+                .oil_views
+                .get(&self.active_buffer)?
+                .path_at_line(&text, line_idx)?;
+            return path.exists().then(|| path.to_string_lossy().into_owned());
+        }
+
         let base = self
             .active()
             .kind
@@ -29549,6 +29566,82 @@ display_name = "emmet"
         let (prog, args) = os_open_command("https://example.com");
         assert!(!prog.is_empty());
         assert!(args.iter().any(|a| a == "https://example.com"));
+    }
+
+    #[tokio::test]
+    async fn gx_in_oil_buffer_resolves_files_with_spaces_dirs_and_ignores_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_spaces = dir.path().join("my report.pdf");
+        let subdir = dir.path().join("docs");
+        std::fs::write(&file_spaces, "pdf").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_oil(dir.path(), true).unwrap();
+
+        // Oil special buffer binds `gx` -> KeyAction::OpenExternal
+        let g = crate::keymap::KeyCombo::new(
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let x = crate::keymap::KeyCombo::new(
+            crossterm::event::KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let oil_spec = ed
+            .special_buffers
+            .get(vee_core::SpecialBufferType::Oil)
+            .unwrap();
+        assert_eq!(
+            oil_spec.normal_keymap().lookup(&[g, x]),
+            crate::keymap::LookupResult::Matched(crate::keymap::KeyAction::OpenExternal)
+        );
+
+        // Locate `my report.pdf` line and verify resolve_gx_target returns its full path
+        let text = ed.active().text();
+        let file_line = text
+            .lines()
+            .position(|l| l.contains("my report.pdf"))
+            .expect("file entry in oil");
+        let pos = ed.active().rope.line_to_char(file_line);
+        ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(pos));
+        let resolved = ed
+            .resolve_gx_target(None)
+            .expect("gx should resolve file with spaces in oil");
+        assert_eq!(
+            std::path::Path::new(&resolved).canonicalize().unwrap(),
+            file_spaces.canonicalize().unwrap()
+        );
+
+        // Locate `docs/` directory line and verify resolve_gx_target returns its full path
+        let dir_line = text
+            .lines()
+            .position(|l| l.contains("docs/"))
+            .expect("dir entry in oil");
+        let dir_pos = ed.active().rope.line_to_char(dir_line);
+        ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(dir_pos));
+        let resolved_dir = ed
+            .resolve_gx_target(None)
+            .expect("gx should resolve directory in oil");
+        assert_eq!(
+            std::path::Path::new(&resolved_dir).canonicalize().unwrap(),
+            subdir.canonicalize().unwrap()
+        );
+
+        // Unsaved new line in oil buffer returns None
+        let append_idx = ed.active().rope.len_chars();
+        ed.active_mut().rope.insert(append_idx, "unsaved_new.txt\n");
+        let new_line = ed.active().rope.len_lines().saturating_sub(2);
+        let new_pos = ed.active().rope.line_to_char(new_line);
+        ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(new_pos));
+        assert_eq!(ed.resolve_gx_target(None), None);
     }
 
     #[tokio::test]

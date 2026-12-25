@@ -159,6 +159,7 @@
 - [x] fix(oil): when new file created in the cwd oil buffer is not updated even with `:e`.
 - [x] fix: ensure that buffers of removed oil entries are removed as well, I should not be able to `alt+o` into the buffer of a dead directory or file.
 - [x] fix: prevent oil going to the top from `/` (root). When I press `h` I don't want to land on the `.` after `/` is reached, I just want to stop at `/`.
+- [x] feat(oil): enable `gx` for files in oil buffer, to open them with default `start`.
 
 ## Plugins & UI
 

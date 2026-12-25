@@ -44,6 +44,7 @@ impl OilSpecialBuffer {
         normal.bind("?", leader, KeyAction::OilHelp);
         normal.bind("g?", leader, KeyAction::OilHelp);
         normal.bind("g.", leader, KeyAction::OilToggleHidden);
+        normal.bind("gx", leader, KeyAction::OpenExternal);
         normal.bind("<C-l>", leader, KeyAction::OilRefresh);
         normal.bind("<C-c>", leader, KeyAction::OilClose);
         normal.bind("<C-s>", leader, KeyAction::OilSelectVsplit);
