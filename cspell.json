@@ -1,0 +1,21 @@
+{
+  "version": "0.2",
+  "words": [
+    "justfile",
+    "whichkey",
+    "nvim",
+    "undotree",
+    "multiword",
+    "hjkl",
+    "cmdline",
+    "multicursor",
+    "keybind",
+    "subword",
+    "autotag",
+    "devicons",
+    "mojibake",
+    "Statusline",
+    "gitsigns",
+    "autopairs"
+  ]
+}

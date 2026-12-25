@@ -16,7 +16,7 @@
 - [x] Add restart command.
 - [x] Live config reload does not seem to properly reinitialize editor. Same can be said about :restart.
 - [x] Add ability to run terminal commands with `!<command>` command.
-- [x] Add support for direct keycode inputs instead of char based. The idea is to be able to use editor on any language layout and never have to map keys from one language to antother. For commands just interpret the keycode and use whatever english letter would've been.
+- [x] Add support for direct keycode inputs instead of char based. The idea is to be able to use editor on any language layout and never have to map keys from one language to another. For commands just interpret the keycode and use whatever english letter would've been.
 - [x] when in non-english keyboard layout, echo english keys by keycode in the command line
 - [x] fix: Don't let user close the editor before modified buffers are saved.
 - [x] feat: Add auto-save option, add configuration for it.
@@ -47,7 +47,7 @@
 - [x] Optimize formatting logic, let buffer be response while formatting is happening.
 - [x] Implement case insensitive and regex search.
 - [x] Add command autocompletion.
-- [x] Sometimes text from buffers lingers (one semicolor). It's rare.
+- [x] Sometimes text from buffers lingers (one semi color). It's rare.
 - [x] Add delay for : command completions.
 - [x] editor: Last line in file displays ~ even though there's text.
 - [x] multicursor: Implement multicursor motion - g^A. When on line with number each next line gets incremented by one.
@@ -68,7 +68,7 @@
 - [x] feat: Add ^w support for insert buffer.
 - [x] feat: Add subword visual motions (vis, vas)
 - [x] feat: Add highlight to regex find and replace (%s/foo/bar).
-- [x] feat: Add `M` motion for multicursor in visual mode. When pressed it asks for regex and then adds multicursor on each occurance that matched an expression.
+- [x] feat: Add `M` motion for multicursor in visual mode. When pressed it asks for regex and then adds multicursor on each occurrence that matched an expression.
 - [x] feat: Implement case manipulation motions `u` lowercase `U` uppercase and `~` switch case.
 - [x] feat: expand file paths for `gf` motion. When there's `~` symbol it should expand to home directory, same for windows env var interpolation.
 - [x] fix: ^o and ^i does not properly jump to previous jump location (for example when I got to definition of some variable when I press ^o I don't land to the place from where I jumped). Implement proper jump stack for this, so we have a buffer stack iterable with ^o/i and jump stack iterable with alt+o/i, jump stack should span multiple buffers where necessary.
@@ -76,13 +76,13 @@
 - [x] feat: implement `:<number>` command which goes to the line number `<number>`.
 - [x] feat: implement `:sort` command.
 - [x] feat: ensure `:sort` and `:s` work in visual mode. grill-me.
-- [x] feat: implement autotag feature toggleable in settings, when it's active it'll automatically close tags for me in languages with tags (html, xml, svg, tsx, jsx).
+- [x] feat: implement autotag feature toggle-able in settings, when it's active it'll automatically close tags for me in languages with tags (html, xml, svg, tsx, jsx).
 - [x] fix: when the buffer has overflowing lines alt+u and alt+d scroll past them normally and we can get to the end of the file, j k on the other hand cannot get to the end of the file, we just scroll invisibly in the end and only cursor position index in lualine updates.
 - [x] feat(editor): implement `=` motion (same as in neovim).
 - [x] feat(editor): implement `gx` action which opens url under cursor. If run on a file this motion should open it as `start` command does. If run on path of a directory it should open default file explorer (just as `start`).
 - [x] feat(editor): implement folds (`z=`), fold based on indentation / paragraph level (markdown).
 - [x] feat(editor): implement `:new` command which creates new empty buffer.
-- [x] feat(editor): add squigly line highlighting for errors, warnings and suggestions (same as in neovim).
+- [x] feat(editor): add squiggly line highlighting for errors, warnings and suggestions (same as in neovim).
 - [x] fix(editor): after creating file with `:new` and saving with `:w <filename>` I cannot get back to oil parent directory from that file until I close an editor or enter into another buffer through fuzzy finder.
 - [x] fix(editor): When folding ensure that treesitter and vertical scrolling motions (j k alt+u alt+d) work properly and never jump around.
 - [x] feat(editor): unfold hidden folded lines automatically when searching (`/`, `?`, `n`, `N`, `*`, `#`).
@@ -94,7 +94,7 @@
 - [x] Fix error reporting for lsp, when I save the file and the error is fixed it should not continue reporting it.
 - [x] Implement special type of popups "on cursor". For example preview hunk, and LSP hover should be displayed on cursor and if I move it the buffer should be gone. Also add syntax highlighting for lsp hover. If I press `K` binding twice it should get inside the lsp hover buffer so I can use regular vim motions to navigate.
 - [x] Measure performance of LSP hover, optimize to tens of millisecond / nanosecond response times.
-- [x] feat: implement refactor features for lsps that support it, rename, extract, inline.
+- [x] feat: implement refactor features for LSPs that support it, rename, extract, inline.
 - [x] feat: Add action and keybinding for showing detailed error in floating popup (`<leader>e` in nvim).
 - [x] feat: For rename feature, change the input field to be buffer query not command one
 - [x] fix: When rename buffer is focused the word `focused` is cut, make sure it can fit the prompt no matter what.
@@ -112,7 +112,7 @@
 - [x] Add treesitter queries as submodule from nvim-treesitter. https://github.com/nvim-treesitter/nvim-treesitter/tree/main/runtime/queries.
 - [x] Treesitter highlights is not complete, in neovim it's way better (way more colors).
 - [x] Remove current treesitter hand maintained queries and use nvim-treesitter queries. Compile parsers and use them. I want support for all languages that are supported in my neovim config. Add config entry for treesitter languages.
-- [x] Not all hightlights for markdown seem to work.
+- [x] Not all highlights for markdown seem to work.
 - [x] fix: `gm` motion can match a matching character inside string, ensure that we can leverage treesitter for such use cases (e.g when I select `{` on the last line of the editor.rs, it jumps to string `}`)
 - [x] feat(treesitter): implement treesitter text objects: `daf` (delete around function), `dif` (delete inside function), `dsf` (delete surround function), and others from my config (please see treesitter setup for neovim).
 
@@ -121,7 +121,7 @@
 - [x] cmp: Implement support for inline code completions replicate https://github.com/hrsh7th/nvim-cmp plugin. Implement similar completion source based config. There should be built-in sources - lsp, paths (real path completions), local buffer words. Sources should be ranked based on buffer the completion is currently showed in and where it is relevant.
 - [x] cmp: add colorization, set type of suggestion before the suggestion not after (<type> <suggestion>), add icons, each lsp entity should get it's own and other "sources" should get it too. Review how nvim-cmp works.
 - [x] cmp: change the behavior of selection, if on cmp completion window I press <arrow-down> it should insert the completion i land on right away, if I press tab it should insert first completion.
-- [x] feat(cmp): add visible scrollbar for completions. Use thicker acscii table symbol and color it differently for highlight. Ensure it appears when results does not fit the completion popup.
+- [x] feat(cmp): add visible scrollbar for completions. Use thicker ASCII table symbol and color it differently for highlight. Ensure it appears when results does not fit the completion popup.
 
 ## Fuzzy finder
 
@@ -161,7 +161,7 @@
 - [x] oil: Ensure that you cannot enter buffer of a file which is not yet created.
 - [x] oil: When in multicursor or visual mode disable h and l as open close and fallback to default motions.
 - [x] oil: Add built-in support for archive perusal and actions. We need to be able to open archive to look inside, unpack and archive.
-- [x] oil: ensure that if the file that is being created has the same name you report the error on `:w` in the same window where file opartions are displayed and abort the whole operation until the issue is resolved.
+- [x] oil: ensure that if the file that is being created has the same name you report the error on `:w` in the same window where file operations are displayed and abort the whole operation until the issue is resolved.
 - [x] oil: Ensure that new file (copy or move target) is always highlighted as a "new" entry. I would suggest editing the icon style and similar style to what you did when creating new directory, grill-me.
 - [x] fix: In oil buffer I cannot delete empty lines in insert mode with backspace.
 - [x] fix(oil): when new file created in the cwd oil buffer is not updated even with `:e`.
