@@ -17542,6 +17542,18 @@ impl Editor {
         });
     }
 
+    pub fn ensure_starter_spell_dictionaries(&mut self) -> Vec<String> {
+        let missing = self.config.spell.missing_starter_dictionaries();
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let queued: Vec<String> = missing.iter().map(|s| (*s).to_string()).collect();
+        for name in &missing {
+            self.install_spell_dictionary(name);
+        }
+        queued
+    }
+
     pub fn install_spell_dictionary(&mut self, dict: &str) {
         let dict = dict.trim().to_string();
         if dict.is_empty() {

@@ -516,6 +516,20 @@ pub fn find_installed_dictionary(
         .find(|d| normalize_dict_id(&d.name) == target_norm)
 }
 
+/// Returns the starter-pack dictionaries from [`DEFAULT_BUNDLE_DICTS`] that are not yet
+/// installed in any of `search_dirs`.
+pub fn missing_starter_dictionaries(search_dirs: &[PathBuf]) -> Vec<&'static str> {
+    let installed: HashSet<String> = discover_installed_dictionaries(search_dirs)
+        .into_iter()
+        .map(|d| normalize_dict_id(&d.name))
+        .collect();
+    DEFAULT_BUNDLE_DICTS
+        .iter()
+        .copied()
+        .filter(|name| !installed.contains(&normalize_dict_id(name)))
+        .collect()
+}
+
 pub fn normalize_dict_id(name: &str) -> String {
     name.trim().to_ascii_lowercase().replace('-', "_")
 }

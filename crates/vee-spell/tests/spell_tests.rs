@@ -857,3 +857,34 @@ fn spell_completion_prefix_and_typo_fallback_and_lsp_protocol() {
     assert!(labels.contains(&"spell"));
     assert!(labels.contains(&"spelling"));
 }
+
+#[test]
+fn missing_starter_dictionaries_detects_empty_partial_and_complete_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs = vec![dir.path().to_path_buf()];
+
+    // Empty dir -> all 4 starter-pack dictionaries are missing.
+    assert_eq!(
+        vee_spell::missing_starter_dictionaries(&dirs),
+        vec!["en_US", "software-terms", "companies", "filetypes"]
+    );
+
+    // Install `en_US` and `dict-software-terms` (Mason layout) -> only 2 remain.
+    for (folder, file) in [("en_US", "en.txt"), ("dict-software-terms", "sw.txt")] {
+        let d = dir.path().join(folder);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(file), "hello\n").unwrap();
+    }
+    assert_eq!(
+        vee_spell::missing_starter_dictionaries(&dirs),
+        vec!["companies", "filetypes"]
+    );
+
+    // Install remaining two -> none missing.
+    for (folder, file) in [("companies", "c.txt"), ("filetypes", "f.txt")] {
+        let d = dir.path().join(folder);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(file), "hello\n").unwrap();
+    }
+    assert!(vee_spell::missing_starter_dictionaries(&dirs).is_empty());
+}

@@ -184,3 +184,4 @@
 - [x] feat(spell): implement CSpell high-impact parity (JSONC support, whole-word-first lookup, built-in & language-aware noise filters, random-string heuristic, file-wide inline directives, `:spell install default` bundle) and `cspell.json` / `cspell-ext.json` config parity (`dictionaries` enable/disable, `ignorePaths`, `ignoreRegExpList`, `patterns`, `languageSettings`, `minWordLength`, default lockfile/minified skipping, and per-file problem caps).
 - [x] fix(spell): next diagnostic does not correctly work, it skips words on the way forward and backward.
 - [x] feat(spell,cmp): implement autocompletion target for spell checker with top N (configurable) words by default.
+- [x] feat(spell): Install "starter-pack" default dictionaries when launching editor without it.

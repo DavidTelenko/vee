@@ -541,6 +541,9 @@ impl TreeSitterConfig {
 pub struct SpellConfig {
     /// Master switch for the built-in `vee-spell` LSP server (default `true`).
     pub enabled: bool,
+    /// Automatically install missing starter-pack dictionaries (`en_US`, `software-terms`,
+    /// `companies`, `filetypes`) in the background when launching `vee` (default `true`).
+    pub auto_install_starter_pack: bool,
     /// Optional override for the directory where `:spell install` stores downloaded dictionaries
     /// (supports `~/...` and `%VAR%`). Defaults to `~/.local/share/vee/spell/dictionaries`.
     pub dict_dir: Option<PathBuf>,
@@ -562,6 +565,7 @@ impl Default for SpellConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            auto_install_starter_pack: true,
             dict_dir: None,
             dict_dirs: Vec::new(),
             languages: Vec::new(),
@@ -595,6 +599,14 @@ impl SpellConfig {
             }
         }
         dirs
+    }
+
+    /// Returns starter-pack dictionaries that should be auto-installed on editor launch.
+    pub fn missing_starter_dictionaries(&self) -> Vec<&'static str> {
+        if !self.enabled || !self.auto_install_starter_pack {
+            return Vec::new();
+        }
+        vee_spell::missing_starter_dictionaries(&self.effective_search_dirs())
     }
 
     /// Builds a `ResolvedLspServer` for the built-in `vee-spell` LSP when enabled and at least one

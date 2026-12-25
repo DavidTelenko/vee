@@ -3,6 +3,10 @@
 [spell]
 enabled = true
 
+# Automatically install missing starter-pack dictionaries (`en_US`, `software-terms`,
+# `companies`, `filetypes`) in the background on startup:
+auto_install_starter_pack = true
+
 # Optional: override where `:spell install` downloads dictionaries
 # (defaults to ~/.local/share/vee/spell/dictionaries):
 # dict_dir = "~/.local/share/vee/spell/dictionaries"

@@ -132,6 +132,7 @@ async fn main() -> Result<()> {
         #[cfg(not(unix))]
         let _guard = &guard;
         let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
+        editor.ensure_starter_spell_dictionaries();
         if let Some(err_msg) = config_err {
             editor.status_message = err_msg;
         }
