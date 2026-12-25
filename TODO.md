@@ -2,6 +2,10 @@
 
 ## High
 
+### Editor
+
+- [!] fix(editor): When folding ensure that treesitter and vertical scrolling motions (j k alt+u alt+d) work properly and never jump around.
+
 ### LSP
 
 - [ ] feat(lsp): add automcompletable parameter for `:lsp restart <lsp>`. Since we can have multiple lsps for a buffer we should be able to select which to restart.
@@ -26,6 +30,10 @@
 ### Spell checker
 
 - [ ] feat(spell): implement simple cspell-like lsp server for vee. Piggyback off of cspell dictionaries, same exact mechanism as for treesitter (`:spell install/uninstall` with selection of languages right away) with ability to override the directory in config.
+
+### Oil
+
+- [!] feat(oil): enable `gx` for files in oil buffer, to open them with default `start`.
 
 ## Medium
 

@@ -1122,6 +1122,22 @@ impl Editor {
     }
 
     /// Opens a file path (or `oil` directory buffer if `path` is a directory).
+    /// Resolves a user-supplied path: expands leading `~` and environment variables,
+    /// joins relative paths with `self.workspace_root`, and normalizes lexically.
+    fn resolve_user_path(&self, raw_path: &Path) -> PathBuf {
+        let expanded: std::borrow::Cow<'_, Path> = if raw_path.is_absolute() && raw_path.exists() {
+            std::borrow::Cow::Borrowed(raw_path)
+        } else {
+            std::borrow::Cow::Owned(crate::config::expand_path_vars(raw_path))
+        };
+        let path = expanded.as_ref();
+        normalize_lexical_path(&if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace_root.join(path)
+        })
+    }
+
     /// Expands leading `~` and environment variables (`%VAR%`, `$VAR`, `${VAR}`).
     pub async fn open_path(&mut self, path: impl AsRef<Path>) -> Result<BufferId> {
         let raw_path = path.as_ref();
@@ -1135,11 +1151,7 @@ impl Editor {
             return self.open_oil(path, true);
         }
 
-        let abs = normalize_lexical_path(&if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.workspace_root.join(path)
-        });
+        let abs = self.resolve_user_path(raw_path);
 
         // Reuse already open buffer if present (and reload if changed on disk while clean)
         if let Some((&id, _)) = self
@@ -12672,14 +12684,19 @@ impl Editor {
                     if self.config.trim_trailing_whitespace {
                         self.trim_trailing_whitespace_in_active_buffer();
                     }
-                    let target = PathBuf::from(p);
+                    let target = self.resolve_user_path(Path::new(p));
                     let text = self.active().text();
-                    if let Ok(()) = std::fs::write(&target, &text) {
-                        self.active_mut().kind = BufferKind::File(target.clone());
-                        self.active_mut().mark_saved();
-                        self.record_buffer_mtime(id, &target);
-                        self.refresh_clean_oil_buffers_for_parent(&target);
-                        self.status_message = format!("\"{}\" written", target.display());
+                    match std::fs::write(&target, &text) {
+                        Ok(()) => {
+                            self.active_mut().kind = BufferKind::File(target.clone());
+                            self.active_mut().mark_saved();
+                            self.record_buffer_mtime(id, &target);
+                            self.refresh_clean_oil_buffers_for_parent(&target);
+                            self.status_message = format!("\"{}\" written", target.display());
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Write error: {e}");
+                        }
                     }
                 } else {
                     self.status_message = "No file name (use :w <path>)".into();
@@ -12702,7 +12719,7 @@ impl Editor {
             self.trim_trailing_whitespace_in_buffer(id);
         }
         let target = path_override
-            .map(PathBuf::from)
+            .map(|p| self.resolve_user_path(Path::new(p)))
             .unwrap_or_else(|| existing_path.to_path_buf());
         if !force && target == existing_path && self.changed_on_disk_since_read(id) {
             return SaveFileOutcome::Conflict;
@@ -14262,10 +14279,19 @@ impl Editor {
             return;
         }
         let (target_dir, select_entry) = match &self.active().kind {
-            BufferKind::File(p) => (
-                p.parent().map(PathBuf::from),
-                p.file_name().map(|n| n.to_string_lossy().into_owned()),
-            ),
+            BufferKind::File(p) => {
+                let abs = if p.is_absolute() {
+                    p.clone()
+                } else {
+                    normalize_lexical_path(&self.workspace_root.join(p))
+                };
+                (
+                    abs.parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(PathBuf::from),
+                    abs.file_name().map(|n| n.to_string_lossy().into_owned()),
+                )
+            }
             BufferKind::Oil(d) => {
                 let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) else {
                     return;
@@ -29688,5 +29714,51 @@ display_name = "emmet"
         // Switching back via buffer history returns to `existing.txt`
         ed.buffer_prev();
         assert_eq!(ed.active_buffer, first_id);
+    }
+
+    #[tokio::test]
+    async fn ex_new_save_relative_path_allows_returning_to_oil_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+
+        // Start from oil, create a new buffer with `:new`, save with relative `:w created.txt`
+        ed.open_oil(dir.path(), true).unwrap();
+        ed.execute_ex_command("new").await;
+        ed.active_mut().rope = ropey::Rope::from_str("brand new file\n");
+        ed.active_mut().dirty = true;
+        ed.execute_ex_command("w created.txt").await;
+
+        let expected_path = normalize_lexical_path(&dir.path().join("created.txt"));
+        assert!(expected_path.exists());
+        assert_eq!(ed.active().kind, BufferKind::File(expected_path));
+
+        // Pressing `-` (open_oil_parent_of_active) must return to the parent oil directory
+        // with `created.txt` present and selected.
+        ed.open_oil_parent_of_active();
+        assert!(
+            matches!(&ed.active().kind, BufferKind::Oil(_)),
+            "expected oil buffer after navigating to parent from newly saved file, got {:?}",
+            ed.active().kind
+        );
+        let cur_line = ed
+            .active()
+            .rope
+            .line(
+                ed.active()
+                    .rope
+                    .char_to_line(ed.active().cursors.primary().head),
+            )
+            .to_string();
+        assert!(
+            cur_line.contains("created.txt"),
+            "expected cursor on created.txt in oil buffer, got line: {cur_line:?}"
+        );
     }
 }
