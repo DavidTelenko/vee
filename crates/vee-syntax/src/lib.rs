@@ -26,7 +26,7 @@ pub use manager::{
 pub struct SyntaxConfig {
     /// Tree-sitter languages to auto-install on startup when missing from `parser_dirs`.
     /// Any compiled parser already present in `parser_dirs` is always loaded and used even if not listed here.
-    pub languages: Vec<String>,
+    pub ensure_installed: Vec<String>,
     /// Ordered directories searched for compiled `<lang>.so` (or `.dylib` / `.dll`) parsers.
     pub parser_dirs: Vec<PathBuf>,
     /// Ordered directories searched for `<lang>/<query>.scm` files.
@@ -36,7 +36,7 @@ pub struct SyntaxConfig {
 impl Default for SyntaxConfig {
     fn default() -> Self {
         Self {
-            languages: Vec::new(),
+            ensure_installed: Vec::new(),
             parser_dirs: default_parser_dirs(),
             query_dirs: default_query_dirs(),
         }
@@ -969,7 +969,7 @@ impl SyntaxRegistry {
             }
         }
         Self {
-            configured_languages: RwLock::new(cfg.languages),
+            configured_languages: RwLock::new(cfg.ensure_installed),
             parser_dirs,
             query_dirs,
             cache: RwLock::new(HashMap::new()),
@@ -2613,7 +2613,7 @@ mod tests {
     #[test]
     fn default_paths_have_no_hardcoded_neovim_dependencies() {
         let cfg = SyntaxConfig::default();
-        assert!(cfg.languages.is_empty());
+        assert!(cfg.ensure_installed.is_empty());
         for dir in default_parser_dirs()
             .into_iter()
             .chain(default_query_dirs())
@@ -2747,17 +2747,17 @@ mod tests {
             assert!(tsx_resolved.contains("@tag") || tsx_resolved.contains("jsx"));
         }
 
-        // Verify `languages` is NOT an allowlist: installed parsers not listed in `languages`
+        // Verify `ensure_installed` is NOT an allowlist: installed parsers not listed in `ensure_installed`
         // are still loaded and used.
         if reg.is_parser_installed("rust") && reg.is_parser_installed("python") {
             let configured = SyntaxRegistry::with_config(SyntaxConfig {
-                languages: vec!["rust".into()],
+                ensure_installed: vec!["rust".into()],
                 ..SyntaxConfig::default()
             });
             assert!(configured.get("rust").is_some());
             assert!(
                 configured.get("python").is_some(),
-                "installed parser not listed in `languages` must still be usable"
+                "installed parser not listed in `ensure_installed` must still be usable"
             );
         }
     }

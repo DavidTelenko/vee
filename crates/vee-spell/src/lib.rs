@@ -34,7 +34,7 @@ use std::path::PathBuf;
 /// Entry point for both the standalone `vee-spell` binary and `vee --spell-lsp`.
 pub fn run_cli(args: &[String]) -> i32 {
     let mut dict_dirs: Vec<PathBuf> = Vec::new();
-    let mut languages: Vec<String> = Vec::new();
+    let mut ensure_installed: Vec<String> = Vec::new();
     let mut min_word_length: usize = 4;
     let mut severity = SpellSeverity::Hint;
     let mut user_dict_path: Option<PathBuf> = None;
@@ -52,7 +52,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             "--language" | "--dict" => {
                 if let Some(val) = args.get(i + 1) {
-                    languages.push(val.clone());
+                    ensure_installed.push(val.clone());
                     i += 2;
                     continue;
                 }
@@ -115,15 +115,15 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     let options = SpellOptions {
         dict_dirs,
-        languages,
+        ensure_installed,
         min_word_length,
         severity,
         user_dict_path: user_dict_path.or_else(default_user_dict_path),
     };
 
     log_info(format!(
-        "starting vee-spell LSP (dict_dirs={:?}, languages={:?}, min_word_length={}, severity={:?})",
-        options.dict_dirs, options.languages, options.min_word_length, options.severity
+        "starting vee-spell LSP (dict_dirs={:?}, ensure_installed={:?}, min_word_length={}, severity={:?})",
+        options.dict_dirs, options.ensure_installed, options.min_word_length, options.severity
     ));
 
     if let Err(err) = lsp::run_stdio_server(options) {

@@ -8,6 +8,7 @@
 - [x] feat: implement log collection for all plugins and core editor. Store logs `~/.local/share/vee` and standard location equivalent for win32. Add config option for log verbosity and in my personal config set log level to `WARNING`. Every message that prints to popup definitely needs to be logged, any error or unexpected thing covered in code branches should be logged in appropriate place.
 - [x] feat: Add image rendering support. This should be a separate nifty crate vee-image. This feature should be implemented only for terminals that support image rendering (e.g ghostty, kitty). Implement image file opening from oil or fuzzy finder.
 - [x] chore(config): clean up and actualize `examples/config/` into a self-contained drop-in user config synced with code defaults, removing all personal Neovim/Mason paths, local references, and custom git aliases.
+- [x] chore(config): rename `languages` key to `ensure_installed` in `[treesitter]` and `[spell]` (with backwards-compatible `languages` serde alias) and remove obvious/redundant comments from `examples/config/` and local `~/.config/vee/` configs.
 
 ## Core
 

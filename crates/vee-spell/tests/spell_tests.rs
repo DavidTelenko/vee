@@ -313,7 +313,7 @@ fn lsp_server_end_to_end_diagnostics_code_actions_and_project_word_command() {
 
     let options = SpellOptions {
         dict_dirs: vec![dict_dir.path().to_path_buf()],
-        languages: Vec::new(),
+        ensure_installed: Vec::new(),
         min_word_length: 4,
         severity: SpellSeverity::Hint,
         user_dict_path: Some(user_dict),
@@ -928,11 +928,11 @@ fn spell_engine_uses_installed_dictionaries_not_listed_in_languages() {
     std::fs::create_dir_all(&python_dir).unwrap();
     std::fs::write(python_dir.join("python.txt"), "pycache\n").unwrap();
 
-    // `languages` only lists `rust`, yet `python` is installed in `dict_dirs` and must still be loaded & used.
+    // `ensure_installed` only lists `rust`, yet `python` is installed in `dict_dirs` and must still be loaded & used.
     let engine = SpellEngine::load(
         SpellOptions {
             dict_dirs: vec![dir.path().to_path_buf()],
-            languages: vec!["rust".into()],
+            ensure_installed: vec!["rust".into()],
             min_word_length: 4,
             severity: SpellSeverity::Hint,
             user_dict_path: None,
@@ -944,7 +944,7 @@ fn spell_engine_uses_installed_dictionaries_not_listed_in_languages() {
     assert!(loaded.contains(&"rust".to_string()));
     assert!(
         loaded.contains(&"python".to_string()),
-        "installed dictionary not listed in `languages` must still be loaded"
+        "installed dictionary not listed in `ensure_installed` must still be loaded"
     );
     assert!(
         engine.check_text("borrowchecker pycache", None).is_empty(),
@@ -1104,7 +1104,7 @@ fn lsp_code_action_quickfix_spell_suggests_even_for_correct_words() {
 
     let options = SpellOptions {
         dict_dirs: vec![dict_dir.path().to_path_buf()],
-        languages: Vec::new(),
+        ensure_installed: Vec::new(),
         min_word_length: 4,
         severity: SpellSeverity::Hint,
         user_dict_path: None,
@@ -1409,7 +1409,7 @@ dictionaryDefinitions:
 
     let options = SpellOptions {
         dict_dirs: vec![dict_dir.path().to_path_buf()],
-        languages: Vec::new(),
+        ensure_installed: Vec::new(),
         min_word_length: 4,
         severity: SpellSeverity::Hint,
         user_dict_path: None,

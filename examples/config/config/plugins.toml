@@ -1,11 +1,9 @@
-# Built-in subword motions (`w`/`e`/`b`/`ge` in normal/visual/operator-pending modes)
 [spider]
 enabled = true
 subword_movement = true
 skip_insignificant_punctuation = false
 consistent_operator_pending = false
 
-# Built-in jump motions (`sd` word, `sf` char, `sl` line, `s/` pattern)
 [hop]
 enabled = true
 keys = "qazwsxedcrfvtgbyhnujmikolp"
@@ -13,33 +11,28 @@ jump_on_sole_occurrence = false
 case_insensitive = true
 dim_unmatched = true
 
-# Built-in surround operations (`ys`, `ds`, `cs`, visual `s`, insert `<C-g>s`)
 [surround]
 enabled = true
 
 [surround.aliases]
 j = ["\"", "'", "`"]
 
-# Live keybinding guide popup
 [which_key]
 enabled = true
-delay_ms = 200     # delay before opening popup (ms); 0 = immediate
-preset = "helix"   # "helix" (bottom-right compact popup) | "classic" (bottom columns)
+delay_ms = 200
+preset = "helix"   # "helix" | "classic"
 border = "rounded" # "rounded" | "plain" | "double" | "none"
 
-# Built-in per-branch quick list (Grapple)
 [grapple]
 scope = "git_branch"       # "git_branch" | "git" | "cwd" | "global"
 quick_select = "123456789"
 width = 0.95
 height = 0.8
 border = "rounded"
-# save_path = "~/.local/share/vee/grapple" # optional custom persistence directory
+# save_path = "~/.local/share/vee/grapple"
 
-# Statusline configuration
-# Available section components:
-#   "mode", "diagnostics", "filename", "branch", "lsp_status", "diff",
-#   "location", "filetype", "progress", "multicursor"
+# Section components: "mode", "diagnostics", "filename", "branch", "lsp_status",
+# "diff", "location", "filetype", "progress", "multicursor"
 [lualine]
 enabled = true
 icons_enabled = true
@@ -48,7 +41,7 @@ section_sep_right = ""
 component_sep_left = ""
 component_sep_right = ""
 mode_single_char = true
-filename_path = 1                                     # 0 = basename, 1 = relative path, 2 = absolute path
+filename_path = 1                                     # 0 = basename, 1 = relative, 2 = absolute
 modified_symbol = ""
 readonly_symbol = ""
 lsp_icon = ""
@@ -64,23 +57,19 @@ section_x = ["lsp_status"]
 section_y = ["diff"]
 section_z = ["location"]
 
-# Floating fuzzy finder layout & appearance.
-# Colors are themed via ui.finder.bg / ui.finder.border / ui.finder.title /
-# ui.finder.prompt / ui.finder.selected / ui.finder.preview in your theme TOML.
 [finder]
-width = 1.0                     # 0.1..=1.0 fraction of terminal width
-height = 1.0                    # 0.1..=1.0 fraction of terminal height
+width = 1.0
+height = 1.0
 prompt = "> "
 pointer = ""
 show_line_numbers = false
 prompt_position = "bottom"      # "bottom" | "top"
 results_order = "bottom_to_top" # "bottom_to_top" | "top_to_bottom"
 preview_position = "right"      # "right" | "left" | "top" | "bottom" | "none"
-preview_size = 0.4              # 0.0..=0.85 fraction for preview pane
-flex_size = 100                 # stack preview vertically when width < flex_size (0 to disable)
+preview_size = 0.4
+flex_size = 100                 # stack preview vertically below this width (0 to disable)
 border = "rounded"              # "rounded" | "plain" | "double" | "none"
 
-# Built-in quickfix list
 [quickfix]
 max_filename_width = 30
 height_ratio = 0.30
@@ -89,9 +78,7 @@ trim_leading_whitespace = "common" # "common" | "all" | "none"
 autosave = "unmodified"            # "unmodified" | "always" | "never"
 export_path = ".vee-quickfix"
 
-# Inline code completions (source groups & priorities).
-# Built-in sources: "lsp" (alias "nvim_lsp"), "path", "buffer", "spell".
-# Each source also supports optional `enabled = true` and `max_item_count = N`.
+# Sources: "lsp", "path", "buffer", "spell" (each supports `enabled` and `max_item_count`)
 [cmp]
 enabled = true
 auto_trigger = true
@@ -123,7 +110,6 @@ priority = 300
 keyword_length = 3
 max_item_count = 5
 
-# Auto-closing brackets/quotes & smart Enter indentation in brackets and Tree-sitter blocks
 [autopairs]
 enabled = true
 map_cr = true
@@ -135,7 +121,6 @@ check_ts = true
 cmp_confirm_parens = true
 disable_in_oil = true
 
-# Automatic closing tags when typing `>` in markup/JSX languages (`:set [no]autotag`)
 [autotag]
 enabled = true
 filetypes = [
@@ -151,7 +136,6 @@ filetypes = [
   "php",
 ]
 
-# Vertical indent guides & focused scope highlight
 [indent]
 enabled = true
 char = "│"

@@ -51,7 +51,7 @@ pub struct SpellOptions {
     pub dict_dirs: Vec<PathBuf>,
     /// Dictionaries configured to be auto-installed on startup.
     /// Does NOT restrict loading: all installed dictionaries discovered in `dict_dirs` are used.
-    pub languages: Vec<String>,
+    pub ensure_installed: Vec<String>,
     pub min_word_length: usize,
     pub severity: SpellSeverity,
     pub user_dict_path: Option<PathBuf>,
@@ -63,7 +63,7 @@ impl Default for SpellOptions {
             dict_dirs: crate::manager::default_dict_install_dir()
                 .into_iter()
                 .collect(),
-            languages: Vec::new(),
+            ensure_installed: Vec::new(),
             min_word_length: 4,
             severity: SpellSeverity::Hint,
             user_dict_path: crate::manager::default_user_dict_path(),

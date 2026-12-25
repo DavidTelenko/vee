@@ -1,15 +1,8 @@
-# vee drop-in configuration
-# Copy this directory to:
-#   - Unix:    $XDG_CONFIG_HOME/vee/  (default: ~/.config/vee/)
-#   - Windows: %APPDATA%\vee\
-#
-# Custom theme files live in <config_dir>/themes/<name>.toml (Helix TOML format).
-# Built-in themes: "gruvbox" (pure black #000000 bg), "gruvbox-transparent", "default"
-
+# Place in $XDG_CONFIG_HOME/vee/ (default ~/.config/vee/) or %APPDATA%\vee\
+# Custom themes: <config_dir>/themes/<name>.toml (Helix TOML format)
+# Built-in themes: "gruvbox" | "gruvbox-transparent" | "default"
 theme = "gruvbox"
 
-# Modular configuration files (or directories of .toml files) merged in order.
-# Keys defined in this file override imported files.
 imports = [
   "config/treesitter.toml",
   "config/lsp.toml",
@@ -33,25 +26,22 @@ wrap = true
 highlight_yank = true
 highlight_yank_timeout_ms = 200
 hide_cmdline = true
-cmdline_completion_delay_ms = 500 # debounce before showing `:` command completion popup (0 = instant)
-clipboard = "unnamedplus"         # "unnamedplus" | "unnamed" | "none" (only "+ / "*)
-undofile = true                   # persist compressed non-linear undo history across restarts
-# undodir = "~/.local/state/vee/undo" # optional override (default: $XDG_STATE_HOME/vee/undo or %LOCALAPPDATA%\vee\state\undo)
-ignorecase = true                 # case-insensitive search (`/` and `?`)
-smartcase = true                  # case-sensitive when pattern contains uppercase
-center_on_half_page_scroll = true # center cursor (`zz`) on half_page_up / half_page_down
+cmdline_completion_delay_ms = 500
+clipboard = "unnamedplus"         # "unnamedplus" | "unnamed" | "none"
+undofile = true
+# undodir = "~/.local/state/vee/undo"
+ignorecase = true
+smartcase = true
+center_on_half_page_scroll = true
 
-# Inline diagnostic virtual text (maps Neovim `vim.diagnostic.config({ virtual_text = ... })`)
-# Also supports shorthand `virtual_text = false` / `virtual_text = true` under `[editor]`.
 [editor.virtual_text]
 enabled = true
-current_line = false # set true to show virtual text only on the cursor's current line
+current_line = false
 prefix = "■"
 spacing = 2
-# severity = "warning"            # optional minimum severity: "error" | "warn" | "info" | "hint"
-# source = "if_many"              # false | true | "never" | "always" | "if_many"
+# severity = "warning" # "error" | "warn" | "info" | "hint"
+# source = "if_many"   # false | true | "never" | "always" | "if_many"
 
-# Per-mode terminal cursor shapes:
 # "block" | "bar" | "underline" | "blinking_block" | "blinking_bar" | "blinking_underline"
 [cursor]
 normal = "block"
@@ -60,7 +50,6 @@ visual = "block"
 replace = "underline"
 command = "bar"
 
-# Invisible whitespace symbols
 [listchars]
 enabled = true
 space = "·"
@@ -68,24 +57,20 @@ tab = "·"
 trail = "·"
 nbsp = "+"
 
-# Zen mode settings (toggle with `<leader>z`)
 [zen]
-start_enabled = true      # start editor in zen mode; set false to show line numbers & listchars on launch
+start_enabled = true
 show_line_numbers = false
-show_signcolumn = true    # keep git status & diagnostic signs visible in zen mode
-show_listchars = false    # hide invisible whitespace symbols in zen mode; show only when off
+show_signcolumn = true
+show_listchars = false
 
-# Automatic buffer saving:
 # "off" | "on_focus_lost" | "on_insert_leave" | "on_mode_change" | "on_buffer_switch" | "after_delay"
 [auto_save]
 mode = "off"
 delay_ms = 1000
 format_on_auto_save = false
 
-# Persistent file logging
-# Default path: ~/.local/share/vee/vee.log (Unix) or %LOCALAPPDATA%\vee\vee.log (Windows)
-# Levels: "off" | "error" | "warning" ("warn") | "info" | "debug" | "trace"
+# Levels: "off" | "error" | "warning" | "info" | "debug" | "trace"
 [log]
 level = "info"
 # file = "~/.local/share/vee/vee.log"
-# max_size_bytes = 5242880 # rotate to <file>.old after 5 MiB
+# max_size_bytes = 5242880

@@ -13943,7 +13943,7 @@ impl Editor {
         if self.local_spell_engine.is_none() {
             let options = vee_spell::SpellOptions {
                 dict_dirs: self.config.spell.effective_search_dirs(),
-                languages: self.config.spell.languages.clone(),
+                ensure_installed: self.config.spell.ensure_installed.clone(),
                 min_word_length: self.config.spell.min_word_length.max(1),
                 severity: vee_spell::SpellSeverity::parse(&self.config.spell.severity),
                 user_dict_path: vee_spell::default_user_dict_path(),
@@ -17889,7 +17889,7 @@ impl Editor {
         });
     }
 
-    /// Checks `[treesitter].languages` and queues background installation for any language whose
+    /// Checks `[treesitter].ensure_installed` and queues background installation for any language whose
     /// compiled parser is not yet present in `parser_dirs` (or `vee`'s default parser dir).
     pub fn ensure_configured_treesitter_languages(&mut self) -> Vec<String> {
         let missing = self.config.treesitter.missing_languages();
@@ -18356,7 +18356,7 @@ impl Editor {
         });
     }
 
-    /// Checks starter-pack and `[spell].languages` dictionaries and queues background
+    /// Checks starter-pack and `[spell].ensure_installed` dictionaries and queues background
     /// installation for any that are not yet present in `dict_dir` / `dict_dirs`.
     pub fn ensure_configured_spell_dictionaries(&mut self) -> Vec<String> {
         let missing = self.config.spell.missing_dictionaries_to_install();
@@ -31954,9 +31954,9 @@ dictionaryDefinitions:
         let mut cfg = EditorConfig::default();
         cfg.enable_lsp = false;
         cfg.treesitter.parser_dirs = vec![parser_dir];
-        cfg.treesitter.languages = vec!["__vee_test_ok".into()];
+        cfg.treesitter.ensure_installed = vec!["__vee_test_ok".into()];
         cfg.spell.dict_dir = Some(dict_dir);
-        cfg.spell.languages = vec!["rust".into()];
+        cfg.spell.ensure_installed = vec!["rust".into()];
 
         let mut ed = Editor::new(
             dir.path().to_path_buf(),

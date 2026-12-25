@@ -1,17 +1,9 @@
-# Per-language external formatters (mirrors [lsp]).
-# Override any language under [format.formatters.<lang>] with:
-#   - `command`    (required): binary name (searched in `bin_dirs` then `PATH`) or explicit path
-#   - `args`       (optional): supports `{path}` and `$FILENAME` placeholders
-#   - `enabled`    (optional, default true): set false to disable a formatter
-#   - `on_save`    (optional): per-language override of `format.on_save`
-#   - `timeout_ms` (optional): per-language timeout override in milliseconds
+# Each [format.formatters.<lang>] supports: command, args ({path} / $FILENAME), enabled, on_save, timeout_ms
 [format]
 enabled = true
 on_save = true
 timeout_ms = 5000
 lsp_fallback = true
-# Optional extra binary directories searched before PATH
-# (supports `~/...`, `$VAR`, `${VAR}`, and `%VAR%`):
 bin_dirs = []
 
 [format.formatters.rust]

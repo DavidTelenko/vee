@@ -940,7 +940,7 @@ return {
         assert!(query_dir.join("json/highlights.scm").is_file());
 
         let reg = crate::SyntaxRegistry::with_config(crate::SyntaxConfig {
-            languages: vec!["json".into()],
+            ensure_installed: vec!["json".into()],
             parser_dirs: vec![parser_dir.clone()],
             query_dirs: vec![query_dir.clone()],
         });

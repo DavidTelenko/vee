@@ -666,7 +666,8 @@ pub struct TreeSitterConfig {
     /// Languages whose parsers/queries should be auto-installed on startup when missing from
     /// `parser_dirs`. Never acts as an allowlist: any parser already present in `parser_dirs`
     /// is used even if not listed here.
-    pub languages: Vec<String>,
+    #[serde(alias = "languages")]
+    pub ensure_installed: Vec<String>,
     /// Extra directories searched for compiled `<lang>.{so,dylib,dll}` parsers (supports `~/...`).
     pub parser_dirs: Vec<PathBuf>,
     /// Extra directories searched for `<lang>/<query>.scm` files (supports `~/...`).
@@ -680,7 +681,7 @@ pub struct TreeSitterConfig {
 impl Default for TreeSitterConfig {
     fn default() -> Self {
         Self {
-            languages: Vec::new(),
+            ensure_installed: Vec::new(),
             parser_dirs: Vec::new(),
             query_dirs: Vec::new(),
             queries_repo: vee_syntax::DEFAULT_QUERIES_REPO.to_string(),
@@ -706,15 +707,15 @@ impl TreeSitterConfig {
         dirs
     }
 
-    /// Returns languages listed in `self.languages` whose compiled parser is not yet present in
+    /// Returns languages listed in `self.ensure_installed` whose compiled parser is not yet present in
     /// any directory in `effective_parser_dirs()`.
     pub fn missing_languages(&self) -> Vec<String> {
-        vee_syntax::missing_parsers(&self.languages, &self.effective_parser_dirs())
+        vee_syntax::missing_parsers(&self.ensure_installed, &self.effective_parser_dirs())
     }
 
     pub fn to_syntax_config(&self) -> vee_syntax::SyntaxConfig {
         vee_syntax::SyntaxConfig {
-            languages: self.languages.clone(),
+            ensure_installed: self.ensure_installed.clone(),
             parser_dirs: self
                 .parser_dirs
                 .iter()
@@ -758,7 +759,8 @@ pub struct SpellConfig {
     /// Dictionaries to auto-install on startup when missing from `dict_dir`/`dict_dirs`.
     /// Never acts as an allowlist: any dictionary already present in `dict_dir`/`dict_dirs`
     /// is loaded and used even if not listed here.
-    pub languages: Vec<String>,
+    #[serde(alias = "languages")]
+    pub ensure_installed: Vec<String>,
     /// Minimum word length to spell-check (default `4`).
     pub min_word_length: usize,
     /// Diagnostic severity emitted by `vee-spell`: `"hint"` | `"info"` | `"warning"` | `"error"`.
@@ -782,7 +784,7 @@ impl Default for SpellConfig {
             auto_install_starter_pack: true,
             dict_dir: None,
             dict_dirs: Vec::new(),
-            languages: Vec::new(),
+            ensure_installed: Vec::new(),
             min_word_length: 4,
             severity: "hint".to_string(),
             dicts_repo: vee_spell::DEFAULT_DICTS_REPO.to_string(),
@@ -825,7 +827,7 @@ impl SpellConfig {
 
     /// Returns all dictionaries that should be auto-installed on editor launch: missing
     /// starter-pack dictionaries (when `auto_install_starter_pack` is enabled) plus any
-    /// dictionaries listed in `self.languages` that are not yet present in `effective_search_dirs()`.
+    /// dictionaries listed in `self.ensure_installed` that are not yet present in `effective_search_dirs()`.
     pub fn missing_dictionaries_to_install(&self) -> Vec<String> {
         if !self.enabled {
             return Vec::new();
@@ -838,7 +840,7 @@ impl SpellConfig {
                     .map(|s| (*s).to_string()),
             );
         }
-        desired.extend(self.languages.iter().cloned());
+        desired.extend(self.ensure_installed.iter().cloned());
         vee_spell::missing_dictionaries(&desired, &self.effective_search_dirs())
     }
 
@@ -2534,12 +2536,12 @@ enabled = false
         assert!(cfg.format.enabled);
         assert!(cfg.format.on_save);
         assert!(cfg.format.bin_dirs.is_empty());
-        assert!(cfg.treesitter.languages.is_empty());
+        assert!(cfg.treesitter.ensure_installed.is_empty());
         assert!(cfg.treesitter.parser_dirs.is_empty());
         assert!(cfg.treesitter.query_dirs.is_empty());
         assert!(cfg.spell.enabled);
         assert!(cfg.spell.auto_install_starter_pack);
-        assert!(cfg.spell.languages.is_empty());
+        assert!(cfg.spell.ensure_installed.is_empty());
         assert!(cfg.spell.dict_dir.is_none());
         assert!(cfg.spell.dict_dirs.is_empty());
         assert!(cfg.undodir.is_none());
@@ -2626,9 +2628,38 @@ enabled = false
         let cfg = EditorConfig::default();
         assert!(cfg.lsp.bin_dirs.is_empty());
         assert!(cfg.format.bin_dirs.is_empty());
-        assert!(cfg.treesitter.languages.is_empty());
+        assert!(cfg.treesitter.ensure_installed.is_empty());
         assert!(cfg.treesitter.parser_dirs.is_empty());
         assert!(cfg.treesitter.query_dirs.is_empty());
+    }
+
+    #[test]
+    fn treesitter_and_spell_parse_ensure_installed_and_legacy_languages_alias() {
+        let parsed: EditorConfig = toml::from_str(
+            r#"
+[treesitter]
+ensure_installed = ["rust", "lua"]
+
+[spell]
+ensure_installed = ["rust", "python"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.treesitter.ensure_installed, vec!["rust", "lua"]);
+        assert_eq!(parsed.spell.ensure_installed, vec!["rust", "python"]);
+
+        let legacy: EditorConfig = toml::from_str(
+            r#"
+[treesitter]
+languages = ["zig"]
+
+[spell]
+languages = ["golang"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.treesitter.ensure_installed, vec!["zig"]);
+        assert_eq!(legacy.spell.ensure_installed, vec!["golang"]);
     }
 
     #[test]
@@ -2638,7 +2669,7 @@ enabled = false
         std::fs::write(dir.path().join(format!("__vee_ts_present.{ext}")), b"").unwrap();
 
         let ts = TreeSitterConfig {
-            languages: vec![
+            ensure_installed: vec![
                 "__vee_ts_present".into(),
                 "__vee_ts_missing_a".into(),
                 "__vee_ts_missing_b".into(),
@@ -2667,12 +2698,12 @@ enabled = false
         std::fs::create_dir_all(&en_dir).unwrap();
         std::fs::write(en_dir.join("en.txt"), "hello\n").unwrap();
 
-        // Both starter pack and configured languages are checked, deduplicated, and already-installed ones skipped.
+        // Both starter pack and configured dictionaries are checked, deduplicated, and already-installed ones skipped.
         let mut spell = SpellConfig {
             enabled: true,
             auto_install_starter_pack: true,
             dict_dir: Some(dir.path().to_path_buf()),
-            languages: vec!["en_US".into(), "rust".into(), "golang".into(), "zig".into()],
+            ensure_installed: vec!["en_US".into(), "rust".into(), "golang".into(), "zig".into()],
             ..SpellConfig::default()
         };
         assert_eq!(
@@ -2686,7 +2717,7 @@ enabled = false
             ]
         );
 
-        // `auto_install_starter_pack = false` still installs missing configured `languages`.
+        // `auto_install_starter_pack = false` still installs missing configured `ensure_installed`.
         spell.auto_install_starter_pack = false;
         assert_eq!(
             spell.missing_dictionaries_to_install(),

@@ -1,12 +1,5 @@
-# User keybindings merge on top of the built-in defaults.
-# Supports both Helix notation (C-d, A-u, C-S-w, space, ret) and
-# Vim notation (<C-d>, <A-u>, <C-S-w>, <leader>sf, <CR>).
-# Values can be:
-#   - a named action ("open_oil", "find_files", "no_op", ...)
-#   - an Ex command (":w", ":theme gruvbox-transparent", ":reload")
-#   - a cmdline prefill ("prompt:git reset <commit>^" or { prompt = "..." })
-#   - a macro array ([":w", ":q"])
-#   - a nested prefix table ([keys.normal.g])
+# Supports Helix (C-d, A-u, space, ret) and Vim (<C-d>, <A-u>, <leader>sf, <CR>) notation.
+# Values: action name, ":ex cmd", "prompt:..." / { prompt = "..." }, macro array, or prefix table.
 
 [keys.normal]
 H = "goto_first_nonwhitespace"
@@ -162,14 +155,10 @@ gx = "open_external"
 "<CR>" = "undotree_jump"
 q = "undotree_close"
 
-# Fugitive screen keybindings (GitStatus, GitLog, GitBlame, GitDiff, GitObject, GitGrep).
-# Supports immediate Ex commands (`":git ..."`) and cmdline prefill (`"prompt:git ..."` or `{ prompt = "git ..." }`)
-# with template variables: `<commit>`, `<file>`, `<branch>`, `<head>`, `<upstream>`, `<stash>`, `<section>`, `<cword>`, `<root>`, `<line>` (and `{var}` forms).
+# Template variables: <commit>, <file>, <branch>, <head>, <upstream>, <stash>, <section>, <cword>, <root>, <line>
 [keys.fugitive]
 gd = ":git show <cword>"
 gD = ":git show --name-only <cword>"
-# Built-in `X` already discards files/hunks and prefills `:git reset <commit>^` on commits.
-# X = "prompt:git reset <commit>^"
 
 [keys.quickfix]
 "<CR>" = "quickfix_select"
