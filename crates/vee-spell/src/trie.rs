@@ -446,6 +446,79 @@ impl Trie {
         LookupResult::Unknown
     }
 
+    /// Returns up to `limit` dictionary words starting with `prefix` (case-insensitive),
+    /// ordered by shortest length first (BFS) then alphabetically.
+    pub fn complete_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let lower = prefix.to_lowercase();
+        let mut start_nodes: Vec<(u32, String)> = Vec::new();
+
+        if let Some(id) = self.walk_prefix(ROOT_ID, prefix) {
+            start_nodes.push((id, prefix.to_string()));
+        }
+        if lower != prefix
+            && let Some(id) = self.walk_prefix(ROOT_ID, &lower)
+        {
+            start_nodes.push((id, lower.clone()));
+        }
+        if let Some(ci_root) = self.nodes[ROOT_ID as usize].get_child('~')
+            && let Some(id) = self.walk_prefix(ci_root, &lower)
+        {
+            start_nodes.push((id, lower.clone()));
+        }
+
+        if start_nodes.is_empty() {
+            return Vec::new();
+        }
+
+        let mut results: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut queue: std::collections::VecDeque<(u32, String)> =
+            start_nodes.into_iter().collect();
+        let mut visited: usize = 0;
+        const MAX_VISITED: usize = 10_000;
+
+        while let Some((node_id, word)) = queue.pop_front() {
+            visited += 1;
+            if visited > MAX_VISITED {
+                break;
+            }
+            let node = &self.nodes[node_id as usize];
+            if node.is_eow && seen.insert(word.to_lowercase()) {
+                results.push(word.clone());
+                if results.len() >= limit {
+                    break;
+                }
+            }
+            let mut children: Vec<(char, u32)> = node
+                .children
+                .iter()
+                .copied()
+                .filter(|&(ch, _)| !matches!(ch, '!' | '+' | ':' | '~'))
+                .collect();
+            children.sort_by_key(|&(ch, _)| ch);
+            for (ch, next_id) in children {
+                let mut next_word = String::with_capacity(word.len() + ch.len_utf8());
+                next_word.push_str(&word);
+                next_word.push(ch);
+                queue.push_back((next_id, next_word));
+            }
+        }
+
+        results
+    }
+
+    #[inline]
+    fn walk_prefix(&self, start_id: u32, prefix: &str) -> Option<u32> {
+        let mut curr = start_id;
+        for ch in prefix.chars() {
+            curr = self.nodes[curr as usize].get_child(ch)?;
+        }
+        Some(curr)
+    }
+
     /// Generates spelling suggestions within `max_dist` edit distance using
     /// branch-and-bound Damerau-Levenshtein DFS over the trie.
     pub fn suggest(&self, word: &str, max_dist: usize, limit: usize) -> Vec<(usize, String)> {

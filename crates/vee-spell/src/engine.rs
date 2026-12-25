@@ -465,6 +465,77 @@ impl SpellEngine {
         }
         out
     }
+
+    /// Generates up to `limit` autocompletion candidates for `prefix` across user words,
+    /// project words, and active dictionaries, falling back to fuzzy spelling suggestions
+    /// if fewer than `limit` prefix matches exist.
+    pub fn complete(&self, prefix: &str, language_id: Option<&str>, limit: usize) -> Vec<String> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let lower = prefix.to_lowercase();
+        let (enabled_overrides, disabled_overrides) = self.dict_overrides(language_id);
+        let mut candidates: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // 1. User and project words matching prefix.
+        let mut custom_matches: Vec<&String> = self
+            .user_words
+            .iter()
+            .chain(self.project_config.words.iter())
+            .filter(|w| w.starts_with(&lower))
+            .collect();
+        custom_matches.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        for w in custom_matches {
+            if seen.insert(w.clone()) {
+                candidates.push(w.clone());
+                if candidates.len() >= limit {
+                    return candidates;
+                }
+            }
+        }
+
+        // 2. Active dictionary prefix matches (BFS shortest-first per trie).
+        let mut dict_matches: Vec<String> = Vec::new();
+        for dict in &self.dictionaries {
+            for entry in &dict.entries {
+                if !Self::is_entry_active(
+                    &dict.name_norm,
+                    entry,
+                    language_id,
+                    &enabled_overrides,
+                    &disabled_overrides,
+                ) {
+                    continue;
+                }
+                dict_matches.extend(entry.trie.complete_prefix(prefix, limit));
+            }
+        }
+        dict_matches.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        for w in dict_matches {
+            if seen.insert(w.to_lowercase()) {
+                candidates.push(w);
+                if candidates.len() >= limit {
+                    return candidates;
+                }
+            }
+        }
+
+        // 3. If prefix matches are sparse (e.g. typo while typing), fill with fuzzy suggestions.
+        if candidates.len() < limit && prefix.chars().count() >= 3 {
+            let remaining = limit - candidates.len();
+            for sugg in self.suggest(prefix, language_id, remaining + 2) {
+                if seen.insert(sugg.to_lowercase()) {
+                    candidates.push(sugg);
+                    if candidates.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        candidates
+    }
 }
 
 fn load_installed_dict(inst: &InstalledDictionary) -> Option<LoadedDictionary> {

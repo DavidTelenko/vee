@@ -721,3 +721,139 @@ fn real_mason_software_terms_parses_jsonc_if_present() {
         "networking-terms should not be default_enabled"
     );
 }
+
+#[test]
+fn spell_completion_prefix_and_typo_fallback_and_lsp_protocol() {
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(
+        en_dir.join("cspell-ext.json"),
+        r#"{
+            "id": "en-us",
+            "dictionaryDefinitions": [{ "name": "en_us", "path": "./en.txt" }],
+            "languageSettings": [{ "languageId": "*", "dictionaries": ["en_us"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        en_dir.join("en.txt"),
+        "spell\nspelling\nspelled\nspeller\nspellcheck\nhello\n",
+    )
+    .unwrap();
+
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        None,
+    );
+
+    // 1. Prefix completion returns shortest matches first, capped at limit.
+    let prefix = engine.complete("spel", None, 3);
+    assert_eq!(prefix.len(), 3);
+    assert_eq!(prefix[0], "spell");
+    assert!(prefix.contains(&"spelled".to_string()) || prefix.contains(&"speller".to_string()));
+
+    // 2. Typo fallback returns spelling suggestion when prefix has no direct trie children.
+    let typo = engine.complete("speling", None, 5);
+    assert!(
+        typo.contains(&"spelling".to_string()),
+        "expected 'spelling' in typo completions: {typo:?}"
+    );
+
+    // 3. End-to-end LSP `textDocument/completion`.
+    let ws = tempfile::tempdir().unwrap();
+    let root_uri = url::Url::from_directory_path(ws.path())
+        .unwrap()
+        .to_string();
+    let file_uri = url::Url::from_file_path(ws.path().join("notes.md"))
+        .unwrap()
+        .to_string();
+
+    let mut input_bytes = Vec::new();
+    let send = |buf: &mut Vec<u8>, msg: Value| {
+        write_lsp_message(buf, &msg).unwrap();
+    };
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri } }),
+    );
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": file_uri,
+                    "languageId": "markdown",
+                    "version": 1,
+                    "text": "hello spel"
+                }
+            }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": file_uri },
+                "position": { "line": 0, "character": 10 }
+            }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    );
+
+    let mut output_bytes = Vec::new();
+    run_server_io(
+        Cursor::new(input_bytes),
+        &mut output_bytes,
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut reader = Cursor::new(output_bytes);
+    let mut msgs = Vec::new();
+    while let Some(m) = read_lsp_message(&mut reader).unwrap() {
+        msgs.push(m);
+    }
+
+    let init_resp = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(1)))
+        .unwrap();
+    assert!(
+        init_resp
+            .pointer("/result/capabilities/completionProvider")
+            .is_some()
+    );
+
+    let comp_resp = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .unwrap();
+    let labels: Vec<&str> = comp_resp
+        .pointer("/result")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|i| i.get("label").and_then(Value::as_str))
+        .collect();
+    assert!(labels.contains(&"spell"));
+    assert!(labels.contains(&"spelling"));
+}

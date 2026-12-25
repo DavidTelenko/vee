@@ -548,7 +548,10 @@ pub struct Editor {
         usize,
         usize,
         bool,
-        tokio::sync::oneshot::Receiver<Vec<vee_lsp::LspCompletionItem>>,
+        tokio::sync::oneshot::Receiver<(
+            Vec<vee_lsp::LspCompletionItem>,
+            Vec<vee_lsp::LspCompletionItem>,
+        )>,
     )>,
     hover_cache: Vec<HoverCacheEntry>,
     hover_request_seq: u64,
@@ -3937,7 +3940,7 @@ impl Editor {
         }
         if let Some((bid, ver, line, col, manual, mut rx)) = self.cmp_lsp_pending.take() {
             match rx.try_recv() {
-                Ok(lsp_items) => {
+                Ok((lsp_items, spell_items)) => {
                     if self.mode == Mode::Insert
                         && self.active_buffer == bid
                         && self.active().version == ver
@@ -3949,9 +3952,10 @@ impl Editor {
                             workspace_root: &self.workspace_root,
                             cursor_line: line,
                             cursor_col: col,
-                            has_lsp: true,
+                            has_lsp: !lsp_items.is_empty(),
                             manual,
                             lsp_items: &lsp_items,
+                            spell_items: &spell_items,
                         };
                         let items = crate::cmp::collect_completions(&self.config.cmp, &ctx);
                         if !items.is_empty() {
@@ -14033,6 +14037,7 @@ impl Editor {
                 has_lsp: false,
                 manual,
                 lsp_items: &[],
+                spell_items: &[],
             };
             (
                 crate::cmp::collect_completions(&self.config.cmp, &ctx),
@@ -14053,7 +14058,7 @@ impl Editor {
             self.cmp = Some(next);
         }
 
-        // Dispatch non-blocking LSP completion requests across all attached clients
+        // Dispatch non-blocking LSP and `vee-spell` completion requests across attached clients
         self.cmp_lsp_pending = None;
         let lsp_enabled = self
             .config
@@ -14061,30 +14066,65 @@ impl Editor {
             .sources
             .iter()
             .any(|s| s.enabled && matches!(s.name.as_str(), "lsp" | "nvim_lsp"));
-        if lsp_enabled && let Some(path) = self.active().kind.file_path().map(PathBuf::from) {
-            let clients: Vec<Arc<LspClient>> = self
-                .clients_for_buffer(bid)
-                .into_iter()
-                .map(|(_, c)| c)
-                .collect();
-            if !clients.is_empty() {
+        let spell_source = self
+            .config
+            .cmp
+            .sources
+            .iter()
+            .find(|s| s.enabled && s.name == "spell");
+        let spell_enabled = spell_source.is_some();
+        let spell_min_kw = spell_source
+            .and_then(|s| s.keyword_length)
+            .unwrap_or(self.config.cmp.min_keyword_length);
+        let word_len = crate::cmp::active_completion_prefix(&self.active().rope, line, col)
+            .chars()
+            .count();
+
+        if (lsp_enabled || spell_enabled)
+            && let Some(path) = self.active().kind.file_path().map(PathBuf::from)
+        {
+            let mut lsp_clients: Vec<Arc<LspClient>> = Vec::new();
+            let mut spell_clients: Vec<Arc<LspClient>> = Vec::new();
+            for (sid, client) in self.clients_for_buffer(bid) {
+                if sid == "vee-spell" {
+                    if spell_enabled && (manual || word_len >= spell_min_kw) {
+                        spell_clients.push(client);
+                    }
+                } else if lsp_enabled {
+                    lsp_clients.push(client);
+                }
+            }
+            if !lsp_clients.is_empty() || !spell_clients.is_empty() {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.cmp_lsp_pending = Some((bid, ver, line, col, manual, rx));
                 tokio::spawn(async move {
-                    let mut handles = Vec::with_capacity(clients.len());
-                    for client in clients {
+                    let mut lsp_handles = Vec::with_capacity(lsp_clients.len());
+                    for client in lsp_clients {
                         let p = path.clone();
-                        handles.push(tokio::spawn(async move {
+                        lsp_handles.push(tokio::spawn(async move {
                             client.completion(&p, line, col).await.unwrap_or_default()
                         }));
                     }
-                    let mut merged = Vec::new();
-                    for h in handles {
+                    let mut spell_handles = Vec::with_capacity(spell_clients.len());
+                    for client in spell_clients {
+                        let p = path.clone();
+                        spell_handles.push(tokio::spawn(async move {
+                            client.completion(&p, line, col).await.unwrap_or_default()
+                        }));
+                    }
+                    let mut merged_lsp = Vec::new();
+                    for h in lsp_handles {
                         if let Ok(items) = h.await {
-                            merged.extend(items);
+                            merged_lsp.extend(items);
                         }
                     }
-                    let _ = tx.send(merged);
+                    let mut merged_spell = Vec::new();
+                    for h in spell_handles {
+                        if let Ok(items) = h.await {
+                            merged_spell.extend(items);
+                        }
+                    }
+                    let _ = tx.send((merged_lsp, merged_spell));
                 });
             }
         }

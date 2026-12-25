@@ -139,6 +139,7 @@ pub struct CompletionContext<'a> {
     pub has_lsp: bool,
     pub manual: bool,
     pub lsp_items: &'a [LspCompletionItem],
+    pub spell_items: &'a [LspCompletionItem],
 }
 
 /// Extracts the identifier prefix immediately before `cursor_col` on `line_text`.
@@ -267,6 +268,11 @@ fn source_context_bonus(
             let bonus = if in_path_context { -50_000 } else { 0 };
             Some(group_base + prio_base + bonus)
         }
+        "spell" => {
+            // Spell suggestions are relevant in editable buffers; keep below paths when completing paths
+            let bonus = if in_path_context { -100_000 } else { 0 };
+            Some(group_base + prio_base + bonus)
+        }
         _ => None,
     }
 }
@@ -326,6 +332,15 @@ pub fn collect_completions(cfg: &CmpConfig, ctx: &CompletionContext<'_>) -> Vec<
                     src_rank,
                 )
             }
+            "spell" => {
+                if !ctx.manual && word_len < min_kw {
+                    continue;
+                }
+                if word_prefix.is_empty() {
+                    continue;
+                }
+                collect_spell_source(ctx.spell_items, word_prefix, src_rank)
+            }
             _ => continue,
         };
 
@@ -372,6 +387,36 @@ fn collect_lsp_source(
             source: "lsp",
             replace_len,
             score: src_rank + ms,
+        });
+    }
+    out
+}
+
+fn collect_spell_source(
+    spell_items: &[LspCompletionItem],
+    word_prefix: &str,
+    src_rank: i64,
+) -> Vec<CompletionItem> {
+    let replace_len = word_prefix.chars().count();
+    let mut out = Vec::new();
+    for (idx, item) in spell_items.iter().enumerate() {
+        // Preserve `vee-spell`'s ranking order (prefix matches first, then edit-distance suggestions).
+        let bonus = 1_000 - (idx as i64 * 10);
+        out.push(CompletionItem {
+            label: item.label.clone(),
+            insert_text: item
+                .insert_text
+                .clone()
+                .unwrap_or_else(|| item.label.clone()),
+            detail: if item.detail.is_empty() {
+                "spell".to_string()
+            } else {
+                item.detail.clone()
+            },
+            kind: CompletionKind::Spell,
+            source: "spell",
+            replace_len,
+            score: src_rank + bonus,
         });
     }
     out
@@ -543,6 +588,7 @@ mod tests {
             has_lsp: true,
             manual: false,
             lsp_items: &lsp,
+            spell_items: &[],
         };
         let items = collect_completions(&cfg, &ctx);
         assert!(items.len() >= 2);
@@ -571,6 +617,7 @@ mod tests {
             has_lsp: true,
             manual: false,
             lsp_items: &lsp_noise,
+            spell_items: &[],
         };
         let path_items = collect_completions(&cfg, &ctx_path);
         assert!(!path_items.is_empty());
@@ -600,9 +647,57 @@ mod tests {
             has_lsp: false,
             manual: false,
             lsp_items: &[],
+            spell_items: &[],
         };
         let items = collect_completions(&cfg, &ctx);
         assert_eq!(items[0].label, "distant_near");
         assert_eq!(items[1].label, "distant_target");
+    }
+
+    #[test]
+    fn cmp_spell_source_respects_top_n_max_item_count_and_kind() {
+        let dir = tempdir().unwrap();
+        let rope = Rope::from_str("speling");
+        let kind = BufferKind::Scratch("notes.md".into());
+        let mut cfg = CmpConfig::default();
+        // Default spell source has `max_item_count: Some(5)`.
+        let spell: Vec<LspCompletionItem> = [
+            "spelling", "spieling", "spiling", "seeling", "selling", "shelling", "smelling",
+        ]
+        .into_iter()
+        .map(|w| LspCompletionItem {
+            label: w.to_string(),
+            detail: "spell".to_string(),
+            kind: Some(LspCompletionKind::Text),
+            insert_text: None,
+        })
+        .collect();
+
+        let ctx = CompletionContext {
+            rope: &rope,
+            buffer_kind: &kind,
+            workspace_root: dir.path(),
+            cursor_line: 0,
+            cursor_col: 7,
+            has_lsp: false,
+            manual: false,
+            lsp_items: &[],
+            spell_items: &spell,
+        };
+        let items = collect_completions(&cfg, &ctx);
+        assert_eq!(items.len(), 5, "default spell source should cap at top 5");
+        assert!(
+            items
+                .iter()
+                .all(|i| i.source == "spell" && i.kind == CompletionKind::Spell)
+        );
+        assert_eq!(items[0].label, "spelling");
+
+        // Configurable top N override:
+        if let Some(s) = cfg.sources.iter_mut().find(|s| s.name == "spell") {
+            s.max_item_count = Some(3);
+        }
+        let items_3 = collect_completions(&cfg, &ctx);
+        assert_eq!(items_3.len(), 3);
     }
 }

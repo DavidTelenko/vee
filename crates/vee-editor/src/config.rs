@@ -1652,6 +1652,14 @@ impl Default for CmpConfig {
                     max_item_count: None,
                     enabled: true,
                 },
+                CmpSourceConfig {
+                    name: "spell".to_string(),
+                    group_index: 3,
+                    priority: 300,
+                    keyword_length: Some(3),
+                    max_item_count: Some(5),
+                    enabled: true,
+                },
             ],
         }
     }

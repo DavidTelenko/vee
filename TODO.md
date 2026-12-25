@@ -4,8 +4,8 @@
 
 ### Spell
 
+- [ ] feat(spell): respect all cspell config flavours (yaml, json, dot variants, please see their docs for all supported files). Adjust "add to dictionary" code action so it respects
 - [ ] feat(spell): implement full parity with cspell native config `https://raw.githubusercontent.com/streetsidesoftware/cspell/main/cspell.schema.json`. The idea is to be able to use vee-spell as a drop in replacement with same behavior. Ensure comments like `cspell:ignore` are also fully supported.
-- [!] feat(spell,cmp): implement autocompletion target for spell checker with top N (configurable) words by default.
 - [!] feat(spell): Install "starter-pack" default dictionaries when launching editor without it.
 
 ### Platform

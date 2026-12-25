@@ -57,6 +57,9 @@ pub fn run_server_io<R: BufRead, W: Write>(
                     "capabilities": {
                         "textDocumentSync": 1,
                         "codeActionProvider": true,
+                        "completionProvider": {
+                            "resolveProvider": false
+                        },
                         "executeCommandProvider": {
                             "commands": [CMD_ADD_USER_WORD, CMD_ADD_PROJECT_WORD]
                         }
@@ -182,6 +185,12 @@ pub fn run_server_io<R: BufRead, W: Write>(
                     write_lsp_response(&mut writer, req_id, Value::Array(actions))?;
                 }
             }
+            Some("textDocument/completion") => {
+                let items = build_completions(&engine, &docs, msg.get("params"));
+                if let Some(req_id) = id {
+                    write_lsp_response(&mut writer, req_id, Value::Array(items))?;
+                }
+            }
             Some("workspace/executeCommand") => {
                 let cmd = msg.pointer("/params/command").and_then(Value::as_str);
                 let first_arg = msg
@@ -284,6 +293,70 @@ fn extract_root_path(params: Option<&Value>) -> Option<PathBuf> {
         return Some(PathBuf::from(p));
     }
     None
+}
+
+fn build_completions(
+    engine: &SpellEngine,
+    docs: &HashMap<String, OpenDocument>,
+    params: Option<&Value>,
+) -> Vec<Value> {
+    let Some(params) = params else {
+        return Vec::new();
+    };
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let Some(doc) = docs.get(uri) else {
+        return Vec::new();
+    };
+    let line = params
+        .pointer("/position/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let character = params
+        .pointer("/position/character")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+
+    let Some(raw_line) = doc.text.split('\n').nth(line) else {
+        return Vec::new();
+    };
+    let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    // Walk UTF-16 code units up to `character`.
+    let mut utf16 = 0usize;
+    let mut byte_end = line_str.len();
+    for (bidx, ch) in line_str.char_indices() {
+        if utf16 >= character {
+            byte_end = bidx;
+            break;
+        }
+        utf16 += ch.len_utf16();
+    }
+    let before = &line_str[..byte_end];
+    let mut start = before.len();
+    for (bidx, ch) in before.char_indices().rev() {
+        if ch.is_alphabetic() || ch == '\'' {
+            start = bidx;
+        } else {
+            break;
+        }
+    }
+    let prefix = before[start..].trim_matches('\'');
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+
+    let words = engine.complete(prefix, doc.language_id.as_deref(), 20);
+    words
+        .into_iter()
+        .map(|w| {
+            json!({
+                "label": w,
+                "kind": 1,
+                "detail": "spell"
+            })
+        })
+        .collect()
 }
 
 fn build_code_actions(

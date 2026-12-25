@@ -1615,6 +1615,7 @@ pub enum CompletionKind {
     PathFile,
     PathDir,
     Cmdline,
+    Spell,
 }
 
 impl CompletionKind {
@@ -1651,6 +1652,7 @@ impl CompletionKind {
             Self::PathFile => icons::file_icon(label.trim_end_matches('/')).glyph,
             Self::PathDir => '󰉋',
             Self::Cmdline => '',
+            Self::Spell => '󰓆',
         }
     }
 
@@ -1686,6 +1688,7 @@ impl CompletionKind {
             Self::PathFile => "Path",
             Self::PathDir => "Dir",
             Self::Cmdline => "Cmd",
+            Self::Spell => "Spell",
         }
     }
 
@@ -1714,7 +1717,7 @@ impl CompletionKind {
             Self::Keyword | Self::Event | Self::Reference | Self::Color => {
                 theme.style_for_capture("constant").fg
             }
-            Self::Snippet => theme.style_for_capture("string").fg,
+            Self::Snippet | Self::Spell => theme.style_for_capture("string").fg,
             Self::EnumMember | Self::Buffer => theme.diag_hint.fg,
             Self::Cmdline => theme.style_for_capture("keyword").fg,
         };
