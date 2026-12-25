@@ -15,8 +15,8 @@ pub use manager::{
     DEFAULT_BUNDLE_DICTS, DEFAULT_DICTS_BRANCH, DEFAULT_DICTS_REPO, DictFileEntry, DictSpec,
     InstalledDictionary, SpellInstallEvent, default_cache_dir, default_dict_install_dir,
     default_user_dict_path, discover_installed_dictionaries, fetch_and_cache_catalog,
-    install_dictionary, load_cached_catalog, missing_starter_dictionaries, uninstall_dictionary,
-    vee_data_dir,
+    install_dictionary, load_cached_catalog, missing_dictionaries, missing_starter_dictionaries,
+    uninstall_dictionary, vee_data_dir,
 };
 pub use tokenizer::{
     TokenGroup, TokenizeOptions, WordSpan, is_random_string, tokenize_document,

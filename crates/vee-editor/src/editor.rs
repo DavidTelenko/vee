@@ -17568,6 +17568,19 @@ impl Editor {
         });
     }
 
+    /// Checks `[treesitter].languages` and queues background installation for any language whose
+    /// compiled parser is not yet present in `parser_dirs` (or `vee`'s default parser dir).
+    pub fn ensure_configured_treesitter_languages(&mut self) -> Vec<String> {
+        let missing = self.config.treesitter.missing_languages();
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        for lang in &missing {
+            self.install_treesitter_language(lang);
+        }
+        missing
+    }
+
     pub fn install_treesitter_language(&mut self, lang: &str) {
         let lang = lang.trim().to_string();
         if lang.is_empty() {
@@ -17629,7 +17642,7 @@ impl Editor {
                         lang: lang.clone(),
                         stage: "Fetching language catalog...".into(),
                     }));
-                    match vee_syntax::manager::fetch_and_cache_catalog(&cache_dir, &repo, &branch) {
+                    match vee_syntax::manager::load_or_fetch_catalog(&cache_dir, &repo, &branch) {
                         Ok(specs) => match specs.into_iter().find(|s| s.name == lang) {
                             Some(s) => s,
                             None => {
@@ -18022,16 +18035,21 @@ impl Editor {
         });
     }
 
-    pub fn ensure_starter_spell_dictionaries(&mut self) -> Vec<String> {
-        let missing = self.config.spell.missing_starter_dictionaries();
+    /// Checks starter-pack and `[spell].languages` dictionaries and queues background
+    /// installation for any that are not yet present in `dict_dir` / `dict_dirs`.
+    pub fn ensure_configured_spell_dictionaries(&mut self) -> Vec<String> {
+        let missing = self.config.spell.missing_dictionaries_to_install();
         if missing.is_empty() {
             return Vec::new();
         }
-        let queued: Vec<String> = missing.iter().map(|s| (*s).to_string()).collect();
         for name in &missing {
             self.install_spell_dictionary(name);
         }
-        queued
+        missing
+    }
+
+    pub fn ensure_starter_spell_dictionaries(&mut self) -> Vec<String> {
+        self.ensure_configured_spell_dictionaries()
     }
 
     pub fn install_spell_dictionary(&mut self, dict: &str) {
@@ -31435,5 +31453,40 @@ display_name = "emmet"
             ed_unsup.image_placements().is_empty(),
             "unsupported terminals must never emit image placements"
         );
+    }
+
+    #[tokio::test]
+    async fn ensure_configured_languages_skips_already_installed_parsers_and_dicts() {
+        let dir = tempdir().unwrap();
+        let parser_dir = dir.path().join("parsers");
+        let dict_dir = dir.path().join("dicts");
+        std::fs::create_dir_all(&parser_dir).unwrap();
+        std::fs::create_dir_all(&dict_dir).unwrap();
+
+        let ext = vee_syntax::parser_lib_extension();
+        std::fs::write(parser_dir.join(format!("__vee_test_ok.{ext}")), b"").unwrap();
+        for name in ["en_US", "software-terms", "companies", "filetypes", "rust"] {
+            let d = dict_dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("{name}.txt")), "hello\n").unwrap();
+        }
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.treesitter.parser_dirs = vec![parser_dir];
+        cfg.treesitter.languages = vec!["__vee_test_ok".into()];
+        cfg.spell.dict_dir = Some(dict_dir);
+        cfg.spell.languages = vec!["rust".into()];
+
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        assert!(ed.ensure_configured_treesitter_languages().is_empty());
+        assert!(ed.ensure_configured_spell_dictionaries().is_empty());
+        assert!(ed.ts_installing.is_empty());
+        assert!(ed.spell_installing.is_empty());
     }
 }

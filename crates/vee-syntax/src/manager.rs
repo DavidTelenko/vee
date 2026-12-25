@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use flate2::read::GzDecoder;
@@ -140,9 +141,33 @@ pub fn fetch_and_cache_catalog(
         ));
     }
     if fs::create_dir_all(cache_dir).is_ok() {
-        let _ = fs::write(cache_dir.join("parsers.lua"), &raw);
+        let tmp = cache_dir.join(format!("parsers.lua.tmp.{}", std::process::id()));
+        if fs::write(&tmp, &raw).is_ok() {
+            let _ = fs::rename(&tmp, cache_dir.join("parsers.lua"));
+        }
     }
     Ok(specs)
+}
+
+/// Loads the cached `parsers.lua` catalog or fetches it once under a process-wide lock so
+/// concurrent background parser installs share a single download.
+pub fn load_or_fetch_catalog(
+    cache_dir: &Path,
+    queries_repo: &str,
+    queries_branch: &str,
+) -> Result<Vec<ParserSpec>> {
+    if let Some(specs) = load_cached_catalog(cache_dir) {
+        return Ok(specs);
+    }
+    static FETCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = FETCH_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(specs) = load_cached_catalog(cache_dir) {
+        return Ok(specs);
+    }
+    fetch_and_cache_catalog(cache_dir, queries_repo, queries_branch)
 }
 
 /// Parses `nvim-treesitter`'s `lua/nvim-treesitter/parsers.lua` into sorted `ParserSpec` entries.
@@ -327,13 +352,9 @@ pub fn archive_urls_for(spec: &ParserSpec) -> Result<Vec<String>> {
 
     let mut urls = Vec::new();
     for r in refs {
-        if base.contains("github.com/") {
-            urls.push(format!("{base}/archive/{r}.tar.gz"));
-        } else if base.contains("gitlab.com/") {
+        if base.contains("gitlab.com/") {
             let repo_name = base.rsplit('/').next().unwrap_or("archive");
             urls.push(format!("{base}/-/archive/{r}/{repo_name}-{r}.tar.gz"));
-        } else if base.contains("codeberg.org/") || base.contains("git.sr.ht/") {
-            urls.push(format!("{base}/archive/{r}.tar.gz"));
         } else {
             urls.push(format!("{base}/archive/{r}.tar.gz"));
         }

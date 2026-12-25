@@ -17,7 +17,9 @@ dict_dirs = [
   "%LOCALAPPDATA%/nvim-data/mason/packages/cspell/node_modules/cspell/node_modules/@cspell",
 ]
 
-# Optional allowlist of enabled dictionaries (empty = use all installed dictionaries):
+# Dictionaries to ensure are installed (NOT an allowlist):
+# - Listed here and missing from `dict_dir` / `dict_dirs` -> installed automatically on startup.
+# - Not listed here, but already present in `dict_dir` / `dict_dirs` -> still loaded and used.
 languages = []
 
 # Minimum word length to spell-check:

@@ -493,7 +493,9 @@ impl SurroundConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TreeSitterConfig {
-    /// Optional allowlist of enabled Tree-sitter languages (empty = allow any installed parser in `parser_dirs`).
+    /// Languages whose parsers/queries should be auto-installed on startup when missing from
+    /// `parser_dirs`. Never acts as an allowlist: any parser already present in `parser_dirs`
+    /// is used even if not listed here.
     pub languages: Vec<String>,
     /// Extra directories searched for compiled `<lang>.{so,dylib,dll}` parsers (supports `~/...`).
     pub parser_dirs: Vec<PathBuf>,
@@ -518,6 +520,28 @@ impl Default for TreeSitterConfig {
 }
 
 impl TreeSitterConfig {
+    /// All directories searched for compiled Tree-sitter parsers (configured `parser_dirs`
+    /// followed by `vee`'s default parser install directory).
+    pub fn effective_parser_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .parser_dirs
+            .iter()
+            .map(|p| expand_path_vars(p))
+            .collect();
+        for d in vee_syntax::default_parser_dirs() {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+        dirs
+    }
+
+    /// Returns languages listed in `self.languages` whose compiled parser is not yet present in
+    /// any directory in `effective_parser_dirs()`.
+    pub fn missing_languages(&self) -> Vec<String> {
+        vee_syntax::missing_parsers(&self.languages, &self.effective_parser_dirs())
+    }
+
     pub fn to_syntax_config(&self) -> vee_syntax::SyntaxConfig {
         vee_syntax::SyntaxConfig {
             languages: self.languages.clone(),
@@ -549,7 +573,9 @@ pub struct SpellConfig {
     pub dict_dir: Option<PathBuf>,
     /// Optional extra directories searched for CSpell dictionaries (e.g. Mason's `@cspell` folder).
     pub dict_dirs: Vec<PathBuf>,
-    /// Optional allowlist of enabled dictionary names (empty = load all installed dictionaries).
+    /// Dictionaries to auto-install on startup when missing from `dict_dir`/`dict_dirs`.
+    /// Never acts as an allowlist: any dictionary already present in `dict_dir`/`dict_dirs`
+    /// is loaded and used even if not listed here.
     pub languages: Vec<String>,
     /// Minimum word length to spell-check (default `4`).
     pub min_word_length: usize,
@@ -609,6 +635,25 @@ impl SpellConfig {
         vee_spell::missing_starter_dictionaries(&self.effective_search_dirs())
     }
 
+    /// Returns all dictionaries that should be auto-installed on editor launch: missing
+    /// starter-pack dictionaries (when `auto_install_starter_pack` is enabled) plus any
+    /// dictionaries listed in `self.languages` that are not yet present in `effective_search_dirs()`.
+    pub fn missing_dictionaries_to_install(&self) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let mut desired: Vec<String> = Vec::new();
+        if self.auto_install_starter_pack {
+            desired.extend(
+                vee_spell::DEFAULT_BUNDLE_DICTS
+                    .iter()
+                    .map(|s| (*s).to_string()),
+            );
+        }
+        desired.extend(self.languages.iter().cloned());
+        vee_spell::missing_dictionaries(&desired, &self.effective_search_dirs())
+    }
+
     /// Builds a `ResolvedLspServer` for the built-in `vee-spell` LSP when enabled and at least one
     /// dictionary is installed in `effective_search_dirs()`.
     pub fn resolved_lsp_server(&self, exe: PathBuf) -> Option<ResolvedLspServer> {
@@ -623,12 +668,6 @@ impl SpellConfig {
         for dir in search_dirs {
             args.push("--dict-dir".to_string());
             args.push(dir.to_string_lossy().into_owned());
-        }
-        for lang in &self.languages {
-            if !lang.trim().is_empty() {
-                args.push("--language".to_string());
-                args.push(lang.trim().to_string());
-            }
         }
         args.push("--min-word-length".to_string());
         args.push(self.min_word_length.max(1).to_string());
@@ -2243,6 +2282,79 @@ enabled = false
         assert!(cfg.treesitter.languages.is_empty());
         assert!(cfg.treesitter.parser_dirs.is_empty());
         assert!(cfg.treesitter.query_dirs.is_empty());
+    }
+
+    #[test]
+    fn treesitter_config_missing_languages_respects_parser_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext = vee_syntax::parser_lib_extension();
+        std::fs::write(dir.path().join(format!("__vee_ts_present.{ext}")), b"").unwrap();
+
+        let ts = TreeSitterConfig {
+            languages: vec![
+                "__vee_ts_present".into(),
+                "__vee_ts_missing_a".into(),
+                "__vee_ts_missing_b".into(),
+                "__vee_ts_missing_a".into(),
+            ],
+            parser_dirs: vec![dir.path().to_path_buf()],
+            ..TreeSitterConfig::default()
+        };
+        assert_eq!(
+            ts.missing_languages(),
+            vec![
+                "__vee_ts_missing_a".to_string(),
+                "__vee_ts_missing_b".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn spell_config_missing_dictionaries_combines_starter_pack_and_configured_languages() {
+        let dir = tempfile::tempdir().unwrap();
+        let rust_dir = dir.path().join("rust");
+        std::fs::create_dir_all(&rust_dir).unwrap();
+        std::fs::write(rust_dir.join("rust.txt"), "println\n").unwrap();
+
+        let en_dir = dir.path().join("dict-en_us");
+        std::fs::create_dir_all(&en_dir).unwrap();
+        std::fs::write(en_dir.join("en.txt"), "hello\n").unwrap();
+
+        // Both starter pack and configured languages are checked, deduplicated, and already-installed ones skipped.
+        let mut spell = SpellConfig {
+            enabled: true,
+            auto_install_starter_pack: true,
+            dict_dir: Some(dir.path().to_path_buf()),
+            languages: vec!["en_US".into(), "rust".into(), "golang".into(), "zig".into()],
+            ..SpellConfig::default()
+        };
+        assert_eq!(
+            spell.missing_dictionaries_to_install(),
+            vec![
+                "software-terms".to_string(),
+                "companies".to_string(),
+                "filetypes".to_string(),
+                "golang".to_string(),
+                "zig".to_string(),
+            ]
+        );
+
+        // `auto_install_starter_pack = false` still installs missing configured `languages`.
+        spell.auto_install_starter_pack = false;
+        assert_eq!(
+            spell.missing_dictionaries_to_install(),
+            vec!["golang".to_string(), "zig".to_string()]
+        );
+
+        // `resolved_lsp_server` never passes `--language` allowlist flags.
+        let resolved = spell
+            .resolved_lsp_server(PathBuf::from("/usr/bin/vee"))
+            .expect("spell LSP should resolve when at least one dictionary exists");
+        assert!(!resolved.args.contains(&"--language".to_string()));
+
+        // `enabled = false` disables all auto-installation.
+        spell.enabled = false;
+        assert!(spell.missing_dictionaries_to_install().is_empty());
     }
 
     #[test]

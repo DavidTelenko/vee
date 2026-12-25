@@ -2,7 +2,9 @@
 # Run `:treesitter` inside vee to fuzzy-search, install, and compile parsers + queries.
 # Any parser installed in vee's data dir (or configured `parser_dirs`) is loaded automatically.
 [treesitter]
-# Optional allowlist of enabled languages (leave empty to allow all installed parsers):
+# Languages to ensure are installed (NOT an allowlist):
+# - Listed here and missing from `parser_dirs` / vee's parser dir -> installed automatically on startup.
+# - Not listed here, but already present in `parser_dirs` / vee's parser dir -> still loaded and used.
 languages = []
 
 # Optional: piggyback off Neovim or custom parser/query directories:

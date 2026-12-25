@@ -890,6 +890,68 @@ fn missing_starter_dictionaries_detects_empty_partial_and_complete_sets() {
 }
 
 #[test]
+fn missing_dictionaries_handles_custom_lists_default_bundle_and_deduplication() {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs = vec![dir.path().to_path_buf()];
+
+    // Install `dict-rust` (Mason layout) and `en_US` (vee layout).
+    for (folder, file) in [("dict-rust", "rust.txt"), ("en_US", "en.txt")] {
+        let d = dir.path().join(folder);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(file), "word\n").unwrap();
+    }
+
+    let desired = vec![
+        "default", "en_us", "rust", " golang ", "", "python", "golang",
+    ];
+    assert_eq!(
+        vee_spell::missing_dictionaries(&desired, &dirs),
+        vec![
+            "software-terms".to_string(),
+            "companies".to_string(),
+            "filetypes".to_string(),
+            "golang".to_string(),
+            "python".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn spell_engine_uses_installed_dictionaries_not_listed_in_languages() {
+    let dir = tempfile::tempdir().unwrap();
+    let rust_dir = dir.path().join("rust");
+    std::fs::create_dir_all(&rust_dir).unwrap();
+    std::fs::write(rust_dir.join("rust.txt"), "borrowchecker\n").unwrap();
+
+    let python_dir = dir.path().join("python");
+    std::fs::create_dir_all(&python_dir).unwrap();
+    std::fs::write(python_dir.join("python.txt"), "pycache\n").unwrap();
+
+    // `languages` only lists `rust`, yet `python` is installed in `dict_dirs` and must still be loaded & used.
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dir.path().to_path_buf()],
+            languages: vec!["rust".into()],
+            min_word_length: 4,
+            severity: SpellSeverity::Hint,
+            user_dict_path: None,
+        },
+        None,
+    );
+
+    let loaded = engine.loaded_dictionary_names();
+    assert!(loaded.contains(&"rust".to_string()));
+    assert!(
+        loaded.contains(&"python".to_string()),
+        "installed dictionary not listed in `languages` must still be loaded"
+    );
+    assert!(
+        engine.check_text("borrowchecker pycache", None).is_empty(),
+        "words from unlisted installed dictionaries must be accepted"
+    );
+}
+
+#[test]
 #[ignore = "requires network access to raw.githubusercontent.com"]
 fn live_install_filetypes_and_sql_from_github() {
     let dir = tempfile::tempdir().unwrap();

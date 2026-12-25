@@ -116,6 +116,7 @@
 - [x] Not all highlights for markdown seem to work.
 - [x] fix: `gm` motion can match a matching character inside string, ensure that we can leverage treesitter for such use cases (e.g when I select `{` on the last line of the editor.rs, it jumps to string `}`)
 - [x] feat(treesitter): implement treesitter text objects: `daf` (delete around function), `dif` (delete inside function), `dsf` (delete surround function), and others from my config (please see treesitter setup for neovim).
+- [x] feat(treesitter,spell): change `languages` in `treesitter.toml` and `spell.toml` from an allowlist to an auto-install list (auto-install missing configured parsers/dictionaries in the background on startup while still using any installed parser/dictionary not listed), document the semantics in example and personal configs, and sync personal configs with Neovim's treesitter languages.
 
 ## Completions
 

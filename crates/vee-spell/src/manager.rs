@@ -487,6 +487,39 @@ pub fn find_installed_dictionary(
         .find(|d| normalize_dict_id(&d.name) == target_norm)
 }
 
+/// Returns dictionaries from `desired` that are not yet installed in any of `search_dirs`.
+/// Expands `"default"` to [`DEFAULT_BUNDLE_DICTS`], trims whitespace, ignores empty entries,
+/// and deduplicates using [`normalize_dict_id`] while preserving order.
+pub fn missing_dictionaries<S: AsRef<str>>(desired: &[S], search_dirs: &[PathBuf]) -> Vec<String> {
+    let installed: HashSet<String> = discover_installed_dictionaries(search_dirs)
+        .into_iter()
+        .map(|d| normalize_dict_id(&d.name))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut missing = Vec::new();
+
+    for raw in desired {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("default") {
+            for &bundle_name in DEFAULT_BUNDLE_DICTS {
+                let norm = normalize_dict_id(bundle_name);
+                if !installed.contains(&norm) && seen.insert(norm) {
+                    missing.push(bundle_name.to_string());
+                }
+            }
+        } else {
+            let norm = normalize_dict_id(trimmed);
+            if !installed.contains(&norm) && seen.insert(norm) {
+                missing.push(trimmed.to_string());
+            }
+        }
+    }
+    missing
+}
+
 /// Returns the starter-pack dictionaries from [`DEFAULT_BUNDLE_DICTS`] that are not yet
 /// installed in any of `search_dirs`.
 pub fn missing_starter_dictionaries(search_dirs: &[PathBuf]) -> Vec<&'static str> {

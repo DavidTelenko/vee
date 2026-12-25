@@ -17,13 +17,15 @@ pub mod manager;
 
 pub use manager::{
     DEFAULT_QUERIES_BRANCH, DEFAULT_QUERIES_REPO, InstallEvent, ParserSpec, default_cache_dir,
-    default_parser_install_dir, default_query_install_dir, parser_lib_extension,
+    default_parser_install_dir, default_query_install_dir, load_or_fetch_catalog,
+    parser_lib_extension,
 };
 
 /// Configuration for `SyntaxRegistry`.
 #[derive(Debug, Clone)]
 pub struct SyntaxConfig {
-    /// Enabled Tree-sitter languages. When empty, any available parser/query in `parser_dirs` is allowed.
+    /// Tree-sitter languages to auto-install on startup when missing from `parser_dirs`.
+    /// Any compiled parser already present in `parser_dirs` is always loaded and used even if not listed here.
     pub languages: Vec<String>,
     /// Ordered directories searched for compiled `<lang>.so` (or `.dylib` / `.dll`) parsers.
     pub parser_dirs: Vec<PathBuf>,
@@ -54,10 +56,10 @@ pub fn default_query_dirs() -> Vec<PathBuf> {
     if let Some(cfg) = manager::vee_config_dir() {
         dirs.push(cfg.join("queries"));
     }
-    if let Some(data_queries) = manager::default_query_install_dir() {
-        if !dirs.contains(&data_queries) {
-            dirs.push(data_queries);
-        }
+    if let Some(data_queries) = manager::default_query_install_dir()
+        && !dirs.contains(&data_queries)
+    {
+        dirs.push(data_queries);
     }
     dirs
 }
@@ -123,13 +125,12 @@ fn resolve_inherits(
         if let Some(rest) = trimmed.strip_prefix("; inherits:") {
             for parent in rest.split(',') {
                 let parent = parent.trim().trim_matches(|c| c == '(' || c == ')');
-                if !parent.is_empty() {
-                    if let Some(parent_src) =
+                if !parent.is_empty()
+                    && let Some(parent_src) =
                         resolve_inherits(parent, filename, query_dirs, visited)
-                    {
-                        out.push_str(&parent_src);
-                        out.push('\n');
-                    }
+                {
+                    out.push_str(&parent_src);
+                    out.push('\n');
                 }
             }
         }
@@ -895,10 +896,46 @@ fn resolve_overlapping_spans(
     out
 }
 
+/// Returns the first existing compiled parser library path for `lang` across `parser_dirs`.
+pub fn find_installed_parser(lang: &str, parser_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let exts: &[&str] = if cfg!(target_os = "windows") {
+        &["dll", "so"]
+    } else if cfg!(target_os = "macos") {
+        &["dylib"]
+    } else {
+        &["so"]
+    };
+    for dir in parser_dirs {
+        for ext in exts {
+            let path = dir.join(format!("{lang}.{ext}"));
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Returns languages from `desired` that do not have a compiled parser in any of `parser_dirs`,
+/// preserving order and deduplicating trimmed entries.
+pub fn missing_parsers<S: AsRef<str>>(desired: &[S], parser_dirs: &[PathBuf]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for raw in desired {
+        let lang = raw.as_ref().trim();
+        if lang.is_empty() || !seen.insert(lang.to_string()) {
+            continue;
+        }
+        if find_installed_parser(lang, parser_dirs).is_none() {
+            missing.push(lang.to_string());
+        }
+    }
+    missing
+}
+
 /// Lazy registry of dynamically loaded compiled Tree-sitter parsers + `.scm` queries.
 /// Loading parsers and compiling queries lazily on first use keeps editor startup near-instant.
 pub struct SyntaxRegistry {
-    allowed_languages: RwLock<Option<HashSet<String>>>,
     configured_languages: RwLock<Vec<String>>,
     parser_dirs: Vec<PathBuf>,
     query_dirs: Vec<PathBuf>,
@@ -919,11 +956,6 @@ impl SyntaxRegistry {
     }
 
     pub fn with_config(cfg: SyntaxConfig) -> Self {
-        let allowed_languages = if cfg.languages.is_empty() {
-            None
-        } else {
-            Some(cfg.languages.iter().cloned().collect())
-        };
         let mut parser_dirs = cfg.parser_dirs;
         for d in default_parser_dirs() {
             if !parser_dirs.contains(&d) {
@@ -937,7 +969,6 @@ impl SyntaxRegistry {
             }
         }
         Self {
-            allowed_languages: RwLock::new(allowed_languages),
             configured_languages: RwLock::new(cfg.languages),
             parser_dirs,
             query_dirs,
@@ -947,16 +978,10 @@ impl SyntaxRegistry {
     }
 
     pub fn get(&self, lang: &str) -> Option<Arc<LanguageGrammar>> {
-        if let Ok(guard) = self.allowed_languages.read()
-            && let Some(allowed) = guard.as_ref()
-            && !allowed.contains(lang)
+        if let Ok(guard) = self.cache.read()
+            && let Some(g) = guard.get(lang)
         {
-            return None;
-        }
-        if let Ok(guard) = self.cache.read() {
-            if let Some(g) = guard.get(lang) {
-                return Some(g.clone());
-            }
+            return Some(g.clone());
         }
         let (compiled, handle) = self.compile_language(lang)?;
         if let Ok(mut handles) = self._lib_handles.lock() {
@@ -969,14 +994,9 @@ impl SyntaxRegistry {
         Some(arc)
     }
 
-    /// Enables `lang` in the registry, evicts any cached grammar for it, and attempts to load
-    /// the compiled parser + queries immediately. Returns `true` if loaded successfully.
+    /// Evicts any cached grammar for `lang`, records it in `configured_languages`, and attempts to
+    /// load the compiled parser + queries immediately. Returns `true` if loaded successfully.
     pub fn enable_and_reload(&self, lang: &str) -> bool {
-        if let Ok(mut allowed) = self.allowed_languages.write()
-            && let Some(set) = allowed.as_mut()
-        {
-            set.insert(lang.to_string());
-        }
         if let Ok(mut langs) = self.configured_languages.write()
             && !langs.iter().any(|l| l == lang)
         {
@@ -988,13 +1008,8 @@ impl SyntaxRegistry {
         self.get(lang).is_some()
     }
 
-    /// Removes `lang` from the cache and enabled list (used when uninstalling a parser).
+    /// Removes `lang` from the cache and configured list (used when uninstalling a parser).
     pub fn disable_and_unload(&self, lang: &str) {
-        if let Ok(mut allowed) = self.allowed_languages.write()
-            && let Some(set) = allowed.as_mut()
-        {
-            set.remove(lang);
-        }
         if let Ok(mut langs) = self.configured_languages.write() {
             langs.retain(|l| l != lang);
         }
@@ -1005,26 +1020,21 @@ impl SyntaxRegistry {
 
     /// Returns the first existing compiled parser library path for `lang` across `parser_dirs`.
     pub fn installed_parser_path(&self, lang: &str) -> Option<PathBuf> {
-        let exts: &[&str] = if cfg!(target_os = "windows") {
-            &["dll", "so"]
-        } else if cfg!(target_os = "macos") {
-            &["dylib"]
-        } else {
-            &["so"]
-        };
-        for dir in &self.parser_dirs {
-            for ext in exts {
-                let path = dir.join(format!("{lang}.{ext}"));
-                if path.is_file() {
-                    return Some(path);
-                }
-            }
-        }
-        None
+        find_installed_parser(lang, &self.parser_dirs)
     }
 
     pub fn is_parser_installed(&self, lang: &str) -> bool {
         self.installed_parser_path(lang).is_some()
+    }
+
+    /// Returns configured languages that do not have a compiled parser in `parser_dirs`.
+    pub fn missing_languages(&self) -> Vec<String> {
+        let langs = self
+            .configured_languages
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        missing_parsers(&langs, &self.parser_dirs)
     }
 
     pub fn parser_dirs(&self) -> &[PathBuf] {
@@ -1453,10 +1463,10 @@ impl SyntaxState {
         let line_end = vee_core::motion::line_last_char(rope, line_idx, false);
         for idx in char_pos..=line_end {
             let ch = rope.char(idx);
-            if is_bracket_char(ch) {
-                if let Some(matched) = match_bracket_at_node(tree, rope, idx, ch) {
-                    return Some(matched);
-                }
+            if is_bracket_char(ch)
+                && let Some(matched) = match_bracket_at_node(tree, rope, idx, ch)
+            {
+                return Some(matched);
             }
         }
         None
@@ -2567,20 +2577,19 @@ fn match_bracket_at_node(tree: &Tree, rope: &Rope, start_char: usize, ch: char) 
     }
 
     // Strategy A: O(log N) AST sibling match within the enclosing syntax node.
-    if let Some(target_byte) = has_matching_sibling(leaf, ch) {
-        if target_byte < rope.len_bytes() {
-            return Some(rope.byte_to_char(target_byte));
-        }
+    if let Some(target_byte) = has_matching_sibling(leaf, ch)
+        && target_byte < rope.len_bytes()
+    {
+        return Some(rope.byte_to_char(target_byte));
     }
 
     // For `<` / `>`, do not fall back to whole-file text scan on well-parsed operators (e.g. `a < b`).
-    if ch == '<' || ch == '>' {
-        if leaf
+    if (ch == '<' || ch == '>')
+        && leaf
             .parent()
             .is_some_and(|p| !p.is_error() && !p.has_error())
-        {
-            return None;
-        }
+    {
+        return None;
     }
 
     // Strategy B: syntax-filtered fallback scan (e.g. inside ERROR nodes or incomplete edits).
@@ -2738,15 +2747,45 @@ mod tests {
             assert!(tsx_resolved.contains("@tag") || tsx_resolved.contains("jsx"));
         }
 
-        // Verify configured languages filter is respected
-        if reg.is_parser_installed("rust") {
-            let restricted = SyntaxRegistry::with_config(SyntaxConfig {
+        // Verify `languages` is NOT an allowlist: installed parsers not listed in `languages`
+        // are still loaded and used.
+        if reg.is_parser_installed("rust") && reg.is_parser_installed("python") {
+            let configured = SyntaxRegistry::with_config(SyntaxConfig {
                 languages: vec!["rust".into()],
                 ..SyntaxConfig::default()
             });
-            assert!(restricted.get("rust").is_some());
-            assert!(restricted.get("python").is_none());
+            assert!(configured.get("rust").is_some());
+            assert!(
+                configured.get("python").is_some(),
+                "installed parser not listed in `languages` must still be usable"
+            );
         }
+    }
+
+    #[test]
+    fn missing_parsers_detects_only_uninstalled_languages_and_deduplicates() {
+        let dir =
+            std::env::temp_dir().join(format!("vee-syntax-missing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ext = parser_lib_extension();
+        std::fs::write(dir.join(format!("rust.{ext}")), b"").unwrap();
+        std::fs::write(dir.join(format!("python.{ext}")), b"").unwrap();
+
+        let desired = vec![
+            "rust".to_string(),
+            " zig ".to_string(),
+            "".to_string(),
+            "python".to_string(),
+            "zig".to_string(),
+            "go".to_string(),
+        ];
+        assert_eq!(
+            missing_parsers(&desired, std::slice::from_ref(&dir)),
+            vec!["zig".to_string(), "go".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

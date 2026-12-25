@@ -48,7 +48,8 @@ impl SpellSeverity {
 #[derive(Debug, Clone)]
 pub struct SpellOptions {
     pub dict_dirs: Vec<PathBuf>,
-    /// Optional allowlist of dictionary names (empty = load all installed dictionaries).
+    /// Dictionaries configured to be auto-installed on startup.
+    /// Does NOT restrict loading: all installed dictionaries discovered in `dict_dirs` are used.
     pub languages: Vec<String>,
     pub min_word_length: usize,
     pub severity: SpellSeverity,
@@ -132,17 +133,9 @@ impl SpellEngine {
             .unwrap_or_default();
 
         let discovered = discover_installed_dictionaries(&options.dict_dirs);
-        let allow_set: HashSet<String> = options
-            .languages
-            .iter()
-            .map(|l| normalize_dict_id(l))
-            .collect();
 
         let mut dictionaries = Vec::new();
         for inst in discovered {
-            if !allow_set.is_empty() && !allow_set.contains(&normalize_dict_id(&inst.name)) {
-                continue;
-            }
             if let Some(loaded) = load_installed_dict(&inst) {
                 dictionaries.push(loaded);
             }

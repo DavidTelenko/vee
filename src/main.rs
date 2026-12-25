@@ -318,7 +318,8 @@ async fn main() -> Result<()> {
             terminal = ?guard.image_caps.terminal_name,
             "detected terminal capabilities"
         );
-        editor.ensure_starter_spell_dictionaries();
+        editor.ensure_configured_treesitter_languages();
+        editor.ensure_configured_spell_dictionaries();
         if let Some(err_msg) = config_err {
             editor.status_message = err_msg;
         }
