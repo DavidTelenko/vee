@@ -1,0 +1,618 @@
+use super::*;
+
+impl Editor {
+    /// Ensures the viewport scroll follows the primary cursor (respecting `scrolloff`),
+    /// refreshes viewport-only Tree-sitter highlights if needed, then renders all split windows to `surface`.
+    pub fn render(&mut self, surface: &mut Surface) -> Option<(u16, u16)> {
+        self.last_surface_size = (surface.width, surface.height);
+        self.image_placements.clear();
+        let bottom_chrome = if self.config.hide_cmdline { 1 } else { 2 };
+        let content_h = surface.height.saturating_sub(bottom_chrome);
+        let content_rect = Rect::new(0, 0, surface.width, content_h);
+
+        // Keep active window bound to `self.active_buffer` (unless focused inside a floating cursor popup,
+        // in which case the underlying window continues displaying the parent buffer).
+        let popup_focused = self.cursor_popup.as_ref().is_some_and(|p| p.focused);
+        if !popup_focused {
+            self.windows.active_window_mut().buffer = self.active_buffer;
+        }
+        // Safety net: guarantee Normal-mode cursors never rest on `\n` or a phantom trailing line.
+        self.clamp_normal_cursors();
+        let active_win_id = self.windows.active;
+        let (win_rects, separators) = self.windows.layout(content_rect);
+
+        // Prepare scroll & viewport-scoped syntax highlights for each visible window
+        let show_signcolumn = self.config.show_signcolumn;
+        let show_line_numbers = self.config.show_line_numbers;
+        let nerd_font = self.config.nerd_font;
+        let wrap = self.config.wrap;
+        let cfg_scrolloff = self.config.scrolloff;
+
+        let mut visible_ranges: HashMap<BufferId, (usize, usize)> = HashMap::new();
+
+        for &(win_id, rect) in &win_rects {
+            let text_h = rect.height as usize;
+            if text_h == 0 {
+                continue;
+            }
+            let buf_id = self.windows.windows[&win_id].buffer;
+            let Some(buf) = self.buffers.get_mut(&buf_id) else {
+                continue;
+            };
+            let is_focused = win_id == active_win_id;
+            if is_focused {
+                self.last_viewport_height = text_h;
+                // Cap scrolloff to `(text_h - 1) / 2` so top and bottom margins never overlap
+                // (otherwise even/small splits oscillate `scroll_line` by 1 every frame).
+                let scrolloff = cfg_scrolloff.min(text_h.saturating_sub(1) / 2);
+                let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
+
+                let is_oil = matches!(buf.kind, BufferKind::Oil(_));
+                let is_qf = matches!(buf.kind, BufferKind::Quickfix);
+                let sign_w: usize = if show_signcolumn && !is_qf { 2 } else { 0 };
+                let render_lines = buf.line_count().max(line + 1).min(buf.rope.len_lines());
+                let num_digits = if is_qf {
+                    render_lines.to_string().len().max(2)
+                } else {
+                    render_lines.to_string().len().max(3)
+                };
+                let show_ln = if is_qf { true } else { show_line_numbers };
+                let linenr_w: usize = if show_ln { num_digits + 1 } else { 0 };
+                let icon_w: usize = if is_oil && nerd_font { 3 } else { 0 };
+                let gutter_w = sign_w + linenr_w + icon_w;
+                let text_w = (rect.width as usize).saturating_sub(gutter_w).max(1);
+                self.last_viewport_text_width = text_w;
+
+                let buf_wraps = wrap && !is_oil && !is_qf && gutter_w < rect.width as usize;
+                if !buf.folded_ranges.is_empty() {
+                    let snapped = motion::snap_line_visible(&buf.folded_ranges, buf.scroll_line);
+                    if snapped != buf.scroll_line {
+                        buf.scroll_line = snapped;
+                        buf.scroll_sub_row = 0;
+                    }
+                }
+                if buf_wraps {
+                    buf.scroll_col = 0;
+                    let max_line_idx = buf.rope.len_lines().saturating_sub(1);
+                    buf.scroll_line = buf.scroll_line.min(max_line_idx);
+                    let cur_line_slice = buf.rope.line(line);
+                    let cur_breaks = motion::wrap_line_row_starts(cur_line_slice, text_w);
+                    let cursor_sub =
+                        motion::wrapped_cursor_row(cur_line_slice, col, &cur_breaks, text_w);
+                    let max_top_sub = if buf.scroll_line == line {
+                        cur_breaks.len().max(cursor_sub)
+                    } else {
+                        motion::wrap_line_row_starts(buf.rope.line(buf.scroll_line), text_w).len()
+                    };
+                    buf.scroll_sub_row = buf.scroll_sub_row.min(max_top_sub);
+
+                    if (line, cursor_sub) < (buf.scroll_line, buf.scroll_sub_row) {
+                        let (sl, ssub) = motion::step_visual_back_folded(
+                            &buf.rope,
+                            line,
+                            cursor_sub,
+                            scrolloff,
+                            text_w,
+                            &buf.folded_ranges,
+                        );
+                        buf.scroll_line = sl;
+                        buf.scroll_sub_row = ssub;
+                    } else {
+                        let dist = motion::visual_rows_between_folded(
+                            &buf.rope,
+                            buf.scroll_line,
+                            buf.scroll_sub_row,
+                            line,
+                            cursor_sub,
+                            text_w,
+                            text_h,
+                            &buf.folded_ranges,
+                        );
+                        if dist < scrolloff {
+                            let (sl, ssub) = motion::step_visual_back_folded(
+                                &buf.rope,
+                                line,
+                                cursor_sub,
+                                scrolloff,
+                                text_w,
+                                &buf.folded_ranges,
+                            );
+                            buf.scroll_line = sl;
+                            buf.scroll_sub_row = ssub;
+                        } else if dist + scrolloff >= text_h {
+                            let target_dist = text_h.saturating_sub(1 + scrolloff);
+                            let (sl, ssub) = motion::step_visual_back_folded(
+                                &buf.rope,
+                                line,
+                                cursor_sub,
+                                target_dist,
+                                text_w,
+                                &buf.folded_ranges,
+                            );
+                            buf.scroll_line = sl;
+                            buf.scroll_sub_row = ssub;
+                        }
+                    }
+                } else {
+                    buf.scroll_sub_row = 0;
+                    if line < buf.scroll_line {
+                        buf.scroll_line =
+                            motion::step_visible_lines_up(&buf.folded_ranges, line, scrolloff);
+                    } else {
+                        let dist = motion::visible_lines_between(
+                            &buf.folded_ranges,
+                            buf.scroll_line,
+                            line,
+                        );
+                        if dist < scrolloff {
+                            buf.scroll_line =
+                                motion::step_visible_lines_up(&buf.folded_ranges, line, scrolloff);
+                        } else if dist + scrolloff >= text_h {
+                            let target_dist = text_h.saturating_sub(1 + scrolloff);
+                            buf.scroll_line = motion::step_visible_lines_up(
+                                &buf.folded_ranges,
+                                line,
+                                target_dist,
+                            );
+                        }
+                    }
+                    let conceal = if is_oil {
+                        Self::oil_line_prefix_len(&buf.rope, line)
+                    } else {
+                        0
+                    };
+                    let visible_col = col.saturating_sub(conceal);
+                    if visible_col < buf.scroll_col {
+                        buf.scroll_col = visible_col;
+                    } else if visible_col >= buf.scroll_col + text_w {
+                        buf.scroll_col = (visible_col + 1).saturating_sub(text_w);
+                    }
+                }
+                if let Some(w) = self.windows.windows.get_mut(&win_id) {
+                    w.scroll_line = buf.scroll_line;
+                    w.scroll_sub_row = buf.scroll_sub_row;
+                    w.scroll_col = buf.scroll_col;
+                }
+            }
+        }
+
+        // Compute union visible line range per buffer AFTER scroll adjustment.
+        for &(win_id, rect) in &win_rects {
+            let text_h = rect.height as usize;
+            if text_h == 0 {
+                continue;
+            }
+            let buf_id = self.windows.windows[&win_id].buffer;
+            let Some(buf) = self.buffers.get(&buf_id) else {
+                continue;
+            };
+            let start_line = buf.scroll_line.min(buf.rope.len_lines().saturating_sub(1));
+            let end_line = motion::end_line_for_visible_rows(
+                &buf.folded_ranges,
+                start_line,
+                text_h,
+                buf.rope.len_lines(),
+            );
+            visible_ranges
+                .entry(buf_id)
+                .and_modify(|(s, e)| {
+                    *s = (*s).min(start_line);
+                    *e = (*e).max(end_line);
+                })
+                .or_insert((start_line, end_line));
+        }
+
+        // Lazily highlight the union visible viewport byte range per buffer when version/range changed.
+        for (buf_id, (start_line, end_line)) in visible_ranges {
+            let Some(buf) = self.buffers.get_mut(&buf_id) else {
+                continue;
+            };
+            let key = (buf.version, start_line, end_line);
+            if self.highlight_cache.get(&buf_id) != Some(&key) {
+                if let Some(state) = self.syntax_states.get_mut(&buf_id) {
+                    let start_byte = buf.rope.line_to_byte(start_line);
+                    let end_byte = if end_line < buf.rope.len_lines() {
+                        buf.rope.line_to_byte(end_line)
+                    } else {
+                        buf.rope.len_bytes()
+                    };
+                    buf.highlights = state.highlights_in_range(
+                        &buf.rope,
+                        &self.syntax_registry,
+                        start_byte..end_byte,
+                    );
+                } else if matches!(
+                    self.buffers.get(&buf_id).map(|b| &b.kind),
+                    Some(BufferKind::Quickfix)
+                ) {
+                    self.refresh_quickfix_highlights(buf_id, start_line, end_line);
+                } else {
+                    self.refresh_git_buffer_highlights(buf_id);
+                }
+                self.highlight_cache.insert(buf_id, key);
+            }
+        }
+
+        surface.clear(self.theme.normal);
+
+        let cmdline = match self.mode {
+            Mode::Command(CmdKind::Ex) => Some(format!(":{}", self.cmd_input)),
+            Mode::Command(CmdKind::SearchForward) => Some(format!("/{}", self.cmd_input)),
+            Mode::Command(CmdKind::SearchBackward) => Some(format!("?{}", self.cmd_input)),
+            Mode::Command(CmdKind::HopPattern { .. }) => Some(format!("Hop /{}", self.cmd_input)),
+            Mode::Command(CmdKind::MulticursorMatch { .. }) => {
+                Some(format!("Match: {}", self.cmd_input))
+            }
+            _ => None,
+        };
+
+        let hop_hints: Vec<HopHint> = self
+            .hop
+            .as_ref()
+            .map(|session| {
+                session
+                    .targets
+                    .iter()
+                    .filter_map(|t| {
+                        let rem = t.label.strip_prefix(&session.typed)?;
+                        Some(HopHint {
+                            line: t.line,
+                            col: t.col,
+                            label: rem.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let relative_path = match &self.active().kind {
+            BufferKind::File(path) | BufferKind::Image(path) => path
+                .strip_prefix(&self.workspace_root)
+                .ok()
+                .map(|p| p.display().to_string()),
+            BufferKind::Oil(dir) => dir.strip_prefix(&self.workspace_root).ok().map(|p| {
+                let s = p.display().to_string();
+                if s.is_empty() {
+                    "oil://.".to_string()
+                } else {
+                    format!("oil://{s}")
+                }
+            }),
+            _ => None,
+        };
+        let resolved_active_servers = self.resolved_servers_for_buffer(self.active_buffer);
+        let lsp_clients: Vec<String> = self
+            .clients_for_buffer(self.active_buffer)
+            .into_iter()
+            .map(|(sid, _)| {
+                resolved_active_servers
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.display_name.clone())
+                    .or_else(|| self.lsp_server_display_names.get(&sid).cloned())
+                    .unwrap_or(sid)
+            })
+            .collect();
+
+        let mut highlight_ranges = Vec::new();
+        if let Some((bid, ranges, expires_at)) = &self.yank_highlight {
+            if std::time::Instant::now() < *expires_at {
+                if *bid == self.active_buffer {
+                    highlight_ranges.extend(ranges.iter().copied());
+                }
+            } else {
+                self.yank_highlight = None;
+            }
+        }
+
+        if !self.incsearch_matches.is_empty() {
+            highlight_ranges.extend(self.incsearch_matches.iter().copied());
+        }
+
+        if let Pending::SurroundChangeRepl { spans, .. } = &self.pending {
+            for span in spans {
+                highlight_ranges.push((span.open_start, span.open_end));
+                highlight_ranges.push((span.close_start, span.close_end));
+            }
+        }
+
+        let push_indicator = self.git_push_indicator();
+        let display_git_branch = match (&self.git_branch, &push_indicator) {
+            (Some(b), Some(ind)) => Some(format!("{b} {ind}")),
+            (None, Some(ind)) => Some(ind.clone()),
+            (b, None) => b.clone(),
+        };
+        let display_status_message = if let Some(ref ind) = push_indicator {
+            if self.status_message.is_empty() || self.status_message.starts_with("Pushing") {
+                ind.clone()
+            } else {
+                self.status_message.clone()
+            }
+        } else {
+            self.status_message.clone()
+        };
+
+        let mut opts = ViewportOptions {
+            show_line_numbers: self.config.show_line_numbers,
+            relative_line_numbers: self.config.relative_line_numbers,
+            show_signcolumn: self.config.show_signcolumn,
+            nerd_font: self.config.nerd_font,
+            list_chars: self.config.listchars.to_options(),
+            indent_guides: self.config.indent.to_options(self.config.tab_size),
+            virtual_text: self.config.virtual_text.to_options(),
+            mode_name: self.mode.label().to_string(),
+            is_visual: matches!(
+                self.mode,
+                Mode::Visual
+                    | Mode::VisualBlock
+                    | Mode::Command(CmdKind::MulticursorMatch {
+                        visual_kind: VisualKind::Char | VisualKind::Block
+                    })
+            ),
+            is_visual_line: matches!(
+                self.mode,
+                Mode::VisualLine
+                    | Mode::Command(CmdKind::MulticursorMatch {
+                        visual_kind: VisualKind::Line
+                    })
+            ),
+            is_insert: self.mode == Mode::Insert,
+            wrap: self.config.wrap,
+            git_branch: display_git_branch,
+            status_message: display_status_message,
+            cmdline,
+            hop_hints,
+            hop_dim_unmatched: self.config.hop.dim_unmatched,
+            highlight_ranges,
+            relative_path,
+            lsp_clients,
+            hide_cmdline: self.config.hide_cmdline,
+            lualine: self.config.lualine.to_options(),
+            quickfix: None,
+            oil_new_lines: None,
+        };
+
+        let cmdline_cursor = opts.cmdline.as_ref().map(|_| {
+            let prefix_len = match self.mode {
+                Mode::Command(CmdKind::HopPattern { .. }) => 5, // "Hop /"
+                Mode::Command(CmdKind::MulticursorMatch { .. }) => 7, // "Match: "
+                _ => 1,                                         // ":", "/", "?"
+            };
+            let cx = ((prefix_len + self.cmd_cursor.min(self.cmd_input.chars().count())) as u16)
+                .min(surface.width.saturating_sub(1));
+            (cx, surface.height.saturating_sub(1))
+        });
+
+        let mut cursor_pos = None;
+        for &(win_id, rect) in &win_rects {
+            let buf_id = self.windows.windows[&win_id].buffer;
+            let Some(buf) = self.buffers.get(&buf_id) else {
+                continue;
+            };
+            let is_focused = win_id == active_win_id;
+            opts.quickfix = if matches!(buf.kind, BufferKind::Quickfix) {
+                let max_fn_w = self
+                    .config
+                    .quickfix
+                    .max_filename_width
+                    .min((rect.width as usize / 4).max(12));
+                Some(
+                    self.quickfix
+                        .viewport_data(max_fn_w, self.config.quickfix.vert_border_char()),
+                )
+            } else {
+                None
+            };
+            opts.oil_new_lines = if matches!(buf.kind, BufferKind::Oil(_)) && buf.dirty {
+                self.oil_views
+                    .get(&buf_id)
+                    .map(|view| view.unsaved_line_indices(&buf.text()))
+            } else {
+                None
+            };
+            if opts.indent_guides.enabled
+                && matches!(buf.kind, BufferKind::File(_) | BufferKind::Scratch(_))
+            {
+                let unit = crate::autopairs::detect_indent_unit(&buf.rope, self.config.tab_size);
+                opts.indent_guides.indent_width = if unit == "\t" { 1 } else { unit.len().max(1) };
+                opts.indent_guides.active_scope = if opts.indent_guides.scope_enabled
+                    && (is_focused || !opts.indent_guides.scope_only_current)
+                {
+                    self.syntax_states.get(&buf_id).and_then(|st| {
+                        let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
+                        st.indent_scope_at(&buf.rope, line, col)
+                            .map(|(from, to, indent)| IndentScope { from, to, indent })
+                    })
+                } else {
+                    None
+                };
+            } else {
+                opts.indent_guides.active_scope = None;
+            }
+            let pos = render_buffer_in_rect(surface, rect, buf, &self.theme, &opts, is_focused);
+            if is_focused {
+                cursor_pos = pos;
+            }
+        }
+        for sep in &separators {
+            render_split_separator(surface, sep.x, sep.y, sep.len, sep.vertical, &self.theme);
+        }
+        render_statusline_and_cmdline(surface, self.active(), &self.theme, &opts);
+
+        if let Some(overlay) = &self.overlay {
+            if self.image_capabilities.supports_images()
+                && let Overlay::Finder { layout, .. } = overlay
+                && let Some(session) = &self.finder
+                && let Some(item) = session.filtered.get(session.selected)
+                && let Some(path) = &item.path
+                && is_image_path(path)
+                && path.is_file()
+                && let Some(inner) =
+                    finder_preview_inner_rect(surface.width, surface.height, layout)
+            {
+                let header_rows: u16 = if inner.height >= 4 {
+                    2
+                } else if inner.height >= 2 {
+                    1
+                } else {
+                    0
+                };
+                if inner.height > header_rows {
+                    self.image_placements.push(ImagePlacementRequest {
+                        key: u64::MAX,
+                        path: path.clone(),
+                        area: CellRect::new(
+                            inner.x,
+                            inner.y + header_rows,
+                            inner.width,
+                            inner.height - header_rows,
+                        ),
+                        zoom: 1.0,
+                    });
+                }
+            }
+            render_overlay(surface, overlay, &self.theme);
+            return None;
+        }
+
+        if self.mode == Mode::Insert
+            && let Some(cmp) = &self.cmp
+            && !cmp.items.is_empty()
+        {
+            let (ax, ay) = cursor_pos.unwrap_or((0, 0));
+            let (cur_line, cur_col) = self
+                .active()
+                .cursor_line_col(self.active().cursors.primary().head);
+            let pinned_x = if cur_line == cmp.anchor_line {
+                ax.saturating_sub(cur_col.saturating_sub(cmp.anchor_col) as u16)
+            } else {
+                ax
+            };
+            let cmp_overlay = Overlay::Completion {
+                items: cmp.to_overlay_items(),
+                selected: cmp.selected,
+                prefix: cmp.prefix.clone(),
+                anchor_x: pinned_x,
+                anchor_y: ay,
+            };
+            render_overlay(surface, &cmp_overlay, &self.theme);
+        }
+
+        if let Some(popup) = self.cursor_popup.clone() {
+            let (ax, ay) = cursor_pos.unwrap_or((0, 0));
+            if let Some(pbuf) = self.buffers.get_mut(&popup.buffer_id) {
+                let rect = cursor_popup_rect(
+                    surface.width,
+                    surface.height,
+                    bottom_chrome,
+                    pbuf,
+                    &popup.title,
+                    popup.focused,
+                    ax,
+                    ay,
+                );
+                let inner_h = rect.height.saturating_sub(2) as usize;
+                let inner_w = rect.width.saturating_sub(2) as usize;
+                if popup.focused && inner_h > 0 && inner_w > 0 {
+                    let (pline, pcol) = pbuf.cursor_line_col(pbuf.cursors.primary().head);
+                    if pline < pbuf.scroll_line {
+                        pbuf.scroll_line = pline;
+                    } else if pline >= pbuf.scroll_line + inner_h {
+                        pbuf.scroll_line = pline + 1 - inner_h;
+                    }
+                    if pcol < pbuf.scroll_col {
+                        pbuf.scroll_col = pcol;
+                    } else if pcol >= pbuf.scroll_col + inner_w {
+                        pbuf.scroll_col = pcol + 1 - inner_w;
+                    }
+                }
+                let popup_cursor = render_cursor_popup(
+                    surface,
+                    pbuf,
+                    &popup.title,
+                    ax,
+                    ay,
+                    popup.focused,
+                    popup.border,
+                    &self.theme,
+                    bottom_chrome,
+                );
+                if popup.focused {
+                    cursor_pos = popup_cursor;
+                }
+            }
+        }
+
+        if let Some(wk) = self.active_which_key() {
+            render_which_key(surface, &wk, &self.theme, bottom_chrome);
+        }
+
+        if self.cmdline_suggestions_visible() {
+            render_cmdline_suggestions(
+                surface,
+                &self.cmd_suggestions,
+                self.cmd_suggestion_idx,
+                &self.theme,
+                bottom_chrome,
+            );
+        }
+
+        let toasts = self.active_notification_toasts();
+        if !toasts.is_empty() {
+            render_notifications(
+                surface,
+                &toasts,
+                &self.theme,
+                bottom_chrome,
+                BorderStyle::Rounded,
+            );
+        }
+
+        if self.image_capabilities.supports_images() {
+            let blocked_by_popup = self.cursor_popup.is_some()
+                || self.active_which_key().is_some()
+                || self.cmdline_suggestions_visible()
+                || (self.mode == Mode::Insert
+                    && self.cmp.as_ref().is_some_and(|c| !c.items.is_empty()));
+            if !blocked_by_popup {
+                let toast_area = if !toasts.is_empty() {
+                    let th = ((toasts.len() as u16) * 4).min(content_h);
+                    let tw = 46u16.min(surface.width);
+                    Some(CellRect::new(
+                        surface.width.saturating_sub(tw),
+                        content_h.saturating_sub(th),
+                        tw,
+                        th,
+                    ))
+                } else {
+                    None
+                };
+                for &(win_id, rect) in &win_rects {
+                    let buf_id = self.windows.windows[&win_id].buffer;
+                    if let Some(buf) = self.buffers.get(&buf_id)
+                        && let BufferKind::Image(path) = &buf.kind
+                        && buf.rope.len_bytes() == 0
+                    {
+                        let area = CellRect::new(rect.x, rect.y, rect.width, rect.height);
+                        if toast_area.is_some_and(|ta| ta.intersects(area)) {
+                            continue;
+                        }
+                        let zoom = self.image_zooms.get(&buf_id).copied().unwrap_or(1.0);
+                        self.image_placements.push(ImagePlacementRequest {
+                            key: (win_id.0 as u64).saturating_add(1),
+                            path: path.clone(),
+                            area,
+                            zoom,
+                        });
+                    }
+                }
+            }
+        }
+
+        cmdline_cursor.or(cursor_pos)
+    }
+
+    // ========================================================================
+    // Notifications & Standalone Tree-sitter Manager (`:treesitter`)
+    // ========================================================================
+}

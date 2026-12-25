@@ -10,6 +10,7 @@
 - [x] chore(config): clean up and actualize `examples/config/` into a self-contained drop-in user config synced with code defaults, removing all personal Neovim/Mason paths, local references, and custom git aliases.
 - [x] chore(config): rename `languages` key to `ensure_installed` in `[treesitter]` and `[spell]` and remove obvious/redundant comments from `examples/config/` and local `~/.config/vee/` configs.
 - [x] chore(config): remove alpha backwards-compatibility aliases and unused forwarding shims (`languages` serde aliases, `[keys.select]` alias, `"nvim_lsp"` cmp source alias, `ensure_starter_spell_dictionaries`).
+- [x] refactor(editor): split monolithic `editor.rs` (~32k lines) into cohesive modular architecture under `crates/vee-editor/src/editor/` (20 domain submodules + 8 thematic test modules, all under 2k lines).
 
 ## Core
 

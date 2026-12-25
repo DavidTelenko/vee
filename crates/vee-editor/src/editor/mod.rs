@@ -1,0 +1,1108 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::mpsc;
+use vee_core::motion;
+use vee_core::{
+    Assoc, Buffer, BufferId, BufferKind, Change, Cursor, CursorSet, DiagnosticSeverity,
+    HighlightSpan, RegisterBank, RegisterContent, SpecialBufferType, Transaction, UndoNodeId,
+};
+use vee_finder::{
+    FffEngine, FinderGrepMode, PickerItem, PickerKind, filter_items, load_preview_data,
+};
+use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_path};
+use vee_git::{GitHunk, GitStatusView, StatusLineInfo};
+use vee_image::{
+    CellRect, ImageInfo, ImagePlacementRequest, TerminalCapabilities, clamp_zoom, format_file_size,
+    is_image_path, probe_image_info,
+};
+use vee_lsp::{LspClient, LspEvent, PullDiagnosticsResult};
+use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
+use vee_spell::{DictSpec, SpellInstallEvent};
+use vee_syntax::{InstallEvent, ParserSpec, SyntaxRegistry, SyntaxState};
+use vee_ui::{
+    BorderStyle, CmdSuggestion, GrappleItem, HopHint, IndentScope, NotificationLevel,
+    NotificationToast, Overlay, Rect, Surface, Theme, ViewportOptions, cursor_popup_rect,
+    finder_preview_inner_rect, render_buffer_in_rect, render_cmdline_suggestions,
+    render_cursor_popup, render_notifications, render_overlay, render_split_separator,
+    render_statusline_and_cmdline, render_which_key,
+};
+
+use crate::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
+use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
+use crate::git_runner::{
+    EditorShimRequest, EditorShimServer, GitJobEvent, GitJobSpec, format_git_editor_command,
+    is_auto_close_subcommand, spawn_git_job,
+};
+use crate::grapple::{GrappleStore, GrappleTag, resolve_scope};
+use crate::keymap::{KeyAction, KeyCombo, KeyTrie, Keymaps, LookupResult};
+use crate::quickfix::{
+    QuickfixEntry, QuickfixList, QuickfixTarget, TrimWhitespaceMode, parse_concealed_id,
+    shorten_display_path,
+};
+use crate::special_buffer::SpecialBufferRegistry;
+use crate::window::{FocusDir, SplitDirection, SplitPlacement, WindowTree};
+
+mod prompt;
+pub use prompt::PromptKind;
+mod buffers;
+mod command;
+mod finder;
+mod git;
+mod hop_grapple;
+mod input;
+mod insert;
+mod lsp;
+mod multicursor;
+mod navigation;
+mod normal;
+mod oil;
+mod operators;
+mod popups;
+mod quickfix;
+mod render;
+mod surround;
+mod syntax_spell;
+mod visual;
+pub use buffers::resolve_restart_exe;
+pub(crate) use command::split_ex_range;
+use command::{delete_last_word_in_string, normalize_filetype};
+#[cfg(test)]
+use lsp::lsp_language_id;
+#[cfg(test)]
+use navigation::{extract_gf_candidates, os_open_command, split_path_and_location};
+use navigation::{normalize_lexical_path, paths_match};
+pub use popups::highlight_lsp_hover;
+
+#[cfg(test)]
+mod tests;
+
+/// Kind of floating "on cursor" buffer-backed popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorPopupKind {
+    LspHover,
+    LspRename,
+    DiagnosticFloat,
+    GitHunkPreview,
+    GitBlameLine,
+}
+
+/// State for an active "on cursor" floating popup backed by a real `Buffer`.
+/// When unfocused, moving the cursor in `parent_buffer` automatically dismisses it.
+/// Pressing `K` twice on an `LspHover` popup focuses it so normal Vim motions navigate inside it.
+#[derive(Debug, Clone)]
+pub struct CursorPopupState {
+    pub kind: CursorPopupKind,
+    pub title: String,
+    pub buffer_id: BufferId,
+    pub parent_buffer: BufferId,
+    pub parent_cursor: usize,
+    pub focused: bool,
+    pub border: BorderStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualKind {
+    Char,
+    Line,
+    Block,
+}
+
+impl VisualKind {
+    pub fn from_mode(mode: Mode) -> Option<Self> {
+        match mode {
+            Mode::Visual => Some(Self::Char),
+            Mode::VisualLine => Some(Self::Line),
+            Mode::VisualBlock => Some(Self::Block),
+            _ => None,
+        }
+    }
+
+    pub fn to_mode(self) -> Mode {
+        match self {
+            Self::Char => Mode::Visual,
+            Self::Line => Mode::VisualLine,
+            Self::Block => Mode::VisualBlock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdKind {
+    Ex,
+    SearchForward,
+    SearchBackward,
+    HopPattern { for_visual: bool },
+    MulticursorMatch { visual_kind: VisualKind },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodeActionMenuState {
+    pub title: String,
+    pub items: Vec<(String, vee_lsp::CodeActionItem)>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Insert,
+    Visual,
+    VisualLine,
+    VisualBlock,
+    Replace,
+    Command(CmdKind),
+}
+
+impl Mode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mode::Normal => "NORMAL",
+            Mode::Insert => "INSERT",
+            Mode::Visual => "VISUAL",
+            Mode::VisualLine => "V-LINE",
+            Mode::VisualBlock => "V-BLOCK",
+            Mode::Replace => "REPLACE",
+            Mode::Command(_) => "COMMAND",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    Delete,
+    Change,
+    Yank,
+    Indent,
+    Outdent,
+    AutoIndent,
+    Comment,
+    Case(motion::CaseOp),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    None,
+    Operator {
+        op: Operator,
+        op_count: Option<usize>,
+    },
+    OperatorTextObj(Operator, bool), // inner = true
+    OperatorG(Operator),
+    OperatorFindChar {
+        op: Operator,
+        forward: bool,
+        till: bool,
+    },
+    VisualTextObj(bool), // inner = true
+    G,
+    Z,
+    Q,
+    FindChar {
+        forward: bool,
+        till: bool,
+    },
+    ReplaceChar,
+    Register,
+    Leader,
+    LeaderSearch,
+    LeaderGit,
+    LeaderRefactor,
+    LeaderFile,
+    LeaderGrapple,
+    LeaderArchive,
+    BracketNext,
+    BracketPrev,
+    HopPrefix,
+    HopChar1 {
+        for_visual: bool,
+    },
+    // nvim-surround
+    SurroundAddMotion {
+        linewise: bool,
+    },
+    SurroundAddTextObj {
+        inner: bool,
+        linewise: bool,
+    },
+    SurroundAddChar {
+        ranges: Vec<(usize, usize)>,
+        linewise: bool,
+    },
+    SurroundDelete,
+    SurroundChangeTarget {
+        linewise: bool,
+    },
+    SurroundChangeRepl {
+        spans: Vec<vee_core::surround::SurroundSpan>,
+        linewise: bool,
+    },
+    SurroundVisual {
+        linewise: bool,
+    },
+    InsertCtrlG,
+    SurroundInsert {
+        linewise: bool,
+    },
+    CtrlW,
+}
+
+/// A single jump target in an active `hop.nvim` session.
+#[derive(Debug, Clone)]
+pub struct HopTarget {
+    pub char_pos: usize,
+    pub line: usize,
+    pub col: usize,
+    pub label: String,
+}
+
+/// Active `hop.nvim` jump session displaying hint labels over the viewport.
+#[derive(Debug, Clone)]
+pub struct HopSession {
+    pub targets: Vec<HopTarget>,
+    pub typed: String,
+    pub for_visual: bool,
+}
+
+type PreviewCacheKey = (Option<PathBuf>, Option<usize>, String);
+type CachedPreviewData = (
+    String,
+    Vec<String>,
+    Option<usize>,
+    Option<usize>,
+    Vec<HighlightSpan>,
+);
+
+/// Active Telescope-style finder session backed by unified buffers.
+pub struct FinderSession {
+    pub kind: PickerKind,
+    pub prompt_buf: BufferId,
+    pub results_buf: BufferId,
+    pub preview_buf: BufferId,
+    pub all_items: Vec<PickerItem>,
+    pub filtered: Vec<PickerItem>,
+    pub selected: usize,
+    pub grep_mode: FinderGrepMode,
+    pub grep_regex_error: Option<String>,
+    pub preview_cache: HashMap<PreviewCacheKey, CachedPreviewData>,
+    pub preview_syntax_states: HashMap<String, SyntaxState>,
+    /// Optional 0-based `(line, col)` jump to apply when confirming a `FindFiles` selection
+    /// opened via `gf` on a `path:line[:col]` reference.
+    pub pending_location: Option<(usize, Option<usize>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GrappleSession {
+    pub selected: usize,
+    pub pending_g: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitJobState {
+    pub repo_root: PathBuf,
+    pub started_at: std::time::Instant,
+    pub label: String,
+    pub output_buf: BufferId,
+    pub use_editor_shim: bool,
+}
+
+/// Cached LSP hover result keyed by `(buffer_id, buffer_version)` and `(range | (line, col))`.
+struct HoverCacheEntry {
+    buffer_id: BufferId,
+    buffer_version: u64,
+    line: usize,
+    col: usize,
+    range: Option<vee_lsp::HoverRange>,
+    text: Arc<str>,
+    highlights: Arc<Vec<HighlightSpan>>,
+}
+
+/// Async result delivered from a background `textDocument/hover` + highlight task.
+struct HoverReady {
+    seq: u64,
+    buffer_id: BufferId,
+    buffer_version: u64,
+    cursor_head: usize,
+    line: usize,
+    col: usize,
+    result: Option<(
+        Option<vee_lsp::HoverRange>,
+        Arc<str>,
+        Arc<Vec<HighlightSpan>>,
+    )>,
+}
+
+const HOVER_CACHE_CAPACITY: usize = 64;
+
+/// Outcome of a background formatting job (external formatter or LSP fallback).
+enum FormatOutcome {
+    Applied {
+        tx: Transaction,
+        formatter_name: String,
+    },
+    Failed(String),
+    Skipped,
+}
+
+/// Async result delivered from a background formatting task.
+struct FormatReady {
+    seq: u64,
+    buffer_id: BufferId,
+    buffer_version: u64,
+    on_save: bool,
+    save_path: Option<PathBuf>,
+    outcome: FormatOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GitIndexStamp {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn read_git_index_stamp(repo_root: &Path) -> Option<GitIndexStamp> {
+    let meta = std::fs::metadata(vee_git::index_path(repo_root)).ok()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(GitIndexStamp {
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    })
+}
+
+/// Active floating toast notification tracked by the editor.
+#[derive(Debug, Clone)]
+pub struct EditorNotification {
+    pub key: Option<String>,
+    pub title: String,
+    pub message: String,
+    pub level: NotificationLevel,
+    pub expires_at: Option<std::time::Instant>,
+}
+
+enum TreeSitterAsyncEvent {
+    CatalogLoaded {
+        specs: Vec<ParserSpec>,
+        open_picker_if_active: bool,
+    },
+    CatalogFailed(String),
+    Install(InstallEvent),
+}
+
+enum SpellAsyncEvent {
+    CatalogLoaded {
+        specs: Vec<DictSpec>,
+        open_picker_if_active: bool,
+    },
+    CatalogFailed(String),
+    Install(SpellInstallEvent),
+}
+
+enum SaveFileOutcome {
+    Written { target: PathBuf, bytes: usize },
+    Conflict,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+struct SearchOrigin {
+    buffer: BufferId,
+    cursors: CursorSet,
+    scroll_line: usize,
+    scroll_sub_row: usize,
+    scroll_col: usize,
+    folded_ranges: Vec<(usize, usize)>,
+}
+
+pub struct Editor {
+    pub config: EditorConfig,
+    pub languages: LanguagesConfig,
+    pub workspace_root: PathBuf,
+    pub buffers: HashMap<BufferId, Buffer>,
+    pub buffer_order: Vec<BufferId>,
+    pub active_buffer: BufferId,
+    pub previous_buffer: Option<BufferId>,
+    pub windows: WindowTree,
+    pub(crate) last_surface_size: (u16, u16),
+    next_buf_id: usize,
+
+    pub mode: Mode,
+    pub pending: Pending,
+    pub count: Option<usize>,
+    pub active_register: Option<char>,
+    pub registers: RegisterBank,
+    pub clipboard: Arc<dyn ClipboardBackend>,
+    pub cmd_input: String,
+    pub cmd_cursor: usize,
+    pub cmd_history: Vec<String>,
+    cmd_history_idx: Option<usize>,
+    cmd_history_draft: String,
+    cmdwin_origin: Option<(crate::window::WindowId, BufferId)>,
+    last_shell_cmd: Option<String>,
+    pub cmd_suggestions: Vec<CmdSuggestion>,
+    pub cmd_suggestion_idx: Option<usize>,
+    pub(crate) cmd_suggestion_base: String,
+    /// Earliest instant at which `cmd_suggestions` should be rendered (debounce delay).
+    pub cmd_suggestions_ready_at: Option<std::time::Instant>,
+    pub last_search: String,
+    pub last_search_forward: bool,
+    pub last_find_char: Option<(char, bool, bool)>,
+
+    pub status_message: String,
+    pub should_quit: bool,
+    pub should_restart: bool,
+    pub restart_args: Vec<String>,
+    pub theme: Theme,
+    pub keymaps: Keymaps,
+    pub special_buffers: SpecialBufferRegistry,
+    pub(crate) pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
+    pub(crate) pending_since: Option<std::time::Instant>,
+    pub overlay: Option<Overlay>,
+    pub cursor_popup: Option<CursorPopupState>,
+    code_action_menu: Option<CodeActionMenuState>,
+
+    // Navigation & UI state (cross-buffer jump stack + buffer stack + Zen mode + viewport height)
+    pub jumplist: Vec<(BufferId, usize)>,
+    pub jump_index: usize,
+    pub buffer_history: Vec<BufferId>,
+    pub buffer_history_idx: usize,
+    pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
+    /// Tracks last edit timestamp per buffer for `AutoSaveMode::AfterDelay`.
+    last_edit_at: HashMap<BufferId, std::time::Instant>,
+    /// Last disk mtime for which a `W12` prompt was already shown for a buffer, kept separate
+    /// from `buffer_mtimes` (read/written mtime) so `:w` still warns after choosing `[O]K`.
+    buffer_w12_mtimes: HashMap<BufferId, std::time::SystemTime>,
+    last_mtime_check: std::time::Instant,
+    /// Last observed stamp (mtime/len/inode) of the git index; a change (stage/commit/checkout/pull,
+    /// inside or outside the editor) re-reads cached index bases so stale gitsigns never linger.
+    git_index_stamp: Option<Option<GitIndexStamp>>,
+    pub saved_multicursors: Option<(BufferId, CursorSet)>,
+    pub zen_mode: bool,
+    saved_line_numbers: bool,
+    saved_signcolumn: bool,
+    saved_listchars_enabled: bool,
+    last_viewport_height: usize,
+    last_viewport_text_width: usize,
+    /// Temporary highlight-on-yank overlay: `(buffer_id, char_ranges, expires_at)`.
+    pub yank_highlight: Option<(BufferId, Vec<(usize, usize)>, std::time::Instant)>,
+    /// Saved cursor, scroll & fold state before incremental search (`/` or `?`) for Esc restoration.
+    search_origin: Option<SearchOrigin>,
+    /// Live match char ranges highlighted while typing a `/` or `?` search query.
+    pub incsearch_matches: Vec<(usize, usize)>,
+
+    // Subsystem state
+    pub oil_cache: OilCache,
+    pub oil_views: HashMap<BufferId, OilView>,
+    pub archive_views: HashMap<BufferId, vee_oil::ArchiveView>,
+    pub pending_oil_ops: Option<(BufferId, Vec<FsOp>)>,
+    pub quickfix: QuickfixList,
+    pub quickfix_buffer: Option<BufferId>,
+    quickfix_syntax_states: HashMap<String, SyntaxState>,
+    /// Blocking Vim-style choice prompt (`W12`, write conflict, ...).
+    pub pending_prompt: Option<PromptKind>,
+
+    pub git_root: Option<PathBuf>,
+    pub git_branch: Option<String>,
+    pub git_status_views: HashMap<BufferId, (GitStatusView, Vec<StatusLineInfo>)>,
+    pub git_hunks: HashMap<BufferId, Vec<GitHunk>>,
+    /// Cached git index (`:0:<path>`) text per buffer so typing never spawns a git subprocess.
+    git_base_cache: HashMap<BufferId, Option<String>>,
+    /// Localhost TCP server and active sessions for `GIT_EDITOR` / `GIT_SEQUENCE_EDITOR` shim.
+    git_shim_server: Option<EditorShimServer>,
+    git_shim_tx: mpsc::UnboundedSender<EditorShimRequest>,
+    git_shim_rx: mpsc::UnboundedReceiver<EditorShimRequest>,
+    pub(crate) git_editor_sessions: HashMap<BufferId, std::sync::mpsc::SyncSender<i32>>,
+    git_closed_commit_buffers: Vec<BufferId>,
+    git_editor_exe_override: Option<PathBuf>,
+    /// Active background streaming git jobs (`:Git ...`, commit, push, pull, fetch, rebase).
+    pub(crate) git_active_jobs: HashMap<u64, GitJobState>,
+    git_next_job_id: u64,
+    git_job_tx: mpsc::UnboundedSender<GitJobEvent>,
+    git_job_rx: mpsc::UnboundedReceiver<GitJobEvent>,
+    /// Lazy caches for `:Git` command-line auto-suggestions.
+    pub(crate) git_aliases_cache: Option<(PathBuf, Vec<(String, String)>)>,
+    pub(crate) git_refs_cache: Option<(PathBuf, Vec<String>)>,
+    pub(crate) git_files_cache: Option<(PathBuf, Vec<String>)>,
+
+    pub undotree_maps: HashMap<BufferId, (BufferId, Vec<Option<UndoNodeId>>)>,
+
+    pub syntax_registry: Arc<SyntaxRegistry>,
+    pub syntax_states: HashMap<BufferId, SyntaxState>,
+    syntax_ready_tx: mpsc::UnboundedSender<(BufferId, SyntaxState)>,
+    syntax_ready_rx: mpsc::UnboundedReceiver<(BufferId, SyntaxState)>,
+    /// Tracks `(buffer_version, scroll_line, viewport_height)` of the last viewport highlight pass.
+    highlight_cache: HashMap<BufferId, (u64, usize, usize)>,
+    /// Tracks whether the last visual operation selected a tag text object (`vit`/`vat`),
+    /// allowing repeated `it`/`at` to expand outward even from a 1-char tag body.
+    visual_tag_selected: bool,
+    /// Per-buffer last visual line range (`'<`..=`'>`, inclusive 0-based lines).
+    last_visual_line_range: HashMap<BufferId, (usize, usize)>,
+    pub notifications: Vec<EditorNotification>,
+    pub ts_catalog: Option<Vec<ParserSpec>>,
+    ts_catalog_loading: bool,
+    ts_installing: std::collections::HashSet<String>,
+    ts_event_tx: mpsc::UnboundedSender<TreeSitterAsyncEvent>,
+    ts_event_rx: mpsc::UnboundedReceiver<TreeSitterAsyncEvent>,
+    pub spell_catalog: Option<Vec<DictSpec>>,
+    spell_catalog_loading: bool,
+    spell_installing: std::collections::HashSet<String>,
+    spell_picker_uninstall_mode: bool,
+    local_spell_engine: Option<vee_spell::SpellEngine>,
+    spell_event_tx: mpsc::UnboundedSender<SpellAsyncEvent>,
+    spell_event_rx: mpsc::UnboundedReceiver<SpellAsyncEvent>,
+
+    pub fff: Option<FffEngine>,
+    fff_enabled: bool,
+    pub fff_init_error: Option<String>,
+    fff_last_scan_refresh: std::time::Instant,
+    fff_was_scanning: bool,
+    pub finder: Option<FinderSession>,
+    pub hop: Option<HopSession>,
+    pub grapple_menu: Option<GrappleSession>,
+    grapple_store: Option<GrappleStore>,
+
+    pub lsp_clients: HashMap<String, Arc<LspClient>>,
+    lsp_spawning: std::collections::HashSet<String>,
+    lsp_spawn_errors: HashMap<String, String>,
+    lsp_opened_docs: std::collections::HashSet<(String, PathBuf)>,
+    lsp_diagnostics: HashMap<(BufferId, String), Vec<vee_core::Diagnostic>>,
+    lsp_server_display_names: HashMap<String, String>,
+    pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
+    pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,
+    /// Active inline `nvim-cmp` completion popup state.
+    pub cmp: Option<crate::cmp::CmpState>,
+    /// Non-blocking in-flight LSP completion request `(buf_id, version, line, col, manual, rx)`.
+    cmp_lsp_pending: Option<(
+        BufferId,
+        u64,
+        usize,
+        usize,
+        bool,
+        tokio::sync::oneshot::Receiver<(
+            Vec<vee_lsp::LspCompletionItem>,
+            Vec<vee_lsp::LspCompletionItem>,
+        )>,
+    )>,
+    hover_cache: Vec<HoverCacheEntry>,
+    hover_request_seq: u64,
+    hover_in_flight: Option<u64>,
+    hover_ready_tx: mpsc::UnboundedSender<HoverReady>,
+    hover_ready_rx: mpsc::UnboundedReceiver<HoverReady>,
+    format_seq: u64,
+    format_in_flight: HashMap<BufferId, u64>,
+    format_ready_tx: mpsc::UnboundedSender<FormatReady>,
+    format_ready_rx: mpsc::UnboundedReceiver<FormatReady>,
+
+    // Terminal window focus state (tracks DECSET 1004 FocusGained / FocusLost)
+    pub terminal_focused: bool,
+
+    // Terminal image rendering state (`vee-image`)
+    pub image_capabilities: TerminalCapabilities,
+    image_zooms: HashMap<BufferId, f32>,
+    image_infos: HashMap<BufferId, ImageInfo>,
+    image_placements: Vec<ImagePlacementRequest>,
+    image_invalidations: Vec<PathBuf>,
+
+    // Dot-repeat buffer
+    recording_edit: bool,
+    current_edit_keys: Vec<KeyEvent>,
+    last_edit_keys: Vec<KeyEvent>,
+}
+
+impl Editor {
+    pub fn new(
+        workspace_root: PathBuf,
+        config: EditorConfig,
+        languages: LanguagesConfig,
+        init_fff: bool,
+    ) -> Self {
+        let (lsp_events_tx, lsp_events_rx) = mpsc::unbounded_channel();
+        let (hover_ready_tx, hover_ready_rx) = mpsc::unbounded_channel();
+        let (format_ready_tx, format_ready_rx) = mpsc::unbounded_channel();
+        let (syntax_ready_tx, syntax_ready_rx) = mpsc::unbounded_channel();
+        let (ts_event_tx, ts_event_rx) = mpsc::unbounded_channel();
+        let (spell_event_tx, spell_event_rx) = mpsc::unbounded_channel();
+        let (git_shim_tx, git_shim_rx) = mpsc::unbounded_channel();
+        let (git_job_tx, git_job_rx) = mpsc::unbounded_channel();
+        let git_root = vee_git::find_repo_root(&workspace_root);
+        let git_branch = git_root.as_deref().and_then(vee_git::current_branch);
+
+        let (fff, fff_init_error) = if init_fff {
+            Self::init_fff_engine(&workspace_root)
+        } else {
+            (None, None)
+        };
+
+        let theme = crate::config::load_theme(&config.theme);
+        let keymaps = config.keys.compile(config.leader);
+        let special_buffers = SpecialBufferRegistry::new(config.leader);
+        let saved_line_numbers = config.show_line_numbers;
+        let saved_signcolumn = config.show_signcolumn;
+        let saved_listchars_enabled = config.listchars.enabled;
+        let syntax_cfg = config.treesitter.to_syntax_config();
+
+        let mut ed = Self {
+            config,
+            languages,
+            workspace_root,
+            buffers: HashMap::new(),
+            buffer_order: Vec::new(),
+            active_buffer: BufferId(1),
+            previous_buffer: None,
+            windows: WindowTree::new(BufferId(1)),
+            last_surface_size: (80, 24),
+            next_buf_id: 1,
+            mode: Mode::Normal,
+            pending: Pending::None,
+            count: None,
+            active_register: None,
+            registers: RegisterBank::new(),
+            clipboard: if cfg!(test) {
+                Arc::new(MemoryClipboard::default())
+            } else {
+                Arc::new(SystemClipboard::detect())
+            },
+            cmd_input: String::new(),
+            cmd_cursor: 0,
+            cmd_history: Vec::new(),
+            cmd_history_idx: None,
+            cmd_history_draft: String::new(),
+            cmdwin_origin: None,
+            last_shell_cmd: None,
+            cmd_suggestions: Vec::new(),
+            cmd_suggestion_idx: None,
+            cmd_suggestion_base: String::new(),
+            cmd_suggestions_ready_at: None,
+            last_search: String::new(),
+            last_search_forward: true,
+            last_find_char: None,
+            status_message: String::new(),
+            should_quit: false,
+            should_restart: false,
+            restart_args: Vec::new(),
+            theme,
+            keymaps,
+            special_buffers,
+            pending_custom_keys: Vec::new(),
+            pending_since: None,
+            overlay: None,
+            cursor_popup: None,
+            code_action_menu: None,
+            jumplist: Vec::new(),
+            jump_index: 0,
+            buffer_history: Vec::new(),
+            buffer_history_idx: 0,
+            buffer_mtimes: HashMap::new(),
+            last_edit_at: HashMap::new(),
+            buffer_w12_mtimes: HashMap::new(),
+            last_mtime_check: std::time::Instant::now(),
+            git_index_stamp: git_root.as_deref().map(read_git_index_stamp),
+            saved_multicursors: None,
+            zen_mode: false,
+            saved_line_numbers,
+            saved_signcolumn,
+            saved_listchars_enabled,
+            last_viewport_height: 30,
+            last_viewport_text_width: 80,
+            yank_highlight: None,
+            search_origin: None,
+            incsearch_matches: Vec::new(),
+            oil_cache: OilCache::new(),
+            oil_views: HashMap::new(),
+            archive_views: HashMap::new(),
+            pending_oil_ops: None,
+            quickfix: QuickfixList::default(),
+            quickfix_buffer: None,
+            quickfix_syntax_states: HashMap::new(),
+            pending_prompt: None,
+            git_root,
+            git_branch,
+            git_status_views: HashMap::new(),
+            git_hunks: HashMap::new(),
+            git_base_cache: HashMap::new(),
+            git_shim_server: None,
+            git_shim_tx,
+            git_shim_rx,
+            git_editor_sessions: HashMap::new(),
+            git_closed_commit_buffers: Vec::new(),
+            git_editor_exe_override: None,
+            git_active_jobs: HashMap::new(),
+            git_next_job_id: 1,
+            git_job_tx,
+            git_job_rx,
+            git_aliases_cache: None,
+            git_refs_cache: None,
+            git_files_cache: None,
+            undotree_maps: HashMap::new(),
+            syntax_registry: Arc::new(SyntaxRegistry::with_config(syntax_cfg)),
+            syntax_states: HashMap::new(),
+            syntax_ready_tx,
+            syntax_ready_rx,
+            highlight_cache: HashMap::new(),
+            visual_tag_selected: false,
+            last_visual_line_range: HashMap::new(),
+            notifications: Vec::new(),
+            ts_catalog: None,
+            ts_catalog_loading: false,
+            ts_installing: std::collections::HashSet::new(),
+            ts_event_tx,
+            ts_event_rx,
+            spell_catalog: None,
+            spell_catalog_loading: false,
+            spell_installing: std::collections::HashSet::new(),
+            spell_picker_uninstall_mode: false,
+            local_spell_engine: None,
+            spell_event_tx,
+            spell_event_rx,
+            fff,
+            fff_enabled: init_fff,
+            fff_init_error,
+            fff_last_scan_refresh: std::time::Instant::now(),
+            fff_was_scanning: false,
+            finder: None,
+            hop: None,
+            grapple_menu: None,
+            grapple_store: None,
+            lsp_clients: HashMap::new(),
+            lsp_spawning: std::collections::HashSet::new(),
+            lsp_spawn_errors: HashMap::new(),
+            lsp_opened_docs: std::collections::HashSet::new(),
+            lsp_diagnostics: HashMap::new(),
+            lsp_server_display_names: HashMap::new(),
+            lsp_events_tx,
+            lsp_events_rx,
+            cmp: None,
+            cmp_lsp_pending: None,
+            hover_cache: Vec::with_capacity(HOVER_CACHE_CAPACITY),
+            hover_request_seq: 0,
+            hover_in_flight: None,
+            hover_ready_tx,
+            hover_ready_rx,
+            format_seq: 0,
+            format_in_flight: HashMap::new(),
+            format_ready_tx,
+            format_ready_rx,
+            terminal_focused: true,
+            image_capabilities: TerminalCapabilities::unsupported(),
+            image_zooms: HashMap::new(),
+            image_infos: HashMap::new(),
+            image_placements: Vec::new(),
+            image_invalidations: Vec::new(),
+            recording_edit: false,
+            current_edit_keys: Vec::new(),
+            last_edit_keys: Vec::new(),
+        };
+
+        let scratch_id = ed.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
+        ed.active_buffer = scratch_id;
+        ed.windows = WindowTree::new(scratch_id);
+        ed.buffer_history = vec![scratch_id];
+        ed.buffer_history_idx = 0;
+        let start_zen = ed.config.zen.start_enabled;
+        if start_zen {
+            ed.toggle_zen_mode();
+        }
+        ed
+    }
+
+    pub fn active(&self) -> &Buffer {
+        &self.buffers[&self.active_buffer]
+    }
+
+    pub fn active_mut(&mut self) -> &mut Buffer {
+        self.buffers.get_mut(&self.active_buffer).unwrap()
+    }
+
+    /// Returns `true` when any background async task (hover, formatting, git job) is in flight
+    /// so the main event loop can use a tighter poll interval for near-instant display.
+    pub fn has_pending_async_work(&self) -> bool {
+        let fff_scanning_open_finder = self
+            .finder
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind, PickerKind::FindFiles | PickerKind::LiveGrep))
+            && self.fff.as_ref().is_some_and(|f| f.scan_progress().0);
+        self.hover_in_flight.is_some()
+            || !self.format_in_flight.is_empty()
+            || !self.git_active_jobs.is_empty()
+            || self.cmp_lsp_pending.is_some()
+            || self.ts_catalog_loading
+            || !self.ts_installing.is_empty()
+            || self.spell_catalog_loading
+            || !self.spell_installing.is_empty()
+            || fff_scanning_open_finder
+    }
+
+    /// Applies a `Transaction` to the active buffer and syncs Tree-sitter (zero-copy),
+    /// cached Git signs (zero subprocess), and LSP.
+    pub(crate) fn apply_tx(&mut self, tx: Transaction, label: &str, assoc: Assoc) {
+        self.apply_tx_to_buffer(self.active_buffer, tx, label, assoc);
+    }
+
+    fn guard_modifiable(&mut self) -> bool {
+        if !self.active().is_modifiable() {
+            self.status_message = "Cannot make changes, buffer is not modifiable".into();
+            return false;
+        }
+        true
+    }
+
+    /// Applies a `Transaction` to a specific buffer `id` and syncs Tree-sitter, Git signs, and LSP.
+    pub(crate) fn apply_tx_to_buffer(
+        &mut self,
+        id: BufferId,
+        tx: Transaction,
+        label: &str,
+        assoc: Assoc,
+    ) {
+        let Some(buf) = self.buffers.get_mut(&id) else {
+            return;
+        };
+        if !buf.is_modifiable() {
+            self.status_message = "Cannot make changes, buffer is not modifiable".into();
+            return;
+        }
+        let edits = buf.apply_transaction(tx, label, assoc);
+        if edits.is_empty() {
+            return;
+        }
+        self.last_edit_at.insert(id, std::time::Instant::now());
+        // Incremental Tree-sitter parse only (viewport highlights run lazily in render!)
+        if let Some(state) = self.syntax_states.get_mut(&id) {
+            let buf = self.buffers.get(&id).unwrap();
+            state.apply_edits(&buf.rope, &edits);
+        }
+        // Update git signs purely in memory (only for buffers <= 2k lines per keystroke; larger buffers refresh on save)
+        if self
+            .buffers
+            .get(&id)
+            .is_some_and(|b| b.line_count() <= 2_000)
+        {
+            self.refresh_git_signs(id);
+        }
+        // Notify all attached LSP clients for this buffer
+        self.notify_lsp_did_change(id);
+    }
+
+    fn on_mode_changed(&mut self, prev_mode: Mode, new_mode: Mode) {
+        use crate::config::AutoSaveMode;
+        match self.config.auto_save.mode {
+            AutoSaveMode::OnInsertLeave
+                if prev_mode == Mode::Insert && new_mode != Mode::Insert =>
+            {
+                self.auto_save_buffer(self.active_buffer);
+            }
+            AutoSaveMode::OnModeChange if prev_mode != new_mode => {
+                self.auto_save_buffer(self.active_buffer);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn toggle_zen_mode(&mut self) {
+        self.zen_mode = !self.zen_mode;
+        if self.zen_mode {
+            self.saved_line_numbers = self.config.show_line_numbers;
+            self.saved_signcolumn = self.config.show_signcolumn;
+            self.saved_listchars_enabled = self.config.listchars.enabled;
+            self.config.show_line_numbers = self.config.zen.show_line_numbers;
+            self.config.show_signcolumn = self.config.zen.show_signcolumn;
+            self.config.listchars.enabled = self.config.zen.show_listchars;
+            self.status_message = "Zen mode: ON".into();
+        } else {
+            self.config.show_line_numbers = self.saved_line_numbers;
+            self.config.show_signcolumn = self.saved_signcolumn;
+            self.config.listchars.enabled = self.saved_listchars_enabled;
+            self.status_message = "Zen mode: OFF".into();
+        }
+    }
+
+    // ========================================================================
+    // `hop.nvim` jump motions (`sd`, `sf`, `sl`, `s/`)
+    // ========================================================================
+
+    pub(crate) fn take_count(&mut self) -> usize {
+        self.count.take().unwrap_or(1).max(1)
+    }
+
+    fn resync_after_undo(&mut self) {
+        let id = self.active_buffer;
+        self.resync_buffer_after_undo(id);
+    }
+
+    fn resync_buffer_after_undo(&mut self, id: BufferId) {
+        if id == self.active_buffer {
+            self.clamp_normal_cursors();
+        }
+        if let Some(state) = self.syntax_states.get_mut(&id) {
+            let buf = self.buffers.get(&id).unwrap();
+            state.parse_full(&buf.rope);
+        }
+        self.highlight_cache.remove(&id);
+        self.refresh_git_signs(id);
+        self.notify_lsp_did_change(id);
+    }
+
+    fn start_edit_recording(&mut self, first_key: KeyEvent) {
+        self.recording_edit = true;
+        self.current_edit_keys.clear();
+        self.current_edit_keys.push(first_key);
+    }
+
+    fn finish_edit_recording(&mut self) {
+        if self.recording_edit {
+            self.recording_edit = false;
+            self.last_edit_keys = std::mem::take(&mut self.current_edit_keys);
+        }
+    }
+
+    async fn replay_dot_repeat(&mut self) {
+        let keys = self.last_edit_keys.clone();
+        for k in keys {
+            Box::pin(self.handle_key(k)).await;
+        }
+    }
+
+    /// Updates whether the host terminal window currently has OS focus.
+    pub fn set_terminal_focused(&mut self, focused: bool) {
+        let regained = focused && !self.terminal_focused;
+        let lost = !focused && self.terminal_focused;
+        self.terminal_focused = focused;
+        if lost && self.config.auto_save.mode == crate::config::AutoSaveMode::OnFocusLost {
+            self.auto_save_all_eligible();
+        }
+        if regained {
+            self.check_external_modifications(true);
+        }
+    }
+
+    /// Returns the configured terminal cursor shape for the current editor mode.
+    /// When the terminal window is unfocused, returns `CursorShape::Block` so the terminal
+    /// emulator renders its native empty square cursor outline in all modes, matching Neovim.
+    pub fn desired_cursor_shape(&self) -> CursorShape {
+        if !self.terminal_focused {
+            return CursorShape::Block;
+        }
+        if self.finder.is_some() {
+            return CursorShape::parse(&self.config.cursor.insert);
+        }
+        let raw = match self.mode {
+            Mode::Insert => &self.config.cursor.insert,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => &self.config.cursor.visual,
+            Mode::Replace => &self.config.cursor.replace,
+            Mode::Command(_) => &self.config.cursor.command,
+            Mode::Normal => &self.config.cursor.normal,
+        };
+        CursorShape::parse(raw)
+    }
+
+    pub(crate) fn set_status_error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::error!(target: "vee_editor::status", "{msg}");
+        self.status_message = msg;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_status_warn(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::warn!(target: "vee_editor::status", "{msg}");
+        self.status_message = msg;
+    }
+
+    pub(crate) fn set_popup_overlay(&mut self, title: impl Into<String>, lines: Vec<String>) {
+        let title = title.into();
+        let body = lines.join("\n");
+        tracing::info!(target: "vee_editor::popup", title = %title, "{body}");
+        self.overlay = Some(Overlay::Popup { title, lines });
+    }
+
+    pub(crate) fn set_confirm_overlay(
+        &mut self,
+        title: impl Into<String>,
+        lines: Vec<String>,
+        level: vee_core::LogLevel,
+    ) {
+        let title = title.into();
+        let body = lines.join("\n");
+        match level {
+            vee_core::LogLevel::Error => {
+                tracing::error!(target: "vee_editor::popup", title = %title, "{body}");
+            }
+            vee_core::LogLevel::Warn => {
+                tracing::warn!(target: "vee_editor::popup", title = %title, "{body}");
+            }
+            _ => {
+                tracing::info!(target: "vee_editor::popup", title = %title, "{body}");
+            }
+        }
+        self.overlay = Some(Overlay::Confirm { title, lines });
+    }
+
+    pub fn upsert_notification(
+        &mut self,
+        key: Option<String>,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        level: NotificationLevel,
+        ttl: Option<std::time::Duration>,
+    ) {
+        let expires_at = ttl.map(|d| std::time::Instant::now() + d);
+        let title = title.into();
+        let message = message.into();
+        match level {
+            NotificationLevel::Error => {
+                tracing::error!(target: "vee_editor::popup", key = ?key, title = %title, "{message}");
+            }
+            NotificationLevel::Info | NotificationLevel::Progress | NotificationLevel::Success => {
+                tracing::info!(target: "vee_editor::popup", key = ?key, title = %title, level = ?level, "{message}");
+            }
+        }
+        if let Some(ref k) = key
+            && let Some(existing) = self
+                .notifications
+                .iter_mut()
+                .find(|n| n.key.as_deref() == Some(k.as_str()))
+        {
+            existing.title = title;
+            existing.message = message;
+            existing.level = level;
+            existing.expires_at = expires_at;
+            return;
+        }
+        self.notifications.push(EditorNotification {
+            key,
+            title,
+            message,
+            level,
+            expires_at,
+        });
+        if self.notifications.len() > 8 {
+            self.notifications.remove(0);
+        }
+    }
+
+    pub fn prune_expired_notifications(&mut self) {
+        let now = std::time::Instant::now();
+        self.notifications
+            .retain(|n| n.expires_at.is_none_or(|exp| exp > now));
+    }
+
+    pub fn active_notification_toasts(&self) -> Vec<NotificationToast> {
+        let now = std::time::Instant::now();
+        self.notifications
+            .iter()
+            .filter(|n| n.expires_at.is_none_or(|exp| exp > now))
+            .map(|n| NotificationToast {
+                title: n.title.clone(),
+                message: n.message.clone(),
+                level: n.level,
+            })
+            .collect()
+    }
+}

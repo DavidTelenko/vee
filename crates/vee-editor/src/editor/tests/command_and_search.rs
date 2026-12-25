@@ -1,0 +1,740 @@
+use super::*;
+
+#[tokio::test]
+async fn e2e_set_wrap_and_nowrap_ex_commands() {
+    let dir = tempdir().unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    assert!(ed.config.wrap);
+    ed.execute_ex_command("set nowrap").await;
+    assert!(!ed.config.wrap);
+    ed.execute_ex_command("set wrap").await;
+    assert!(ed.config.wrap);
+    ed.execute_ex_command("set wrap!").await;
+    assert!(!ed.config.wrap);
+}
+
+#[tokio::test]
+async fn e2e_substitute_live_highlights_regex_matches_and_replaces() {
+    let dir = tempdir().unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.active_mut()
+        .set_virtual_content("foo1 bar foo2\nfoo3 baz\n");
+
+    // Typing `:%s/foo\d+` live-highlights all 3 regex matches across the buffer
+    send_keys(&mut ed, &[key(':')]).await;
+    for ch in r"%s/foo\d+".chars() {
+        send_keys(&mut ed, &[key(ch)]).await;
+    }
+    assert_eq!(ed.incsearch_matches.len(), 3);
+
+    // Continuing with `/qux_\1` preserves highlights
+    for ch in r"/qux_\1".chars() {
+        send_keys(&mut ed, &[key(ch)]).await;
+    }
+    assert_eq!(ed.incsearch_matches.len(), 3);
+
+    // Pressing Esc clears highlights without modifying the buffer
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    assert!(ed.incsearch_matches.is_empty());
+    assert_eq!(ed.active().text(), "foo1 bar foo2\nfoo3 baz\n");
+
+    // `:s/foo\d+` (current line only) highlights only the 2 matches on line 0
+    send_keys(&mut ed, &[key(':')]).await;
+    for ch in r"s/foo\d+/X".chars() {
+        send_keys(&mut ed, &[key(ch)]).await;
+    }
+    assert_eq!(ed.incsearch_matches.len(), 2);
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+    // Executing `:%s/foo(\d+)/qux_\1` replaces all 3 occurrences and clears highlights
+    send_keys(&mut ed, &[key(':')]).await;
+    for ch in r"%s/foo(\d+)/qux_\1".chars() {
+        send_keys(&mut ed, &[key(ch)]).await;
+    }
+    assert_eq!(ed.incsearch_matches.len(), 3);
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+    )
+    .await;
+    assert!(ed.incsearch_matches.is_empty());
+    assert_eq!(ed.active().text(), "qux_1 bar qux_2\nqux_3 baz\n");
+}
+
+#[tokio::test]
+async fn e2e_restart_command_guards_dirty_buffers_and_resolves_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("restart_test.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        EditorConfig::default(),
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    // Dirty buffer blocks `:restart` without `!`
+    send_keys(
+        &mut ed,
+        &[
+            key('i'),
+            key('x'),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    assert!(ed.active().dirty);
+    ed.execute_ex_command("restart").await;
+    assert!(!ed.should_restart);
+    assert!(!ed.should_quit);
+    assert!(ed.status_message.contains("No write since last change"));
+
+    // `:restart!` overrides dirty check and captures active file path
+    ed.execute_ex_command("restart!").await;
+    assert!(ed.should_restart);
+    assert!(ed.should_quit);
+    assert_eq!(ed.restart_args, vec![file.to_string_lossy().into_owned()]);
+
+    // Explicit argument overrides active buffer path on clean buffer
+    ed.should_restart = false;
+    ed.should_quit = false;
+    ed.active_mut().dirty = false;
+    ed.execute_ex_command("restart other.rs").await;
+    assert!(ed.should_restart);
+    assert!(ed.should_quit);
+    assert_eq!(ed.restart_args, vec!["other.rs".to_string()]);
+
+    // Linux `/proc/self/exe` `(deleted)` suffix stripping
+    let cleaned = resolve_restart_exe(PathBuf::from("/usr/local/bin/vee (deleted)"));
+    assert_eq!(cleaned, PathBuf::from("/usr/local/bin/vee"));
+}
+
+#[tokio::test]
+async fn e2e_hide_cmdline_replaces_lualine_on_colon() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("cmdline.txt");
+    std::fs::write(&file, "line1\nline2\nline3\nline4\n").unwrap();
+
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        EditorConfig::default(),
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+    assert!(
+        ed.config.hide_cmdline,
+        "hide_cmdline should be enabled by default"
+    );
+    ed.config.show_line_numbers = false;
+    ed.config.show_signcolumn = false;
+
+    // 5-row surface: rows 0..4 hold 4 lines of text, row 4 (bottom) holds lualine!
+    let mut surface = Surface::new(40, 5);
+    let _ = ed.render(&mut surface);
+    assert_eq!(surface.cell_at(0, 3).unwrap().ch, 'l'); // line4 on row 3
+    let bottom_row_normal: String = (0..40).map(|x| surface.cell_at(x, 4).unwrap().ch).collect();
+    assert!(bottom_row_normal.contains("cmdline.txt"));
+
+    // Press `:w` -> row 4 now shows `:w`, replacing lualine!
+    send_keys(&mut ed, &[key(':'), key('w')]).await;
+    let mut surface_cmd = Surface::new(40, 5);
+    let cursor = ed.render(&mut surface_cmd);
+    assert_eq!(surface_cmd.cell_at(0, 4).unwrap().ch, ':');
+    assert_eq!(surface_cmd.cell_at(1, 4).unwrap().ch, 'w');
+    assert_eq!(cursor, Some((2, 4)));
+
+    // Press Esc -> lualine returns on row 4!
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    let mut surface_after = Surface::new(40, 5);
+    let _ = ed.render(&mut surface_after);
+    let bottom_row_after: String = (0..40)
+        .map(|x| surface_after.cell_at(x, 4).unwrap().ch)
+        .collect();
+    assert!(bottom_row_after.contains("cmdline.txt"));
+
+    // `:set nohide_cmdline` restores dedicated cmdline on row 4 and moves lualine to row 3
+    ed.execute_ex_command("set nohide_cmdline").await;
+    assert!(!ed.config.hide_cmdline);
+    let mut surface_shown = Surface::new(40, 5);
+    let _ = ed.render(&mut surface_shown);
+    let row3_lualine: String = (0..40)
+        .map(|x| surface_shown.cell_at(x, 3).unwrap().ch)
+        .collect();
+    assert!(row3_lualine.contains("cmdline.txt"));
+
+    // `:set hide_cmdline` hides cmdline again and moves lualine back to row 4
+    ed.execute_ex_command("set hide_cmdline").await;
+    assert!(ed.config.hide_cmdline);
+}
+
+#[tokio::test]
+async fn e2e_ex_bang_runs_shell_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("hello.txt"), "world\n").unwrap();
+
+    let mut ed = Editor::new(
+        root.to_path_buf(),
+        EditorConfig::default(),
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(root.join("hello.txt")).await.unwrap();
+
+    // 1. Single-line output goes to status_message
+    ed.execute_ex_command("!echo hi_vee").await;
+    assert_eq!(ed.status_message, "hi_vee");
+
+    // 2. `%` expands to the current file path
+    #[cfg(windows)]
+    let read_cmd = "!type %";
+    #[cfg(not(windows))]
+    let read_cmd = "!cat %";
+    ed.execute_ex_command(read_cmd).await;
+    assert_eq!(ed.status_message, "world");
+
+    // 3. `:!!` repeats the previous shell command
+    ed.status_message.clear();
+    ed.execute_ex_command("!!").await;
+    assert_eq!(ed.status_message, "world");
+
+    // 4. Multi-line output opens a scratch buffer
+    #[cfg(windows)]
+    let multiline_cmd = "!(echo one&echo two&echo three)";
+    #[cfg(not(windows))]
+    let multiline_cmd = "!printf 'one\\ntwo\\nthree\\n'";
+    ed.execute_ex_command(multiline_cmd).await;
+    assert!(matches!(ed.active().kind, BufferKind::Scratch(ref s) if s.starts_with('!')));
+    assert_eq!(ed.active().text(), "one\ntwo\nthree\n");
+
+    // 5. Non-zero exit status is reported
+    ed.execute_ex_command("!exit 7").await;
+    assert!(ed.status_message.contains("7"));
+
+    // 6. Running `:!` in Oil executes in Oil dir and refreshes Oil buffer
+    ed.open_oil(root, true).unwrap();
+    #[cfg(windows)]
+    let create_cmd = "!type nul > from_bang.txt";
+    #[cfg(not(windows))]
+    let create_cmd = "!touch from_bang.txt";
+    ed.execute_ex_command(create_cmd).await;
+    assert!(root.join("from_bang.txt").is_file());
+    assert!(ed.active().text().contains("from_bang.txt"));
+}
+
+#[tokio::test]
+async fn e2e_layout_independent_keycode_commands_and_insert() {
+    use crate::keyboard::{KeyInput, parse_kitty_csi_u};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.txt");
+    std::fs::write(&file, "line1\nline2\nline3\n").unwrap();
+
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        EditorConfig::default(),
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    // 1. Kitty CSI-u: Greek 'ξ' on physical 'j' moves down 1 line (no Greek table needed!)
+    let greek_j = parse_kitty_csi_u(b"\x1b[958::106u").unwrap();
+    ed.handle_key_input(greek_j).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        1
+    );
+
+    // 2. Fallback Cyrillic without Kitty base_code: 'о' -> 'j' moves to line 2
+    ed.handle_key(KeyEvent::new(KeyCode::Char('о'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        2
+    );
+
+    // 3. Kitty CSI-u: Ukrainian 'ш' (U+0448 = 1096) on physical 'i' (105) enters Insert mode
+    let ua_i = parse_kitty_csi_u(b"\x1b[1096::105u").unwrap();
+    ed.handle_key_input(ua_i).await;
+    assert_eq!(ed.mode, Mode::Insert);
+
+    // 4. Inside Insert mode, typing Ukrainian 'о' inserts literal 'о' (NOT 'j'!)
+    let ua_o = parse_kitty_csi_u(b"\x1b[1086::106u").unwrap();
+    ed.handle_key_input(ua_o).await;
+    assert!(ed.active().text().contains("оline3"));
+
+    // 5. Ctrl+h (delete word backward) on Ukrainian layout ('р' on physical 'h') still works in Insert mode
+    let ctrl_h_ua = KeyInput::new(
+        KeyEvent::new(KeyCode::Char('р'), KeyModifiers::CONTROL),
+        Some(KeyCode::Char('h')),
+    );
+    ed.handle_key_input(ctrl_h_ua).await;
+    assert!(!ed.active().text().contains("оline3"));
+
+    // Exit Insert mode with Esc
+    ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await;
+    assert_eq!(ed.mode, Mode::Normal);
+
+    // 6. Shifted Ukrainian 'Ж' on physical ';' enters Ex command mode (`:`)
+    let colon_ua = parse_kitty_csi_u(b"\x1b[1078:1046:59;2u").unwrap();
+    ed.handle_key_input(colon_ua).await;
+    assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+
+    // 7. In Ex command line (`:`), non-English keys echo English keys by keycode:
+    //    Kitty CSI-u Ukrainian 'ц' (U+0446 = 1094) on physical 'w' (119) -> 'w'
+    //    Fallback Cyrillic 'й' (without Kitty base_code) -> 'q'
+    let ua_w = parse_kitty_csi_u(b"\x1b[1094::119u").unwrap();
+    ed.handle_key_input(ua_w).await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        ed.cmd_input, "wq",
+        "Ex command line must echo English keys by keycode in non-English layouts"
+    );
+    ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await;
+    assert_eq!(ed.mode, Mode::Normal);
+
+    // 8. In Search mode (`/`), literal non-English characters are still preserved
+    ed.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(ed.mode, Mode::Command(CmdKind::SearchForward));
+    ed.handle_key_input(ua_o).await;
+    assert_eq!(ed.cmd_input, "о");
+}
+
+#[tokio::test]
+async fn e2e_cmdline_navigation_and_history() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("cmd.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    // Execute two Ex commands to populate history
+    ed.execute_ex_command("set wrap").await;
+    ed.execute_ex_command("set nowrap").await;
+    assert_eq!(ed.cmd_history, vec!["set wrap", "set nowrap"]);
+
+    // Enter `:` mode, type "foo bar baz", navigate with <A-b>, <A-h>, <Home>, <End>, insert mid-line
+    send_keys(&mut ed, &[key(':')]).await;
+    for ch in "foo bar baz".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    assert_eq!(ed.cmd_input, "foo bar baz");
+    assert_eq!(ed.cmd_cursor, 11);
+
+    // `<A-b>` jumps to start of "baz" (8), `<A-h>` moves to 7, insert 'X'
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT),
+            key('X'),
+        ],
+    )
+    .await;
+    assert_eq!(ed.cmd_input, "foo barX baz");
+    assert_eq!(ed.cmd_cursor, 8);
+
+    // Verify rendered cursor column matches prefix(1) + cmd_cursor(8) = 9
+    let mut surface = Surface::new(40, 10);
+    let cur = ed.render(&mut surface).unwrap();
+    assert_eq!(cur.0, 9);
+
+    // `<C-a>` -> start, `<C-d>` deletes "foo " forward, `<C-e>` -> end, `<C-w>` deletes "baz" backward
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        ],
+    )
+    .await;
+    assert_eq!(ed.cmd_input, "barX ");
+
+    // `<Esc>` clears and exits; re-enter `:` and recall history with `<Up>` / `<Down>`
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    send_keys(
+        &mut ed,
+        &[key(':'), KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)],
+    )
+    .await;
+    assert_eq!(ed.cmd_input, "set nowrap");
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)]).await;
+    assert_eq!(ed.cmd_input, "set wrap");
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)]).await;
+    assert_eq!(ed.cmd_input, "set nowrap");
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)]).await;
+    assert_eq!(ed.cmd_input, "");
+}
+
+#[tokio::test]
+async fn e2e_extended_command_mode_q_colon() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("extcmd.txt");
+    std::fs::write(&file, "foo bar foo\n").unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+    let orig_buf = ed.active_buffer;
+
+    // Seed history with one command
+    ed.execute_ex_command("set wrap").await;
+    assert_eq!(ed.windows.window_count(), 1);
+
+    // Press `q:` -> opens split below with BufferKind::CommandWindow and history
+    send_keys(&mut ed, &[key('q'), key(':')]).await;
+    assert_eq!(ed.windows.window_count(), 2);
+    assert!(matches!(ed.active().kind, BufferKind::CommandWindow));
+    assert!(ed.active().text().contains("set wrap"));
+
+    // Enter Insert mode, type a substitution command, press <Esc> -> stays in CommandWindow in Normal mode!
+    send_keys(&mut ed, &[key('i')]).await;
+    for ch in "%s/foo/baz/g".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    assert_eq!(ed.mode, Mode::Normal);
+    assert!(matches!(ed.active().kind, BufferKind::CommandWindow));
+    assert_eq!(ed.windows.window_count(), 2);
+
+    // Save buffer (`:w`) -> executes `%s/foo/baz/g` on original buffer and closes split
+    ed.execute_ex_command("w").await;
+    assert_eq!(ed.windows.window_count(), 1);
+    assert_eq!(ed.active_buffer, orig_buf);
+    assert_eq!(ed.active().text(), "baz bar baz\n");
+
+    // Open `q:` again and close with `:q` without executing
+    send_keys(&mut ed, &[key('q'), key(':')]).await;
+    assert_eq!(ed.windows.window_count(), 2);
+    ed.execute_ex_command("q").await;
+    assert_eq!(ed.windows.window_count(), 1);
+    assert_eq!(ed.active_buffer, orig_buf);
+}
+
+#[tokio::test]
+async fn e2e_unknown_ex_command_notifies_user() {
+    let dir = tempdir().unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+
+    ed.execute_ex_command("doesnotexist").await;
+    assert_eq!(ed.status_message, "Not an editor command: doesnotexist");
+
+    let toasts = ed.active_notification_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].title, "Command");
+    assert_eq!(toasts[0].message, "Not an editor command: doesnotexist");
+    assert_eq!(toasts[0].level, NotificationLevel::Error);
+
+    let mut surface = Surface::new(100, 30);
+    ed.render(&mut surface);
+    let rendered: String = (0..30)
+        .map(|y| {
+            (0..100)
+                .map(|x| surface.cell_at(x, y).map(|c| c.ch).unwrap_or(' '))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Not an editor command: doesnotexist"));
+
+    // Second unknown command updates the toast in-place instead of stacking.
+    ed.execute_ex_command("stillinvalid").await;
+    let toasts = ed.active_notification_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].message, "Not an editor command: stillinvalid");
+}
+
+#[tokio::test]
+async fn e2e_ex_goto_line_number_and_dollar_with_jumplist() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("lines.txt");
+    std::fs::write(&file, "line1\n  line2\n    line3\nline4\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    // `:3` jumps to line 3 (0-based 2) at first non-blank column (col 4)
+    ed.execute_ex_command("3").await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (2, 4)
+    );
+
+    // `Alt+o` jumps back to origin (line 1, col 0)
+    ed.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT))
+        .await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (0, 0)
+    );
+
+    // Out-of-bounds `:9999` clamps to last line (line 4, 0-based 3)
+    ed.execute_ex_command("9999").await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (3, 0)
+    );
+
+    // `:0` clamps to line 1
+    ed.execute_ex_command("0").await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (0, 0)
+    );
+
+    // `:$` jumps to last line
+    ed.execute_ex_command("$").await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (3, 0)
+    );
+
+    // Interactive `:2<CR>` lands on line 2 first non-blank (col 2)
+    send_keys(
+        &mut ed,
+        &[
+            key(':'),
+            key('2'),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    assert_eq!(ed.mode, Mode::Normal);
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (1, 2)
+    );
+}
+
+#[tokio::test]
+async fn e2e_ex_sort_command_flags_and_undo() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("items.txt");
+    std::fs::write(&file, "banana\nApple\ncherry\napple\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    // 1. Default `:sort` (case-sensitive ascending)
+    ed.execute_ex_command("sort").await;
+    assert_eq!(ed.active().text(), "Apple\napple\nbanana\ncherry\n");
+
+    // Single undo restores exact original buffer
+    send_keys(&mut ed, &[key('u')]).await;
+    assert_eq!(ed.active().text(), "banana\nApple\ncherry\napple\n");
+
+    // 2. `:sort! iu` (reverse, ignore case, unique)
+    ed.execute_ex_command("sort! iu").await;
+    assert_eq!(ed.active().text(), "cherry\nbanana\nApple\n");
+
+    // 3. `:sort n` (numeric sort with negative numbers)
+    let num_file = dir.path().join("nums.txt");
+    std::fs::write(&num_file, "v10\nv-3\nv2\nheader\n").unwrap();
+    ed.open_path(&num_file).await.unwrap();
+    ed.execute_ex_command("sort n").await;
+    assert_eq!(ed.active().text(), "header\nv-3\nv2\nv10\n");
+
+    // 4. Invalid flag reports clear error without modifying buffer
+    ed.execute_ex_command("sort z").await;
+    assert!(ed.status_message.contains("Invalid sort flag"));
+    assert_eq!(ed.active().text(), "header\nv-3\nv2\nv10\n");
+}
+
+#[tokio::test]
+async fn ex_new_creates_fresh_empty_buffer_and_preserves_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing.txt");
+    std::fs::write(&path, "hello world\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    let first_id = ed.open_path(&path).await.unwrap();
+    assert_eq!(ed.active().text(), "hello world\n");
+
+    // `:new` creates a brand-new empty `[No Name]` buffer
+    ed.execute_ex_command("new").await;
+    let new_id = ed.active_buffer;
+    assert_ne!(new_id, first_id);
+    assert_eq!(ed.active().kind.display_name(), "[No Name]");
+    assert_eq!(ed.active().text(), "");
+    assert!(!ed.active().dirty);
+
+    // Switching back via buffer history returns to `existing.txt`
+    ed.buffer_prev();
+    assert_eq!(ed.active_buffer, first_id);
+}
+
+#[tokio::test]
+async fn search_unfolds_hidden_folded_lines_for_incsearch_confirm_and_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("search_folds.rs");
+    let src = concat!(
+        "fn top() {}\n",         // 0
+        "fn first() {\n",        // 1 (fold 1..=3)
+        "    let needle = 1;\n", // 2
+        "}\n",                   // 3
+        "fn second() {\n",       // 4 (fold 4..=6)
+        "    let needle = 2;\n", // 5
+        "}\n",                   // 6
+    );
+    std::fs::write(&path, src).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&path).await.unwrap();
+    ed.active_mut().add_fold(1, 3);
+    ed.active_mut().add_fold(4, 6);
+    assert_eq!(ed.active().folded_ranges, vec![(1, 3), (4, 6)]);
+
+    // 1. Live incsearch `/needle` unfolds fold (1, 3) to show the match while typing
+    send_keys(
+        &mut ed,
+        &[
+            key('/'),
+            key('n'),
+            key('e'),
+            key('e'),
+            key('d'),
+            key('l'),
+            key('e'),
+        ],
+    )
+    .await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        2
+    );
+    assert!(
+        !ed.active().is_line_hidden_by_fold(2),
+        "live incsearch must unfold the matched line"
+    );
+    assert_eq!(ed.active().folded_ranges, vec![(4, 6)]);
+
+    // 2. Cancelling with <Esc> restores the original folds
+    ed.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    ))
+    .await;
+    assert_eq!(ed.active().folded_ranges, vec![(1, 3), (4, 6)]);
+
+    // 3. Confirming `/needle<CR>` lands on line 2 and keeps fold (1, 3) unfolded
+    send_keys(
+        &mut ed,
+        &[
+            key('/'),
+            key('n'),
+            key('e'),
+            key('e'),
+            key('d'),
+            key('l'),
+            key('e'),
+        ],
+    )
+    .await;
+    ed.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ))
+    .await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        2
+    );
+    assert!(!ed.active().is_line_hidden_by_fold(2));
+    assert_eq!(ed.active().folded_ranges, vec![(4, 6)]);
+
+    // 4. Pressing `n` jumps to line 5 inside fold (4, 6) and unfolds it too
+    send_keys(&mut ed, &[key('n')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        5
+    );
+    assert!(!ed.active().is_line_hidden_by_fold(5));
+    assert!(ed.active().folded_ranges.is_empty());
+}

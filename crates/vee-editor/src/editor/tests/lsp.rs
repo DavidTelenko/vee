@@ -1,0 +1,1025 @@
+use super::*;
+
+#[tokio::test]
+async fn e2e_lsp_diagnostics_clear_on_save_and_undo() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    // Open via relative `./lib.rs` to also exercise path normalization
+    ed.open_path("./lib.rs").await.unwrap();
+
+    // Wire an in-process mock LSP server that checks whether the saved document contains "ERR".
+    let (client_io, server_io) = tokio::io::duplex(16384);
+    let (c_read, c_write) = tokio::io::split(client_io);
+    let (s_read, mut s_write) = tokio::io::split(server_io);
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(s_read);
+        let mut latest_text = String::new();
+        let mut latest_ver: i64 = 0;
+
+        async fn read_msg<R: tokio::io::AsyncRead + Unpin>(
+            r: &mut BufReader<R>,
+        ) -> Option<serde_json::Value> {
+            let mut len = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).await.ok()? == 0 {
+                    return None;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                    len = rest.trim().parse::<usize>().ok();
+                }
+            }
+            let mut buf = vec![0u8; len?];
+            r.read_exact(&mut buf).await.ok()?;
+            serde_json::from_slice(&buf).ok()
+        }
+
+        while let Some(msg) = read_msg(&mut reader).await {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").and_then(|v| v.as_i64());
+            match method {
+                "initialize" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "capabilities": {
+                                "textDocumentSync": {
+                                    "openClose": true,
+                                    "change": 1,
+                                    "save": { "includeText": true }
+                                }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "textDocument/didOpen" => {
+                    latest_text = msg["params"]["textDocument"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    latest_ver = msg["params"]["textDocument"]["version"]
+                        .as_i64()
+                        .unwrap_or(0);
+                }
+                "textDocument/didChange" => {
+                    latest_text = msg["params"]["contentChanges"][0]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    latest_ver = msg["params"]["textDocument"]["version"]
+                        .as_i64()
+                        .unwrap_or(0);
+                }
+                "textDocument/didSave" => {
+                    let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap();
+                    let text = msg["params"]
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&latest_text);
+                    let diags = if text.contains("ERR") {
+                        serde_json::json!([{
+                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                            "severity": 1,
+                            "message": "syntax error: ERR"
+                        }])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    let notif = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": {
+                            "uri": uri,
+                            "version": latest_ver,
+                            "diagnostics": diags
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", notif.len(), notif);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let client = Arc::new(LspClient::from_streams(
+        "rust",
+        c_write,
+        c_read,
+        ed.lsp_events_tx.clone(),
+    ));
+    client.initialize(dir.path()).await.unwrap();
+    let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+        server: "rust".into(),
+        language: "rust".into(),
+        client,
+    });
+    ed.poll_lsp_events();
+
+    // 1. Introduce an error and save -> server reports 1 error diagnostic
+    send_keys(
+        &mut ed,
+        &[
+            key('i'),
+            key('E'),
+            key('R'),
+            key('R'),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    ed.execute_ex_command("w").await;
+    for _ in 0..40 {
+        ed.poll_lsp_events();
+        if !ed.active().diagnostics.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(ed.active().diagnostics.len(), 1);
+    assert_eq!(ed.active().diagnostics[0].message, "syntax error: ERR");
+
+    // 2. Fix the error via `u` (undo) and save -> resync_after_undo must send didChange,
+    //    and didSave must clear diagnostics to empty!
+    send_keys(&mut ed, &[key('u')]).await;
+    ed.execute_ex_command("w").await;
+    for _ in 0..40 {
+        ed.poll_lsp_events();
+        if ed.active().diagnostics.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        ed.active().diagnostics.is_empty(),
+        "diagnostics should be cleared after fixing via undo and saving"
+    );
+
+    // 3. Stale versioned diagnostic from an older buffer version must be ignored
+    let stale_ver = (ed.active().version as i64) - 1;
+    let _ = ed.lsp_events_tx.send(LspEvent::Diagnostics {
+        server: "rust".into(),
+        path: file.clone(),
+        version: Some(stale_ver),
+        diagnostics: vec![vee_core::Diagnostic {
+            line: 0,
+            col: 0,
+            end_line: 0,
+            end_col: 3,
+            severity: DiagnosticSeverity::Error,
+            message: "stale error".into(),
+            source: None,
+            code: None,
+        }],
+    });
+    ed.poll_lsp_events();
+    assert!(
+        ed.active().diagnostics.is_empty(),
+        "stale versioned diagnostics must not overwrite newer buffer state"
+    );
+}
+
+#[tokio::test]
+async fn e2e_lsp_hover_async_and_range_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "pub fn compute_0(x: usize) -> usize { x + 1 }\n").unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (c_read, c_write) = tokio::io::split(client_io);
+    let (s_read, mut s_write) = tokio::io::split(server_io);
+    let hover_calls = Arc::new(AtomicUsize::new(0));
+    let hover_calls_srv = hover_calls.clone();
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(s_read);
+        let mut header = String::new();
+        let mut body = Vec::new();
+        loop {
+            let mut content_len = None;
+            loop {
+                header.clear();
+                let Ok(n) = reader.read_line(&mut header).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let trimmed = header.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                    content_len = rest.trim().parse::<usize>().ok();
+                }
+            }
+            let Some(len) = content_len else { return };
+            body.resize(len, 0);
+            if reader.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                return;
+            };
+            if msg.get("method").and_then(|v| v.as_str()) == Some("textDocument/hover") {
+                hover_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let id = msg["id"].as_i64().unwrap_or(0);
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": {
+                            "kind": "markdown",
+                            "value": "```rust\npub fn compute_0(x: usize) -> usize\n```"
+                        },
+                        "range": {
+                            "start": { "line": 0, "character": 7 },
+                            "end": { "line": 0, "character": 16 }
+                        }
+                    }
+                })
+                .to_string();
+                let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                if s_write.write_all(framed.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = s_write.flush().await;
+            }
+        }
+    });
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+    let client = Arc::new(LspClient::from_streams(
+        "rust",
+        c_write,
+        c_read,
+        ed.lsp_events_tx.clone(),
+    ));
+    ed.lsp_clients.insert("rust".into(), client);
+
+    // Move cursor onto `compute_0` (col 7)
+    send_keys(&mut ed, &[key('w'), key('w')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (0, 7)
+    );
+
+    // 1. First `K` dispatches asynchronously without blocking handle_key
+    ed.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT))
+        .await;
+    assert!(ed.has_pending_async_work());
+
+    for _ in 0..100 {
+        ed.poll_lsp_events();
+        if ed.cursor_popup.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert!(
+        ed.cursor_popup.is_some(),
+        "expected async hover popup to open"
+    );
+    assert_eq!(hover_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Move right 3 chars (still inside HoverRange 7..16 -> col 10), dismisses popup
+    send_keys(&mut ed, &[key('l'), key('l'), key('l')]).await;
+    assert!(ed.cursor_popup.is_none());
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (0, 10)
+    );
+
+    // 3. Pressing `K` at col 10 hits the range-aware cache synchronously (ZERO new LSP calls!)
+    ed.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT))
+        .await;
+    assert!(
+        ed.cursor_popup.is_some(),
+        "expected instant synchronous cache hit within HoverRange"
+    );
+    assert!(!ed.has_pending_async_work());
+    assert_eq!(hover_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Editing the buffer increments version and invalidates the cached hover
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            key('a'),
+            key(' '),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            key('h'),
+        ],
+    )
+    .await;
+    assert!(
+        ed.hover_cache_lookup(ed.active_buffer, ed.active().version, 0, 10)
+            .is_none(),
+        "editing buffer must invalidate hover cache for old version"
+    );
+}
+
+#[tokio::test]
+async fn jump_diagnostic_visits_same_line_and_multi_line_forward_and_backward() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("spell.txt");
+    std::fs::write(&file, "first speling and typooo here\nsecond wrold line\n").unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    // Intentionally unsorted to verify `jump_diagnostic` orders by (line, col).
+    ed.active_mut().diagnostics = vec![
+        vee_core::Diagnostic {
+            line: 1,
+            col: 7,
+            end_line: 1,
+            end_col: 12,
+            severity: DiagnosticSeverity::Hint,
+            message: "Unknown word: \"wrold\"".into(),
+            source: Some("vee-spell".into()),
+            code: None,
+        },
+        vee_core::Diagnostic {
+            line: 0,
+            col: 18,
+            end_line: 0,
+            end_col: 24,
+            severity: DiagnosticSeverity::Hint,
+            message: "Unknown word: \"typooo\"".into(),
+            source: Some("vee-spell".into()),
+            code: None,
+        },
+        vee_core::Diagnostic {
+            line: 0,
+            col: 6,
+            end_line: 0,
+            end_col: 13,
+            severity: DiagnosticSeverity::Hint,
+            message: "Unknown word: \"speling\"".into(),
+            source: Some("vee-spell".into()),
+            code: None,
+        },
+    ];
+
+    let cur = |e: &Editor| {
+        e.active()
+            .cursor_line_col(e.active().cursors.primary().head)
+    };
+    assert_eq!(cur(&ed), (0, 0));
+
+    // Forward visits every word including same-line diagnostics, then wraps.
+    ed.jump_diagnostic(true, None);
+    assert_eq!(cur(&ed), (0, 6));
+    ed.jump_diagnostic(true, None);
+    assert_eq!(cur(&ed), (0, 18));
+    ed.jump_diagnostic(true, None);
+    assert_eq!(cur(&ed), (1, 7));
+    ed.jump_diagnostic(true, None);
+    assert_eq!(cur(&ed), (0, 6));
+
+    // Backward visits every word in reverse including same-line diagnostics, wrapping cleanly.
+    ed.jump_diagnostic(false, None);
+    assert_eq!(cur(&ed), (1, 7));
+    ed.jump_diagnostic(false, None);
+    assert_eq!(cur(&ed), (0, 18));
+    ed.jump_diagnostic(false, None);
+    assert_eq!(cur(&ed), (0, 6));
+}
+
+#[tokio::test]
+async fn e2e_diagnostic_float_popup_and_double_press_focus() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("diag.rs");
+    std::fs::write(&file, "let x: i32 = \"oops\";\nlet ok = 1;\n").unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+    ed.last_surface_size = (80, 24);
+    let orig_buf = ed.active_buffer;
+
+    ed.active_mut().diagnostics = vec![
+        vee_core::Diagnostic {
+            line: 0,
+            col: 13,
+            end_line: 0,
+            end_col: 19,
+            severity: DiagnosticSeverity::Warning,
+            message: "unused variable `x`".into(),
+            source: Some("rustc".into()),
+            code: Some("unused_variables".into()),
+        },
+        vee_core::Diagnostic {
+            line: 0,
+            col: 13,
+            end_line: 0,
+            end_col: 19,
+            severity: DiagnosticSeverity::Error,
+            message: "mismatched types: expected `i32`, found `&str` because this string literal cannot be assigned to an integer binding".into(),
+            source: Some("rust-analyzer".into()),
+            code: Some("E0308".into()),
+        },
+    ];
+
+    // `<leader>e` opens DiagnosticFloat popup with Error sorted before Warning and wrapped text
+    send_keys(&mut ed, &[key(' '), key('e')]).await;
+    let popup = ed
+        .cursor_popup
+        .as_ref()
+        .expect("diagnostic float should open");
+    assert_eq!(popup.kind, CursorPopupKind::DiagnosticFloat);
+    assert!(!popup.focused);
+    let popup_text = ed.buffers[&popup.buffer_id].text();
+    let err_idx = popup_text.find("ERROR [rust-analyzer E0308]").unwrap();
+    let warn_idx = popup_text.find("WARN [rustc unused_variables]").unwrap();
+    assert!(
+        err_idx < warn_idx,
+        "errors should be sorted before warnings"
+    );
+    assert!(popup_text.lines().all(|l| l.chars().count() <= 80));
+
+    // Second `<leader>e` focuses the popup; `<Esc>` dismisses and restores parent buffer
+    send_keys(&mut ed, &[key(' '), key('e')]).await;
+    assert!(ed.cursor_popup.as_ref().unwrap().focused);
+    assert_ne!(ed.active_buffer, orig_buf);
+
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    assert!(ed.cursor_popup.is_none());
+    assert_eq!(ed.active_buffer, orig_buf);
+
+    // On a line without diagnostics, `<leader>e` shows status message and does not open popup
+    send_keys(&mut ed, &[key('j'), key(' '), key('e')]).await;
+    assert!(ed.cursor_popup.is_none());
+    assert!(ed.status_message.contains("No diagnostics"));
+}
+
+#[tokio::test]
+async fn e2e_lsp_workspace_edit_multifile_and_utf16_and_code_action_menu() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("a.rs");
+    let f2 = dir.path().join("b.rs");
+    // Line 0 contains a 4-byte emoji (2 UTF-16 code units!) before `foo`
+    std::fs::write(&f1, "let s = \"🦀\"; let foo = 1;\n").unwrap();
+    std::fs::write(&f2, "fn use_foo() { foo }\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    let id1 = ed.open_path(&f1).await.unwrap();
+
+    // Compute UTF-16 column of `foo` in f1: `let s = "` (9) + `🦀` (2 UTF-16) + `"; let ` (7) = 18
+    let edit = vee_lsp::WorkspaceEdit {
+        file_edits: vec![
+            (
+                f1.clone(),
+                vec![vee_lsp::LspTextEdit {
+                    start_line: 0,
+                    start_col: 18,
+                    end_line: 0,
+                    end_col: 21,
+                    new_text: "bar".into(),
+                }],
+            ),
+            (
+                f2.clone(),
+                vec![vee_lsp::LspTextEdit {
+                    start_line: 0,
+                    start_col: 15,
+                    end_line: 0,
+                    end_col: 18,
+                    new_text: "bar".into(),
+                }],
+            ),
+        ],
+        resource_ops: Vec::new(),
+    };
+
+    let (files, edits) = ed.apply_workspace_edit(edit, "LSP rename");
+    assert_eq!((files, edits), (2, 2));
+    assert_eq!(ed.buffers[&id1].text(), "let s = \"🦀\"; let bar = 1;\n");
+
+    // Unopened file f2 was loaded as an undoable dirty buffer with the edit applied
+    let id2 = ed
+        .buffers
+        .iter()
+        .find_map(|(&id, b)| (b.kind.file_path() == Some(f2.as_path())).then_some(id))
+        .expect("f2 should be loaded into buffers");
+    assert_eq!(ed.buffers[&id2].text(), "fn use_foo() { bar }\n");
+    assert!(ed.buffers[&id2].dirty);
+
+    // Undo reverts f1 cleanly in 1 step
+    send_keys(&mut ed, &[key('u')]).await;
+    assert_eq!(ed.buffers[&id1].text(), "let s = \"🦀\"; let foo = 1;\n");
+
+    // Code action menu navigation (`j` + `<CR>`) applies selected extract action
+    ed.open_code_action_menu(
+        "LSP Extract".into(),
+        vec![
+            (
+                "rust".into(),
+                vee_lsp::CodeActionItem {
+                    title: "Extract variable".into(),
+                    kind: Some("refactor.extract".into()),
+                    is_preferred: false,
+                    edit: None,
+                    command: None,
+                    raw: serde_json::Value::Null,
+                },
+            ),
+            (
+                "rust".into(),
+                vee_lsp::CodeActionItem {
+                    title: "Extract into function".into(),
+                    kind: Some("refactor.extract".into()),
+                    is_preferred: true,
+                    edit: Some(vee_lsp::WorkspaceEdit {
+                        file_edits: vec![(
+                            f1.clone(),
+                            vec![vee_lsp::LspTextEdit {
+                                start_line: 0,
+                                start_col: 24,
+                                end_line: 0,
+                                end_col: 25,
+                                new_text: "compute()".into(),
+                            }],
+                        )],
+                        resource_ops: Vec::new(),
+                    }),
+                    command: None,
+                    raw: serde_json::Value::Null,
+                },
+            ),
+        ],
+    );
+    assert!(ed.code_action_menu.is_some());
+    send_keys(
+        &mut ed,
+        &[key('j'), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+    )
+    .await;
+    assert!(ed.code_action_menu.is_none());
+    assert!(ed.overlay.is_none());
+    assert_eq!(
+        ed.buffers[&id1].text(),
+        "let s = \"🦀\"; let foo = compute();\n"
+    );
+}
+
+#[tokio::test]
+async fn e2e_lsp_rename_uses_editable_floating_buffer_popup() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("rename.rs");
+    std::fs::write(&file, "let old_name = 1;\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    let orig_buf = ed.open_path(&file).await.unwrap();
+
+    // Open rename buffer popup pre-filled with a short symbol "x":
+    // top border must fit the full `Rename [focused]` title without truncating `focused`.
+    ed.open_lsp_rename_popup("x".into());
+    let mut surf = Surface::new(60, 14);
+    ed.render(&mut surf);
+    let rendered_rows: Vec<String> = (0..14)
+        .map(|y| (0..60).map(|x| surf.cell_at(x, y).unwrap().ch).collect())
+        .collect();
+    assert!(
+        rendered_rows.iter().any(|r| r.contains("Rename [focused]")),
+        "focused rename popup must display full `Rename [focused]` title, got:\n{}",
+        rendered_rows.join("\n")
+    );
+
+    // Open rename buffer popup pre-filled with "old_name"
+    ed.open_lsp_rename_popup("old_name".into());
+    assert_eq!(ed.mode, Mode::Insert);
+    let popup = ed
+        .cursor_popup
+        .as_ref()
+        .expect("rename popup should be open");
+    assert_eq!(popup.kind, CursorPopupKind::LspRename);
+    assert!(popup.focused);
+    assert_ne!(ed.active_buffer, orig_buf);
+    assert_eq!(ed.active().text(), "old_name");
+
+    // Type in Insert mode
+    send_keys(&mut ed, &[key('_'), key('v'), key('2')]).await;
+    assert_eq!(ed.active().text(), "old_name_v2");
+    assert_eq!(ed.buffers[&orig_buf].text(), "let old_name = 1;\n");
+
+    // `<Esc>` exits Insert -> Normal mode inside the rename buffer popup (does not cancel yet)
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    assert_eq!(ed.mode, Mode::Normal);
+    assert!(ed.cursor_popup.is_some());
+    assert_ne!(ed.active_buffer, orig_buf);
+
+    // Full Vim motions work inside the rename popup (`0` then `c$` -> "new_name")
+    send_keys(&mut ed, &[key('0'), key('c'), key('$')]).await;
+    for ch in "new_name".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    assert_eq!(ed.active().text(), "new_name");
+
+    // `<Esc>` to Normal then `<Esc>` again cancels and restores parent buffer
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    assert!(ed.cursor_popup.is_none());
+    assert_eq!(ed.active_buffer, orig_buf);
+    assert_eq!(ed.mode, Mode::Normal);
+
+    // Re-open and press `<CR>` in Insert mode -> confirms and dismisses popup cleanly
+    ed.open_lsp_rename_popup("old_name".into());
+    send_keys(
+        &mut ed,
+        &[key('2'), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+    )
+    .await;
+    assert!(ed.cursor_popup.is_none());
+    assert_eq!(ed.active_buffer, orig_buf);
+    assert_eq!(ed.mode, Mode::Normal);
+}
+
+#[tokio::test]
+async fn e2e_lsp_display_name_and_lsp_info_popup() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("index.html");
+    std::fs::write(&file, "<div>hello</div>\n").unwrap();
+
+    let toml_src = r#"
+hide_cmdline = true
+
+[[lsp.servers.html]]
+command = "vscode-html-language-server"
+args = ["--stdio"]
+display_name = "html-ls"
+
+[[lsp.servers.html]]
+command = "emmet-language-server"
+args = ["--stdio"]
+display_name = "emmet"
+"#;
+    let cfg = EditorConfig::from_toml_str(toml_src).unwrap();
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+    assert!(ed.config.hide_cmdline);
+
+    // Attach mock clients keyed by their resolved server ids (binary basenames).
+    let (ac_w, _as_r) = tokio::io::duplex(4096);
+    let (_as_w, ac_r) = tokio::io::duplex(4096);
+    let client_a = Arc::new(LspClient::from_streams_named(
+        "vscode-html-language-server",
+        "html",
+        ac_w,
+        ac_r,
+        ed.lsp_events_tx.clone(),
+    ));
+    let (bc_w, _bs_r) = tokio::io::duplex(4096);
+    let (_bs_w, bc_r) = tokio::io::duplex(4096);
+    let client_b = Arc::new(LspClient::from_streams_named(
+        "emmet-language-server",
+        "html",
+        bc_w,
+        bc_r,
+        ed.lsp_events_tx.clone(),
+    ));
+    ed.lsp_clients
+        .insert("vscode-html-language-server".into(), client_a);
+    ed.lsp_clients
+        .insert("emmet-language-server".into(), client_b);
+
+    // 1. Lualine renders custom display_names ("html-ls" and "emmet") instead of binary names.
+    let mut surface = Surface::new(100, 20);
+    let _ = ed.render(&mut surface);
+    let bottom_row: String = (0..100)
+        .map(|x| surface.cell_at(x, 19).unwrap().ch)
+        .collect();
+    assert!(
+        bottom_row.contains("html-ls") && bottom_row.contains("emmet"),
+        "expected custom display_name in lualine, got: {bottom_row:?}"
+    );
+    assert!(
+        !bottom_row.contains("vscode-html-language-server"),
+        "did not expect raw binary name in lualine, got: {bottom_row:?}"
+    );
+
+    // 2. `:lsp info` opens a visible centered popup even when `hide_cmdline = true`,
+    //    displaying custom display names, active state, and command paths.
+    ed.execute_ex_command("lsp info").await;
+    assert!(
+        matches!(ed.overlay, Some(Overlay::Popup { ref title, .. }) if title == "LSP Info"),
+        "expected LSP Info popup overlay, got: {:?}",
+        ed.overlay
+    );
+    let mut popup_surface = Surface::new(100, 20);
+    let _ = ed.render(&mut popup_surface);
+    let screen: String = (0..20)
+        .map(|y| {
+            (0..100)
+                .map(|x| popup_surface.cell_at(x, y).unwrap().ch)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        screen.contains("LSP Info"),
+        "popup title missing:\n{screen}"
+    );
+    assert!(screen.contains("html-ls"), "html-ls missing:\n{screen}");
+    assert!(screen.contains("emmet"), "emmet missing:\n{screen}");
+    assert!(
+        screen.contains("[active]"),
+        "active status missing:\n{screen}"
+    );
+    assert!(
+        screen.contains("vscode-html-language-server"),
+        "command path missing:\n{screen}"
+    );
+
+    // 3. Pressing `q` dismisses the `:lsp info` popup.
+    send_keys(&mut ed, &[key('q')]).await;
+    assert!(ed.overlay.is_none());
+
+    // 4. Re-opening `:lsp info` and dismissing with `Esc` also works.
+    ed.execute_ex_command("lsp info").await;
+    assert!(matches!(ed.overlay, Some(Overlay::Popup { ref title, .. }) if title == "LSP Info"));
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    assert!(ed.overlay.is_none());
+
+    // 5. `:lsp restart` reports custom display_names in status_message.
+    ed.execute_ex_command("lsp restart").await;
+    assert!(
+        ed.status_message.contains("html-ls") && ed.status_message.contains("emmet"),
+        "expected display names in restart message, got: {}",
+        ed.status_message
+    );
+}
+
+#[test]
+fn lsp_language_id_maps_react_and_shell_languages() {
+    assert_eq!(
+        lsp_language_id(Some("tsx"), Path::new("App.tsx")),
+        "typescriptreact"
+    );
+    assert_eq!(
+        lsp_language_id(Some("jsx"), Path::new("App.jsx")),
+        "javascriptreact"
+    );
+    assert_eq!(
+        lsp_language_id(Some("javascript"), Path::new("App.jsx")),
+        "javascriptreact"
+    );
+    assert_eq!(
+        lsp_language_id(Some("typescript"), Path::new("index.ts")),
+        "typescript"
+    );
+    assert_eq!(
+        lsp_language_id(Some("bash"), Path::new("run.sh")),
+        "shellscript"
+    );
+    assert_eq!(lsp_language_id(Some("rust"), Path::new("main.rs")), "rust");
+    assert_eq!(lsp_language_id(None, Path::new("notes")), "plaintext");
+}
+
+#[tokio::test]
+async fn lsp_pull_diagnostics_populate_buffer_and_external_format_error_skips_lsp_fallback() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ts_path = dir.path().join("broken.ts");
+    let original = "const x: number = \"hello\";\nfunction foo( { broken\n";
+    std::fs::write(&ts_path, original).unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(16384);
+    let (c_read, c_write) = tokio::io::split(client_io);
+    let (s_read, mut s_write) = tokio::io::split(server_io);
+
+    let format_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let format_called_srv = format_called.clone();
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(s_read);
+        loop {
+            let mut header = String::new();
+            let mut len = None;
+            loop {
+                header.clear();
+                let n = reader.read_line(&mut header).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let t = header.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(rest) = t.strip_prefix("Content-Length:") {
+                    len = rest.trim().parse::<usize>().ok();
+                }
+            }
+            let Some(n) = len else {
+                return;
+            };
+            let mut body = vec![0u8; n];
+            if reader.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let msg: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").and_then(|v| v.as_i64());
+            match method {
+                "initialize" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "capabilities": {
+                                "documentFormattingProvider": true,
+                                "diagnosticProvider": {
+                                    "identifier": "typescript",
+                                    "interFileDependencies": true,
+                                    "workspaceDiagnostics": false
+                                }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    let _ = s_write.write_all(framed.as_bytes()).await;
+                }
+                "textDocument/diagnostic" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "kind": "full",
+                            "items": [{
+                                "range": {
+                                    "start": { "line": 0, "character": 6 },
+                                    "end": { "line": 0, "character": 7 }
+                                },
+                                "severity": 1,
+                                "code": 2322,
+                                "source": "ts",
+                                "message": "Type 'string' is not assignable to type 'number'."
+                            }]
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    let _ = s_write.write_all(framed.as_bytes()).await;
+                }
+                "textDocument/formatting" => {
+                    format_called_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": [{
+                            "range": {
+                                "start": { "line": 0, "character": 0 },
+                                "end": { "line": 2, "character": 0 }
+                            },
+                            "newText": "MANGLED_BY_LSP\n"
+                        }]
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    let _ = s_write.write_all(framed.as_bytes()).await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.format.enabled = true;
+    cfg.format.lsp_fallback = true;
+    // Configure an external formatter that exits non-zero (simulating oxfmt syntax error)
+    cfg.format.formatters.insert(
+        "typescript".to_string(),
+        crate::config::FormatterEntryConfig {
+            command: "false".to_string(),
+            args: Vec::new(),
+            enabled: true,
+            on_save: Some(true),
+            timeout_ms: Some(2000),
+        },
+    );
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&ts_path).await.unwrap();
+
+    let client = Arc::new(LspClient::from_streams_named(
+        "tsc",
+        "typescript",
+        c_write,
+        c_read,
+        ed.lsp_events_tx.clone(),
+    ));
+    client.initialize(dir.path()).await.unwrap();
+    assert!(client.supports_pull_diagnostics());
+    assert!(client.supports_formatting());
+
+    // Deliver ClientReady and poll until pull diagnostics arrive
+    let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+        server: "tsc".to_string(),
+        language: "typescript".to_string(),
+        client,
+    });
+    for _ in 0..40 {
+        ed.poll_lsp_events();
+        if !ed.active().diagnostics.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert_eq!(ed.active().diagnostics.len(), 1);
+    assert_eq!(ed.active().diagnostics[0].code.as_deref(), Some("2322"));
+
+    // Run format: external formatter (`false`) fails, must NOT fall back to LSP formatting!
+    assert!(ed.format_active_buffer(false).await);
+    for _ in 0..40 {
+        ed.poll_lsp_events();
+        if !ed.format_in_flight.contains_key(&ed.active_buffer) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        !format_called.load(std::sync::atomic::Ordering::SeqCst),
+        "must not fall back to LSP formatting when configured external formatter fails"
+    );
+    assert_eq!(ed.active().text(), original);
+}
