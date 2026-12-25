@@ -454,6 +454,51 @@ fn parse_concealed_id_prefix(line: &str) -> Option<(usize, usize)> {
     Some((id, 1 + id_str.len() + 1))
 }
 
+/// Controls whether diagnostic source names are shown in inline virtual text
+/// (maps Neovim's `vim.diagnostic.config({ virtual_text = { source = ... } })`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VirtualTextSource {
+    /// Never include diagnostic source (default).
+    #[default]
+    Never,
+    /// Always include diagnostic source when present (e.g. `source: message`).
+    Always,
+    /// Include diagnostic source only when the buffer has diagnostics from multiple sources.
+    IfMany,
+}
+
+/// Inline diagnostic virtual text options, mapping Neovim's
+/// `vim.diagnostic.config({ virtual_text = ... })`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualTextOptions {
+    /// Master toggle for inline virtual diagnostic text.
+    pub enabled: bool,
+    /// Only render virtual text on the cursor's current line (`virtual_text = { current_line = true }`).
+    pub current_line: bool,
+    /// Prefix glyph/string drawn before the diagnostic message (Neovim default `"■"`).
+    pub prefix: String,
+    /// Number of spaces inserted between end-of-line text and virtual text.
+    pub spacing: usize,
+    /// Optional minimum severity threshold (`Error < Warning < Info < Hint`).
+    /// When `Some(min)`, only diagnostics with `severity <= min` are displayed.
+    pub min_severity: Option<DiagnosticSeverity>,
+    /// Whether to prepend the diagnostic's `source` label to the message.
+    pub source: VirtualTextSource,
+}
+
+impl Default for VirtualTextOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            current_line: false,
+            prefix: "■".to_string(),
+            spacing: 2,
+            min_severity: None,
+            source: VirtualTextSource::Never,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ViewportOptions {
     pub show_line_numbers: bool,
@@ -462,6 +507,7 @@ pub struct ViewportOptions {
     pub nerd_font: bool,
     pub list_chars: ListCharsOptions,
     pub indent_guides: IndentGuidesOptions,
+    pub virtual_text: VirtualTextOptions,
     pub mode_name: String,
     pub is_visual: bool,
     pub is_visual_line: bool,
@@ -496,6 +542,7 @@ impl Default for ViewportOptions {
             nerd_font: true,
             list_chars: ListCharsOptions::default(),
             indent_guides: IndentGuidesOptions::default(),
+            virtual_text: VirtualTextOptions::default(),
             mode_name: "NORMAL".to_string(),
             is_visual: false,
             is_visual_line: false,
@@ -1421,17 +1468,63 @@ pub fn render_buffer_in_rect(
             }
 
             // Inline virtual diagnostic text at end of line
-            if !buf.diagnostics.is_empty() {
-                if let Some(diag) = buf.diagnostics.iter().find(|d| d.line == line_idx) {
-                    if x + 4 < w {
+            if opts.virtual_text.enabled
+                && !buf.diagnostics.is_empty()
+                && (!opts.virtual_text.current_line || (is_focused && line_idx == primary_line))
+            {
+                let diag = buf
+                    .diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.line == line_idx
+                            && opts
+                                .virtual_text
+                                .min_severity
+                                .is_none_or(|min| d.severity <= min)
+                    })
+                    .min_by_key(|d| d.severity);
+                if let Some(diag) = diag {
+                    let start_x = x.saturating_add(1);
+                    if start_x.saturating_add(3) < w {
                         let st = match diag.severity {
                             DiagnosticSeverity::Error => theme.diag_error,
                             DiagnosticSeverity::Warning => theme.diag_warn,
                             DiagnosticSeverity::Info => theme.diag_info,
                             DiagnosticSeverity::Hint => theme.diag_hint,
                         };
-                        let msg = format!("  ■ {}", diag.message);
-                        surface.put_str(ox + x + 1, y, &msg, st, max_x);
+                        let show_source = match opts.virtual_text.source {
+                            VirtualTextSource::Never => false,
+                            VirtualTextSource::Always => true,
+                            VirtualTextSource::IfMany => {
+                                let mut first_src: Option<&str> = None;
+                                buf.diagnostics.iter().any(|d| {
+                                    if let Some(src) = d.source.as_deref() {
+                                        if let Some(first) = first_src {
+                                            first != src
+                                        } else {
+                                            first_src = Some(src);
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                })
+                            }
+                        };
+                        let spacing = " ".repeat(opts.virtual_text.spacing);
+                        let prefix = if opts.virtual_text.prefix.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} ", opts.virtual_text.prefix)
+                        };
+                        let msg = if show_source
+                            && let Some(src) = diag.source.as_deref().filter(|s| !s.is_empty())
+                        {
+                            format!("{spacing}{prefix}{src}: {}", diag.message)
+                        } else {
+                            format!("{spacing}{prefix}{}", diag.message)
+                        };
+                        surface.put_str(ox + start_x, y, &msg, st, max_x);
                     }
                 }
             }
@@ -4983,5 +5076,79 @@ mod tests {
             top_thumbs[0].1,
             bot_thumbs[0]
         );
+    }
+
+    #[test]
+    fn virtual_text_respects_enabled_current_line_severity_and_source() {
+        use vee_core::{Buffer, BufferId, BufferKind, Diagnostic, DiagnosticSeverity};
+
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Scratch("test".into()),
+            "line zero\nline one\nline two\n",
+        );
+        buf.diagnostics = vec![
+            Diagnostic {
+                line: 0,
+                col: 0,
+                end_line: 0,
+                end_col: 4,
+                severity: DiagnosticSeverity::Info,
+                message: "spell issue".into(),
+                source: Some("vee-spell".into()),
+                code: None,
+            },
+            Diagnostic {
+                line: 1,
+                col: 0,
+                end_line: 1,
+                end_col: 4,
+                severity: DiagnosticSeverity::Error,
+                message: "type error".into(),
+                source: Some("rust-analyzer".into()),
+                code: None,
+            },
+        ];
+        // Cursor is on line 0.
+        let theme = Theme::gruvbox();
+        let row_text = |surface: &Surface, y: u16| -> String {
+            (0..surface.width)
+                .map(|x| surface.cell_at(x, y).map_or(' ', |c| c.ch))
+                .collect()
+        };
+
+        // 1. Default: both lines show virtual text.
+        let mut s = Surface::new(80, 6);
+        let opts = ViewportOptions::default();
+        render_buffer(&mut s, &buf, &theme, &opts);
+        assert!(row_text(&s, 0).contains("■ spell issue"));
+        assert!(row_text(&s, 1).contains("■ type error"));
+
+        // 2. `current_line = true`: only cursor line (line 0) shows virtual text.
+        let mut s_cur = Surface::new(80, 6);
+        let mut opts_cur = ViewportOptions::default();
+        opts_cur.virtual_text.current_line = true;
+        render_buffer(&mut s_cur, &buf, &theme, &opts_cur);
+        assert!(row_text(&s_cur, 0).contains("■ spell issue"));
+        assert!(!row_text(&s_cur, 1).contains("type error"));
+
+        // 3. `enabled = false`: no virtual text on either line.
+        let mut s_off = Surface::new(80, 6);
+        let mut opts_off = ViewportOptions::default();
+        opts_off.virtual_text.enabled = false;
+        render_buffer(&mut s_off, &buf, &theme, &opts_off);
+        assert!(!row_text(&s_off, 0).contains("spell issue"));
+        assert!(!row_text(&s_off, 1).contains("type error"));
+
+        // 4. `min_severity = Warning` + `source = IfMany` + custom prefix:
+        //    hides Info on line 0, shows Error with source on line 1.
+        let mut s_sev = Surface::new(80, 6);
+        let mut opts_sev = ViewportOptions::default();
+        opts_sev.virtual_text.min_severity = Some(DiagnosticSeverity::Warning);
+        opts_sev.virtual_text.source = VirtualTextSource::IfMany;
+        opts_sev.virtual_text.prefix = "●".into();
+        render_buffer(&mut s_sev, &buf, &theme, &opts_sev);
+        assert!(!row_text(&s_sev, 0).contains("spell issue"));
+        assert!(row_text(&s_sev, 1).contains("● rust-analyzer: type error"));
     }
 }

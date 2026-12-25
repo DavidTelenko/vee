@@ -3457,16 +3457,20 @@ impl Editor {
         let Some(buf) = self.buffers.get(&id) else {
             return Vec::new();
         };
-        if buf.kind.file_path().is_none() {
+        let Some(file_path) = buf.kind.file_path() else {
             return Vec::new();
-        }
+        };
         let mut servers = self
             .config
             .lsp
             .resolve_servers_for_buffer(buf.language.as_deref(), &self.languages);
         let spell_exe =
             resolve_restart_exe(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vee")));
-        if let Some(mut spell_srv) = self.config.spell.resolved_lsp_server(spell_exe)
+        if self.config.spell.should_attach_to_buffer(
+            file_path,
+            buf.language.as_deref(),
+            &self.workspace_root,
+        ) && let Some(mut spell_srv) = self.config.spell.resolved_lsp_server(spell_exe)
             && !servers.iter().any(|s| s.id == spell_srv.id)
         {
             spell_srv.args.push("--log-level".to_string());
@@ -17030,6 +17034,7 @@ impl Editor {
             nerd_font: self.config.nerd_font,
             list_chars: self.config.listchars.to_options(),
             indent_guides: self.config.indent.to_options(self.config.tab_size),
+            virtual_text: self.config.virtual_text.to_options(),
             mode_name: self.mode.label().to_string(),
             is_visual: matches!(
                 self.mode,

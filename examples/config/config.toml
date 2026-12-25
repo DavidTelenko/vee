@@ -41,6 +41,16 @@ ignorecase = true                 # case-insensitive search (`/` and `?`)
 smartcase = true                  # case-sensitive when pattern contains uppercase
 center_on_half_page_scroll = true # center cursor (`zz`) on half_page_up / half_page_down
 
+# Inline diagnostic virtual text (maps Neovim `vim.diagnostic.config({ virtual_text = ... })`)
+# Also supports shorthand `virtual_text = false` / `virtual_text = true` under `[editor]`.
+[editor.virtual_text]
+enabled = true
+current_line = false # set true to show virtual text only on the cursor's current line
+prefix = "■"
+spacing = 2
+# severity = "warning"            # optional minimum severity: "error" | "warn" | "info" | "hint"
+# source = "if_many"              # false | true | "never" | "always" | "if_many"
+
 # Per-mode terminal cursor shapes:
 # "block" | "bar" | "underline" | "blinking_block" | "blinking_bar" | "blinking_underline"
 [cursor]

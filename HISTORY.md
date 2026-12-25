@@ -104,11 +104,6 @@
 - [x] feat: support `display_name` in `lsp.toml` and fix `:LspInfo` (`:lsp info`) to render a floating popup overlay.
 - [x] fix(lsp): tsc does not work properly, ensure LSP works for all supported languages. The errors are not reported for tsc, and instead when I hit save with autoformat and blatant issue it reformats the whole file incorrectly.
 
-## Spell checker
-
-- [x] feat(spell): implement simple cspell-like lsp server for vee. Piggyback off of cspell dictionaries, same exact mechanism as for treesitter (`:spell install/uninstall` with selection of languages right away) with ability to override the directory in config. Make this into it's own crate in the project `vee-spell`.
-- [x] fix(spell): fall back to uncompressed `.trie`/`.txt` files when `.gz` returns 404 on `:spell install`, resolve uncompressed files in `cspell-ext.json` discovery, avoid partial installs on error, and fix fallback catalog names.
-
 ## Treesitter
 
 - [x] Add treesitter queries as submodule from nvim-treesitter. https://github.com/nvim-treesitter/nvim-treesitter/tree/main/runtime/queries.
@@ -186,8 +181,11 @@
 
 ## Spell
 
+- [x] feat(spell): implement simple cspell-like lsp server for vee. Piggyback off of cspell dictionaries, same exact mechanism as for treesitter (`:spell install/uninstall` with selection of languages right away) with ability to override the directory in config. Make this into it's own crate in the project `vee-spell`.
+- [x] fix(spell): fall back to uncompressed `.trie`/`.txt` files when `.gz` returns 404 on `:spell install`, resolve uncompressed files in `cspell-ext.json` discovery, avoid partial installs on error, and fix fallback catalog names.
 - [x] feat(spell): implement CSpell high-impact parity (JSONC support, whole-word-first lookup, built-in & language-aware noise filters, random-string heuristic, file-wide inline directives, `:spell install default` bundle) and `cspell.json` / `cspell-ext.json` config parity (`dictionaries` enable/disable, `ignorePaths`, `ignoreRegExpList`, `patterns`, `languageSettings`, `minWordLength`, default lockfile/minified skipping, and per-file problem caps).
 - [x] fix(spell): next diagnostic does not correctly work, it skips words on the way forward and backward.
 - [x] feat(spell,cmp): implement autocompletion target for spell checker with top N (configurable) words by default.
 - [x] feat(spell): Install "starter-pack" default dictionaries when launching editor without it.
 - [x] fix(spell): fall back to `cspell-tools.config.yaml` / `src/` word lists when installing dictionaries without committed `.txt.gz`/`.txt` artifacts (e.g. `filetypes`, `sql`).
+- [x] feat(spell,ui): add `require_root_markers`, `root_markers`, and `always_enabled_filetypes` options to `[spell]`, and add Neovim-compatible `virtual_text` diagnostic options (`enabled`, `current_line`, `prefix`, `spacing`, `severity`, `source`) to `[editor.virtual_text]` / `[virtual_text]`.

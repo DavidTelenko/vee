@@ -3,10 +3,11 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use vee_core::DiagnosticSeverity;
 use vee_format::FormatterSpec;
 use vee_ui::{
     BorderStyle, FinderLayout, IndentGuidesOptions, ListCharsOptions, LualineOptions,
-    PreviewPosition, PromptPosition, ResultsOrder, Theme,
+    PreviewPosition, PromptPosition, ResultsOrder, Theme, VirtualTextOptions, VirtualTextSource,
 };
 
 use crate::keymap::KeysConfig;
@@ -361,6 +362,175 @@ struct EditorOverrides {
     ignorecase: Option<bool>,
     smartcase: Option<bool>,
     center_on_half_page_scroll: Option<bool>,
+    virtual_text: Option<VirtualTextConfig>,
+}
+
+/// Diagnostic source display mode in inline virtual text
+/// (maps Neovim's `virtual_text.source = false | true | "if_many"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualTextSourceConfig {
+    #[default]
+    Never,
+    Always,
+    IfMany,
+}
+
+impl<'de> Deserialize<'de> for VirtualTextSourceConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawSource {
+            Bool(bool),
+            Str(String),
+        }
+
+        match RawSource::deserialize(deserializer)? {
+            RawSource::Bool(false) => Ok(Self::Never),
+            RawSource::Bool(true) => Ok(Self::Always),
+            RawSource::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "never" | "false" | "off" | "none" => Ok(Self::Never),
+                "always" | "true" | "on" => Ok(Self::Always),
+                "if_many" | "ifmany" => Ok(Self::IfMany),
+                other => Err(serde::de::Error::custom(format!(
+                    "invalid virtual_text.source '{other}' (expected false, true, \"never\", \"always\", or \"if_many\")"
+                ))),
+            },
+        }
+    }
+}
+
+impl VirtualTextSourceConfig {
+    pub fn to_ui(self) -> VirtualTextSource {
+        match self {
+            Self::Never => VirtualTextSource::Never,
+            Self::Always => VirtualTextSource::Always,
+            Self::IfMany => VirtualTextSource::IfMany,
+        }
+    }
+}
+
+/// Inline diagnostic virtual text configuration (`virtual_text` under `[editor]` or `[virtual_text]`),
+/// mapping Neovim's `vim.diagnostic.config({ virtual_text = ... })`.
+///
+/// Accepts either a boolean (`virtual_text = false` / `true`) or a table:
+/// ```toml
+/// [editor.virtual_text]
+/// enabled = true
+/// current_line = true
+/// prefix = "■"
+/// spacing = 2
+/// # severity = "warning" # optional minimum severity: "error" | "warn" | "info" | "hint"
+/// # source = "if_many"   # false | true | "never" | "always" | "if_many"
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VirtualTextConfig {
+    /// Master toggle for inline virtual diagnostic text (default `true`).
+    pub enabled: bool,
+    /// Only show virtual text on the cursor's current line (`virtual_text = { current_line = true }`).
+    pub current_line: bool,
+    /// Prefix glyph/string drawn before the diagnostic message (default `"■"`).
+    pub prefix: String,
+    /// Number of spaces inserted between end-of-line text and virtual text (default `2`).
+    pub spacing: usize,
+    /// Optional minimum severity to display (`"error"` | `"warn"` | `"warning"` | `"info"` | `"hint"`).
+    pub severity: Option<String>,
+    /// Whether to include the diagnostic source label (`false` | `true` | `"never"` | `"always"` | `"if_many"`).
+    pub source: VirtualTextSourceConfig,
+}
+
+impl Default for VirtualTextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            current_line: false,
+            prefix: "■".to_string(),
+            spacing: 2,
+            severity: None,
+            source: VirtualTextSourceConfig::Never,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for VirtualTextConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct RawVirtualTextTable {
+            enabled: bool,
+            current_line: bool,
+            prefix: String,
+            spacing: usize,
+            severity: Option<String>,
+            source: VirtualTextSourceConfig,
+        }
+
+        impl Default for RawVirtualTextTable {
+            fn default() -> Self {
+                let d = VirtualTextConfig::default();
+                Self {
+                    enabled: d.enabled,
+                    current_line: d.current_line,
+                    prefix: d.prefix,
+                    spacing: d.spacing,
+                    severity: d.severity,
+                    source: d.source,
+                }
+            }
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawVirtualText {
+            Bool(bool),
+            Table(RawVirtualTextTable),
+        }
+
+        match RawVirtualText::deserialize(deserializer)? {
+            RawVirtualText::Bool(enabled) => Ok(Self {
+                enabled,
+                ..Self::default()
+            }),
+            RawVirtualText::Table(t) => Ok(Self {
+                enabled: t.enabled,
+                current_line: t.current_line,
+                prefix: t.prefix,
+                spacing: t.spacing,
+                severity: t.severity,
+                source: t.source,
+            }),
+        }
+    }
+}
+
+impl VirtualTextConfig {
+    pub fn parsed_min_severity(&self) -> Option<DiagnosticSeverity> {
+        let raw = self.severity.as_deref()?.trim().to_ascii_lowercase();
+        match raw.as_str() {
+            "error" | "err" | "e" => Some(DiagnosticSeverity::Error),
+            "warn" | "warning" | "w" => Some(DiagnosticSeverity::Warning),
+            "info" | "information" | "i" => Some(DiagnosticSeverity::Info),
+            "hint" | "h" => Some(DiagnosticSeverity::Hint),
+            _ => None,
+        }
+    }
+
+    pub fn to_options(&self) -> VirtualTextOptions {
+        VirtualTextOptions {
+            enabled: self.enabled,
+            current_line: self.current_line,
+            prefix: self.prefix.clone(),
+            spacing: self.spacing,
+            min_severity: self.parsed_min_severity(),
+            source: self.source.to_ui(),
+        }
+    }
 }
 
 /// Invisible whitespace symbol configuration (`[listchars]` in `config.toml`),
@@ -559,12 +729,39 @@ impl TreeSitterConfig {
     }
 }
 
+/// Default CSpell configuration filenames used as root markers (matching Neovim's `helpers/root_markers.lua`).
+pub const DEFAULT_CSPELL_ROOT_MARKERS: &[&str] = &[
+    ".cSpell.json",
+    ".cspell.json",
+    ".cspell.yaml",
+    ".cspell.yml",
+    "cSpell.json",
+    "cspell.config.cjs",
+    "cspell.config.js",
+    "cspell.config.json",
+    "cspell.config.mjs",
+    "cspell.config.toml",
+    "cspell.config.yaml",
+    "cspell.config.yml",
+    "cspell.json",
+    "cspell.yaml",
+    "cspell.yml",
+];
+
 /// CSpell-compatible spell checker configuration (`[spell]` in `config.toml` or `config/spell.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpellConfig {
     /// Master switch for the built-in `vee-spell` LSP server (default `true`).
     pub enabled: bool,
+    /// Only attach `vee-spell` when a CSpell root marker exists in the buffer or workspace
+    /// ancestor directories (matching Neovim's `h.require_config 'cspell'`). Default `false`.
+    pub require_root_markers: bool,
+    /// Root marker filenames searched when `require_root_markers = true`.
+    pub root_markers: Vec<String>,
+    /// Filetypes/languages that always attach `vee-spell` even when `require_root_markers = true`
+    /// and no root marker is present (e.g. `["markdown"]`).
+    pub always_enabled_filetypes: Vec<String>,
     /// Automatically install missing starter-pack dictionaries (`en_US`, `software-terms`,
     /// `companies`, `filetypes`) in the background when launching `vee` (default `true`).
     pub auto_install_starter_pack: bool,
@@ -591,6 +788,12 @@ impl Default for SpellConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            require_root_markers: false,
+            root_markers: DEFAULT_CSPELL_ROOT_MARKERS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            always_enabled_filetypes: Vec::new(),
             auto_install_starter_pack: true,
             dict_dir: None,
             dict_dirs: Vec::new(),
@@ -654,6 +857,53 @@ impl SpellConfig {
         vee_spell::missing_dictionaries(&desired, &self.effective_search_dirs())
     }
 
+    /// Returns `true` if any configured root marker exists in `file_path`'s parent directory
+    /// ancestors or `workspace_root`'s ancestors.
+    pub fn has_root_marker(&self, file_path: &Path, workspace_root: &Path) -> bool {
+        if self.root_markers.is_empty() {
+            return false;
+        }
+        let check_ancestors = |start: &Path| {
+            for dir in start.ancestors() {
+                if self.root_markers.iter().any(|m| dir.join(m).exists()) {
+                    return true;
+                }
+            }
+            false
+        };
+        if let Some(parent) = file_path.parent()
+            && !parent.as_os_str().is_empty()
+            && check_ancestors(parent)
+        {
+            return true;
+        }
+        check_ancestors(workspace_root)
+    }
+
+    /// Returns whether `vee-spell` should attach to a buffer at `file_path` with `language`.
+    pub fn should_attach_to_buffer(
+        &self,
+        file_path: &Path,
+        language: Option<&str>,
+        workspace_root: &Path,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if !self.require_root_markers {
+            return true;
+        }
+        if let Some(lang) = language
+            && self
+                .always_enabled_filetypes
+                .iter()
+                .any(|ft| ft.eq_ignore_ascii_case(lang))
+        {
+            return true;
+        }
+        self.has_root_marker(file_path, workspace_root)
+    }
+
     /// Builds a `ResolvedLspServer` for the built-in `vee-spell` LSP when enabled and at least one
     /// dictionary is installed in `effective_search_dirs()`.
     pub fn resolved_lsp_server(&self, exe: PathBuf) -> Option<ResolvedLspServer> {
@@ -679,7 +929,7 @@ impl SpellConfig {
             command: exe,
             display_name: "vee-spell".to_string(),
             args,
-            root_markers: vec!["cspell.json".to_string(), ".cspell.json".to_string()],
+            root_markers: self.root_markers.clone(),
         })
     }
 }
@@ -1406,6 +1656,9 @@ pub struct EditorConfig {
     pub smartcase: bool,
     /// Center cursor vertically (`zz`) after `half_page_up` / `half_page_down`.
     pub center_on_half_page_scroll: bool,
+    /// Inline diagnostic virtual text settings (`virtual_text` / `[editor.virtual_text]` / `[virtual_text]`).
+    #[serde(default)]
+    pub virtual_text: VirtualTextConfig,
     /// Optional Helix-style `[editor]` table (overrides top-level fields if present).
     #[serde(default, skip_serializing)]
     editor: Option<EditorOverrides>,
@@ -1795,6 +2048,7 @@ impl Default for EditorConfig {
             ignorecase: true,
             smartcase: true,
             center_on_half_page_scroll: true,
+            virtual_text: VirtualTextConfig::default(),
             editor: None,
             keys: KeysConfig::default(),
             finder: FinderConfig::default(),
@@ -1884,6 +2138,9 @@ impl EditorConfig {
             }
             if let Some(v) = ov.center_on_half_page_scroll {
                 self.center_on_half_page_scroll = v;
+            }
+            if let Some(v) = ov.virtual_text {
+                self.virtual_text = v;
             }
         }
     }
@@ -2848,5 +3105,82 @@ level = "super-verbose"
             let pcfg = EditorConfig::from_file(&personal).expect("personal config must parse");
             assert_eq!(pcfg.log.parse_level(), (vee_core::LogLevel::Warn, true));
         }
+    }
+
+    #[test]
+    fn spell_config_root_marker_gating_and_always_enabled_filetypes() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("src").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let rs_file = nested.join("main.rs");
+        let md_file = nested.join("README.md");
+        std::fs::write(&rs_file, "fn main() {}\n").unwrap();
+        std::fs::write(&md_file, "# Hello\n").unwrap();
+
+        // Default (`require_root_markers = false`) attaches to any file.
+        let mut spell = SpellConfig::default();
+        assert!(!spell.require_root_markers);
+        assert!(spell.should_attach_to_buffer(&rs_file, Some("rust"), dir.path()));
+
+        // With `require_root_markers = true` and no marker present, rust does not attach,
+        // but `always_enabled_filetypes` (markdown) still attaches.
+        spell.require_root_markers = true;
+        spell.always_enabled_filetypes = vec!["markdown".to_string()];
+        assert!(!spell.should_attach_to_buffer(&rs_file, Some("rust"), dir.path()));
+        assert!(spell.should_attach_to_buffer(&md_file, Some("markdown"), dir.path()));
+
+        // Adding a `.cspell.yaml` root marker in an ancestor enables attachment for rust too.
+        std::fs::write(dir.path().join(".cspell.yaml"), "version: \"0.2\"\n").unwrap();
+        assert!(spell.should_attach_to_buffer(&rs_file, Some("rust"), dir.path()));
+
+        // Master `enabled = false` always disables attachment.
+        spell.enabled = false;
+        assert!(!spell.should_attach_to_buffer(&rs_file, Some("rust"), dir.path()));
+        assert!(!spell.should_attach_to_buffer(&md_file, Some("markdown"), dir.path()));
+    }
+
+    #[test]
+    fn virtual_text_config_parses_bool_and_table_forms() {
+        let off = EditorConfig::from_toml_str(
+            r#"
+[editor]
+virtual_text = false
+"#,
+        )
+        .unwrap();
+        assert!(!off.virtual_text.enabled);
+
+        let table = EditorConfig::from_toml_str(
+            r#"
+[editor.virtual_text]
+current_line = true
+prefix = "●"
+spacing = 4
+severity = "warning"
+source = "if_many"
+"#,
+        )
+        .unwrap();
+        let opts = table.virtual_text.to_options();
+        assert!(opts.enabled);
+        assert!(opts.current_line);
+        assert_eq!(opts.prefix, "●");
+        assert_eq!(opts.spacing, 4);
+        assert_eq!(opts.min_severity, Some(DiagnosticSeverity::Warning));
+        assert_eq!(opts.source, VirtualTextSource::IfMany);
+
+        let top_level = EditorConfig::from_toml_str(
+            r#"
+[virtual_text]
+current_line = true
+source = true
+"#,
+        )
+        .unwrap();
+        assert!(top_level.virtual_text.current_line);
+        assert_eq!(
+            top_level.virtual_text.to_options().source,
+            VirtualTextSource::Always
+        );
     }
 }
