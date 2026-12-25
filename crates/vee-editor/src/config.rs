@@ -2245,33 +2245,123 @@ enabled = false
         assert_eq!(go.display_name, "gopls");
     }
 
+    fn assert_all_keymaps_valid(table: &toml::Table, leader: char, context: &str) {
+        for (k, v) in table {
+            crate::keymap::parse_key_sequence(k, leader)
+                .unwrap_or_else(|e| panic!("invalid key sequence '{k}' in {context}: {e}"));
+            match v {
+                toml::Value::Table(sub)
+                    if crate::keymap::KeyAction::from_toml_value(v).is_err() =>
+                {
+                    assert_all_keymaps_valid(sub, leader, &format!("{context}.{k}"));
+                }
+                other => {
+                    crate::keymap::KeyAction::from_toml_value(other).unwrap_or_else(|e| {
+                        panic!("invalid keymap action for '{k}' in {context}: {e}")
+                    });
+                }
+            }
+        }
+    }
+
     #[test]
     fn runtime_config_toml_parses_cleanly() {
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/config/config.toml");
+        let example_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/config");
+        let path = example_root.join("config.toml");
         let cfg = EditorConfig::from_file(&path).expect("examples/config/config.toml must parse");
+        let defaults = EditorConfig::default();
+
+        // Drop-in defaults: no machine-specific or Neovim/Mason paths configured
         assert!(cfg.lsp.enabled);
-        assert!(
-            cfg.lsp
-                .bin_dirs
-                .iter()
-                .any(|p| p == Path::new("%LOCALAPPDATA%/nvim-data/mason/bin"))
-        );
-        assert!(cfg.lsp.servers.contains_key("rust"));
-        assert!(cfg.lsp.servers.contains_key("lua"));
+        assert!(cfg.lsp.bin_dirs.is_empty());
         assert!(cfg.format.enabled);
         assert!(cfg.format.on_save);
-        assert!(
-            cfg.format
-                .bin_dirs
-                .iter()
-                .any(|p| p == Path::new("%LOCALAPPDATA%/nvim-data/mason/bin"))
-        );
-        assert!(cfg.format.formatters.contains_key("rust"));
-        assert!(cfg.format.formatters.contains_key("lua"));
+        assert!(cfg.format.bin_dirs.is_empty());
         assert!(cfg.treesitter.languages.is_empty());
+        assert!(cfg.treesitter.parser_dirs.is_empty());
+        assert!(cfg.treesitter.query_dirs.is_empty());
+        assert!(cfg.spell.enabled);
+        assert!(cfg.spell.auto_install_starter_pack);
+        assert!(cfg.spell.languages.is_empty());
+        assert!(cfg.spell.dict_dir.is_none());
+        assert!(cfg.spell.dict_dirs.is_empty());
+        assert!(cfg.undodir.is_none());
+        assert!(cfg.grapple.save_path.is_none());
+        assert!(cfg.log.file.is_none());
+
+        // Core defaults stay actualized with EditorConfig::default()
+        assert_eq!(cfg.theme, defaults.theme);
+        assert_eq!(cfg.relative_line_numbers, defaults.relative_line_numbers);
+        assert_eq!(
+            cfg.cmdline_completion_delay_ms,
+            defaults.cmdline_completion_delay_ms
+        );
+        assert_eq!(cfg.auto_save, defaults.auto_save);
+        assert_eq!(cfg.log, defaults.log);
+        assert_eq!(cfg.cmp, defaults.cmp);
+        assert_eq!(cfg.autopairs, defaults.autopairs);
+        assert_eq!(cfg.autotag, defaults.autotag);
+        assert_eq!(cfg.indent, defaults.indent);
         assert!(cfg.surround.char_aliases().contains_key(&'j'));
+
+        // All built-in default LSP servers and formatters are represented in example config
+        for lang in LspConfig::default_servers().keys() {
+            assert!(
+                cfg.lsp.servers.contains_key(lang),
+                "examples/config/config/lsp.toml missing default server for '{lang}'"
+            );
+        }
+        for lang in FormatConfig::default_formatters().keys() {
+            assert!(
+                cfg.format.formatters.contains_key(lang),
+                "examples/config/config/format.toml missing default formatter for '{lang}'"
+            );
+        }
+
+        // Every keybinding entry in examples/config/config/keymaps.toml parses cleanly
         assert!(cfg.keys.normal.contains_key("H"));
+        for (mode_name, tbl) in [
+            ("keys.normal", &cfg.keys.normal),
+            ("keys.insert", &cfg.keys.insert),
+            ("keys.visual", &cfg.keys.visual),
+            ("keys.oil", &cfg.keys.oil),
+            ("keys.undotree", &cfg.keys.undotree),
+            ("keys.fugitive", &cfg.keys.fugitive),
+            ("keys.quickfix", &cfg.keys.quickfix),
+            ("keys.finder", &cfg.keys.finder),
+        ] {
+            assert_all_keymaps_valid(tbl, cfg.leader, mode_name);
+        }
+
+        // Ensure no personal/machine-specific references remain anywhere in examples/config/
+        let forbidden = [
+            "~/.configs",
+            "/home/",
+            "nvim/mason",
+            "nvim-data",
+            "site/parser",
+            "lazy/nvim-treesitter",
+            "inferred from",
+            "restack",
+        ];
+        let mut toml_files = vec![path];
+        for entry in std::fs::read_dir(example_root.join("config")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("toml") {
+                toml_files.push(p);
+            }
+        }
+        for file in toml_files {
+            let content = std::fs::read_to_string(&file).unwrap();
+            let lower = content.to_ascii_lowercase();
+            for pat in forbidden {
+                assert!(
+                    !lower.contains(pat),
+                    "{} should not contain personal/machine-specific reference '{pat}'",
+                    file.display()
+                );
+            }
+        }
     }
 
     #[test]

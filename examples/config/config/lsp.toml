@@ -1,6 +1,13 @@
 # Language Server Protocol configuration.
-# Override any server's `command` (name or explicit path, supports `~/...`), `args`,
-# `display_name` (shown in lualine and `:lsp info`), or `enabled`.
+# Each server entry supports:
+#   - `command`      (required): binary name (searched in `bin_dirs` then `PATH`) or explicit path
+#   - `args`         (optional): command-line arguments
+#   - `enabled`      (optional, default true): set false to disable a server
+#   - `name`         (optional): stable server identifier for sharing/deduplicating instances
+#   - `display_name` (optional): label shown in lualine and `:lsp info`
+#   - `root_markers` (optional): project root marker files/directories
+#   - `filetypes`    (optional): list of languages to attach to (supports `"*"` for all buffers)
+#
 # Multiple concurrent servers per language are supported in two ways:
 #   1. Array of tables under the same language:
 #        [[lsp.servers.html]]
@@ -12,7 +19,7 @@
 #        command = "emmet-language-server"
 #        args = ["--stdio"]
 #        display_name = "emmet"
-#   2. Named server with explicit `filetypes` (supports "*" to attach to all buffers):
+#   2. Named server with explicit `filetypes` (supports `"*"` to attach to all buffers):
 #        [lsp.servers.emmet]
 #        command = "emmet-language-server"
 #        args = ["--stdio"]
@@ -20,11 +27,9 @@
 #        filetypes = ["html", "css", "tsx", "svelte"]
 [lsp]
 enabled = true
-# Optional extra binary directories searched before PATH (e.g. Neovim Mason):
-bin_dirs = [
-  "~/.local/share/nvim/mason/bin",
-  "%LOCALAPPDATA%/nvim-data/mason/bin",
-]
+# Optional extra binary directories searched before PATH
+# (supports `~/...`, `$VAR`, `${VAR}`, and `%VAR%`):
+bin_dirs = []
 
 [lsp.servers.rust]
 command = "rust-analyzer"
@@ -48,6 +53,10 @@ command = "tsgo"
 args = ["--lsp", "--stdio"]
 
 [lsp.servers.javascript]
+command = "tsgo"
+args = ["--lsp", "--stdio"]
+
+[lsp.servers.jsx]
 command = "tsgo"
 args = ["--lsp", "--stdio"]
 
@@ -87,3 +96,23 @@ command = "ols"
 
 [lsp.servers.elixir]
 command = "expert"
+
+[lsp.servers.c]
+command = "clangd"
+
+[lsp.servers.cpp]
+command = "clangd"
+
+[lsp.servers.zig]
+command = "zls"
+
+[lsp.servers.c3]
+command = "c3-lsp"
+
+[lsp.servers.nu]
+command = "nu"
+args = ["--lsp"]
+
+[lsp.servers.gleam]
+command = "gleam"
+args = ["lsp"]

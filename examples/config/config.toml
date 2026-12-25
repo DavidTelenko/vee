@@ -1,10 +1,15 @@
-# vee reference configuration ($XDG_CONFIG_HOME/vee/config.toml or ~/.config/vee/config.toml)
-# Theme files live in <config_dir>/themes/<name>.toml (Helix TOML format).
+# vee drop-in configuration
+# Copy this directory to:
+#   - Unix:    $XDG_CONFIG_HOME/vee/  (default: ~/.config/vee/)
+#   - Windows: %APPDATA%\vee\
+#
+# Custom theme files live in <config_dir>/themes/<name>.toml (Helix TOML format).
 # Built-in themes: "gruvbox" (pure black #000000 bg), "gruvbox-transparent", "default"
 
 theme = "gruvbox"
 
-# Modular configuration files merged in order (keys in this file override imported files).
+# Modular configuration files (or directories of .toml files) merged in order.
+# Keys defined in this file override imported files.
 imports = [
   "config/treesitter.toml",
   "config/lsp.toml",
@@ -15,8 +20,8 @@ imports = [
 ]
 
 [editor]
-show_line_numbers = true          # inferred from ~/.configs/configs/nvim/lua/configs/options.lua
-relative_line_numbers = false
+show_line_numbers = true
+relative_line_numbers = true
 show_signcolumn = true
 nerd_font = true
 scrolloff = 8
@@ -28,13 +33,16 @@ wrap = true
 highlight_yank = true
 highlight_yank_timeout_ms = 200
 hide_cmdline = true
-clipboard = "unnamedplus"         # "unnamedplus" (system clipboard) | "none" (only "+ / "*)
+cmdline_completion_delay_ms = 500 # debounce before showing `:` command completion popup (0 = instant)
+clipboard = "unnamedplus"         # "unnamedplus" | "unnamed" | "none" (only "+ / "*)
 undofile = true                   # persist compressed non-linear undo history across restarts
-ignorecase = true                 # case-insensitive search (inferred from options.lua)
-smartcase = true                  # case-sensitive when pattern has uppercase (inferred from options.lua)
+# undodir = "~/.local/state/vee/undo" # optional override (default: $XDG_STATE_HOME/vee/undo or %LOCALAPPDATA%\vee\state\undo)
+ignorecase = true                 # case-insensitive search (`/` and `?`)
+smartcase = true                  # case-sensitive when pattern contains uppercase
 center_on_half_page_scroll = true # center cursor (`zz`) on half_page_up / half_page_down
 
-# Per-mode terminal cursor shapes (like Neovim `guicursor`: "block" | "bar" | "underline" | "blinking_bar" ...)
+# Per-mode terminal cursor shapes:
+# "block" | "bar" | "underline" | "blinking_block" | "blinking_bar" | "blinking_underline"
 [cursor]
 normal = "block"
 insert = "bar"
@@ -42,7 +50,7 @@ visual = "block"
 replace = "underline"
 command = "bar"
 
-# Invisible whitespace symbols (replicates Neovim `list = true`, `listchars = 'tab:· ,trail:·,nbsp:+,space:·'`)
+# Invisible whitespace symbols
 [listchars]
 enabled = true
 space = "·"
@@ -50,20 +58,24 @@ tab = "·"
 trail = "·"
 nbsp = "+"
 
-# Zen mode settings (inferred from ~/.configs/configs/nvim/lua/helpers/zen.lua)
+# Zen mode settings (toggle with `<leader>z`)
 [zen]
-start_enabled = true
+start_enabled = true      # start editor in zen mode; set false to show line numbers & listchars on launch
 show_line_numbers = false
-show_signcolumn = true    # keeps left git status & diagnostic signs visible in zen mode
+show_signcolumn = true    # keep git status & diagnostic signs visible in zen mode
 show_listchars = false    # hide invisible whitespace symbols in zen mode; show only when off
 
-# Automatic buffer saving (`off` | `on_focus_lost` | `on_insert_leave` | `on_mode_change` | `on_buffer_switch` | `after_delay`)
+# Automatic buffer saving:
+# "off" | "on_focus_lost" | "on_insert_leave" | "on_mode_change" | "on_buffer_switch" | "after_delay"
 [auto_save]
-mode = "on_mode_change"
+mode = "off"
 delay_ms = 1000
 format_on_auto_save = false
 
-# Persistent file logging (`~/.local/share/vee/vee.log` on Unix, `%LOCALAPPDATA%\vee\vee.log` on Windows)
+# Persistent file logging
+# Default path: ~/.local/share/vee/vee.log (Unix) or %LOCALAPPDATA%\vee\vee.log (Windows)
 # Levels: "off" | "error" | "warning" ("warn") | "info" | "debug" | "trace"
 [log]
 level = "info"
+# file = "~/.local/share/vee/vee.log"
+# max_size_bytes = 5242880 # rotate to <file>.old after 5 MiB

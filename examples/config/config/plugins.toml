@@ -1,11 +1,11 @@
-# Built-in `nvim-spider` subword motions (inferred from lua/plugins/motions/spider.lua)
+# Built-in subword motions (`w`/`e`/`b`/`ge` in normal/visual/operator-pending modes)
 [spider]
 enabled = true
 subword_movement = true
 skip_insignificant_punctuation = false
 consistent_operator_pending = false
 
-# Built-in `hop.nvim` jump motions (inferred from lua/plugins/motions/hop.lua)
+# Built-in jump motions (`sd` word, `sf` char, `sl` line, `s/` pattern)
 [hop]
 enabled = true
 keys = "qazwsxedcrfvtgbyhnujmikolp"
@@ -13,29 +13,33 @@ jump_on_sole_occurrence = false
 case_insensitive = true
 dim_unmatched = true
 
-# Built-in `nvim-surround` (inferred from lua/plugins/motions/surround.lua)
+# Built-in surround operations (`ys`, `ds`, `cs`, visual `s`, insert `<C-g>s`)
 [surround]
 enabled = true
 
 [surround.aliases]
 j = ["\"", "'", "`"]
 
-# `which-key.nvim`-style live keybinding guides (inferred from lua/plugins/menus/which-key.lua)
+# Live keybinding guide popup
 [which_key]
 enabled = true
 delay_ms = 200     # delay before opening popup (ms); 0 = immediate
 preset = "helix"   # "helix" (bottom-right compact popup) | "classic" (bottom columns)
 border = "rounded" # "rounded" | "plain" | "double" | "none"
 
-# Built-in `grapple.nvim` per-branch quick list (inferred from lua/plugins/menus/grapple.lua)
+# Built-in per-branch quick list (Grapple)
 [grapple]
 scope = "git_branch"       # "git_branch" | "git" | "cwd" | "global"
 quick_select = "123456789"
 width = 0.95
 height = 0.8
 border = "rounded"
+# save_path = "~/.local/share/vee/grapple" # optional custom persistence directory
 
-# `lualine.nvim`-style statusline (inferred from ~/.configs/configs/nvim/lua/plugins/core/lualine.lua)
+# Statusline configuration
+# Available section components:
+#   "mode", "diagnostics", "filename", "branch", "lsp_status", "diff",
+#   "location", "filetype", "progress", "multicursor"
 [lualine]
 enabled = true
 icons_enabled = true
@@ -44,7 +48,7 @@ section_sep_right = ""
 component_sep_left = ""
 component_sep_right = ""
 mode_single_char = true
-filename_path = 1
+filename_path = 1                                     # 0 = basename, 1 = relative path, 2 = absolute path
 modified_symbol = ""
 readonly_symbol = ""
 lsp_icon = ""
@@ -60,7 +64,7 @@ section_x = ["lsp_status"]
 section_y = ["diff"]
 section_z = ["location"]
 
-# Finder popup layout & looks (replicates fff.lua + telescope.lua from Neovim).
+# Floating fuzzy finder layout & appearance.
 # Colors are themed via ui.finder.bg / ui.finder.border / ui.finder.title /
 # ui.finder.prompt / ui.finder.selected / ui.finder.preview in your theme TOML.
 [finder]
@@ -76,7 +80,7 @@ preview_size = 0.4              # 0.0..=0.85 fraction for preview pane
 flex_size = 100                 # stack preview vertically when width < flex_size (0 to disable)
 border = "rounded"              # "rounded" | "plain" | "double" | "none"
 
-# Built-in quickfix list (inspired by quicker.nvim)
+# Built-in quickfix list
 [quickfix]
 max_filename_width = 30
 height_ratio = 0.30
@@ -85,7 +89,9 @@ trim_leading_whitespace = "common" # "common" | "all" | "none"
 autosave = "unmodified"            # "unmodified" | "always" | "never"
 export_path = ".vee-quickfix"
 
-# Inline code completions (replicates nvim-cmp source groups & priorities).
+# Inline code completions (source groups & priorities).
+# Built-in sources: "lsp" (alias "nvim_lsp"), "path", "buffer", "spell".
+# Each source also supports optional `enabled = true` and `max_item_count = N`.
 [cmp]
 enabled = true
 auto_trigger = true
@@ -110,7 +116,14 @@ group_index = 2
 priority = 500
 keyword_length = 2
 
-# Built-in `nvim-autopairs` + smart Enter indentation in brackets & Tree-sitter blocks
+[[cmp.sources]]
+name = "spell"
+group_index = 3
+priority = 300
+keyword_length = 3
+max_item_count = 5
+
+# Auto-closing brackets/quotes & smart Enter indentation in brackets and Tree-sitter blocks
 [autopairs]
 enabled = true
 map_cr = true
@@ -138,7 +151,7 @@ filetypes = [
   "php",
 ]
 
-# Built-in `snacks.indent`-style vertical indent guides & focused scope highlight
+# Vertical indent guides & focused scope highlight
 [indent]
 enabled = true
 char = "│"

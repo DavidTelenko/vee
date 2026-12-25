@@ -1,9 +1,10 @@
-# User keybindings merge on top of the built-in Neovim 1:1 defaults.
+# User keybindings merge on top of the built-in defaults.
 # Supports both Helix notation (C-d, A-u, C-S-w, space, ret) and
-# Neovim notation (<C-d>, <A-u>, <C-S-w>, <leader>sf, <CR>).
+# Vim notation (<C-d>, <A-u>, <C-S-w>, <leader>sf, <CR>).
 # Values can be:
 #   - a named action ("open_oil", "find_files", "no_op", ...)
 #   - an Ex command (":w", ":theme gruvbox-transparent", ":reload")
+#   - a cmdline prefill ("prompt:git reset <commit>^" or { prompt = "..." })
 #   - a macro array ([":w", ":q"])
 #   - a nested prefix table ([keys.normal.g])
 
@@ -31,6 +32,7 @@ C-S-w = "quit"
 "<leader><CR>" = "window_only"
 "<leader><leader>" = "grapple_toggle_tags"
 "<leader>ha" = "grapple_toggle"
+"<leader>hx" = "grapple_reset"
 "]h" = "grapple_cycle_next"
 "[h" = "grapple_cycle_prev"
 "<leader>sf" = "find_files"
@@ -56,6 +58,14 @@ C-S-w = "quit"
 "<leader>ca" = "lsp_code_action"
 "<leader>fx" = "close_all_buffers"
 "<leader>fy" = "yank_relative_path"
+"<leader>Sa" = "swap_parameter_next"
+"<leader>SA" = "swap_parameter_prev"
+"<leader>Sf" = "swap_function_next"
+"<leader>SF" = "swap_function_prev"
+"<leader>Sc" = "swap_class_next"
+"<leader>SC" = "swap_class_prev"
+"<leader>Sb" = "swap_block_next"
+"<leader>SB" = "swap_block_prev"
 sd = "hop_word"
 sf = "hop_char1"
 sl = "hop_line"
@@ -93,6 +103,7 @@ l = "window_focus_right"
 d = "lsp_goto_definition"
 R = "lsp_references"
 f = "open_file_under_cursor"
+x = "open_external"
 A = "multicursor_add_all"
 V = "multicursor_restore"
 
@@ -118,6 +129,7 @@ p = "visual_paste_no_yank"
 S = "no_op"
 s = "surround_visual"
 gS = "surround_visual_line"
+M = "multicursor_match"
 ga = "multicursor_add_visual"
 gA = "multicursor_add_all"
 gV = "multicursor_restore"
@@ -140,6 +152,15 @@ _ = "oil_open_cwd"
 "~" = "oil_cd"
 C-l = "oil_refresh"
 C-c = "oil_close"
+"g." = "oil_toggle_hidden"
+"?" = "oil_help"
+gx = "open_external"
+"<leader>7u" = "oil_unpack"
+"<leader>7a" = "oil_archive"
+
+[keys.undotree]
+"<CR>" = "undotree_jump"
+q = "undotree_close"
 
 # Fugitive screen keybindings (GitStatus, GitLog, GitBlame, GitDiff, GitObject, GitGrep).
 # Supports immediate Ex commands (`":git ..."`) and cmdline prefill (`"prompt:git ..."` or `{ prompt = "git ..." }`)
@@ -147,7 +168,6 @@ C-c = "oil_close"
 [keys.fugitive]
 gd = ":git show <cword>"
 gD = ":git show --name-only <cword>"
-rI = ":git restack"
 # Built-in `X` already discards files/hunks and prefills `:git reset <commit>^` on commits.
 # X = "prompt:git reset <commit>^"
 
