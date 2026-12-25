@@ -108,44 +108,50 @@ impl Trie {
     pub fn from_word_list(src: &str) -> Self {
         let mut trie = Self::new();
         for raw_line in src.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            // Strip inline comments (`word # comment`).
-            let entry = line.split('#').next().unwrap_or("").trim();
-            if entry.is_empty() {
-                continue;
-            }
-            if let Some(forbidden) = entry.strip_prefix('!') {
-                let w = forbidden.trim();
-                if !w.is_empty() {
-                    trie.insert_raw(&format!("!{w}"));
-                    trie.insert_raw(&format!("!{}", w.to_lowercase()));
-                }
-                continue;
-            }
-            let cleaned = entry
-                .trim_start_matches('+')
-                .trim_start_matches('*')
-                .trim_end_matches('+')
-                .trim_end_matches('*');
-            if cleaned.is_empty() {
-                continue;
-            }
-            if let Some(ci) = cleaned.strip_prefix('~') {
-                if !ci.is_empty() {
-                    trie.insert_raw(&format!("~{}", ci.to_lowercase()));
-                }
-            } else {
-                trie.insert_raw(cleaned);
-                let lower = cleaned.to_lowercase();
-                if lower != cleaned {
-                    trie.insert_raw(&format!("~{lower}"));
-                }
-            }
+            trie.insert_word_list_entry(raw_line);
         }
         trie
+    }
+
+    /// Inserts a single plain-text word (or CSpell word-list entry supporting `!forbidden`,
+    /// `~case-insensitive`, and `+`/`*` compound markers) into the trie.
+    pub fn insert_word_list_entry(&mut self, raw_line: &str) {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return;
+        }
+        // Strip inline comments (`word # comment`).
+        let entry = line.split('#').next().unwrap_or("").trim();
+        if entry.is_empty() {
+            return;
+        }
+        if let Some(forbidden) = entry.strip_prefix('!') {
+            let w = forbidden.trim();
+            if !w.is_empty() {
+                self.insert_raw(&format!("!{w}"));
+                self.insert_raw(&format!("!{}", w.to_lowercase()));
+            }
+            return;
+        }
+        let cleaned = entry
+            .trim_start_matches('+')
+            .trim_start_matches('*')
+            .trim_end_matches('+')
+            .trim_end_matches('*');
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Some(ci) = cleaned.strip_prefix('~') {
+            if !ci.is_empty() {
+                self.insert_raw(&format!("~{}", ci.to_lowercase()));
+            }
+        } else {
+            self.insert_raw(cleaned);
+            let lower = cleaned.to_lowercase();
+            if lower != cleaned {
+                self.insert_raw(&format!("~{lower}"));
+            }
+        }
     }
 
     /// Inserts a single word directly into the trie (creating fresh mutable nodes along the path).

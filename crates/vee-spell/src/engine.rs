@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::CspellProjectConfig;
+use crate::config::{CspellDictionaryDefinition, CspellProjectConfig};
 use crate::manager::{InstalledDictionary, discover_installed_dictionaries, normalize_dict_id};
 use crate::tokenizer::{
     DEFAULT_MIN_RANDOM_LENGTH, TokenizeOptions, WordSpan, tokenize_document_groups,
@@ -85,6 +85,7 @@ struct LoadedDictEntry {
     name_norm: String,
     language_ids: Vec<String>,
     default_enabled: bool,
+    no_suggest: bool,
     trie: Trie,
 }
 
@@ -141,6 +142,11 @@ impl SpellEngine {
                 dictionaries.push(loaded);
             }
         }
+        for def in &project_config.dictionary_definitions {
+            if let Some(loaded) = load_project_dict_def(def) {
+                dictionaries.push(loaded);
+            }
+        }
 
         Self {
             options,
@@ -160,6 +166,7 @@ impl SpellEngine {
                 name_norm: format!("memory_{idx}"),
                 language_ids: vec!["*".into()],
                 default_enabled: true,
+                no_suggest: false,
                 trie,
             })
             .collect();
@@ -181,7 +188,9 @@ impl SpellEngine {
     }
 
     pub fn has_dictionaries(&self) -> bool {
-        !self.dictionaries.is_empty()
+        self.dictionaries
+            .iter()
+            .any(|d| d.entries.iter().any(|e| !e.trie.is_empty()))
     }
 
     pub fn add_user_word_in_memory(&mut self, word: &str) {
@@ -196,6 +205,47 @@ impl SpellEngine {
         if !trimmed.is_empty() {
             self.project_config.words.insert(trimmed.to_lowercase());
         }
+    }
+
+    /// Inserts `word` in-memory into a named project dictionary (e.g. an `addWords: true`
+    /// dictionary) so diagnostics update immediately without restarting the LSP.
+    pub fn add_dictionary_word_in_memory(&mut self, dict_name: &str, word: &str) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let target_norm = normalize_dict_id(dict_name);
+        let mut inserted = false;
+        for dict in &mut self.dictionaries {
+            if dict.name_norm == target_norm {
+                for entry in &mut dict.entries {
+                    entry.trie.insert_word_list_entry(trimmed);
+                    inserted = true;
+                }
+            }
+        }
+        if !inserted
+            || !self
+                .project_config
+                .effective_dictionaries(None)
+                .iter()
+                .any(|d| normalize_dict_id(d.trim()) == target_norm)
+        {
+            self.project_config.words.insert(trimmed.to_lowercase());
+        }
+    }
+
+    /// Returns project dictionaries configured with `addWords: true` applicable to `language_id`.
+    pub fn writable_dictionaries(
+        &self,
+        language_id: Option<&str>,
+    ) -> Vec<&CspellDictionaryDefinition> {
+        self.project_config.writable_dictionaries(language_id)
+    }
+
+    /// Returns the display filename of the active project CSpell config (defaulting to `"cspell.json"`).
+    pub fn project_config_display_name(&self) -> String {
+        self.project_config.display_name()
     }
 
     fn dict_overrides(&self, language_id: Option<&str>) -> (HashSet<String>, HashSet<String>) {
@@ -295,7 +345,7 @@ impl SpellEngine {
         language_id: Option<&str>,
         file_path: Option<&Path>,
     ) -> Vec<SpellIssue> {
-        if self.dictionaries.is_empty() {
+        if !self.has_dictionaries() {
             return Vec::new();
         }
         if !self.project_config.is_enabled_for_language(language_id) {
@@ -501,13 +551,15 @@ impl SpellEngine {
         let mut candidates = Vec::new();
         for dict in &self.dictionaries {
             for entry in &dict.entries {
-                if !Self::is_entry_active(
-                    &dict.name_norm,
-                    entry,
-                    language_id,
-                    enabled_overrides,
-                    disabled_overrides,
-                ) {
+                if entry.no_suggest
+                    || !Self::is_entry_active(
+                        &dict.name_norm,
+                        entry,
+                        language_id,
+                        enabled_overrides,
+                        disabled_overrides,
+                    )
+                {
                     continue;
                 }
                 candidates.extend(entry.trie.suggest(word, max_dist, limit));
@@ -549,13 +601,15 @@ impl SpellEngine {
         let mut dict_matches: Vec<String> = Vec::new();
         for dict in &self.dictionaries {
             for entry in &dict.entries {
-                if !Self::is_entry_active(
-                    &dict.name_norm,
-                    entry,
-                    language_id,
-                    &enabled_overrides,
-                    &disabled_overrides,
-                ) {
+                if entry.no_suggest
+                    || !Self::is_entry_active(
+                        &dict.name_norm,
+                        entry,
+                        language_id,
+                        &enabled_overrides,
+                        &disabled_overrides,
+                    )
+                {
                     continue;
                 }
                 dict_matches.extend(entry.trie.complete_prefix(prefix, limit));
@@ -598,6 +652,7 @@ fn load_installed_dict(inst: &InstalledDictionary) -> Option<LoadedDictionary> {
                         name_norm: normalize_dict_id(&entry.name),
                         language_ids: entry.language_ids.clone(),
                         default_enabled: entry.default_enabled,
+                        no_suggest: false,
                         trie,
                     });
                 }
@@ -618,6 +673,57 @@ fn load_installed_dict(inst: &InstalledDictionary) -> Option<LoadedDictionary> {
         name_norm: normalize_dict_id(&inst.name),
         name: inst.name.clone(),
         entries,
+    })
+}
+
+fn load_project_dict_def(def: &CspellDictionaryDefinition) -> Option<LoadedDictionary> {
+    let mut trie = if let Some(path) = def.path.as_deref() {
+        if path.is_file() {
+            match Trie::load_from_path(path) {
+                Ok(t) => t,
+                Err(err) => {
+                    crate::log::log_warn(format!(
+                        "failed to load project dictionary '{}' from {}: {err:#}",
+                        def.name,
+                        path.display()
+                    ));
+                    Trie::new()
+                }
+            }
+        } else {
+            Trie::new()
+        }
+    } else {
+        Trie::new()
+    };
+
+    for w in &def.inline_words {
+        trie.insert_word_list_entry(w);
+    }
+    for fw in &def.inline_flag_words {
+        let trimmed = fw.trim();
+        if !trimmed.is_empty() {
+            trie.insert_word_list_entry(&format!("!{trimmed}"));
+        }
+    }
+
+    // Keep empty tries for `addWords: true` dictionaries so words added during the session
+    // take effect immediately in-memory.
+    if trie.is_empty() && !def.add_words {
+        return None;
+    }
+
+    let norm = normalize_dict_id(&def.name);
+    Some(LoadedDictionary {
+        name: def.name.clone(),
+        name_norm: norm.clone(),
+        entries: vec![LoadedDictEntry {
+            name_norm: norm,
+            language_ids: vec!["*".into()],
+            default_enabled: def.default_enabled,
+            no_suggest: def.no_suggest,
+            trie,
+        }],
     })
 }
 

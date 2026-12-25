@@ -6,6 +6,7 @@ use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 use std::io::Write as _;
 
+use vee_spell::config::{CspellProjectConfig, add_word_to_project_config};
 use vee_spell::engine::{SpellEngine, SpellOptions, SpellSeverity};
 use vee_spell::lsp::{read_lsp_message, run_server_io, write_lsp_message};
 use vee_spell::manager::{discover_installed_dictionaries, uninstall_dictionary};
@@ -1176,4 +1177,320 @@ fn word_at_position_handles_plain_and_camelcase_words() {
 
     // Whitespace returns None
     assert!(vee_spell::word_at_position("hello world", 0, 5).is_none());
+}
+
+#[test]
+fn discovers_and_parses_all_cspell_config_flavours() {
+    // Test YAML, YML, JSON, JSONC, TOML, dot-variants, `.vscode/`, `.config/`, and `package.json`.
+    let cases: &[(&str, &str)] = &[
+        (".cspell.yaml", "version: \"0.2\"\nwords:\n  - yamlword\n"),
+        ("cspell.yml", "version: \"0.2\"\nwords:\n  - ymlword\n"),
+        (".cspell.config.yaml", "words:\n  - dotcfgyaml\n"),
+        ("cspell.config.yml", "words:\n  - cfgyml\n"),
+        (
+            ".cspell.jsonc",
+            "// comment\n{ \"words\": [\"jsoncword\",] }\n",
+        ),
+        (".cspell.config.json", "{ \"words\": [\"dotcfgjson\"] }\n"),
+        (
+            "cspell.config.toml",
+            "version = \"0.2\"\nwords = [\"tomlword\"]\n",
+        ),
+        (".cspell.config.toml", "words = [\"dottomlword\"]\n"),
+        (".vscode/cspell.json", "{ \"words\": [\"vscodeword\"] }\n"),
+        (".config/cspell.yaml", "words:\n  - dotconfigyaml\n"),
+        (
+            ".config/.cspell.config.jsonc",
+            "/* block */ { \"words\": [\"dotconfigjsonc\"] }\n",
+        ),
+        (
+            "package.json",
+            "{ \"name\": \"demo\", \"cspell\": { \"words\": [\"pkgjsonword\"] } }\n",
+        ),
+    ];
+
+    for (rel_path, contents) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(rel_path);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&file, contents).unwrap();
+
+        let cfg = CspellProjectConfig::discover(dir.path());
+        assert_eq!(
+            cfg.path.as_deref(),
+            Some(file.as_path()),
+            "failed to discover config flavour {rel_path}"
+        );
+        assert_eq!(
+            cfg.words.len(),
+            1,
+            "failed to parse words from config flavour {rel_path}"
+        );
+    }
+
+    // `package.json` WITHOUT a `"cspell"` key must be skipped so `.cspell.yaml` is discovered.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{ "name": "no-cspell-here", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".cspell.yaml"),
+        "version: \"0.2\"\nwords:\n  - fallbackyaml\n",
+    )
+    .unwrap();
+    let cfg = CspellProjectConfig::discover(dir.path());
+    assert_eq!(
+        cfg.path.as_deref(),
+        Some(dir.path().join(".cspell.yaml").as_path())
+    );
+    assert!(cfg.words.contains("fallbackyaml"));
+}
+
+#[test]
+fn add_word_to_project_config_preserves_native_format() {
+    // 1. YAML
+    let dir_yaml = tempfile::tempdir().unwrap();
+    let yaml_path = dir_yaml.path().join(".cspell.yaml");
+    std::fs::write(&yaml_path, "version: \"0.2\"\nwords:\n  - alpha\n").unwrap();
+    add_word_to_project_config(Some(&yaml_path), dir_yaml.path(), "beta").unwrap();
+    add_word_to_project_config(Some(&yaml_path), dir_yaml.path(), "BETA").unwrap(); // dedup
+    let loaded_yaml = CspellProjectConfig::load_from_file(&yaml_path).unwrap();
+    assert!(loaded_yaml.words.contains("alpha"));
+    assert!(loaded_yaml.words.contains("beta"));
+    assert_eq!(loaded_yaml.words.len(), 2);
+
+    // 2. TOML
+    let dir_toml = tempfile::tempdir().unwrap();
+    let toml_path = dir_toml.path().join("cspell.config.toml");
+    std::fs::write(&toml_path, "version = \"0.2\"\nwords = [\"alpha\"]\n").unwrap();
+    add_word_to_project_config(Some(&toml_path), dir_toml.path(), "gamma").unwrap();
+    let loaded_toml = CspellProjectConfig::load_from_file(&toml_path).unwrap();
+    assert!(loaded_toml.words.contains("alpha"));
+    assert!(loaded_toml.words.contains("gamma"));
+
+    // 3. package.json (must preserve unrelated keys!)
+    let dir_pkg = tempfile::tempdir().unwrap();
+    let pkg_path = dir_pkg.path().join("package.json");
+    std::fs::write(
+        &pkg_path,
+        r#"{ "name": "my-app", "version": "1.2.3", "cspell": { "words": ["alpha"] } }"#,
+    )
+    .unwrap();
+    add_word_to_project_config(Some(&pkg_path), dir_pkg.path(), "delta").unwrap();
+    let pkg_raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg_path).unwrap()).unwrap();
+    assert_eq!(pkg_raw["name"], "my-app");
+    assert_eq!(pkg_raw["version"], "1.2.3");
+    let loaded_pkg = CspellProjectConfig::load_from_file(&pkg_path).unwrap();
+    assert!(loaded_pkg.words.contains("alpha"));
+    assert!(loaded_pkg.words.contains("delta"));
+}
+
+#[test]
+fn project_dictionary_definitions_add_words_true_and_lsp_code_action() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+
+    // Base English dictionary.
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\n").unwrap();
+
+    // Project custom dictionaries configured in `.cspell.yaml`:
+    // - `project-words`: `addWords: true` (writable, preserves comments)
+    // - `readonly-terms`: `addWords: false`, `noSuggest: true` (valid for checking, not writable/suggested)
+    let cspell_dir = ws.path().join(".cspell");
+    std::fs::create_dir_all(&cspell_dir).unwrap();
+    let project_dict_file = cspell_dir.join("project-words.txt");
+    std::fs::write(&project_dict_file, "# Domain terms\npreexisting\n").unwrap();
+    std::fs::write(cspell_dir.join("readonly.txt"), "secretterm\n").unwrap();
+
+    std::fs::write(
+        ws.path().join(".cspell.yaml"),
+        r#"version: "0.2"
+dictionaries:
+  - project-words
+  - readonly-terms
+dictionaryDefinitions:
+  - name: project-words
+    path: ./.cspell/project-words.txt
+    addWords: true
+  - name: readonly-terms
+    path: ./.cspell/readonly.txt
+    addWords: false
+    noSuggest: true
+"#,
+    )
+    .unwrap();
+
+    let root_uri = url::Url::from_directory_path(ws.path())
+        .unwrap()
+        .to_string();
+    let file_uri = url::Url::from_file_path(ws.path().join("notes.md"))
+        .unwrap()
+        .to_string();
+
+    let mut input_bytes = Vec::new();
+    let send = |buf: &mut Vec<u8>, msg: Value| {
+        write_lsp_message(buf, &msg).unwrap();
+    };
+
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": root_uri }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    );
+    // `preexisting` and `secretterm` come from project dictionaryDefinitions; `quuxterm` is unknown.
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": file_uri,
+                    "languageId": "markdown",
+                    "version": 1,
+                    "text": "hello preexisting secretterm quuxterm"
+                }
+            }
+        }),
+    );
+    // Request code actions on `quuxterm` (col 29..37).
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": file_uri },
+                "range": {
+                    "start": { "line": 0, "character": 30 },
+                    "end": { "line": 0, "character": 30 }
+                },
+                "context": { "diagnostics": [] }
+            }
+        }),
+    );
+    // Execute `vee-spell.addToDictionary` targeting `project-words`.
+    send(
+        &mut input_bytes,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "workspace/executeCommand",
+            "params": {
+                "command": vee_spell::CMD_ADD_TO_DICTIONARY,
+                "arguments": ["quuxterm", "project-words"]
+            }
+        }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": null }),
+    );
+    send(
+        &mut input_bytes,
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    );
+
+    let options = SpellOptions {
+        dict_dirs: vec![dict_dir.path().to_path_buf()],
+        languages: Vec::new(),
+        min_word_length: 4,
+        severity: SpellSeverity::Hint,
+        user_dict_path: None,
+    };
+
+    let mut output_bytes = Vec::new();
+    run_server_io(Cursor::new(input_bytes), &mut output_bytes, options).unwrap();
+
+    let mut reader = Cursor::new(output_bytes);
+    let mut msgs = Vec::new();
+    while let Some(m) = read_lsp_message(&mut reader).unwrap() {
+        msgs.push(m);
+    }
+
+    // 1. Initial diagnostics flag ONLY `quuxterm` (`preexisting` & `secretterm` are valid!).
+    let diag_notifs: Vec<&Value> = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+        })
+        .collect();
+    assert!(diag_notifs.len() >= 2);
+    let initial_diags = diag_notifs[0]["params"]["diagnostics"].as_array().unwrap();
+    assert_eq!(initial_diags.len(), 1);
+    assert!(
+        initial_diags[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("quuxterm")
+    );
+
+    // 2. Code actions offer `project-words` (addWords: true), user dict, and `.cspell.yaml`,
+    //    and do NOT offer `readonly-terms` (addWords: false).
+    let ca_resp = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .unwrap();
+    let actions = ca_resp["result"].as_array().unwrap();
+    let titles: Vec<&str> = actions
+        .iter()
+        .filter_map(|a| a.get("title").and_then(Value::as_str))
+        .collect();
+    assert!(
+        titles.contains(&"Add \"quuxterm\" to dictionary \"project-words\""),
+        "expected addWords: true dictionary code action, got: {titles:?}"
+    );
+    assert!(
+        !titles.iter().any(|t| t.contains("readonly-terms")),
+        "addWords: false dictionary must not be offered as writable: {titles:?}"
+    );
+    assert!(
+        titles.contains(&"Add \"quuxterm\" to project .cspell.yaml"),
+        "expected actual YAML config filename in action title, got: {titles:?}"
+    );
+
+    // 3. After executing `vee-spell.addToDictionary`, `project-words.txt` contains `quuxterm`
+    //    while preserving comments, and diagnostics are cleared!
+    let updated_dict = std::fs::read_to_string(&project_dict_file).unwrap();
+    assert_eq!(updated_dict, "# Domain terms\npreexisting\nquuxterm\n");
+    let final_diags = diag_notifs.last().unwrap()["params"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    assert!(
+        final_diags.is_empty(),
+        "expected diagnostics to clear after adding to project-words"
+    );
+
+    // 4. Verify `noSuggest: true` dictionary is accepted for lookup but excluded from suggestions.
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(ws.path().to_path_buf()),
+    );
+    assert_eq!(engine.check_word("secretterm", None), LookupResult::Valid);
+    assert!(
+        !engine
+            .suggest("secretter", None, 10)
+            .iter()
+            .any(|s| s == "secretterm"),
+        "noSuggest: true dictionary words must not appear in suggestions"
+    );
 }

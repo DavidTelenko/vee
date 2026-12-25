@@ -13998,6 +13998,25 @@ impl Editor {
         }
 
         if engine.check_word(&span.word, lang.as_deref()) != vee_spell::LookupResult::Valid {
+            for dict in engine.writable_dictionaries(lang.as_deref()) {
+                collected.push((
+                    LOCAL_SPELL_SERVER_ID.to_string(),
+                    vee_lsp::CodeActionItem {
+                        title: format!("Add \"{}\" to dictionary \"{}\"", span.word, dict.name),
+                        kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
+                        is_preferred: false,
+                        edit: None,
+                        command: Some((
+                            vee_spell::CMD_ADD_TO_DICTIONARY.to_string(),
+                            vec![
+                                serde_json::Value::String(span.word.clone()),
+                                serde_json::Value::String(dict.name.clone()),
+                            ],
+                        )),
+                        raw: serde_json::Value::Null,
+                    },
+                ));
+            }
             collected.push((
                 LOCAL_SPELL_SERVER_ID.to_string(),
                 vee_lsp::CodeActionItem {
@@ -14012,10 +14031,11 @@ impl Editor {
                     raw: serde_json::Value::Null,
                 },
             ));
+            let cfg_name = engine.project_config_display_name();
             collected.push((
                 LOCAL_SPELL_SERVER_ID.to_string(),
                 vee_lsp::CodeActionItem {
-                    title: format!("Add \"{}\" to project cspell.json", span.word),
+                    title: format!("Add \"{}\" to project {}", span.word, cfg_name),
                     kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
                     is_preferred: false,
                     edit: None,
@@ -14086,6 +14106,32 @@ impl Editor {
                         }
                         if let Some(eng) = self.local_spell_engine.as_mut() {
                             eng.add_user_word_in_memory(word);
+                        }
+                    }
+                    vee_spell::CMD_ADD_TO_DICTIONARY => {
+                        if let Some(dict_name) = args.get(1).and_then(|v| v.as_str()) {
+                            let target = self
+                                .local_spell_engine
+                                .as_ref()
+                                .and_then(|e| e.project_config.find_writable_dictionary(dict_name))
+                                .and_then(|d| d.path.clone());
+                            if let Some(dict_path) = target {
+                                match vee_spell::add_word_to_custom_dict(&dict_path, word) {
+                                    Ok(()) => {
+                                        if let Some(eng) = self.local_spell_engine.as_mut() {
+                                            eng.add_dictionary_word_in_memory(dict_name, word);
+                                        }
+                                        self.status_message = format!(
+                                            "Spell: added \"{word}\" to dictionary \"{dict_name}\""
+                                        );
+                                    }
+                                    Err(err) => {
+                                        self.set_status_error(format!(
+                                            "Spell: failed to update dictionary \"{dict_name}\": {err}"
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                     vee_spell::CMD_ADD_PROJECT_WORD => {
@@ -31263,6 +31309,75 @@ display_name = "emmet"
         assert!(ed.code_action_menu.is_some());
         send_keys(&mut ed, &[key('1')]).await;
         assert_eq!(ed.active().text(), "world\n");
+    }
+
+    #[tokio::test]
+    async fn spell_z_equal_local_add_words_dictionary_action_writes_custom_dict() {
+        let dir = tempfile::tempdir().unwrap();
+        let dict_dir = dir.path().join("dicts");
+        let en_dir = dict_dir.join("en_US");
+        std::fs::create_dir_all(&en_dir).unwrap();
+        std::fs::write(en_dir.join("en.txt"), "hello\nworld\n").unwrap();
+
+        let proj_dict = dir.path().join(".cspell/project-words.txt");
+        std::fs::write(
+            dir.path().join(".cspell.yaml"),
+            r#"version: "0.2"
+dictionaries:
+  - project-words
+dictionaryDefinitions:
+  - name: project-words
+    path: ./.cspell/project-words.txt
+    addWords: true
+"#,
+        )
+        .unwrap();
+
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "quuxterm\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        cfg.spell.dict_dir = Some(dict_dir);
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        ed.open_path(&path).await.unwrap();
+
+        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        let menu = ed
+            .code_action_menu
+            .as_ref()
+            .expect("z= should open menu with addWords: true dictionary action");
+        let add_idx = menu
+            .items
+            .iter()
+            .position(|(_, it)| it.title == "Add \"quuxterm\" to dictionary \"project-words\"")
+            .expect("expected Add to dictionary 'project-words' action");
+        assert!(
+            menu.items
+                .iter()
+                .any(|(_, it)| it.title == "Add \"quuxterm\" to project .cspell.yaml")
+        );
+
+        let digit = char::from(b'1' + (add_idx as u8));
+        send_keys(&mut ed, &[key(digit)]).await;
+        assert!(ed.code_action_menu.is_none());
+        assert_eq!(std::fs::read_to_string(&proj_dict).unwrap(), "quuxterm\n");
+
+        // Re-running `z=` on `quuxterm` should no longer treat it as unknown (in-memory updated).
+        send_keys(&mut ed, &[key('z'), key('=')]).await;
+        if let Some(menu_after) = &ed.code_action_menu {
+            assert!(
+                !menu_after
+                    .items
+                    .iter()
+                    .any(|(_, it)| it.title.contains("Add \"quuxterm\""))
+            );
+        }
     }
 
     #[tokio::test]

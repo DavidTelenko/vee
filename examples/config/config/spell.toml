@@ -7,10 +7,9 @@ enabled = true
 # (set `always_enabled_filetypes = ["markdown"]` to still check specific filetypes everywhere):
 require_root_markers = false
 always_enabled_filetypes = []
-# root_markers = [".cSpell.json", ".cspell.json", ".cspell.yaml", ".cspell.yml", "cSpell.json",
-#   "cspell.config.cjs", "cspell.config.js", "cspell.config.json", "cspell.config.mjs",
-#   "cspell.config.toml", "cspell.config.yaml", "cspell.config.yml", "cspell.json",
-#   "cspell.yaml", "cspell.yml"]
+# By default all official CSpell config locations are recognized:
+# JSON/JSONC, YAML/YML, TOML, JS/TS, dot-variants, `.vscode/cspell.*`, `.config/cspell.*`,
+# and `package.json` (when containing a `"cspell"` section). Override with `root_markers = [...]`.
 
 # Automatically install missing starter-pack dictionaries (`en_US`, `software-terms`,
 # `companies`, `filetypes`) in the background on startup:

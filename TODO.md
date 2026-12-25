@@ -4,7 +4,6 @@
 
 ### Spell
 
-- [!] feat(spell): respect all cspell config flavours (yaml, json, dot variants, please see their docs for all supported files). Adjust "add to dictionary" code action so it respects project dictionary with `addWords: true` flag too.
 - [ ] feat(spell): implement full parity with cspell native config `https://raw.githubusercontent.com/streetsidesoftware/cspell/main/cspell.schema.json`. The idea is to be able to use vee-spell as a drop in replacement with same behavior. Ensure comments like `cspell:ignore` are also fully supported.
 
 ### Platform

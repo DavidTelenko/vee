@@ -2,18 +2,214 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const PROJECT_CONFIG_NAMES: &[&str] = &[
-    "cspell.json",
+use crate::manager::normalize_dict_id;
+
+/// Official CSpell configuration search places in discovery priority order
+/// (matching upstream `cspell-lib` `configLocations.ts`).
+///
+/// `package.json` is only treated as a CSpell config when it contains a `"cspell"` object key.
+pub const CSPELL_CONFIG_SEARCH_PLACES: &[&str] = &[
+    "package.json",
+    // Original JSON locations
     ".cspell.json",
+    "cspell.json",
     ".cSpell.json",
     "cSpell.json",
+    // Original JSONC locations
+    ".cspell.jsonc",
+    "cspell.jsonc",
+    ".cSpell.jsonc",
+    "cSpell.jsonc",
+    // Alternate .vscode locations
+    ".vscode/cspell.json",
+    ".vscode/cSpell.json",
+    ".vscode/.cspell.json",
+    ".vscode/cspell.jsonc",
+    ".vscode/.cspell.jsonc",
+    // Standard *.config.* locations (dot and non-dot)
+    ".cspell.config.json",
+    ".cspell.config.jsonc",
+    ".cspell.config.yaml",
+    ".cspell.config.yml",
+    ".cspell.config.toml",
     "cspell.config.json",
+    "cspell.config.jsonc",
+    "cspell.config.yaml",
+    "cspell.config.yml",
+    "cspell.config.toml",
+    // Root YAML / YML / TOML shorthand locations
+    ".cspell.yaml",
+    ".cspell.yml",
+    "cspell.yaml",
+    "cspell.yml",
+    ".cSpell.yaml",
+    ".cSpell.yml",
+    "cSpell.yaml",
+    "cSpell.yml",
+    ".cspell.toml",
+    "cspell.toml",
+    // `.config/` directory locations
+    ".config/.cspell.json",
+    ".config/cspell.json",
+    ".config/.cSpell.json",
+    ".config/cSpell.json",
+    ".config/.cspell.jsonc",
+    ".config/cspell.jsonc",
+    ".config/cspell.config.json",
+    ".config/cspell.config.jsonc",
+    ".config/cspell.config.yaml",
+    ".config/cspell.config.yml",
+    ".config/cspell.config.toml",
+    ".config/.cspell.config.json",
+    ".config/.cspell.config.jsonc",
+    ".config/.cspell.config.yaml",
+    ".config/.cspell.config.yml",
+    ".config/.cspell.config.toml",
+    ".config/cspell.yaml",
+    ".config/cspell.yml",
+    ".config/.cspell.yaml",
+    ".config/.cspell.yml",
+    ".config/cspell.toml",
+    ".config/.cspell.toml",
 ];
+
+/// Dedicated CSpell configuration filenames used as project root markers
+/// (excludes generic `package.json`, which is checked separately for a `"cspell"` key).
+pub const CSPELL_ROOT_MARKERS: &[&str] = &[
+    ".cspell.json",
+    "cspell.json",
+    ".cSpell.json",
+    "cSpell.json",
+    ".cspell.jsonc",
+    "cspell.jsonc",
+    ".cSpell.jsonc",
+    "cSpell.jsonc",
+    ".vscode/cspell.json",
+    ".vscode/cSpell.json",
+    ".vscode/.cspell.json",
+    ".vscode/cspell.jsonc",
+    ".vscode/.cspell.jsonc",
+    ".cspell.config.json",
+    ".cspell.config.jsonc",
+    ".cspell.config.yaml",
+    ".cspell.config.yml",
+    ".cspell.config.toml",
+    ".cspell.config.js",
+    ".cspell.config.cjs",
+    ".cspell.config.mjs",
+    ".cspell.config.ts",
+    ".cspell.config.cts",
+    ".cspell.config.mts",
+    "cspell.config.json",
+    "cspell.config.jsonc",
+    "cspell.config.yaml",
+    "cspell.config.yml",
+    "cspell.config.toml",
+    "cspell.config.js",
+    "cspell.config.cjs",
+    "cspell.config.mjs",
+    "cspell.config.ts",
+    "cspell.config.cts",
+    "cspell.config.mts",
+    ".cspell.yaml",
+    ".cspell.yml",
+    "cspell.yaml",
+    "cspell.yml",
+    ".cSpell.yaml",
+    ".cSpell.yml",
+    "cSpell.yaml",
+    "cSpell.yml",
+    ".cspell.toml",
+    "cspell.toml",
+    ".config/.cspell.json",
+    ".config/cspell.json",
+    ".config/.cSpell.json",
+    ".config/cSpell.json",
+    ".config/.cspell.jsonc",
+    ".config/cspell.jsonc",
+    ".config/cspell.config.json",
+    ".config/cspell.config.jsonc",
+    ".config/cspell.config.yaml",
+    ".config/cspell.config.yml",
+    ".config/cspell.config.toml",
+    ".config/cspell.config.js",
+    ".config/cspell.config.cjs",
+    ".config/cspell.config.mjs",
+    ".config/cspell.config.ts",
+    ".config/cspell.config.cts",
+    ".config/cspell.config.mts",
+    ".config/.cspell.config.json",
+    ".config/.cspell.config.jsonc",
+    ".config/.cspell.config.yaml",
+    ".config/.cspell.config.yml",
+    ".config/.cspell.config.toml",
+    ".config/.cspell.config.js",
+    ".config/.cspell.config.cjs",
+    ".config/.cspell.config.mjs",
+    ".config/.cspell.config.ts",
+    ".config/.cspell.config.cts",
+    ".config/.cspell.config.mts",
+    ".config/cspell.yaml",
+    ".config/cspell.yml",
+    ".config/.cspell.yaml",
+    ".config/.cspell.yml",
+    ".config/cspell.toml",
+    ".config/.cspell.toml",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CspellConfigFormat {
+    Json,
+    Yaml,
+    Toml,
+    PackageJson,
+}
+
+impl CspellConfigFormat {
+    fn from_path(path: &Path) -> Self {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name == "package.json" {
+            return Self::PackageJson;
+        }
+        match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "yaml" | "yml" => Self::Yaml,
+            "toml" => Self::Toml,
+            _ => Self::Json,
+        }
+    }
+}
+
+/// Returns `true` if `path` is a readable `package.json` containing a non-null `"cspell"` config object.
+pub fn package_json_has_cspell_config(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    if !raw.contains("\"cspell\"") {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    val.get("cspell").is_some_and(Value::is_object)
+}
 
 /// Default file patterns skipped automatically to avoid spell-checking lockfiles and minified assets.
 const DEFAULT_IGNORED_FILENAMES: &[&str] = &[
@@ -184,7 +380,33 @@ struct RawLanguageSetting {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawCspellJson {
+struct RawDictionaryDef {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    add_words: Option<bool>,
+    #[serde(default)]
+    no_suggest: Option<bool>,
+    #[serde(default)]
+    words: Vec<String>,
+    #[serde(default)]
+    flag_words: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum RawCustomDictEntry {
+    Flag(bool),
+    Def(RawDictionaryDef),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCspellConfig {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
@@ -195,6 +417,12 @@ struct RawCspellJson {
     flag_words: Vec<String>,
     #[serde(default)]
     dictionaries: Vec<String>,
+    #[serde(default)]
+    no_suggest_dictionaries: Vec<String>,
+    #[serde(default)]
+    dictionary_definitions: Vec<RawDictionaryDef>,
+    #[serde(default)]
+    custom_dictionaries: HashMap<String, RawCustomDictEntry>,
     #[serde(default)]
     ignore_paths: Vec<String>,
     #[serde(default)]
@@ -213,6 +441,36 @@ struct RawCspellJson {
     max_duplicate_problems: Option<usize>,
     #[serde(default)]
     language_settings: Vec<RawLanguageSetting>,
+}
+
+/// A parsed custom/project dictionary entry from `dictionaryDefinitions` or `customDictionaries`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CspellDictionaryDefinition {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub add_words: bool,
+    pub no_suggest: bool,
+    pub inline_words: Vec<String>,
+    pub inline_flag_words: Vec<String>,
+    pub default_enabled: bool,
+}
+
+impl CspellDictionaryDefinition {
+    /// Returns `true` when this dictionary is backed by a plain-text file and marked `addWords: true`.
+    pub fn is_writable_file(&self) -> bool {
+        if !self.add_words {
+            return false;
+        }
+        let Some(p) = self.path.as_deref() else {
+            return false;
+        };
+        let lower = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        !lower.ends_with(".trie") && !lower.ends_with(".gz") && !lower.ends_with(".btrie")
+    }
 }
 
 /// Per-language overrides from `cspell.json`'s `languageSettings`.
@@ -251,7 +509,7 @@ impl CspellLanguageSettingConfig {
     }
 }
 
-/// Parsed workspace `cspell.json` configuration.
+/// Parsed workspace CSpell configuration (supports JSON/JSONC, YAML/YML, TOML, and `package.json`).
 #[derive(Debug, Clone, Default)]
 pub struct CspellProjectConfig {
     pub path: Option<PathBuf>,
@@ -259,6 +517,8 @@ pub struct CspellProjectConfig {
     pub words: HashSet<String>,
     pub flag_words: HashSet<String>,
     pub dictionaries: Vec<String>,
+    pub no_suggest_dictionaries: Vec<String>,
+    pub dictionary_definitions: Vec<CspellDictionaryDefinition>,
     pub ignore_paths: Vec<String>,
     pub ignore_reg_exp_list: Vec<String>,
     pub patterns: HashMap<String, Vec<String>>,
@@ -271,21 +531,37 @@ pub struct CspellProjectConfig {
 }
 
 impl CspellProjectConfig {
-    /// Searches `root` (and parent directories up to filesystem root) for a CSpell JSON config file.
+    /// Searches `root` (and parent directories up to filesystem root) for any supported CSpell
+    /// configuration file (`cspell.json`, `.cspell.yaml`, `cspell.config.yml`, `.config/cspell.*`,
+    /// `.vscode/cspell.json`, `cspell.config.toml`, `package.json` with `"cspell"`, etc.).
     pub fn discover(root: &Path) -> Self {
         let mut dir = Some(root);
         while let Some(d) = dir {
-            for name in PROJECT_CONFIG_NAMES {
-                let candidate = d.join(name);
-                if candidate.is_file() {
-                    match Self::load_from_file(&candidate) {
-                        Ok(cfg) => return cfg,
+            for rel_name in CSPELL_CONFIG_SEARCH_PLACES {
+                let candidate = d.join(rel_name);
+                if !candidate.is_file() {
+                    continue;
+                }
+                if *rel_name == "package.json" {
+                    match Self::try_load_from_package_json(&candidate, Some(root)) {
+                        Ok(Some(cfg)) => return cfg,
+                        Ok(None) => continue,
                         Err(err) => {
                             crate::log::log_warn(format!(
-                                "failed to load project cspell config {}: {err:#}",
+                                "failed to load cspell section from {}: {err:#}",
                                 candidate.display()
                             ));
+                            continue;
                         }
+                    }
+                }
+                match Self::load_from_file_with_workspace(&candidate, Some(root)) {
+                    Ok(cfg) => return cfg,
+                    Err(err) => {
+                        crate::log::log_warn(format!(
+                            "failed to load project cspell config {}: {err:#}",
+                            candidate.display()
+                        ));
                     }
                 }
             }
@@ -295,11 +571,67 @@ impl CspellProjectConfig {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self> {
+        Self::load_from_file_with_workspace(path, path.parent())
+    }
+
+    fn try_load_from_package_json(
+        path: &Path,
+        workspace_root: Option<&Path>,
+    ) -> Result<Option<Self>> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let cleaned = strip_jsonc_comments(&raw);
-        let parsed: RawCspellJson = serde_json::from_str(&cleaned)
+        let val: Value = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse {}", path.display()))?;
+        let Some(cspell_val) = val.get("cspell").filter(|v| v.is_object()) else {
+            return Ok(None);
+        };
+        let parsed: RawCspellConfig = serde_json::from_value(cspell_val.clone())
+            .with_context(|| format!("failed to parse cspell section in {}", path.display()))?;
+        Ok(Some(Self::from_raw(path, workspace_root, parsed)))
+    }
+
+    fn load_from_file_with_workspace(path: &Path, workspace_root: Option<&Path>) -> Result<Self> {
+        match CspellConfigFormat::from_path(path) {
+            CspellConfigFormat::PackageJson => {
+                Self::try_load_from_package_json(path, workspace_root)?
+                    .ok_or_else(|| anyhow!("{} does not contain a 'cspell' object", path.display()))
+            }
+            CspellConfigFormat::Json => {
+                let raw = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                let cleaned = strip_jsonc_comments(&raw);
+                let parsed: RawCspellConfig = serde_json::from_str(&cleaned)
+                    .with_context(|| format!("failed to parse JSON {}", path.display()))?;
+                Ok(Self::from_raw(path, workspace_root, parsed))
+            }
+            CspellConfigFormat::Yaml => {
+                let raw = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                if raw.trim().is_empty() {
+                    return Ok(Self::from_raw(
+                        path,
+                        workspace_root,
+                        RawCspellConfig::default(),
+                    ));
+                }
+                let parsed: RawCspellConfig = serde_yaml_ng::from_str(&raw)
+                    .with_context(|| format!("failed to parse YAML {}", path.display()))?;
+                Ok(Self::from_raw(path, workspace_root, parsed))
+            }
+            CspellConfigFormat::Toml => {
+                let raw = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                let parsed: RawCspellConfig = toml::from_str(&raw)
+                    .with_context(|| format!("failed to parse TOML {}", path.display()))?;
+                Ok(Self::from_raw(path, workspace_root, parsed))
+            }
+        }
+    }
+
+    fn from_raw(path: &Path, workspace_root: Option<&Path>, parsed: RawCspellConfig) -> Self {
+        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let ws_root = workspace_root.unwrap_or(config_dir);
+
         let mut words = HashSet::new();
         for w in parsed.words.into_iter().chain(parsed.ignore_words) {
             let trimmed = w.trim();
@@ -318,6 +650,52 @@ impl CspellProjectConfig {
         for p in parsed.patterns {
             patterns.insert(p.name.to_ascii_lowercase(), p.pattern.into_vec());
         }
+
+        let no_suggest_set: HashSet<String> = parsed
+            .no_suggest_dictionaries
+            .iter()
+            .filter_map(|s| {
+                let t = s.trim();
+                (!t.is_empty() && !t.starts_with('!')).then(|| normalize_dict_id(t))
+            })
+            .collect();
+
+        let mut dictionary_definitions: Vec<CspellDictionaryDefinition> = Vec::new();
+        for raw_def in parsed.dictionary_definitions {
+            if let Some(def) =
+                resolve_dictionary_def(raw_def, None, config_dir, ws_root, false, &no_suggest_set)
+            {
+                dictionary_definitions.push(def);
+            }
+        }
+
+        let mut dictionaries = parsed.dictionaries;
+        let mut custom_entries: Vec<(String, RawCustomDictEntry)> =
+            parsed.custom_dictionaries.into_iter().collect();
+        custom_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, entry) in custom_entries {
+            match entry {
+                RawCustomDictEntry::Flag(true) => {
+                    dictionaries.push(key);
+                }
+                RawCustomDictEntry::Flag(false) => {
+                    dictionaries.push(format!("!{key}"));
+                }
+                RawCustomDictEntry::Def(raw_def) => {
+                    if let Some(def) = resolve_dictionary_def(
+                        raw_def,
+                        Some(&key),
+                        config_dir,
+                        ws_root,
+                        true,
+                        &no_suggest_set,
+                    ) {
+                        dictionary_definitions.push(def);
+                    }
+                }
+            }
+        }
+
         let language_settings = parsed
             .language_settings
             .into_iter()
@@ -344,12 +722,14 @@ impl CspellProjectConfig {
             })
             .collect();
 
-        Ok(Self {
+        Self {
             path: Some(path.to_path_buf()),
             enabled: parsed.enabled,
             words,
             flag_words,
-            dictionaries: parsed.dictionaries,
+            dictionaries,
+            no_suggest_dictionaries: parsed.no_suggest_dictionaries,
+            dictionary_definitions,
             ignore_paths: parsed.ignore_paths,
             ignore_reg_exp_list: parsed.ignore_reg_exp_list,
             patterns,
@@ -359,7 +739,65 @@ impl CspellProjectConfig {
             max_number_of_problems: parsed.max_number_of_problems,
             max_duplicate_problems: parsed.max_duplicate_problems,
             language_settings,
-        })
+        }
+    }
+
+    /// Human-readable name for the project config file (e.g. `.cspell.yaml`, `cspell.json`).
+    pub fn display_name(&self) -> String {
+        self.path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "cspell.json".to_string())
+    }
+
+    /// Returns project dictionaries configured with `addWords: true` and backed by a plain-text
+    /// file that apply to `language_id`.
+    ///
+    /// Prefers dictionaries explicitly active for `language_id`; if none of the `addWords: true`
+    /// definitions are explicitly listed in `dictionaries`, falls back to all non-negated
+    /// `addWords: true` definitions.
+    pub fn writable_dictionaries(
+        &self,
+        language_id: Option<&str>,
+    ) -> Vec<&CspellDictionaryDefinition> {
+        let mut enabled: HashSet<String> = HashSet::new();
+        let mut disabled: HashSet<String> = HashSet::new();
+        for raw in self.effective_dictionaries(language_id) {
+            let trimmed = raw.trim();
+            if let Some(neg) = trimmed.strip_prefix('!') {
+                let norm = normalize_dict_id(neg);
+                enabled.remove(&norm);
+                disabled.insert(norm);
+            } else if !trimmed.is_empty() {
+                let norm = normalize_dict_id(trimmed);
+                disabled.remove(&norm);
+                enabled.insert(norm);
+            }
+        }
+
+        let writable: Vec<&CspellDictionaryDefinition> = self
+            .dictionary_definitions
+            .iter()
+            .filter(|d| d.is_writable_file() && !disabled.contains(&normalize_dict_id(&d.name)))
+            .collect();
+
+        let active: Vec<&CspellDictionaryDefinition> = writable
+            .iter()
+            .copied()
+            .filter(|d| d.default_enabled || enabled.contains(&normalize_dict_id(&d.name)))
+            .collect();
+
+        if !active.is_empty() { active } else { writable }
+    }
+
+    /// Finds a writable `addWords: true` dictionary definition by name (case/separator insensitive).
+    pub fn find_writable_dictionary(&self, name: &str) -> Option<&CspellDictionaryDefinition> {
+        let target = normalize_dict_id(name);
+        self.dictionary_definitions
+            .iter()
+            .find(|d| d.is_writable_file() && normalize_dict_id(&d.name) == target)
     }
 
     /// Returns whether spell checking is enabled for `language_id`.
@@ -400,10 +838,16 @@ impl CspellProjectConfig {
         val.max(1)
     }
 
-    /// Collects all dictionary directives (`"name"` and `"!name"`) from global config
-    /// and matching `languageSettings`.
+    /// Collects all dictionary directives (`"name"` and `"!name"`) from global config,
+    /// `noSuggestDictionaries`, and matching `languageSettings`.
     pub fn effective_dictionaries(&self, language_id: Option<&str>) -> Vec<String> {
         let mut out = self.dictionaries.clone();
+        for d in &self.no_suggest_dictionaries {
+            let t = d.trim();
+            if !t.is_empty() && !t.starts_with('!') {
+                out.push(t.to_string());
+            }
+        }
         for ls in &self.language_settings {
             if ls.matches(language_id) {
                 out.extend(ls.dictionaries.iter().cloned());
@@ -660,7 +1104,46 @@ pub fn add_word_to_user_dict(path: &Path, word: &str) -> Result<()> {
     Ok(())
 }
 
-/// Adds `word` to a workspace `cspell.json` (creating `cspell.json` in `workspace_root` if none exists).
+/// Appends `word` to a project custom dictionary file (one word per line, deduplicated
+/// case-insensitively while preserving existing comments, blank lines, and ordering).
+pub fn add_word_to_custom_dict(path: &Path, word: &str) -> Result<()> {
+    let trimmed = word.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let already_present = existing.lines().any(|raw_line| {
+        let entry = raw_line.split('#').next().unwrap_or("").trim();
+        if entry.is_empty() || entry.starts_with('!') {
+            return false;
+        }
+        let cleaned = entry
+            .trim_start_matches(['~', '+', '*'])
+            .trim_end_matches(['+', '*']);
+        cleaned.eq_ignore_ascii_case(trimmed)
+    });
+    if already_present {
+        return Ok(());
+    }
+
+    let mut out = existing;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(trimmed);
+    out.push('\n');
+    fs::write(path, out)?;
+    Ok(())
+}
+
+/// Adds `word` to a workspace CSpell config file in its native format (JSON/JSONC, YAML/YML,
+/// TOML, or `package.json`'s `"cspell"` section), creating `cspell.json` in `workspace_root`
+/// if no config file exists yet.
 pub fn add_word_to_project_config(
     existing_path: Option<&Path>,
     workspace_root: &Path,
@@ -671,26 +1154,199 @@ pub fn add_word_to_project_config(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| workspace_root.join("cspell.json"));
 
-    let mut root_val: Value = if target.is_file() {
-        let raw = fs::read_to_string(&target)?;
-        let cleaned = strip_jsonc_comments(&raw);
-        serde_json::from_str(&cleaned).unwrap_or_else(|_| json!({ "version": "0.2", "words": [] }))
-    } else {
-        json!({ "version": "0.2", "words": [] })
-    };
+    if trimmed.is_empty() {
+        return Ok(target);
+    }
 
-    if let Some(obj) = root_val.as_object_mut() {
+    match CspellConfigFormat::from_path(&target) {
+        CspellConfigFormat::Json => {
+            let mut root_val: Value = if target.is_file() {
+                let raw = fs::read_to_string(&target)?;
+                let cleaned = strip_jsonc_comments(&raw);
+                serde_json::from_str(&cleaned)
+                    .unwrap_or_else(|_| json!({ "version": "0.2", "words": [] }))
+            } else {
+                json!({ "version": "0.2", "words": [] })
+            };
+            push_word_json_obj(&mut root_val, trimmed);
+            let formatted = serde_json::to_string_pretty(&root_val)?;
+            fs::write(&target, format!("{formatted}\n"))?;
+        }
+        CspellConfigFormat::PackageJson => {
+            let mut root_val: Value = if target.is_file() {
+                let raw = fs::read_to_string(&target)?;
+                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+            if let Some(obj) = root_val.as_object_mut() {
+                let cspell_val = obj
+                    .entry("cspell")
+                    .or_insert_with(|| json!({ "words": [] }));
+                if !cspell_val.is_object() {
+                    *cspell_val = json!({ "words": [] });
+                }
+                push_word_json_obj(cspell_val, trimmed);
+            }
+            let formatted = serde_json::to_string_pretty(&root_val)?;
+            fs::write(&target, format!("{formatted}\n"))?;
+        }
+        CspellConfigFormat::Yaml => {
+            let mut root_val: serde_yaml_ng::Value = if target.is_file() {
+                let raw = fs::read_to_string(&target)?;
+                if raw.trim().is_empty() {
+                    serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new())
+                } else {
+                    serde_yaml_ng::from_str(&raw).with_context(|| {
+                        format!("failed to parse YAML config {}", target.display())
+                    })?
+                }
+            } else {
+                serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new())
+            };
+            let words_key = serde_yaml_ng::Value::String("words".to_string());
+            if let Some(map) = root_val.as_mapping_mut() {
+                let entry = map
+                    .entry(words_key)
+                    .or_insert_with(|| serde_yaml_ng::Value::Sequence(Vec::new()));
+                if let Some(seq) = entry.as_sequence_mut()
+                    && !seq
+                        .iter()
+                        .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(trimmed)))
+                {
+                    seq.push(serde_yaml_ng::Value::String(trimmed.to_string()));
+                }
+            }
+            let mut formatted = serde_yaml_ng::to_string(&root_val)?;
+            if !formatted.ends_with('\n') {
+                formatted.push('\n');
+            }
+            fs::write(&target, formatted)?;
+        }
+        CspellConfigFormat::Toml => {
+            let mut root_val: toml::Value = if target.is_file() {
+                let raw = fs::read_to_string(&target)?;
+                toml::from_str(&raw)
+                    .with_context(|| format!("failed to parse TOML config {}", target.display()))?
+            } else {
+                toml::Value::Table(toml::map::Map::new())
+            };
+            if let Some(tbl) = root_val.as_table_mut() {
+                let entry = tbl
+                    .entry("words".to_string())
+                    .or_insert_with(|| toml::Value::Array(Vec::new()));
+                if let Some(arr) = entry.as_array_mut()
+                    && !arr
+                        .iter()
+                        .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(trimmed)))
+                {
+                    arr.push(toml::Value::String(trimmed.to_string()));
+                }
+            }
+            let mut formatted = toml::to_string_pretty(&root_val)?;
+            if !formatted.ends_with('\n') {
+                formatted.push('\n');
+            }
+            fs::write(&target, formatted)?;
+        }
+    }
+
+    Ok(target)
+}
+
+fn push_word_json_obj(val: &mut Value, word: &str) {
+    if let Some(obj) = val.as_object_mut() {
         let words_val = obj.entry("words").or_insert_with(|| json!([]));
         if let Some(arr) = words_val.as_array_mut()
             && !arr
                 .iter()
-                .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(trimmed)))
+                .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(word)))
         {
-            arr.push(Value::String(trimmed.to_string()));
+            arr.push(Value::String(word.to_string()));
         }
     }
+}
 
-    let formatted = serde_json::to_string_pretty(&root_val)?;
-    fs::write(&target, format!("{formatted}\n"))?;
-    Ok(target)
+fn resolve_dictionary_def(
+    raw: RawDictionaryDef,
+    fallback_name: Option<&str>,
+    config_dir: &Path,
+    workspace_root: &Path,
+    default_enabled: bool,
+    no_suggest_set: &HashSet<String>,
+) -> Option<CspellDictionaryDefinition> {
+    let combined_path = match (
+        raw.path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        raw.file.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(p), Some(f)) => Some(resolve_dict_path(
+            &format!("{}/{}", p.trim_end_matches(['/', '\\']), f),
+            config_dir,
+            workspace_root,
+        )),
+        (Some(p), None) => Some(resolve_dict_path(p, config_dir, workspace_root)),
+        (None, Some(f)) => Some(resolve_dict_path(f, config_dir, workspace_root)),
+        (None, None) => None,
+    };
+
+    let name = raw
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| fallback_name.map(str::to_string))
+        .or_else(|| {
+            combined_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })?;
+
+    let norm = normalize_dict_id(&name);
+    let no_suggest = raw.no_suggest.unwrap_or(false) || no_suggest_set.contains(&norm);
+
+    Some(CspellDictionaryDefinition {
+        name,
+        path: combined_path,
+        add_words: raw.add_words.unwrap_or(false),
+        no_suggest,
+        inline_words: raw.words,
+        inline_flag_words: raw.flag_words,
+        default_enabled,
+    })
+}
+
+fn resolve_dict_path(raw: &str, config_dir: &Path, workspace_root: &Path) -> PathBuf {
+    let ws = workspace_root.to_string_lossy();
+    let expanded = raw
+        .replace("${workspaceFolder}", &ws)
+        .replace("${cwd}", &ws);
+
+    if expanded == "~" {
+        if let Some(home) = home_dir_path() {
+            return home;
+        }
+    } else if let Some(rest) = expanded
+        .strip_prefix("~/")
+        .or_else(|| expanded.strip_prefix("~\\"))
+        && let Some(home) = home_dir_path()
+    {
+        return home.join(rest);
+    }
+
+    let path = PathBuf::from(&expanded);
+    if path.is_absolute() {
+        path
+    } else {
+        config_dir.join(path)
+    }
+}
+
+fn home_dir_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
 }

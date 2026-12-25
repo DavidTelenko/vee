@@ -729,24 +729,9 @@ impl TreeSitterConfig {
     }
 }
 
-/// Default CSpell configuration filenames used as root markers (matching Neovim's `helpers/root_markers.lua`).
-pub const DEFAULT_CSPELL_ROOT_MARKERS: &[&str] = &[
-    ".cSpell.json",
-    ".cspell.json",
-    ".cspell.yaml",
-    ".cspell.yml",
-    "cSpell.json",
-    "cspell.config.cjs",
-    "cspell.config.js",
-    "cspell.config.json",
-    "cspell.config.mjs",
-    "cspell.config.toml",
-    "cspell.config.yaml",
-    "cspell.config.yml",
-    "cspell.json",
-    "cspell.yaml",
-    "cspell.yml",
-];
+/// Default CSpell configuration filenames used as root markers (covering all official CSpell
+/// config flavours: JSON/JSONC, YAML/YML, TOML, JS/TS, dot-variants, `.vscode/`, `.config/`).
+pub const DEFAULT_CSPELL_ROOT_MARKERS: &[&str] = vee_spell::CSPELL_ROOT_MARKERS;
 
 /// CSpell-compatible spell checker configuration (`[spell]` in `config.toml` or `config/spell.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -863,9 +848,24 @@ impl SpellConfig {
         if self.root_markers.is_empty() {
             return false;
         }
+        let check_package_json = self
+            .root_markers
+            .iter()
+            .any(|m| m == "package.json" || m == "cspell.json");
         let check_ancestors = |start: &Path| {
             for dir in start.ancestors() {
-                if self.root_markers.iter().any(|m| dir.join(m).exists()) {
+                if self.root_markers.iter().any(|m| {
+                    if m == "package.json" {
+                        vee_spell::package_json_has_cspell_config(&dir.join(m))
+                    } else {
+                        dir.join(m).exists()
+                    }
+                }) {
+                    return true;
+                }
+                if check_package_json
+                    && vee_spell::package_json_has_cspell_config(&dir.join("package.json"))
+                {
                     return true;
                 }
             }
@@ -3131,6 +3131,29 @@ level = "super-verbose"
 
         // Adding a `.cspell.yaml` root marker in an ancestor enables attachment for rust too.
         std::fs::write(dir.path().join(".cspell.yaml"), "version: \"0.2\"\n").unwrap();
+        assert!(spell.should_attach_to_buffer(&rs_file, Some("rust"), dir.path()));
+
+        // Also check nested `.config/cspell.yml` and `package.json` with/without `"cspell"`.
+        std::fs::remove_file(dir.path().join(".cspell.yaml")).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "name": "plain-pkg" }"#,
+        )
+        .unwrap();
+        assert!(
+            !spell.should_attach_to_buffer(&rs_file, Some("rust"), dir.path()),
+            "plain package.json without 'cspell' key must not act as a cspell root marker"
+        );
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "name": "with-cspell", "cspell": { "words": ["vee"] } }"#,
+        )
+        .unwrap();
+        assert!(spell.should_attach_to_buffer(&rs_file, Some("rust"), dir.path()));
+        std::fs::remove_file(dir.path().join("package.json")).unwrap();
+
+        std::fs::create_dir_all(dir.path().join(".config")).unwrap();
+        std::fs::write(dir.path().join(".config/cspell.yml"), "words: []\n").unwrap();
         assert!(spell.should_attach_to_buffer(&rs_file, Some("rust"), dir.path()));
 
         // Master `enabled = false` always disables attachment.

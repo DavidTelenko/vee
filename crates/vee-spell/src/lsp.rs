@@ -6,13 +6,14 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::config::{add_word_to_project_config, add_word_to_user_dict};
+use crate::config::{add_word_to_custom_dict, add_word_to_project_config, add_word_to_user_dict};
 use crate::engine::{SpellEngine, SpellIssue, SpellOptions};
 use crate::trie::LookupResult;
 
 pub const CODE_ACTION_KIND_SPELL: &str = "quickfix.spell";
 pub const CMD_ADD_USER_WORD: &str = "vee-spell.addToUserDictionary";
 pub const CMD_ADD_PROJECT_WORD: &str = "vee-spell.addToProjectDictionary";
+pub const CMD_ADD_TO_DICTIONARY: &str = "vee-spell.addToDictionary";
 
 struct OpenDocument {
     uri: String,
@@ -63,7 +64,11 @@ pub fn run_server_io<R: BufRead, W: Write>(
                             "resolveProvider": false
                         },
                         "executeCommandProvider": {
-                            "commands": [CMD_ADD_USER_WORD, CMD_ADD_PROJECT_WORD]
+                            "commands": [
+                                CMD_ADD_USER_WORD,
+                                CMD_ADD_PROJECT_WORD,
+                                CMD_ADD_TO_DICTIONARY
+                            ]
                         }
                     },
                     "serverInfo": {
@@ -199,6 +204,10 @@ pub fn run_server_io<R: BufRead, W: Write>(
                     .pointer("/params/arguments/0")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let second_arg = msg
+                    .pointer("/params/arguments/1")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
 
                 if let (Some(cmd_name), Some(word)) = (cmd, first_arg) {
                     let changed = match cmd_name {
@@ -226,7 +235,7 @@ pub fn run_server_io<R: BufRead, W: Write>(
                                     }
                                     Err(err) => {
                                         crate::log::log_error(format!(
-                                            "failed to add '{word}' to project cspell.json in {}: {err:#}",
+                                            "failed to add '{word}' to project cspell config in {}: {err:#}",
                                             root.display()
                                         ));
                                     }
@@ -234,6 +243,31 @@ pub fn run_server_io<R: BufRead, W: Write>(
                             }
                             engine.add_project_word_in_memory(&word);
                             true
+                        }
+                        CMD_ADD_TO_DICTIONARY => {
+                            if let Some(dict_name) = second_arg {
+                                if let Some(def) =
+                                    engine.project_config.find_writable_dictionary(&dict_name)
+                                    && let Some(dict_path) = def.path.clone()
+                                {
+                                    if let Err(err) = add_word_to_custom_dict(&dict_path, &word) {
+                                        crate::log::log_error(format!(
+                                            "failed to add '{word}' to dictionary '{}' ({}): {err:#}",
+                                            dict_name,
+                                            dict_path.display()
+                                        ));
+                                    }
+                                    engine.add_dictionary_word_in_memory(&dict_name, &word);
+                                    true
+                                } else {
+                                    crate::log::log_warn(format!(
+                                        "writable dictionary '{dict_name}' not found for '{word}'"
+                                    ));
+                                    false
+                                }
+                            } else {
+                                false
+                            }
                         }
                         _ => false,
                     };
@@ -453,27 +487,13 @@ fn build_code_actions(
             }));
         }
 
-        actions.push(json!({
-            "title": format!("Add \"{}\" to user dictionary", issue.word),
-            "kind": action_kind,
-            "command": {
-                "title": "Add to user dictionary",
-                "command": CMD_ADD_USER_WORD,
-                "arguments": [issue.word]
-            }
-        }));
-
-        if engine.workspace_root.is_some() {
-            actions.push(json!({
-                "title": format!("Add \"{}\" to project cspell.json", issue.word),
-                "kind": action_kind,
-                "command": {
-                    "title": "Add to project cspell.json",
-                    "command": CMD_ADD_PROJECT_WORD,
-                    "arguments": [issue.word]
-                }
-            }));
-        }
+        push_add_word_actions(
+            engine,
+            &issue.word,
+            doc.language_id.as_deref(),
+            action_kind,
+            &mut actions,
+        );
     }
 
     // Explicit `z=` spell suggestion request: suggest alternatives for the word under
@@ -511,30 +531,60 @@ fn build_code_actions(
         }
 
         if engine.check_word(&span.word, doc.language_id.as_deref()) != LookupResult::Valid {
-            actions.push(json!({
-                "title": format!("Add \"{}\" to user dictionary", span.word),
-                "kind": CODE_ACTION_KIND_SPELL,
-                "command": {
-                    "title": "Add to user dictionary",
-                    "command": CMD_ADD_USER_WORD,
-                    "arguments": [span.word]
-                }
-            }));
-            if engine.workspace_root.is_some() {
-                actions.push(json!({
-                    "title": format!("Add \"{}\" to project cspell.json", span.word),
-                    "kind": CODE_ACTION_KIND_SPELL,
-                    "command": {
-                        "title": "Add to project cspell.json",
-                        "command": CMD_ADD_PROJECT_WORD,
-                        "arguments": [span.word]
-                    }
-                }));
-            }
+            push_add_word_actions(
+                engine,
+                &span.word,
+                doc.language_id.as_deref(),
+                CODE_ACTION_KIND_SPELL,
+                &mut actions,
+            );
         }
     }
 
     actions
+}
+
+fn push_add_word_actions(
+    engine: &SpellEngine,
+    word: &str,
+    language_id: Option<&str>,
+    action_kind: &str,
+    actions: &mut Vec<Value>,
+) {
+    for dict in engine.writable_dictionaries(language_id) {
+        actions.push(json!({
+            "title": format!("Add \"{}\" to dictionary \"{}\"", word, dict.name),
+            "kind": action_kind,
+            "command": {
+                "title": format!("Add to dictionary \"{}\"", dict.name),
+                "command": CMD_ADD_TO_DICTIONARY,
+                "arguments": [word, dict.name]
+            }
+        }));
+    }
+
+    actions.push(json!({
+        "title": format!("Add \"{}\" to user dictionary", word),
+        "kind": action_kind,
+        "command": {
+            "title": "Add to user dictionary",
+            "command": CMD_ADD_USER_WORD,
+            "arguments": [word]
+        }
+    }));
+
+    if engine.workspace_root.is_some() {
+        let cfg_name = engine.project_config_display_name();
+        actions.push(json!({
+            "title": format!("Add \"{}\" to project {}", word, cfg_name),
+            "kind": action_kind,
+            "command": {
+                "title": format!("Add to project {}", cfg_name),
+                "command": CMD_ADD_PROJECT_WORD,
+                "arguments": [word]
+            }
+        }));
+    }
 }
 
 #[inline]

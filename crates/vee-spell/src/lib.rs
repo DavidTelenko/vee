@@ -7,11 +7,15 @@ pub mod tokenizer;
 pub mod trie;
 
 pub use config::{
-    CspellProjectConfig, add_word_to_project_config, add_word_to_user_dict, strip_jsonc_comments,
+    CSPELL_CONFIG_SEARCH_PLACES, CSPELL_ROOT_MARKERS, CspellDictionaryDefinition,
+    CspellProjectConfig, add_word_to_custom_dict, add_word_to_project_config,
+    add_word_to_user_dict, package_json_has_cspell_config, strip_jsonc_comments,
 };
 pub use engine::{SpellEngine, SpellIssue, SpellOptions, SpellSeverity};
 pub use log::{default_log_path, log_error, log_info, log_warn};
-pub use lsp::{CMD_ADD_PROJECT_WORD, CMD_ADD_USER_WORD, CODE_ACTION_KIND_SPELL};
+pub use lsp::{
+    CMD_ADD_PROJECT_WORD, CMD_ADD_TO_DICTIONARY, CMD_ADD_USER_WORD, CODE_ACTION_KIND_SPELL,
+};
 pub use manager::{
     DEFAULT_BUNDLE_DICTS, DEFAULT_DICTS_BRANCH, DEFAULT_DICTS_REPO, DictFileEntry, DictSpec,
     InstalledDictionary, SpellInstallEvent, default_cache_dir, default_dict_install_dir,
