@@ -21,7 +21,6 @@
 
 ### Editor
 
-- [!] feat(editor): implement `:new` command which creates new empty buffer.
 - [!] feat(editor): add squigly line highlighting for errors, warnings and suggestions (same as in neovim).
 
 ### Completions

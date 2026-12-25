@@ -11864,6 +11864,23 @@ impl Editor {
                     }
                 }
             }
+            "new" | "enew" => {
+                if arg.is_empty() {
+                    let id = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
+                    self.switch_buffer(id);
+                } else if let Err(e) = self.open_path(arg).await {
+                    self.status_message = format!("Error opening {arg}: {e}");
+                }
+            }
+            "vnew" => {
+                self.window_split(SplitDirection::Vertical, SplitPlacement::After, None);
+                if arg.is_empty() {
+                    let id = self.create_buffer(BufferKind::Scratch("[No Name]".into()), "");
+                    self.switch_buffer(id);
+                } else if let Err(e) = self.open_path(arg).await {
+                    self.status_message = format!("Error opening {arg}: {e}");
+                }
+            }
             "sp" | "split" => {
                 self.window_split(SplitDirection::Horizontal, SplitPlacement::After, None);
                 if !arg.is_empty() {
@@ -29641,5 +29658,35 @@ display_name = "emmet"
         ed.open_path(&md_path).await.unwrap();
         send_keys(&mut ed, &[key('z'), key('=')]).await;
         assert_eq!(ed.active().folded_ranges, vec![(0, 2)]);
+    }
+
+    #[tokio::test]
+    async fn ex_new_creates_fresh_empty_buffer_and_preserves_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.txt");
+        std::fs::write(&path, "hello world\n").unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.enable_lsp = false;
+        let mut ed = Editor::new(
+            dir.path().to_path_buf(),
+            cfg,
+            LanguagesConfig::default(),
+            false,
+        );
+        let first_id = ed.open_path(&path).await.unwrap();
+        assert_eq!(ed.active().text(), "hello world\n");
+
+        // `:new` creates a brand-new empty `[No Name]` buffer
+        ed.execute_ex_command("new").await;
+        let new_id = ed.active_buffer;
+        assert_ne!(new_id, first_id);
+        assert_eq!(ed.active().kind.display_name(), "[No Name]");
+        assert_eq!(ed.active().text(), "");
+        assert!(!ed.active().dirty);
+
+        // Switching back via buffer history returns to `existing.txt`
+        ed.buffer_prev();
+        assert_eq!(ed.active_buffer, first_id);
     }
 }

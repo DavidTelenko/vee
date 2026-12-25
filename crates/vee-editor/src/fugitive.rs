@@ -1114,8 +1114,8 @@ impl Editor {
                     }
                     complete_fs_paths(&self.workspace_root, partial, true, &mut suggestions);
                 }
-                "e" | "edit" | "e!" | "edit!" | "w" | "write" | "sp" | "split" | "vs" | "vsp"
-                | "vsplit" | "restart" | "restart!" => {
+                "e" | "edit" | "e!" | "edit!" | "w" | "write" | "new" | "enew" | "vnew" | "sp"
+                | "split" | "vs" | "vsp" | "vsplit" | "restart" | "restart!" => {
                     complete_fs_paths(&self.workspace_root, partial, false, &mut suggestions);
                 }
                 _ => {}
@@ -3391,6 +3391,9 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
     ("edit", "Edit file or reload current buffer"),
     ("e!", "Force reload current buffer"),
     ("edit!", "Force reload current buffer"),
+    ("new", "Create new empty buffer"),
+    ("enew", "Create new empty buffer"),
+    ("vnew", "Vertical split with new empty buffer"),
     ("checktime", "Check buffers for external modifications"),
     ("sp", "Horizontal split"),
     ("split", "Horizontal split"),
