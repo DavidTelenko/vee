@@ -4746,72 +4746,10 @@ impl Editor {
                     }
                 }
                 KeyAction::MoveUp => {
-                    let wrap_w = self.active_wrap_width();
-                    if is_visual {
-                        self.move_visual_heads_keep_sticky(|rope, c| {
-                            if let Some(w) = wrap_w {
-                                motion::move_up_wrapped(
-                                    rope,
-                                    c.head,
-                                    1,
-                                    &mut c.sticky_col,
-                                    w,
-                                    false,
-                                )
-                            } else {
-                                motion::move_up(rope, c.head, 1, &mut c.sticky_col, false)
-                            }
-                        });
-                    } else {
-                        self.move_all_cursors_keep_sticky(|rope, c| {
-                            if let Some(w) = wrap_w {
-                                motion::move_up_wrapped(
-                                    rope,
-                                    c.head,
-                                    1,
-                                    &mut c.sticky_col,
-                                    w,
-                                    is_insert,
-                                )
-                            } else {
-                                motion::move_up(rope, c.head, 1, &mut c.sticky_col, is_insert)
-                            }
-                        });
-                    }
+                    self.move_vertical(false, 1, is_visual, is_insert && !is_visual, true);
                 }
                 KeyAction::MoveDown => {
-                    let wrap_w = self.active_wrap_width();
-                    if is_visual {
-                        self.move_visual_heads_keep_sticky(|rope, c| {
-                            if let Some(w) = wrap_w {
-                                motion::move_down_wrapped(
-                                    rope,
-                                    c.head,
-                                    1,
-                                    &mut c.sticky_col,
-                                    w,
-                                    false,
-                                )
-                            } else {
-                                motion::move_down(rope, c.head, 1, &mut c.sticky_col, false)
-                            }
-                        });
-                    } else {
-                        self.move_all_cursors_keep_sticky(|rope, c| {
-                            if let Some(w) = wrap_w {
-                                motion::move_down_wrapped(
-                                    rope,
-                                    c.head,
-                                    1,
-                                    &mut c.sticky_col,
-                                    w,
-                                    is_insert,
-                                )
-                            } else {
-                                motion::move_down(rope, c.head, 1, &mut c.sticky_col, is_insert)
-                            }
-                        });
-                    }
+                    self.move_vertical(true, 1, is_visual, is_insert && !is_visual, true);
                 }
                 KeyAction::MoveWordForward => {
                     if is_visual {
@@ -6323,32 +6261,10 @@ impl Editor {
                 });
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                let wrap_w = self.active_wrap_width();
-                let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
-                self.move_all_cursors_keep_sticky(|rope, c| {
-                    if is_oil {
-                        Self::oil_move_down(rope, c.head, count, &mut c.sticky_col, false)
-                    } else if let Some(w) = wrap_w {
-                        motion::move_down_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
-                    } else {
-                        motion::move_down(rope, c.head, count, &mut c.sticky_col, false)
-                    }
-                });
-                self.snap_cursors_past_folds(true);
+                self.move_vertical(true, count, false, false, true);
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                let wrap_w = self.active_wrap_width();
-                let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
-                self.move_all_cursors_keep_sticky(|rope, c| {
-                    if is_oil {
-                        Self::oil_move_up(rope, c.head, count, &mut c.sticky_col, false)
-                    } else if let Some(w) = wrap_w {
-                        motion::move_up_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
-                    } else {
-                        motion::move_up(rope, c.head, count, &mut c.sticky_col, false)
-                    }
-                });
-                self.snap_cursors_past_folds(false);
+                self.move_vertical(false, count, false, false, true);
             }
             KeyCode::Char('0') => {
                 self.move_all_cursors(|rope, c| {
@@ -7356,26 +7272,12 @@ impl Editor {
                 }
                 KeyCode::Char('k') => {
                     self.active_mut().break_undo_group();
-                    let wrap_w = self.active_wrap_width();
-                    self.move_all_cursors_keep_sticky(|rope, c| {
-                        if let Some(w) = wrap_w {
-                            motion::move_up_wrapped(rope, c.head, 1, &mut c.sticky_col, w, true)
-                        } else {
-                            motion::move_up(rope, c.head, 1, &mut c.sticky_col, true)
-                        }
-                    });
+                    self.move_vertical(false, 1, false, true, true);
                     return;
                 }
                 KeyCode::Char('j') => {
                     self.active_mut().break_undo_group();
-                    let wrap_w = self.active_wrap_width();
-                    self.move_all_cursors_keep_sticky(|rope, c| {
-                        if let Some(w) = wrap_w {
-                            motion::move_down_wrapped(rope, c.head, 1, &mut c.sticky_col, w, true)
-                        } else {
-                            motion::move_down(rope, c.head, 1, &mut c.sticky_col, true)
-                        }
-                    });
+                    self.move_vertical(true, 1, false, true, true);
                     return;
                 }
                 KeyCode::Char('b') => {
@@ -7434,25 +7336,11 @@ impl Editor {
             }
             (_, KeyCode::Up) => {
                 self.active_mut().break_undo_group();
-                let wrap_w = self.active_wrap_width();
-                self.move_all_cursors_keep_sticky(|rope, c| {
-                    if let Some(w) = wrap_w {
-                        motion::move_up_wrapped(rope, c.head, 1, &mut c.sticky_col, w, true)
-                    } else {
-                        motion::move_up(rope, c.head, 1, &mut c.sticky_col, true)
-                    }
-                });
+                self.move_vertical(false, 1, false, true, true);
             }
             (_, KeyCode::Down) => {
                 self.active_mut().break_undo_group();
-                let wrap_w = self.active_wrap_width();
-                self.move_all_cursors_keep_sticky(|rope, c| {
-                    if let Some(w) = wrap_w {
-                        motion::move_down_wrapped(rope, c.head, 1, &mut c.sticky_col, w, true)
-                    } else {
-                        motion::move_down(rope, c.head, 1, &mut c.sticky_col, true)
-                    }
-                });
+                self.move_vertical(true, 1, false, true, true);
             }
             (_, KeyCode::Home) => {
                 self.active_mut().break_undo_group();
@@ -8064,30 +7952,10 @@ impl Editor {
                 });
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                let wrap_w = self.active_wrap_width();
-                let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
-                self.move_visual_heads_keep_sticky(|rope, c| {
-                    if is_oil {
-                        Self::oil_move_down(rope, c.head, count, &mut c.sticky_col, false)
-                    } else if let Some(w) = wrap_w {
-                        motion::move_down_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
-                    } else {
-                        motion::move_down(rope, c.head, count, &mut c.sticky_col, false)
-                    }
-                });
+                self.move_vertical(true, count, true, false, true);
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                let wrap_w = self.active_wrap_width();
-                let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
-                self.move_visual_heads_keep_sticky(|rope, c| {
-                    if is_oil {
-                        Self::oil_move_up(rope, c.head, count, &mut c.sticky_col, false)
-                    } else if let Some(w) = wrap_w {
-                        motion::move_up_wrapped(rope, c.head, count, &mut c.sticky_col, w, false)
-                    } else {
-                        motion::move_up(rope, c.head, count, &mut c.sticky_col, false)
-                    }
-                });
+                self.move_vertical(false, count, true, false, true);
             }
             KeyCode::Char('w') => {
                 let spider = self.config.spider.enabled;
@@ -14526,7 +14394,7 @@ impl Editor {
         let total = buf.line_count();
         let start = buf.scroll_line.min(total);
         let height = self.last_viewport_height.max(1);
-        let end = (start + height).min(total);
+        let end = motion::end_line_for_visible_rows(&buf.folded_ranges, start, height, total);
         (start, end)
     }
 
@@ -14786,6 +14654,79 @@ impl Editor {
         }
     }
 
+    /// Moves all cursors (or visual heads) vertically by `count` visible lines/wrapped rows,
+    /// skipping closed folds and respecting oil concealed prefixes.
+    fn move_vertical(
+        &mut self,
+        down: bool,
+        count: usize,
+        visual: bool,
+        allow_past_end: bool,
+        respect_wrap: bool,
+    ) {
+        let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
+        let wrap_w = if respect_wrap && !is_oil {
+            self.active_wrap_width()
+        } else {
+            None
+        };
+        let folds = self.active().folded_ranges.clone();
+        let step = |rope: &ropey::Rope, c: &mut Cursor| {
+            if is_oil {
+                if down {
+                    Self::oil_move_down(rope, c.head, count, &mut c.sticky_col, allow_past_end)
+                } else {
+                    Self::oil_move_up(rope, c.head, count, &mut c.sticky_col, allow_past_end)
+                }
+            } else if let Some(w) = wrap_w {
+                if down {
+                    motion::move_down_wrapped_folded(
+                        rope,
+                        c.head,
+                        count,
+                        &mut c.sticky_col,
+                        w,
+                        allow_past_end,
+                        &folds,
+                    )
+                } else {
+                    motion::move_up_wrapped_folded(
+                        rope,
+                        c.head,
+                        count,
+                        &mut c.sticky_col,
+                        w,
+                        allow_past_end,
+                        &folds,
+                    )
+                }
+            } else if down {
+                motion::move_down_folded(
+                    rope,
+                    c.head,
+                    count,
+                    &mut c.sticky_col,
+                    allow_past_end,
+                    &folds,
+                )
+            } else {
+                motion::move_up_folded(
+                    rope,
+                    c.head,
+                    count,
+                    &mut c.sticky_col,
+                    allow_past_end,
+                    &folds,
+                )
+            }
+        };
+        if visual {
+            self.move_visual_heads_keep_sticky(step);
+        } else {
+            self.move_all_cursors_keep_sticky(step);
+        }
+    }
+
     /// Viewport alignment (`zz` = center `0`, `zt` = top `-1`, `zb` = bottom `1`).
     fn scroll_cursor_viewport(&mut self, align: i8) {
         let vh = self.last_viewport_height.max(1);
@@ -14793,27 +14734,24 @@ impl Editor {
         let wrap_w = self.active_wrap_width();
         let buf = self.active_mut();
         let (line, col) = buf.cursor_line_col(buf.cursors.primary().head);
+        let back = match align {
+            0 => vh / 2,
+            -1 => eff_so,
+            _ => vh.saturating_sub(1 + eff_so),
+        };
         if let Some(w) = wrap_w {
             let line_slice = buf.rope.line(line);
             let breaks = motion::wrap_line_row_starts(line_slice, w);
             let sub = motion::wrapped_cursor_row(line_slice, col, &breaks, w);
-            let back = match align {
-                0 => vh / 2,
-                -1 => eff_so,
-                _ => vh.saturating_sub(1 + eff_so),
-            };
-            let (sl, ssub) = motion::step_visual_back(&buf.rope, line, sub, back, w);
+            let (sl, ssub) =
+                motion::step_visual_back_folded(&buf.rope, line, sub, back, w, &buf.folded_ranges);
             buf.scroll_line = sl;
             buf.scroll_sub_row = ssub;
         } else {
             let total = buf.line_count();
             let max_scroll = total.saturating_sub(1);
-            buf.scroll_line = match align {
-                0 => line.saturating_sub(vh / 2),
-                -1 => line.saturating_sub(eff_so),
-                _ => line.saturating_add(eff_so + 1).saturating_sub(vh),
-            }
-            .min(max_scroll);
+            buf.scroll_line =
+                motion::step_visible_lines_up(&buf.folded_ranges, line, back).min(max_scroll);
             buf.scroll_sub_row = 0;
         }
     }
@@ -14822,49 +14760,21 @@ impl Editor {
     fn half_page_scroll(&mut self, down: bool, visual: bool) {
         self.record_current_jump();
         let half = (self.last_viewport_height / 2).max(1);
-        let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
-        if visual {
-            self.move_visual_heads_keep_sticky(|rope, c| {
-                if is_oil {
-                    if down {
-                        Self::oil_move_down(rope, c.head, half, &mut c.sticky_col, false)
-                    } else {
-                        Self::oil_move_up(rope, c.head, half, &mut c.sticky_col, false)
-                    }
-                } else if down {
-                    motion::move_down(rope, c.head, half, &mut c.sticky_col, false)
-                } else {
-                    motion::move_up(rope, c.head, half, &mut c.sticky_col, false)
-                }
-            });
-        } else {
-            self.move_all_cursors_keep_sticky(|rope, c| {
-                if is_oil {
-                    if down {
-                        Self::oil_move_down(rope, c.head, half, &mut c.sticky_col, false)
-                    } else {
-                        Self::oil_move_up(rope, c.head, half, &mut c.sticky_col, false)
-                    }
-                } else if down {
-                    motion::move_down(rope, c.head, half, &mut c.sticky_col, false)
-                } else {
-                    motion::move_up(rope, c.head, half, &mut c.sticky_col, false)
-                }
-            });
-        }
-        let vh = self.last_viewport_height;
+        self.move_vertical(down, half, visual, false, false);
         if self.config.center_on_half_page_scroll {
-            let buf = self.active_mut();
-            let (line, _) = buf.cursor_line_col(buf.cursors.primary().head);
-            buf.scroll_line = line.saturating_sub(vh / 2);
-            buf.scroll_sub_row = 0;
+            self.scroll_cursor_viewport(0);
         } else {
             let buf = self.active_mut();
             let max_scroll = buf.line_count().saturating_sub(1);
             buf.scroll_line = if down {
-                buf.scroll_line.saturating_add(half).min(max_scroll)
+                motion::step_visible_lines_down(
+                    &buf.folded_ranges,
+                    buf.scroll_line,
+                    half,
+                    max_scroll,
+                )
             } else {
-                buf.scroll_line.saturating_sub(half)
+                motion::step_visible_lines_up(&buf.folded_ranges, buf.scroll_line, half)
             };
             buf.scroll_sub_row = 0;
         }
@@ -14934,6 +14844,9 @@ impl Editor {
         }
         let buf = self.active_mut();
         let target_line = line.min(buf.rope.len_lines().saturating_sub(1));
+        if buf.is_line_hidden_by_fold(target_line) {
+            buf.unfold_line(target_line);
+        }
         let line_start = motion::line_start_char(&buf.rope, target_line);
         let line_len = buf
             .rope
@@ -15013,34 +14926,6 @@ impl Editor {
 
     fn open_all_folds(&mut self) {
         self.active_mut().clear_folds();
-    }
-
-    /// Moves any cursor that landed on a hidden folded line to the next visible line
-    /// (`down = true`) or the fold header (`down = false`). O(1) no-op when no folds exist.
-    fn snap_cursors_past_folds(&mut self, down: bool) {
-        if self.active().folded_ranges.is_empty() {
-            return;
-        }
-        let buf = self.active_mut();
-        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
-        let len = buf.rope.len_chars();
-        let folds = buf.folded_ranges.clone();
-        for c in buf.cursors.cursors_mut() {
-            let line = buf.rope.char_to_line(c.head.min(len));
-            if let Some(&(s, e)) = folds.iter().find(|&&(s, e)| s < line && line <= e) {
-                let target_line = if down {
-                    if e < max_line { e + 1 } else { s }
-                } else {
-                    s
-                };
-                let start = buf.rope.line_to_char(target_line);
-                let end = motion::line_last_char(&buf.rope, target_line, false);
-                let col = c.sticky_col.unwrap_or(0);
-                let pos = (start + col).min(end);
-                c.head = pos;
-                c.anchor = pos;
-            }
-        }
     }
 
     /// Opens URL, file, or directory under cursor (or visual selection) using the OS default
@@ -16380,6 +16265,13 @@ impl Editor {
                 self.last_viewport_text_width = text_w;
 
                 let buf_wraps = wrap && !is_oil && !is_qf && gutter_w < rect.width as usize;
+                if !buf.folded_ranges.is_empty() {
+                    let snapped = motion::snap_line_visible(&buf.folded_ranges, buf.scroll_line);
+                    if snapped != buf.scroll_line {
+                        buf.scroll_line = snapped;
+                        buf.scroll_sub_row = 0;
+                    }
+                }
                 if buf_wraps {
                     buf.scroll_col = 0;
                     let max_line_idx = buf.rope.len_lines().saturating_sub(1);
@@ -16396,13 +16288,18 @@ impl Editor {
                     buf.scroll_sub_row = buf.scroll_sub_row.min(max_top_sub);
 
                     if (line, cursor_sub) < (buf.scroll_line, buf.scroll_sub_row) {
-                        let (sl, ssub) = motion::step_visual_back(
-                            &buf.rope, line, cursor_sub, scrolloff, text_w,
+                        let (sl, ssub) = motion::step_visual_back_folded(
+                            &buf.rope,
+                            line,
+                            cursor_sub,
+                            scrolloff,
+                            text_w,
+                            &buf.folded_ranges,
                         );
                         buf.scroll_line = sl;
                         buf.scroll_sub_row = ssub;
                     } else {
-                        let dist = motion::visual_rows_between(
+                        let dist = motion::visual_rows_between_folded(
                             &buf.rope,
                             buf.scroll_line,
                             buf.scroll_sub_row,
@@ -16410,21 +16307,28 @@ impl Editor {
                             cursor_sub,
                             text_w,
                             text_h,
+                            &buf.folded_ranges,
                         );
                         if dist < scrolloff {
-                            let (sl, ssub) = motion::step_visual_back(
-                                &buf.rope, line, cursor_sub, scrolloff, text_w,
+                            let (sl, ssub) = motion::step_visual_back_folded(
+                                &buf.rope,
+                                line,
+                                cursor_sub,
+                                scrolloff,
+                                text_w,
+                                &buf.folded_ranges,
                             );
                             buf.scroll_line = sl;
                             buf.scroll_sub_row = ssub;
                         } else if dist + scrolloff >= text_h {
                             let target_dist = text_h.saturating_sub(1 + scrolloff);
-                            let (sl, ssub) = motion::step_visual_back(
+                            let (sl, ssub) = motion::step_visual_back_folded(
                                 &buf.rope,
                                 line,
                                 cursor_sub,
                                 target_dist,
                                 text_w,
+                                &buf.folded_ranges,
                             );
                             buf.scroll_line = sl;
                             buf.scroll_sub_row = ssub;
@@ -16432,10 +16336,26 @@ impl Editor {
                     }
                 } else {
                     buf.scroll_sub_row = 0;
-                    if line < buf.scroll_line + scrolloff {
-                        buf.scroll_line = line.saturating_sub(scrolloff);
-                    } else if line + scrolloff >= buf.scroll_line + text_h {
-                        buf.scroll_line = (line + scrolloff + 1).saturating_sub(text_h);
+                    if line < buf.scroll_line {
+                        buf.scroll_line =
+                            motion::step_visible_lines_up(&buf.folded_ranges, line, scrolloff);
+                    } else {
+                        let dist = motion::visible_lines_between(
+                            &buf.folded_ranges,
+                            buf.scroll_line,
+                            line,
+                        );
+                        if dist < scrolloff {
+                            buf.scroll_line =
+                                motion::step_visible_lines_up(&buf.folded_ranges, line, scrolloff);
+                        } else if dist + scrolloff >= text_h {
+                            let target_dist = text_h.saturating_sub(1 + scrolloff);
+                            buf.scroll_line = motion::step_visible_lines_up(
+                                &buf.folded_ranges,
+                                line,
+                                target_dist,
+                            );
+                        }
                     }
                     let conceal = if is_oil {
                         Self::oil_line_prefix_len(&buf.rope, line)
@@ -16468,7 +16388,12 @@ impl Editor {
                 continue;
             };
             let start_line = buf.scroll_line.min(buf.rope.len_lines().saturating_sub(1));
-            let end_line = (buf.scroll_line + text_h).min(buf.rope.len_lines());
+            let end_line = motion::end_line_for_visible_rows(
+                &buf.folded_ranges,
+                start_line,
+                text_h,
+                buf.rope.len_lines(),
+            );
             visible_ranges
                 .entry(buf_id)
                 .and_modify(|(s, e)| {
@@ -29760,5 +29685,141 @@ display_name = "emmet"
             cur_line.contains("created.txt"),
             "expected cursor on created.txt in oil buffer, got line: {cur_line:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn folds_preserve_treesitter_highlights_and_smooth_vertical_scrolling() {
+        let dir = tempfile::tempdir().unwrap();
+        let rs_path = dir.path().join("folded.rs");
+        let mut src = String::new();
+        src.push_str("fn top() {}\n"); // line 0
+        src.push_str("fn big_fold() {\n"); // line 1
+        for i in 0..60 {
+            src.push_str(&format!("    let hidden_{i} = {i};\n")); // lines 2..=61
+        }
+        src.push_str("}\n"); // line 62
+        for i in 0..30 {
+            src.push_str(&format!("fn after_{i}() -> usize {{ {i} }}\n")); // lines 63..=92
+        }
+        std::fs::write(&rs_path, &src).unwrap();
+
+        for wrap in [false, true] {
+            let mut cfg = EditorConfig::default();
+            cfg.enable_lsp = false;
+            cfg.wrap = wrap;
+            cfg.scrolloff = 2;
+            let mut ed = Editor::new(
+                dir.path().to_path_buf(),
+                cfg,
+                LanguagesConfig::default(),
+                false,
+            );
+            ed.open_path(&rs_path).await.unwrap();
+            let mut surface = vee_ui::Surface::new(80, 22); // text_h = 20
+
+            // Fold `big_fold` (lines 1..=62)
+            ed.active_mut().add_fold(1, 62);
+            ed.render(&mut surface);
+
+            // 1. Treesitter highlights must extend past the closed fold onto visible lines 63..=75.
+            if ed.syntax_states.contains_key(&ed.active_buffer) {
+                let line63_start = ed.active().rope.line_to_byte(63);
+                assert!(
+                    ed.active()
+                        .highlights
+                        .iter()
+                        .any(|s| s.start_byte >= line63_start),
+                    "wrap={wrap}: expected treesitter highlights on visible lines after closed fold"
+                );
+            }
+
+            // 2. Stepping `j` across the fold (0 -> 1 -> 63 -> 64) and `k` back (64 -> 63 -> 1 -> 0)
+            // must NEVER jump scroll_line away from 0 or land inside hidden lines 2..=62.
+            assert_eq!(ed.active().scroll_line, 0);
+            send_keys(&mut ed, &[key('j')]).await; // line 1 (fold header)
+            ed.render(&mut surface);
+            assert_eq!(
+                ed.active()
+                    .cursor_line_col(ed.active().cursors.primary().head)
+                    .0,
+                1
+            );
+            assert_eq!(ed.active().scroll_line, 0);
+
+            send_keys(&mut ed, &[key('j')]).await; // line 63 (first visible line after fold)
+            ed.render(&mut surface);
+            assert_eq!(
+                ed.active()
+                    .cursor_line_col(ed.active().cursors.primary().head)
+                    .0,
+                63
+            );
+            assert_eq!(
+                ed.active().scroll_line,
+                0,
+                "wrap={wrap}: crossing fold with j must not jump scroll_line"
+            );
+
+            send_keys(&mut ed, &[key('k')]).await; // back to fold header (line 1)
+            ed.render(&mut surface);
+            assert_eq!(
+                ed.active()
+                    .cursor_line_col(ed.active().cursors.primary().head)
+                    .0,
+                1
+            );
+            assert_eq!(
+                ed.active().scroll_line,
+                0,
+                "wrap={wrap}: crossing fold back with k must not jump scroll_line"
+            );
+
+            // 3. `alt+d` / `alt+u` (`half_page_scroll`) with centering enabled & disabled
+            // must step by visible lines, never land inside hidden fold, and never set scroll_line hidden.
+            for center in [true, false] {
+                ed.config.center_on_half_page_scroll = center;
+                ed.active_mut().scroll_line = 0;
+                ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(0));
+                ed.render(&mut surface);
+
+                // half = 20 / 2 = 10 visible lines from line 0:
+                // visible lines: 0, 1, 63, 64, 65, 66, 67, 68, 69, 70, 71 -> line 71
+                ed.handle_key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('d'),
+                    crossterm::event::KeyModifiers::ALT,
+                ))
+                .await;
+                ed.render(&mut surface);
+                let after_down = ed
+                    .active()
+                    .cursor_line_col(ed.active().cursors.primary().head)
+                    .0;
+                assert_eq!(
+                    after_down, 71,
+                    "wrap={wrap} center={center}: alt+d should move 10 visible lines past fold"
+                );
+                assert!(
+                    !ed.active().is_line_hidden_by_fold(ed.active().scroll_line),
+                    "wrap={wrap} center={center}: scroll_line must never be hidden inside a fold"
+                );
+
+                // `alt+u` back 10 visible lines returns cleanly to line 0
+                ed.handle_key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('u'),
+                    crossterm::event::KeyModifiers::ALT,
+                ))
+                .await;
+                ed.render(&mut surface);
+                let after_up = ed
+                    .active()
+                    .cursor_line_col(ed.active().cursors.primary().head)
+                    .0;
+                assert_eq!(
+                    after_up, 0,
+                    "wrap={wrap} center={center}: alt+u should move 10 visible lines back to 0"
+                );
+                assert_eq!(ed.active().scroll_line, 0);
+            }
+        }
     }
 }

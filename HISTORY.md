@@ -83,6 +83,7 @@
 - [x] feat(editor): implement `:new` command which creates new empty buffer.
 - [x] feat(editor): add squigly line highlighting for errors, warnings and suggestions (same as in neovim).
 - [x] fix(editor): after creating file with `:new` and saving with `:w <filename>` I cannot get back to oil parent directory from that file until I close an editor or enter into another buffer through fuzzy finder.
+- [x] fix(editor): When folding ensure that treesitter and vertical scrolling motions (j k alt+u alt+d) work properly and never jump around.
 
 ## LSP
 

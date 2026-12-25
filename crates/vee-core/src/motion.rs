@@ -114,6 +114,136 @@ pub fn move_right(rope: &Rope, pos: usize, count: usize, allow_past_end: bool) -
     (pos + count).min(end)
 }
 
+/// If `line` is hidden inside a closed fold `(s, e)` (`s < line <= e`), returns the fold header `s`.
+#[inline]
+pub fn snap_line_visible(folds: &[(usize, usize)], line: usize) -> usize {
+    if folds.is_empty() {
+        return line;
+    }
+    for &(s, e) in folds {
+        if s < line && line <= e {
+            return s;
+        }
+        if s >= line {
+            break;
+        }
+    }
+    line
+}
+
+/// Returns the next visible (not fold-hidden) line strictly after `line` up to `max_line`.
+#[inline]
+pub fn next_visible_line(folds: &[(usize, usize)], line: usize, max_line: usize) -> Option<usize> {
+    let mut cand = line.saturating_add(1);
+    if cand > max_line {
+        return None;
+    }
+    if !folds.is_empty() {
+        for &(s, e) in folds {
+            if s < cand && cand <= e {
+                cand = e.saturating_add(1);
+                break;
+            }
+            if s >= cand {
+                break;
+            }
+        }
+    }
+    (cand <= max_line).then_some(cand)
+}
+
+/// Returns the previous visible (not fold-hidden) line strictly before `line`.
+#[inline]
+pub fn prev_visible_line(folds: &[(usize, usize)], line: usize) -> Option<usize> {
+    if line == 0 {
+        return None;
+    }
+    let cand = line - 1;
+    Some(snap_line_visible(folds, cand))
+}
+
+/// Steps `start_line` down by `steps` visible lines, clamping at `max_line`.
+pub fn step_visible_lines_down(
+    folds: &[(usize, usize)],
+    start_line: usize,
+    steps: usize,
+    max_line: usize,
+) -> usize {
+    if folds.is_empty() {
+        return start_line.saturating_add(steps).min(max_line);
+    }
+    let mut line = start_line.min(max_line);
+    for _ in 0..steps {
+        match next_visible_line(folds, line, max_line) {
+            Some(next) => line = next,
+            None => break,
+        }
+    }
+    snap_line_visible(folds, line)
+}
+
+/// Steps `start_line` up by `steps` visible lines, clamping at `0`.
+pub fn step_visible_lines_up(folds: &[(usize, usize)], start_line: usize, steps: usize) -> usize {
+    if folds.is_empty() {
+        return start_line.saturating_sub(steps);
+    }
+    let mut line = snap_line_visible(folds, start_line);
+    for _ in 0..steps {
+        match prev_visible_line(folds, line) {
+            Some(prev) => line = prev,
+            None => break,
+        }
+    }
+    line
+}
+
+/// Counts visible (non-hidden) line steps from `from_line` to `to_line`.
+pub fn visible_lines_between(folds: &[(usize, usize)], from_line: usize, to_line: usize) -> usize {
+    if to_line <= from_line {
+        return 0;
+    }
+    let raw = to_line - from_line;
+    if folds.is_empty() {
+        return raw;
+    }
+    let mut hidden = 0usize;
+    for &(s, e) in folds {
+        let lo = (s + 1).max(from_line + 1);
+        let hi = e.min(to_line);
+        if lo <= hi {
+            hidden += hi - lo + 1;
+        }
+        if s >= to_line {
+            break;
+        }
+    }
+    raw.saturating_sub(hidden)
+}
+
+/// Exclusive end line covering `visible_rows` visible lines starting at `start_line`.
+pub fn end_line_for_visible_rows(
+    folds: &[(usize, usize)],
+    start_line: usize,
+    visible_rows: usize,
+    total_lines: usize,
+) -> usize {
+    if total_lines == 0 || start_line >= total_lines || visible_rows == 0 {
+        return start_line.min(total_lines);
+    }
+    if folds.is_empty() {
+        return start_line.saturating_add(visible_rows).min(total_lines);
+    }
+    let max_line = total_lines - 1;
+    let mut line = snap_line_visible(folds, start_line);
+    for _ in 1..visible_rows {
+        match next_visible_line(folds, line, max_line) {
+            Some(next) => line = next,
+            None => return total_lines,
+        }
+    }
+    (line + 1).min(total_lines)
+}
+
 /// Move up (`k`) preserving sticky column.
 pub fn move_up(
     rope: &Rope,
@@ -122,10 +252,22 @@ pub fn move_up(
     sticky_col: &mut Option<usize>,
     allow_past_end: bool,
 ) -> usize {
+    move_up_folded(rope, pos, count, sticky_col, allow_past_end, &[])
+}
+
+/// Move up (`k`) by `count` visible lines (skipping closed `folds`), preserving sticky column.
+pub fn move_up_folded(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    sticky_col: &mut Option<usize>,
+    allow_past_end: bool,
+    folds: &[(usize, usize)],
+) -> usize {
     let cur_line = rope.char_to_line(pos.min(rope.len_chars()));
     let cur_col = pos - rope.line_to_char(cur_line);
     let target_col = *sticky_col.get_or_insert(cur_col);
-    let target_line = cur_line.saturating_sub(count);
+    let target_line = step_visible_lines_up(folds, cur_line, count);
     let start = rope.line_to_char(target_line);
     let end = line_last_char(rope, target_line, allow_past_end);
     (start + target_col).min(end)
@@ -139,11 +281,23 @@ pub fn move_down(
     sticky_col: &mut Option<usize>,
     allow_past_end: bool,
 ) -> usize {
+    move_down_folded(rope, pos, count, sticky_col, allow_past_end, &[])
+}
+
+/// Move down (`j`) by `count` visible lines (skipping closed `folds`), preserving sticky column.
+pub fn move_down_folded(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    sticky_col: &mut Option<usize>,
+    allow_past_end: bool,
+    folds: &[(usize, usize)],
+) -> usize {
     let cur_line = rope.char_to_line(pos.min(rope.len_chars()));
     let cur_col = pos - rope.line_to_char(cur_line);
     let target_col = *sticky_col.get_or_insert(cur_col);
     let max_line = effective_line_count(rope).saturating_sub(1);
-    let target_line = (cur_line + count).min(max_line);
+    let target_line = step_visible_lines_down(folds, cur_line, count, max_line);
     let start = rope.line_to_char(target_line);
     let end = line_last_char(rope, target_line, allow_past_end);
     (start + target_col).min(end)
@@ -289,13 +443,30 @@ pub fn wrapped_cursor_row(
 /// Steps `(line, sub_row)` backward by `steps` visual wrapped rows, clamping at `(0, 0)`.
 pub fn step_visual_back(
     rope: &Rope,
+    line: usize,
+    sub_row: usize,
+    steps: usize,
+    wrap_width: usize,
+) -> (usize, usize) {
+    step_visual_back_folded(rope, line, sub_row, steps, wrap_width, &[])
+}
+
+/// Fold-aware version of `step_visual_back`: skips hidden lines in `folds`.
+pub fn step_visual_back_folded(
+    rope: &Rope,
     mut line: usize,
     mut sub_row: usize,
     mut steps: usize,
     wrap_width: usize,
+    folds: &[(usize, usize)],
 ) -> (usize, usize) {
     if wrap_width == 0 {
-        return (line.saturating_sub(steps), 0);
+        return (step_visible_lines_up(folds, line, steps), 0);
+    }
+    let snapped = snap_line_visible(folds, line);
+    if snapped != line {
+        line = snapped;
+        sub_row = 0;
     }
     while steps > 0 {
         if steps <= sub_row {
@@ -303,10 +474,10 @@ pub fn step_visual_back(
             break;
         }
         steps -= sub_row + 1;
-        if line == 0 {
+        let Some(prev) = prev_visible_line(folds, line) else {
             return (0, 0);
-        }
-        line -= 1;
+        };
+        line = prev;
         let breaks = wrap_line_row_starts(rope.line(line), wrap_width);
         sub_row = breaks.len();
     }
@@ -324,8 +495,32 @@ pub fn visual_rows_between(
     wrap_width: usize,
     limit: usize,
 ) -> usize {
+    visual_rows_between_folded(
+        rope,
+        from_line,
+        from_sub,
+        to_line,
+        to_sub,
+        wrap_width,
+        limit,
+        &[],
+    )
+}
+
+/// Fold-aware version of `visual_rows_between`: skips hidden lines in `folds`.
+#[allow(clippy::too_many_arguments)]
+pub fn visual_rows_between_folded(
+    rope: &Rope,
+    from_line: usize,
+    from_sub: usize,
+    to_line: usize,
+    to_sub: usize,
+    wrap_width: usize,
+    limit: usize,
+    folds: &[(usize, usize)],
+) -> usize {
     if wrap_width == 0 {
-        return to_line.saturating_sub(from_line).min(limit + 1);
+        return visible_lines_between(folds, from_line, to_line).min(limit + 1);
     }
     if from_line == to_line {
         return to_sub.saturating_sub(from_sub);
@@ -338,11 +533,16 @@ pub fn visual_rows_between(
     if dist > limit {
         return dist;
     }
-    for l in (from_line + 1)..to_line {
-        dist += wrap_line_row_starts(rope.line(l), wrap_width).len() + 1;
+    let mut cur = from_line;
+    while let Some(next) = next_visible_line(folds, cur, to_line) {
+        if next >= to_line {
+            break;
+        }
+        dist += wrap_line_row_starts(rope.line(next), wrap_width).len() + 1;
         if dist > limit {
             return dist;
         }
+        cur = next;
     }
     dist + to_sub
 }
@@ -410,8 +610,29 @@ pub fn move_down_wrapped(
     wrap_width: usize,
     allow_past_end: bool,
 ) -> usize {
+    move_down_wrapped_folded(
+        rope,
+        pos,
+        count,
+        sticky_col,
+        wrap_width,
+        allow_past_end,
+        &[],
+    )
+}
+
+/// Move down by visual wrapped display lines (width `wrap_width`), skipping closed `folds`.
+pub fn move_down_wrapped_folded(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    sticky_col: &mut Option<usize>,
+    wrap_width: usize,
+    allow_past_end: bool,
+    folds: &[(usize, usize)],
+) -> usize {
     if wrap_width == 0 {
-        return move_down(rope, pos, count, sticky_col, allow_past_end);
+        return move_down_folded(rope, pos, count, sticky_col, allow_past_end, folds);
     }
     let total_lines = effective_line_count(rope);
     let mut cur_line = rope
@@ -446,8 +667,8 @@ pub fn move_down_wrapped(
         );
         if sub_row + 1 < num_rows {
             sub_row += 1;
-        } else if cur_line < max_line {
-            cur_line += 1;
+        } else if let Some(next_line) = next_visible_line(folds, cur_line, max_line) {
+            cur_line = next_line;
             sub_row = 0;
             let next_slice = rope.line(cur_line);
             breaks = wrap_line_row_starts(next_slice, wrap_width);
@@ -484,8 +705,29 @@ pub fn move_up_wrapped(
     wrap_width: usize,
     allow_past_end: bool,
 ) -> usize {
+    move_up_wrapped_folded(
+        rope,
+        pos,
+        count,
+        sticky_col,
+        wrap_width,
+        allow_past_end,
+        &[],
+    )
+}
+
+/// Move up by visual wrapped display lines (width `wrap_width`), skipping closed `folds`.
+pub fn move_up_wrapped_folded(
+    rope: &Rope,
+    pos: usize,
+    count: usize,
+    sticky_col: &mut Option<usize>,
+    wrap_width: usize,
+    allow_past_end: bool,
+    folds: &[(usize, usize)],
+) -> usize {
     if wrap_width == 0 {
-        return move_up(rope, pos, count, sticky_col, allow_past_end);
+        return move_up_folded(rope, pos, count, sticky_col, allow_past_end, folds);
     }
     let total_lines = effective_line_count(rope);
     let mut cur_line = rope
@@ -512,8 +754,8 @@ pub fn move_up_wrapped(
     for _ in 0..count {
         if sub_row > 0 {
             sub_row -= 1;
-        } else if cur_line > 0 {
-            cur_line -= 1;
+        } else if let Some(prev_line) = prev_visible_line(folds, cur_line) {
+            cur_line = prev_line;
             let prev_slice = rope.line(cur_line);
             breaks = wrap_line_row_starts(prev_slice, wrap_width);
             vis_len = line_slice_visible_len(prev_slice);

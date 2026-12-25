@@ -4,8 +4,6 @@
 
 ### Editor
 
-- [!] fix(editor): When folding ensure that treesitter and vertical scrolling motions (j k alt+u alt+d) work properly and never jump around.
-
 ### LSP
 
 - [ ] feat(lsp): add automcompletable parameter for `:lsp restart <lsp>`. Since we can have multiple lsps for a buffer we should be able to select which to restart.
