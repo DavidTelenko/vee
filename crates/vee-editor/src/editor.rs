@@ -4118,6 +4118,9 @@ impl Editor {
                     language: _,
                     error,
                 } => {
+                    if server == "vee-spell" {
+                        vee_spell::log_error(format!("LSP spawn failed: {error}"));
+                    }
                     self.lsp_spawning.remove(&server);
                     self.lsp_spawn_errors.insert(server, error);
                 }
@@ -17482,7 +17485,8 @@ impl Editor {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(SpellAsyncEvent::CatalogFailed(e.to_string()));
+                    vee_spell::log_error(format!("catalog fetch failed: {e:#}"));
+                    let _ = tx.send(SpellAsyncEvent::CatalogFailed(format!("{e:#}")));
                 }
             }
         });
@@ -17533,9 +17537,10 @@ impl Editor {
                 let _ = tx.send(SpellAsyncEvent::Install(ev));
             });
             if let Err(e) = res {
+                vee_spell::log_error(format!("install '{dict}' failed: {e:#}"));
                 let _ = tx.send(SpellAsyncEvent::Install(SpellInstallEvent::Failed {
                     dict,
-                    error: e.to_string(),
+                    error: format!("{e:#}"),
                 }));
             }
         });
@@ -17564,6 +17569,7 @@ impl Editor {
                 );
             }
             Err(e) => {
+                vee_spell::log_error(format!("uninstall '{dict}' failed: {e:#}"));
                 self.upsert_notification(
                     Some(format!("spell:{dict}")),
                     "Spell",

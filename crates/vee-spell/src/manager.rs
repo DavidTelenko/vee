@@ -195,8 +195,12 @@ pub fn fetch_and_cache_catalog(
     let url = format!(
         "https://api.github.com/repos/{dicts_repo}/contents/dictionaries?ref={dicts_branch}"
     );
-    let raw = http_get_string(&url)
-        .with_context(|| format!("failed to fetch CSpell dictionary catalog from {url}"))?;
+    crate::log::log_info(format!("fetching CSpell dictionary catalog from {url}"));
+    let raw = http_get_string(&url).with_context(|| {
+        let msg = format!("failed to fetch CSpell dictionary catalog from {url}");
+        crate::log::log_error(&msg);
+        msg
+    })?;
     let entries: Vec<GitHubContentEntry> = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse GitHub catalog JSON from {url}"))?;
 
@@ -236,6 +240,10 @@ where
 {
     let dict_name = dict_name.trim();
     validate_dict_name(dict_name)?;
+    crate::log::log_info(format!(
+        "installing dictionary '{dict_name}' from {dicts_repo}@{dicts_branch} into {}",
+        install_dir.display()
+    ));
 
     on_event(SpellInstallEvent::Progress {
         dict: dict_name.to_string(),
@@ -301,9 +309,14 @@ where
 
     on_event(SpellInstallEvent::Completed {
         dict: dict_name.to_string(),
-        dict_dir: target_root,
+        dict_dir: target_root.clone(),
         files_downloaded: downloaded_files.len(),
     });
+    crate::log::log_info(format!(
+        "installed dictionary '{dict_name}' ({} file(s)) into {}",
+        downloaded_files.len(),
+        target_root.display()
+    ));
 
     Ok(installed)
 }
@@ -317,6 +330,10 @@ pub fn uninstall_dictionary(dict_name: &str, install_dir: &Path) -> Result<bool>
     if target.is_dir() {
         fs::remove_dir_all(&target)
             .with_context(|| format!("failed to remove {}", target.display()))?;
+        crate::log::log_info(format!(
+            "uninstalled dictionary '{dict_name}' from {}",
+            target.display()
+        ));
         return Ok(true);
     }
     Ok(false)

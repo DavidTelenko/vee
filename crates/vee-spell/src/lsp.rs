@@ -45,7 +45,12 @@ pub fn run_server_io<R: BufRead, W: Write>(
         match method {
             Some("initialize") => {
                 let root_path = extract_root_path(msg.get("params"));
-                engine = SpellEngine::load(options.clone(), root_path);
+                engine = SpellEngine::load(options.clone(), root_path.clone());
+                crate::log::log_info(format!(
+                    "initialize: root={:?}, loaded_dictionaries={:?}",
+                    root_path,
+                    engine.loaded_dictionary_names()
+                ));
 
                 let result = json!({
                     "capabilities": {
@@ -173,21 +178,34 @@ pub fn run_server_io<R: BufRead, W: Write>(
                 if let (Some(cmd_name), Some(word)) = (cmd, first_arg) {
                     let changed = match cmd_name {
                         CMD_ADD_USER_WORD => {
-                            if let Some(user_path) = engine.options.user_dict_path.clone() {
-                                let _ = add_word_to_user_dict(&user_path, &word);
+                            if let Some(user_path) = engine.options.user_dict_path.clone()
+                                && let Err(err) = add_word_to_user_dict(&user_path, &word)
+                            {
+                                crate::log::log_error(format!(
+                                    "failed to add '{word}' to user dictionary {}: {err:#}",
+                                    user_path.display()
+                                ));
                             }
                             engine.add_user_word_in_memory(&word);
                             true
                         }
                         CMD_ADD_PROJECT_WORD => {
-                            if let Some(root) = engine.workspace_root.clone()
-                                && let Ok(cfg_path) = add_word_to_project_config(
+                            if let Some(root) = engine.workspace_root.clone() {
+                                match add_word_to_project_config(
                                     engine.project_config.path.as_deref(),
                                     &root,
                                     &word,
-                                )
-                            {
-                                engine.project_config.path = Some(cfg_path);
+                                ) {
+                                    Ok(cfg_path) => {
+                                        engine.project_config.path = Some(cfg_path);
+                                    }
+                                    Err(err) => {
+                                        crate::log::log_error(format!(
+                                            "failed to add '{word}' to project cspell.json in {}: {err:#}",
+                                            root.display()
+                                        ));
+                                    }
+                                }
                             }
                             engine.add_project_word_in_memory(&word);
                             true

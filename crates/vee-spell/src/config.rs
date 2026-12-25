@@ -43,10 +43,16 @@ impl CspellProjectConfig {
         while let Some(d) = dir {
             for name in PROJECT_CONFIG_NAMES {
                 let candidate = d.join(name);
-                if candidate.is_file()
-                    && let Ok(cfg) = Self::load_from_file(&candidate)
-                {
-                    return cfg;
+                if candidate.is_file() {
+                    match Self::load_from_file(&candidate) {
+                        Ok(cfg) => return cfg,
+                        Err(err) => {
+                            crate::log::log_warn(format!(
+                                "failed to load project cspell config {}: {err:#}",
+                                candidate.display()
+                            ));
+                        }
+                    }
                 }
             }
             dir = d.parent();

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod engine;
+pub mod log;
 pub mod lsp;
 pub mod manager;
 pub mod tokenizer;
@@ -7,6 +8,7 @@ pub mod trie;
 
 pub use config::{CspellProjectConfig, add_word_to_project_config, add_word_to_user_dict};
 pub use engine::{SpellEngine, SpellIssue, SpellOptions, SpellSeverity};
+pub use log::{default_log_path, log_error, log_info, log_warn};
 pub use manager::{
     DEFAULT_DICTS_BRANCH, DEFAULT_DICTS_REPO, DictSpec, InstalledDictionary, SpellInstallEvent,
     default_cache_dir, default_dict_install_dir, default_user_dict_path,
@@ -89,10 +91,18 @@ pub fn run_cli(args: &[String]) -> i32 {
         user_dict_path: user_dict_path.or_else(default_user_dict_path),
     };
 
+    log_info(format!(
+        "starting vee-spell LSP (dict_dirs={:?}, languages={:?}, min_word_length={}, severity={:?})",
+        options.dict_dirs, options.languages, options.min_word_length, options.severity
+    ));
+
     if let Err(err) = lsp::run_stdio_server(options) {
-        let _ = writeln!(std::io::stderr(), "vee-spell error: {err:#}");
+        let msg = format!("vee-spell LSP fatal error: {err:#}");
+        log_error(&msg);
+        let _ = writeln!(std::io::stderr(), "{msg}");
         return 1;
     }
+    log_info("vee-spell LSP exited cleanly");
     0
 }
 

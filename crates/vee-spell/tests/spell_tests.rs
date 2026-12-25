@@ -374,3 +374,33 @@ fn lsp_server_end_to_end_diagnostics_code_actions_and_project_word_command() {
     assert!(engine.check_text("hello world", None).is_empty());
     assert_eq!(engine.check_text("hello wrold", None).len(), 1);
 }
+
+#[test]
+fn spell_logger_writes_timestamped_lines_and_rotates() {
+    let default_path = vee_spell::default_log_path().expect("default log path");
+    assert!(default_path.ends_with(std::path::Path::new("vee").join("spell").join("spell.log")));
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("nested").join("spell.log");
+    vee_spell::log::append_log_with_limit(&log_file, "ERROR", "first failure\nsecond line", 64);
+
+    let contents = std::fs::read_to_string(&log_file).unwrap();
+    assert!(contents.contains("[ERROR] first failure"));
+    assert!(contents.contains("[ERROR] second line"));
+    assert!(contents.starts_with('[') && contents.contains("Z] [ERROR]"));
+
+    // Next write exceeds 64-byte limit and rotates to `spell.log.old`.
+    vee_spell::log::append_log_with_limit(&log_file, "INFO", "after rotation", 64);
+    let rotated = dir.path().join("nested").join("spell.log.old");
+    assert!(rotated.is_file());
+    assert!(
+        std::fs::read_to_string(&rotated)
+            .unwrap()
+            .contains("first failure")
+    );
+    assert!(
+        std::fs::read_to_string(&log_file)
+            .unwrap()
+            .contains("[INFO] after rotation")
+    );
+}

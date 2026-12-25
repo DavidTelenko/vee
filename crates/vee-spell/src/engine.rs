@@ -279,10 +279,19 @@ impl SpellEngine {
 fn load_installed_dict(inst: &InstalledDictionary) -> Option<LoadedDictionary> {
     let mut tries = Vec::new();
     for file in &inst.files {
-        if let Ok(trie) = Trie::load_from_path(file)
-            && !trie.is_empty()
-        {
-            tries.push(trie);
+        match Trie::load_from_path(file) {
+            Ok(trie) => {
+                if !trie.is_empty() {
+                    tries.push(trie);
+                }
+            }
+            Err(err) => {
+                crate::log::log_error(format!(
+                    "failed to load dictionary '{}' file {}: {err:#}",
+                    inst.name,
+                    file.display()
+                ));
+            }
         }
     }
     if tries.is_empty() {
