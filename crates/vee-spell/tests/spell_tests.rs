@@ -178,6 +178,42 @@ fn manager_discovers_vee_and_mason_layouts_and_uninstalls() {
 }
 
 #[test]
+fn manager_discovers_uncompressed_trie_referenced_as_gz_in_cspell_ext() {
+    let dir = tempfile::tempdir().unwrap();
+    let en_dir = dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(
+        en_dir.join("cspell-ext.json"),
+        r#"{
+            "id": "en-us",
+            "dictionaryDefinitions": [{ "name": "en_us", "path": "./en_US.trie.gz" }],
+            "languageSettings": [{ "languageId": "*", "dictionaries": ["en_us"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        en_dir.join("en_US.trie"),
+        "#!/usr/bin/env cspell-trie reader\nTrieXv3\nbase=32\n__DATA__\nhello$5\nworld$5\n",
+    )
+    .unwrap();
+
+    let found = discover_installed_dictionaries(&[dir.path().to_path_buf()]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "en_US");
+    assert_eq!(found[0].files, vec![en_dir.join("en_US.trie")]);
+
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        None,
+    );
+    assert!(engine.check_text("hello world", None).is_empty());
+    assert_eq!(engine.check_text("hello speling", None).len(), 1);
+}
+
+#[test]
 fn lsp_server_end_to_end_diagnostics_code_actions_and_project_word_command() {
     let ws = tempfile::tempdir().unwrap();
     let dict_dir = tempfile::tempdir().unwrap();

@@ -104,6 +104,7 @@
 ## Spell checker
 
 - [x] feat(spell): implement simple cspell-like lsp server for vee. Piggyback off of cspell dictionaries, same exact mechanism as for treesitter (`:spell install/uninstall` with selection of languages right away) with ability to override the directory in config. Make this into it's own crate in the project `vee-spell`.
+- [x] fix(spell): fall back to uncompressed `.trie`/`.txt` files when `.gz` returns 404 on `:spell install`, resolve uncompressed files in `cspell-ext.json` discovery, avoid partial installs on error, and fix fallback catalog names.
 
 ## Treesitter
 

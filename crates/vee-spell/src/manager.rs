@@ -133,12 +133,11 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 pub fn builtin_fallback_catalog() -> Vec<DictSpec> {
     const COMMON: &[(&str, &str)] = &[
         ("en_US", "American English"),
-        ("en-gb", "British English"),
+        ("en_GB", "British English"),
         ("en-common-misspellings", "Common English misspellings"),
         ("software-terms", "Software engineering terms"),
         ("companies", "Tech companies & brands"),
         ("filetypes", "Filetype extensions"),
-        ("misc", "Miscellaneous terms"),
         ("rust", "Rust keywords & crates"),
         ("typescript", "TypeScript & JavaScript"),
         ("node", "Node.js terms"),
@@ -148,7 +147,7 @@ pub fn builtin_fallback_catalog() -> Vec<DictSpec> {
         ("csharp", "C# / .NET terms"),
         ("java", "Java terms"),
         ("lua", "Lua terms"),
-        ("bash", "Bash & shell terms"),
+        ("shell", "Bash & shell terms"),
         ("html", "HTML tags & attributes"),
         ("css", "CSS properties & values"),
         ("markdown", "Markdown terms"),
@@ -233,10 +232,46 @@ pub fn install_dictionary<F>(
     install_dir: &Path,
     dicts_repo: &str,
     dicts_branch: &str,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<InstalledDictionary>
 where
     F: FnMut(SpellInstallEvent),
+{
+    install_dictionary_with_fetcher(
+        dict_name,
+        install_dir,
+        dicts_repo,
+        dicts_branch,
+        on_event,
+        http_get_bytes_checked,
+    )
+}
+
+#[derive(Debug)]
+enum FetchError {
+    NotFound(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl FetchError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::NotFound(e) | Self::Other(e) => e,
+        }
+    }
+}
+
+fn install_dictionary_with_fetcher<F, G>(
+    dict_name: &str,
+    install_dir: &Path,
+    dicts_repo: &str,
+    dicts_branch: &str,
+    mut on_event: F,
+    mut fetch: G,
+) -> Result<InstalledDictionary>
+where
+    F: FnMut(SpellInstallEvent),
+    G: FnMut(&str) -> std::result::Result<Vec<u8>, FetchError>,
 {
     let dict_name = dict_name.trim();
     validate_dict_name(dict_name)?;
@@ -254,8 +289,11 @@ where
         "https://raw.githubusercontent.com/{dicts_repo}/{dicts_branch}/dictionaries/{dict_name}"
     );
     let ext_url = format!("{base_raw}/cspell-ext.json");
-    let ext_json_raw = http_get_string(&ext_url)
+    let ext_bytes = fetch(&ext_url)
+        .map_err(FetchError::into_anyhow)
         .with_context(|| format!("failed to fetch {ext_url} (check dictionary name)"))?;
+    let ext_json_raw = String::from_utf8(ext_bytes)
+        .with_context(|| format!("invalid UTF-8 response from {ext_url}"))?;
     let ext: CspellExtJson = serde_json::from_str(&ext_json_raw)
         .with_context(|| format!("failed to parse cspell-ext.json for {dict_name}"))?;
 
@@ -276,12 +314,9 @@ where
         ));
     }
 
-    let target_root = install_dir.join(dict_name);
-    fs::create_dir_all(&target_root)
-        .with_context(|| format!("failed to create {}", target_root.display()))?;
-    fs::write(target_root.join("cspell-ext.json"), &ext_json_raw)?;
-
-    let mut downloaded_files: Vec<PathBuf> = Vec::new();
+    // Download all files before touching disk so a failed download never leaves
+    // a broken partial installation directory behind.
+    let mut payloads: Vec<(String, Vec<u8>)> = Vec::with_capacity(rel_paths.len());
     let total = rel_paths.len();
     for (idx, rel) in rel_paths.iter().enumerate() {
         on_event(SpellInstallEvent::Progress {
@@ -289,9 +324,49 @@ where
             stage: format!("Downloading {rel} ({}/{total})...", idx + 1),
         });
         let file_url = format!("{base_raw}/{rel}");
-        let bytes = http_get_bytes(&file_url)
-            .with_context(|| format!("failed to download dictionary file {file_url}"))?;
-        let dest = target_root.join(rel);
+        let (saved_rel, bytes) = match fetch(&file_url) {
+            Ok(bytes) => (rel.clone(), bytes),
+            Err(FetchError::NotFound(orig_err)) => {
+                // `cspell-dicts` commits uncompressed `.trie`/`.txt` files on GitHub
+                // while `cspell-ext.json` references the `.gz` filenames published to npm.
+                if let Some(uncompressed_rel) = rel.strip_suffix(".gz") {
+                    let fallback_url = format!("{base_raw}/{uncompressed_rel}");
+                    crate::log::log_info(format!(
+                        "{rel} not found at {file_url}; falling back to {fallback_url}"
+                    ));
+                    on_event(SpellInstallEvent::Progress {
+                        dict: dict_name.to_string(),
+                        stage: format!("Downloading {uncompressed_rel} ({}/{total})...", idx + 1),
+                    });
+                    let bytes = fetch(&fallback_url)
+                        .map_err(FetchError::into_anyhow)
+                        .with_context(|| {
+                            format!(
+                                "failed to download dictionary file {file_url} (and fallback {fallback_url})"
+                            )
+                        })?;
+                    (uncompressed_rel.to_string(), bytes)
+                } else {
+                    return Err(orig_err)
+                        .with_context(|| format!("failed to download dictionary file {file_url}"));
+                }
+            }
+            Err(FetchError::Other(err)) => {
+                return Err(err)
+                    .with_context(|| format!("failed to download dictionary file {file_url}"));
+            }
+        };
+        payloads.push((saved_rel, bytes));
+    }
+
+    let target_root = install_dir.join(dict_name);
+    fs::create_dir_all(&target_root)
+        .with_context(|| format!("failed to create {}", target_root.display()))?;
+    fs::write(target_root.join("cspell-ext.json"), &ext_json_raw)?;
+
+    let mut downloaded_files: Vec<PathBuf> = Vec::with_capacity(payloads.len());
+    for (saved_rel, bytes) in payloads {
+        let dest = target_root.join(&saved_rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -416,11 +491,10 @@ fn parse_installed_dir(dir: &Path, fallback_name: &str) -> Option<InstalledDicti
         for def in &ext.dictionary_definitions {
             if let Some(rel) = &def.path
                 && let Ok(clean) = normalize_rel_path(rel)
+                && let Some(full) = resolve_dict_file_path(dir, &clean)
+                && !files.contains(&full)
             {
-                let full = dir.join(clean);
-                if full.is_file() && !files.contains(&full) {
-                    files.push(full);
-                }
+                files.push(full);
             }
         }
         if files.is_empty() {
@@ -560,20 +634,140 @@ fn normalize_rel_path(raw: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
-    let resp = ureq::get(url)
-        .header("User-Agent", "vee-spell/0.1")
-        .call()
-        .with_context(|| format!("HTTP GET {url} failed"))?;
+fn resolve_dict_file_path(dir: &Path, clean_rel: &str) -> Option<PathBuf> {
+    let exact = dir.join(clean_rel);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    if let Some(uncompressed) = clean_rel.strip_suffix(".gz") {
+        let alt = dir.join(uncompressed);
+        if alt.is_file() {
+            return Some(alt);
+        }
+    } else {
+        let alt = dir.join(format!("{clean_rel}.gz"));
+        if alt.is_file() {
+            return Some(alt);
+        }
+    }
+    None
+}
+
+fn http_get_bytes_checked(url: &str) -> std::result::Result<Vec<u8>, FetchError> {
+    let resp = match ureq::get(url).header("User-Agent", "vee-spell/0.1").call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::StatusCode(404)) => {
+            return Err(FetchError::NotFound(anyhow!(
+                "HTTP GET {url} failed: http status: 404"
+            )));
+        }
+        Err(err) => {
+            return Err(FetchError::Other(
+                anyhow::Error::new(err).context(format!("HTTP GET {url} failed")),
+            ));
+        }
+    };
     let mut buf = Vec::new();
     resp.into_body()
         .into_reader()
         .read_to_end(&mut buf)
-        .with_context(|| format!("failed reading response body from {url}"))?;
+        .with_context(|| format!("failed reading response body from {url}"))
+        .map_err(FetchError::Other)?;
     Ok(buf)
+}
+
+fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
+    http_get_bytes_checked(url).map_err(FetchError::into_anyhow)
 }
 
 fn http_get_string(url: &str) -> Result<String> {
     let bytes = http_get_bytes(url)?;
     String::from_utf8(bytes).with_context(|| format!("invalid UTF-8 response from {url}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_falls_back_from_gz_404_to_uncompressed_and_discovers_all_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_json = r#"{
+            "id": "software-terms",
+            "description": "Software terms",
+            "dictionaryDefinitions": [
+                { "name": "softwareTerms", "path": "./dict/softwareTerms.txt.gz" },
+                { "name": "software-tools", "path": "./dict/software-tools.txt" }
+            ],
+            "languageSettings": [{ "languageId": "*", "dictionaries": ["softwareTerms"] }]
+        }"#;
+
+        let mut requested = Vec::new();
+        let installed = install_dictionary_with_fetcher(
+            "software-terms",
+            dir.path(),
+            DEFAULT_DICTS_REPO,
+            DEFAULT_DICTS_BRANCH,
+            |_| {},
+            |url| {
+                requested.push(url.to_string());
+                if url.ends_with("/cspell-ext.json") {
+                    Ok(ext_json.as_bytes().to_vec())
+                } else if url.ends_with("/dict/softwareTerms.txt.gz") {
+                    Err(FetchError::NotFound(anyhow!("404")))
+                } else if url.ends_with("/dict/softwareTerms.txt") {
+                    Ok(b"kubernetes\nterraform\n".to_vec())
+                } else if url.ends_with("/dict/software-tools.txt") {
+                    Ok(b"ripgrep\ncargo\n".to_vec())
+                } else {
+                    Err(FetchError::NotFound(anyhow!("unexpected {url}")))
+                }
+            },
+        )
+        .expect("install should succeed via uncompressed fallback");
+
+        assert_eq!(installed.files.len(), 2);
+        assert!(
+            dir.path()
+                .join("software-terms/dict/softwareTerms.txt")
+                .is_file()
+        );
+        assert!(
+            dir.path()
+                .join("software-terms/dict/software-tools.txt")
+                .is_file()
+        );
+
+        let discovered = discover_installed_dictionaries(&[dir.path().to_path_buf()]);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].files.len(), 2);
+    }
+
+    #[test]
+    fn install_does_not_leave_partial_dir_on_non_404_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_json = r#"{
+            "id": "en-us",
+            "dictionaryDefinitions": [{ "name": "en_us", "path": "./en_US.trie.gz" }]
+        }"#;
+
+        let err = install_dictionary_with_fetcher(
+            "en_US",
+            dir.path(),
+            DEFAULT_DICTS_REPO,
+            DEFAULT_DICTS_BRANCH,
+            |_| {},
+            |url| {
+                if url.ends_with("/cspell-ext.json") {
+                    Ok(ext_json.as_bytes().to_vec())
+                } else {
+                    Err(FetchError::Other(anyhow!("HTTP 500")))
+                }
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("en_US.trie.gz"));
+        assert!(!dir.path().join("en_US").exists());
+    }
 }
