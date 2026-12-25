@@ -888,3 +888,35 @@ fn missing_starter_dictionaries_detects_empty_partial_and_complete_sets() {
     }
     assert!(vee_spell::missing_starter_dictionaries(&dirs).is_empty());
 }
+
+#[test]
+#[ignore = "requires network access to raw.githubusercontent.com"]
+fn live_install_filetypes_and_sql_from_github() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let filetypes = vee_spell::install_dictionary(
+        "filetypes",
+        dir.path(),
+        vee_spell::DEFAULT_DICTS_REPO,
+        vee_spell::DEFAULT_DICTS_BRANCH,
+        |_| {},
+    )
+    .expect("filetypes should install via cspell-tools.config.yaml src/ fallback");
+    assert_eq!(filetypes.files.len(), 1);
+    let ft_trie = Trie::load_from_path(&filetypes.files[0]).unwrap();
+    assert_eq!(ft_trie.lookup("bash"), LookupResult::Valid);
+    assert_eq!(ft_trie.lookup("astro"), LookupResult::Valid);
+
+    let sql = vee_spell::install_dictionary(
+        "sql",
+        dir.path(),
+        vee_spell::DEFAULT_DICTS_REPO,
+        vee_spell::DEFAULT_DICTS_BRANCH,
+        |_| {},
+    )
+    .expect("sql should install and concatenate all src/ word lists");
+    assert_eq!(sql.files.len(), 1);
+    let sql_trie = Trie::load_from_path(&sql.files[0]).unwrap();
+    assert_eq!(sql_trie.lookup("select"), LookupResult::Valid);
+    assert_eq!(sql_trie.lookup("dba"), LookupResult::Valid);
+}

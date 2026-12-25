@@ -338,45 +338,23 @@ where
     // Download all files before touching disk so a failed download never leaves
     // a broken partial installation directory behind.
     let mut payloads: Vec<(String, Vec<u8>)> = Vec::with_capacity(rel_paths.len());
+    let mut tools_targets_cache: Option<Option<Vec<CspellToolsTarget>>> = None;
     let total = rel_paths.len();
     for (idx, rel) in rel_paths.iter().enumerate() {
         on_event(SpellInstallEvent::Progress {
             dict: dict_name.to_string(),
             stage: format!("Downloading {rel} ({}/{total})...", idx + 1),
         });
-        let file_url = format!("{base_raw}/{rel}");
-        let (saved_rel, bytes) = match fetch(&file_url) {
-            Ok(bytes) => (rel.clone(), bytes),
-            Err(FetchError::NotFound(orig_err)) => {
-                // `cspell-dicts` commits uncompressed `.trie`/`.txt` files on GitHub
-                // while `cspell-ext.json` references the `.gz` filenames published to npm.
-                if let Some(uncompressed_rel) = rel.strip_suffix(".gz") {
-                    let fallback_url = format!("{base_raw}/{uncompressed_rel}");
-                    crate::log::log_info(format!(
-                        "{rel} not found at {file_url}; falling back to {fallback_url}"
-                    ));
-                    on_event(SpellInstallEvent::Progress {
-                        dict: dict_name.to_string(),
-                        stage: format!("Downloading {uncompressed_rel} ({}/{total})...", idx + 1),
-                    });
-                    let bytes = fetch(&fallback_url)
-                        .map_err(FetchError::into_anyhow)
-                        .with_context(|| {
-                            format!(
-                                "failed to download dictionary file {file_url} (and fallback {fallback_url})"
-                            )
-                        })?;
-                    (uncompressed_rel.to_string(), bytes)
-                } else {
-                    return Err(orig_err)
-                        .with_context(|| format!("failed to download dictionary file {file_url}"));
-                }
-            }
-            Err(FetchError::Other(err)) => {
-                return Err(err)
-                    .with_context(|| format!("failed to download dictionary file {file_url}"));
-            }
-        };
+        let (saved_rel, bytes) = download_dict_file_with_fallbacks(
+            dict_name,
+            &base_raw,
+            rel,
+            idx + 1,
+            total,
+            &mut tools_targets_cache,
+            &mut on_event,
+            &mut fetch,
+        )?;
         payloads.push((saved_rel, bytes));
     }
 
@@ -818,6 +796,420 @@ fn http_get_string(url: &str) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("invalid UTF-8 response from {url}"))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CspellToolsTarget {
+    name: String,
+    target_directory: Option<String>,
+    format: Option<String>,
+    sources: Vec<String>,
+}
+
+impl CspellToolsTarget {
+    fn is_plaintext(&self) -> bool {
+        match self.format.as_deref() {
+            None | Some("") => true,
+            Some(fmt) => fmt.to_ascii_lowercase().contains("text"),
+        }
+    }
+
+    fn output_txt_path(&self) -> Option<String> {
+        if self.name.is_empty() {
+            return None;
+        }
+        let dir = self.target_directory.as_deref().unwrap_or(".");
+        let file = if self.name.to_ascii_lowercase().ends_with(".txt") {
+            self.name.clone()
+        } else {
+            format!("{}.txt", self.name)
+        };
+        normalize_rel_path(&format!("{dir}/{file}")).ok()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_dict_file_with_fallbacks<F, G>(
+    dict_name: &str,
+    base_raw: &str,
+    rel: &str,
+    file_index: usize,
+    total_files: usize,
+    tools_targets_cache: &mut Option<Option<Vec<CspellToolsTarget>>>,
+    on_event: &mut F,
+    fetch: &mut G,
+) -> Result<(String, Vec<u8>)>
+where
+    F: FnMut(SpellInstallEvent),
+    G: FnMut(&str) -> std::result::Result<Vec<u8>, FetchError>,
+{
+    let file_url = format!("{base_raw}/{rel}");
+    let orig_err = match fetch(&file_url) {
+        Ok(bytes) => return Ok((rel.to_string(), bytes)),
+        Err(FetchError::NotFound(err)) => err,
+        Err(FetchError::Other(err)) => {
+            return Err(err)
+                .with_context(|| format!("failed to download dictionary file {file_url}"));
+        }
+    };
+
+    // `cspell-dicts` gitignores `.gz` build artifacts; many dictionaries commit
+    // uncompressed `.trie`/`.txt` files while `cspell-ext.json` references `.gz`.
+    let mut fallback_url_tried: Option<String> = None;
+    let last_err = if let Some(uncompressed_rel) = rel.strip_suffix(".gz") {
+        let fallback_url = format!("{base_raw}/{uncompressed_rel}");
+        crate::log::log_info(format!(
+            "{rel} not found at {file_url}; falling back to {fallback_url}"
+        ));
+        on_event(SpellInstallEvent::Progress {
+            dict: dict_name.to_string(),
+            stage: format!("Downloading {uncompressed_rel} ({file_index}/{total_files})..."),
+        });
+        match fetch(&fallback_url) {
+            Ok(bytes) => return Ok((uncompressed_rel.to_string(), bytes)),
+            Err(FetchError::NotFound(err)) => {
+                fallback_url_tried = Some(fallback_url);
+                err
+            }
+            Err(FetchError::Other(err)) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to download dictionary file {file_url} (and fallback {fallback_url})"
+                    )
+                });
+            }
+        }
+    } else {
+        orig_err
+    };
+
+    // Some dictionaries (e.g. `filetypes`, `sql`) have `compress: true` without
+    // `keepUncompressed: true` in `cspell-tools.config.yaml`, so neither the `.txt.gz`
+    // nor `.txt` output is committed — only the plaintext source word lists under `src/`.
+    let target_rel = rel.strip_suffix(".gz").unwrap_or(rel);
+    if target_rel.to_ascii_lowercase().ends_with(".txt")
+        && let Some(bytes) = try_download_plaintext_sources(
+            dict_name,
+            base_raw,
+            target_rel,
+            file_index,
+            total_files,
+            tools_targets_cache,
+            on_event,
+            fetch,
+        )?
+    {
+        return Ok((target_rel.to_string(), bytes));
+    }
+
+    if let Some(fallback_url) = fallback_url_tried {
+        Err(last_err).with_context(|| {
+            format!("failed to download dictionary file {file_url} (and fallback {fallback_url})")
+        })
+    } else {
+        Err(last_err).with_context(|| format!("failed to download dictionary file {file_url}"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_download_plaintext_sources<F, G>(
+    dict_name: &str,
+    base_raw: &str,
+    target_rel: &str,
+    file_index: usize,
+    total_files: usize,
+    tools_targets_cache: &mut Option<Option<Vec<CspellToolsTarget>>>,
+    on_event: &mut F,
+    fetch: &mut G,
+) -> Result<Option<Vec<u8>>>
+where
+    F: FnMut(SpellInstallEvent),
+    G: FnMut(&str) -> std::result::Result<Vec<u8>, FetchError>,
+{
+    let targets = tools_targets_cache.get_or_insert_with(|| {
+        let cfg_url = format!("{base_raw}/cspell-tools.config.yaml");
+        match fetch(&cfg_url) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .ok()
+                .map(|raw| parse_cspell_tools_targets(&raw)),
+            Err(_) => None,
+        }
+    });
+
+    if let Some(targets) = targets.as_deref()
+        && let Some(matching) = find_matching_tools_target(targets, target_rel)
+    {
+        let mut src_paths = Vec::new();
+        let mut seen = HashSet::new();
+        for src in &matching.sources {
+            if let Ok(clean) = normalize_rel_path(src)
+                && clean.to_ascii_lowercase().ends_with(".txt")
+                && seen.insert(clean.clone())
+            {
+                src_paths.push(clean);
+            }
+        }
+        if !src_paths.is_empty() {
+            crate::log::log_info(format!(
+                "{target_rel} not committed; assembling from {} source file(s) in cspell-tools.config.yaml",
+                src_paths.len()
+            ));
+            let mut combined = Vec::new();
+            for src_rel in &src_paths {
+                on_event(SpellInstallEvent::Progress {
+                    dict: dict_name.to_string(),
+                    stage: format!("Downloading {src_rel} ({file_index}/{total_files})..."),
+                });
+                let src_url = format!("{base_raw}/{src_rel}");
+                let chunk = fetch(&src_url)
+                    .map_err(FetchError::into_anyhow)
+                    .with_context(|| {
+                        format!(
+                            "failed to download dictionary source file {src_url} (from cspell-tools.config.yaml)"
+                        )
+                    })?;
+                if !combined.is_empty() && !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                combined.extend_from_slice(&chunk);
+            }
+            return Ok(Some(combined));
+        }
+    }
+
+    // Fallback when `cspell-tools.config.yaml` is absent or has no matching target:
+    // probe `src/<target_rel>` (and `src/<filename>` if nested).
+    let mut candidates = Vec::new();
+    if !target_rel.starts_with("src/") {
+        candidates.push(format!("src/{target_rel}"));
+    }
+    if let Some(file_name) = Path::new(target_rel).file_name().and_then(|s| s.to_str()) {
+        let flat = format!("src/{file_name}");
+        if !candidates.contains(&flat) {
+            candidates.push(flat);
+        }
+    }
+    for cand in candidates {
+        let cand_url = format!("{base_raw}/{cand}");
+        match fetch(&cand_url) {
+            Ok(bytes) => {
+                crate::log::log_info(format!(
+                    "{target_rel} not committed; falling back to {cand_url}"
+                ));
+                on_event(SpellInstallEvent::Progress {
+                    dict: dict_name.to_string(),
+                    stage: format!("Downloading {cand} ({file_index}/{total_files})..."),
+                });
+                return Ok(Some(bytes));
+            }
+            Err(FetchError::NotFound(_)) => continue,
+            Err(FetchError::Other(err)) => {
+                return Err(err).with_context(|| {
+                    format!("failed to download dictionary source fallback {cand_url}")
+                });
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn find_matching_tools_target<'a>(
+    targets: &'a [CspellToolsTarget],
+    target_rel: &str,
+) -> Option<&'a CspellToolsTarget> {
+    let target_file = Path::new(target_rel).file_name().and_then(|s| s.to_str());
+    targets
+        .iter()
+        .find(|t| t.is_plaintext() && t.output_txt_path().as_deref() == Some(target_rel))
+        .or_else(|| {
+            targets.iter().find(|t| {
+                t.is_plaintext()
+                    && t.output_txt_path()
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(target_rel))
+            })
+        })
+        .or_else(|| {
+            let file = target_file?;
+            targets.iter().find(|t| {
+                t.is_plaintext()
+                    && t.output_txt_path()
+                        .as_deref()
+                        .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()))
+                        .is_some_and(|f| f.eq_ignore_ascii_case(file))
+            })
+        })
+}
+
+fn strip_yaml_value(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('\'')
+        && let Some(end) = rest.find('\'')
+    {
+        return rest[..end].trim().to_string();
+    }
+    if let Some(rest) = s.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        return rest[..end].trim().to_string();
+    }
+    let without_comment = if let Some(pos) = s.find(" #") {
+        &s[..pos]
+    } else if s.starts_with('#') {
+        ""
+    } else {
+        s
+    };
+    without_comment.trim().to_string()
+}
+
+/// Lightweight parser for the `targets:` list in `cspell-tools.config.yaml`.
+fn parse_cspell_tools_targets(yaml: &str) -> Vec<CspellToolsTarget> {
+    let mut targets = Vec::new();
+    let mut in_targets = false;
+    let mut targets_indent = 0usize;
+    let mut item_indent: Option<usize> = None;
+    let mut current: Option<CspellToolsTarget> = None;
+    let mut in_sources = false;
+    let mut sources_indent = 0usize;
+
+    for raw_line in yaml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+
+        if !in_targets {
+            if let Some(rest) = trimmed.strip_prefix("targets:")
+                && strip_yaml_value(rest).is_empty()
+            {
+                in_targets = true;
+                targets_indent = indent;
+            }
+            continue;
+        }
+
+        if indent < targets_indent || (indent == targets_indent && !trimmed.starts_with('-')) {
+            break;
+        }
+
+        let is_new_item = match item_indent {
+            None if trimmed.starts_with('-') => {
+                item_indent = Some(indent);
+                true
+            }
+            Some(ii) if indent == ii && trimmed.starts_with('-') => true,
+            _ => false,
+        };
+
+        if is_new_item {
+            if let Some(t) = current.take() {
+                targets.push(t);
+            }
+            in_sources = false;
+            let mut target = CspellToolsTarget::default();
+            let after_dash = trimmed.trim_start_matches('-').trim();
+            if !after_dash.is_empty() {
+                apply_target_kv(
+                    &mut target,
+                    after_dash,
+                    indent,
+                    &mut in_sources,
+                    &mut sources_indent,
+                );
+            }
+            current = Some(target);
+            continue;
+        }
+
+        let Some(target) = current.as_mut() else {
+            continue;
+        };
+
+        if in_sources {
+            if indent > sources_indent || (indent == sources_indent && trimmed.starts_with('-')) {
+                if let Some(rest) = trimmed.strip_prefix('-') {
+                    let rest = rest.trim();
+                    if let Some(val) = rest.strip_prefix("filename:") {
+                        let v = strip_yaml_value(val);
+                        if !v.is_empty() {
+                            target.sources.push(v);
+                        }
+                    } else if !rest.is_empty() && !rest.contains(':') {
+                        let v = strip_yaml_value(rest);
+                        if !v.is_empty() {
+                            target.sources.push(v);
+                        }
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("filename:") {
+                    let v = strip_yaml_value(val);
+                    if !v.is_empty() {
+                        target.sources.push(v);
+                    }
+                }
+                continue;
+            }
+            in_sources = false;
+        }
+
+        apply_target_kv(
+            target,
+            trimmed,
+            indent,
+            &mut in_sources,
+            &mut sources_indent,
+        );
+    }
+
+    if let Some(t) = current.take() {
+        targets.push(t);
+    }
+    targets
+}
+
+fn apply_target_kv(
+    target: &mut CspellToolsTarget,
+    line: &str,
+    indent: usize,
+    in_sources: &mut bool,
+    sources_indent: &mut usize,
+) {
+    let Some((key, raw_val)) = line.split_once(':') else {
+        return;
+    };
+    let key = key.trim();
+    let val = raw_val.trim();
+    match key {
+        "name" => target.name = strip_yaml_value(val),
+        "targetDirectory" => {
+            let v = strip_yaml_value(val);
+            if !v.is_empty() {
+                target.target_directory = Some(v);
+            }
+        }
+        "format" => {
+            let v = strip_yaml_value(val);
+            if !v.is_empty() {
+                target.format = Some(v);
+            }
+        }
+        "sources" => {
+            if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                for item in inner.split(',') {
+                    let v = strip_yaml_value(item);
+                    if !v.is_empty() {
+                        target.sources.push(v);
+                    }
+                }
+            } else {
+                *in_sources = true;
+                *sources_indent = indent;
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,5 +1294,149 @@ mod tests {
 
         assert!(err.to_string().contains("en_US.trie.gz"));
         assert!(!dir.path().join("en_US").exists());
+    }
+
+    #[test]
+    fn install_assembles_single_source_from_cspell_tools_config_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_json = r#"{
+            "id": "filetypes",
+            "name": "File Types",
+            "dictionaryDefinitions": [
+                { "name": "filetypes", "path": "./filetypes.txt.gz" }
+            ],
+            "dictionaries": ["filetypes"]
+        }"#;
+        let tools_yaml = r#"
+$schema: https://example.com/schema.json
+targets:
+  - name: filetypes
+    targetDirectory: .
+    compress: true
+    format: plaintext
+    sources:
+      - src/filetypes.txt
+    sort: true
+"#;
+
+        let installed = install_dictionary_with_fetcher(
+            "filetypes",
+            dir.path(),
+            DEFAULT_DICTS_REPO,
+            DEFAULT_DICTS_BRANCH,
+            |_| {},
+            |url| {
+                if url.ends_with("/cspell-ext.json") {
+                    Ok(ext_json.as_bytes().to_vec())
+                } else if url.ends_with("/cspell-tools.config.yaml") {
+                    Ok(tools_yaml.as_bytes().to_vec())
+                } else if url.ends_with("/src/filetypes.txt") {
+                    Ok(b"rs\ntoml\nmd\n".to_vec())
+                } else {
+                    Err(FetchError::NotFound(anyhow!("404 {url}")))
+                }
+            },
+        )
+        .expect("filetypes install should succeed via cspell-tools.config.yaml");
+
+        assert_eq!(installed.files.len(), 1);
+        let saved = dir.path().join("filetypes/filetypes.txt");
+        assert!(saved.is_file());
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "rs\ntoml\nmd\n");
+
+        let discovered = discover_installed_dictionaries(&[dir.path().to_path_buf()]);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "filetypes");
+        assert_eq!(discovered[0].files, vec![saved]);
+    }
+
+    #[test]
+    fn install_concatenates_multiple_sources_from_cspell_tools_config_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_json = r#"{
+            "id": "sql",
+            "dictionaryDefinitions": [
+                { "name": "sql", "path": "./sql.txt.gz" }
+            ],
+            "dictionaries": ["sql"]
+        }"#;
+        let tools_yaml = r#"
+targets:
+  - name: 'sql'
+    targetDirectory: '.'
+    compress: true
+    format: plaintext
+    sources:
+      - src/sql.txt
+      - filename: src/tsql.txt
+        split: true
+      - filename: 'src/common-terms.txt'
+    sort: true
+"#;
+
+        let installed = install_dictionary_with_fetcher(
+            "sql",
+            dir.path(),
+            DEFAULT_DICTS_REPO,
+            DEFAULT_DICTS_BRANCH,
+            |_| {},
+            |url| {
+                if url.ends_with("/cspell-ext.json") {
+                    Ok(ext_json.as_bytes().to_vec())
+                } else if url.ends_with("/cspell-tools.config.yaml") {
+                    Ok(tools_yaml.as_bytes().to_vec())
+                } else if url.ends_with("/src/sql.txt") {
+                    Ok(b"SELECT".to_vec()) // no trailing newline on purpose
+                } else if url.ends_with("/src/tsql.txt") {
+                    Ok(b"NVARCHAR\n".to_vec())
+                } else if url.ends_with("/src/common-terms.txt") {
+                    Ok(b"DBA\n".to_vec())
+                } else {
+                    Err(FetchError::NotFound(anyhow!("404 {url}")))
+                }
+            },
+        )
+        .expect("sql install should concatenate all sources");
+
+        assert_eq!(installed.files.len(), 1);
+        let saved = dir.path().join("sql/sql.txt");
+        assert_eq!(
+            fs::read_to_string(&saved).unwrap(),
+            "SELECT\nNVARCHAR\nDBA\n"
+        );
+    }
+
+    #[test]
+    fn install_falls_back_to_src_path_when_tools_yaml_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_json = r#"{
+            "id": "custom",
+            "dictionaryDefinitions": [
+                { "name": "custom", "path": "./dict/custom.txt.gz" }
+            ]
+        }"#;
+
+        let installed = install_dictionary_with_fetcher(
+            "custom",
+            dir.path(),
+            DEFAULT_DICTS_REPO,
+            DEFAULT_DICTS_BRANCH,
+            |_| {},
+            |url| {
+                if url.ends_with("/cspell-ext.json") {
+                    Ok(ext_json.as_bytes().to_vec())
+                } else if url.ends_with("/src/custom.txt") {
+                    Ok(b"alpha\nbeta\n".to_vec())
+                } else {
+                    Err(FetchError::NotFound(anyhow!("404 {url}")))
+                }
+            },
+        )
+        .expect("install should succeed via direct src/ fallback");
+
+        assert_eq!(installed.files.len(), 1);
+        let saved = dir.path().join("custom/dict/custom.txt");
+        assert!(saved.is_file());
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "alpha\nbeta\n");
     }
 }

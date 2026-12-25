@@ -185,3 +185,4 @@
 - [x] fix(spell): next diagnostic does not correctly work, it skips words on the way forward and backward.
 - [x] feat(spell,cmp): implement autocompletion target for spell checker with top N (configurable) words by default.
 - [x] feat(spell): Install "starter-pack" default dictionaries when launching editor without it.
+- [x] fix(spell): fall back to `cspell-tools.config.yaml` / `src/` word lists when installing dictionaries without committed `.txt.gz`/`.txt` artifacts (e.g. `filetypes`, `sql`).
