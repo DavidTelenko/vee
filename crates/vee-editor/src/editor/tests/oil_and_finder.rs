@@ -2025,3 +2025,85 @@ async fn finder_bracketed_paste_inserts_atomically() {
     assert_eq!(session.filtered.len(), 1);
     assert!(session.filtered[0].display.contains("alpha_target_file.rs"));
 }
+
+#[tokio::test]
+async fn finder_find_files_debounces_and_runs_async_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("unique_needle_file.rs");
+    let f2 = dir.path().join("other_plain.rs");
+    std::fs::write(&f1, "fn needle() {}\n").unwrap();
+    std::fs::write(&f2, "fn other() {}\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        true,
+    );
+    if let Some(fff) = &ed.fff {
+        assert!(fff.wait_for_initial_scan(std::time::Duration::from_secs(5)));
+    }
+    ed.open_finder(PickerKind::FindFiles);
+
+    // 1. Typing immediately updates prompt in Overlay::Finder without synchronously running search.
+    send_keys(
+        &mut ed,
+        &[key('n'), key('e'), key('e'), key('d'), key('l'), key('e')],
+    )
+    .await;
+    let prompt = match &ed.overlay {
+        Some(Overlay::Finder { prompt, .. }) => prompt.clone(),
+        other => panic!("expected Overlay::Finder, got {other:?}"),
+    };
+    assert_eq!(prompt, "needle");
+    assert!(
+        ed.finder
+            .as_ref()
+            .unwrap()
+            .search_debounce_deadline
+            .is_some(),
+        "typing in FindFiles must schedule a debounced search"
+    );
+    assert!(ed.has_pending_async_work());
+
+    // 2. Once debounce elapses, poll_finder_search dispatches async search and applies results.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        ed.poll_finder_search();
+        let s = ed.finder.as_ref().unwrap();
+        if s.search_debounce_deadline.is_none() && !s.search_in_flight {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for async finder search"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let s = ed.finder.as_ref().unwrap();
+    assert!(!s.filtered.is_empty());
+    assert!(s.filtered[0].display.contains("unique_needle_file.rs"));
+
+    // 3. Clearing and typing a new query followed immediately by <Enter> (before debounce expires)
+    //    flushes synchronously and opens `other_plain.rs`.
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            key('o'),
+            key('t'),
+            key('h'),
+            key('e'),
+            key('r'),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    assert!(ed.finder.is_none());
+    assert_eq!(
+        ed.active().kind,
+        BufferKind::File(f2.canonicalize().unwrap())
+    );
+}

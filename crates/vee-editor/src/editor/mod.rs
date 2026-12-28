@@ -257,6 +257,13 @@ pub(crate) type CachedPreviewData = (
     Vec<HighlightSpan>,
 );
 
+/// Completed background search result for `FindFiles` / `LiveGrep`.
+pub struct FinderSearchResult {
+    pub generation: u64,
+    pub items: Vec<PickerItem>,
+    pub grep_regex_error: Option<String>,
+}
+
 /// Active Telescope-style finder session backed by unified buffers.
 pub struct FinderSession {
     pub kind: PickerKind,
@@ -273,6 +280,14 @@ pub struct FinderSession {
     /// Optional 0-based `(line, col)` jump to apply when confirming a `FindFiles` selection
     /// opened via `gf` on a `path:line[:col]` reference.
     pub pending_location: Option<(usize, Option<usize>)>,
+    /// Debounce deadline for `FindFiles` / `LiveGrep` background search.
+    pub search_debounce_deadline: Option<std::time::Instant>,
+    /// Monotonic counter used to discard stale background search completions.
+    pub search_generation: u64,
+    /// True while a background `fff` search thread is in flight for `search_generation`.
+    pub search_in_flight: bool,
+    /// Channel receiving completed background search results.
+    pub search_rx: Option<std::sync::mpsc::Receiver<FinderSearchResult>>,
 }
 
 #[derive(Debug, Clone)]
@@ -552,7 +567,7 @@ pub struct Editor {
     pub(crate) spell_event_tx: mpsc::UnboundedSender<SpellAsyncEvent>,
     pub(crate) spell_event_rx: mpsc::UnboundedReceiver<SpellAsyncEvent>,
 
-    pub fff: Option<FffEngine>,
+    pub fff: Option<std::sync::Arc<FffEngine>>,
     pub(crate) fff_enabled: bool,
     pub fff_init_error: Option<String>,
     pub(crate) fff_last_scan_refresh: std::time::Instant,
@@ -817,6 +832,10 @@ impl Editor {
             .as_ref()
             .is_some_and(|s| matches!(s.kind, PickerKind::FindFiles | PickerKind::LiveGrep))
             && self.fff.as_ref().is_some_and(|f| f.scan_progress().0);
+        let finder_search_pending = self
+            .finder
+            .as_ref()
+            .is_some_and(|s| s.search_debounce_deadline.is_some() || s.search_in_flight);
         self.hover_in_flight.is_some()
             || !self.format_in_flight.is_empty()
             || !self.git_active_jobs.is_empty()
@@ -826,6 +845,7 @@ impl Editor {
             || self.spell_catalog_loading
             || !self.spell_installing.is_empty()
             || fff_scanning_open_finder
+            || finder_search_pending
     }
 
     /// Applies a `Transaction` to the active buffer and syncs Tree-sitter (zero-copy),

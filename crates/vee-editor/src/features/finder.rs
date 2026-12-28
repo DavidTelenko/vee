@@ -1,11 +1,16 @@
 use crate::editor::*;
 
+/// Debounce interval for `FindFiles` / `LiveGrep` prompt edits so rapid typing never lags.
+pub(crate) const FINDER_SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(35);
+
 impl Editor {
     /// Initializes `FffEngine` for `root` (including `~` and `/` with broad-root optimizations).
-    pub(crate) fn init_fff_engine(root: &Path) -> (Option<FffEngine>, Option<String>) {
+    pub(crate) fn init_fff_engine(
+        root: &Path,
+    ) -> (Option<std::sync::Arc<FffEngine>>, Option<String>) {
         let db_dir = crate::config::data_dir().map(|d| d.join("fff-db"));
         match FffEngine::new(root, db_dir.as_deref()) {
-            Ok(engine) => (Some(engine), None),
+            Ok(engine) => (Some(std::sync::Arc::new(engine)), None),
             Err(err) => (
                 None,
                 Some(format!("Finder unavailable for {}: {err}", root.display())),
@@ -25,6 +30,13 @@ impl Editor {
 
     /// Sends all currently filtered Finder results into the quickfix list (`<C-q>` by default).
     pub fn finder_send_to_quickfix(&mut self) {
+        if self
+            .finder
+            .as_ref()
+            .is_some_and(|s| s.search_debounce_deadline.is_some() || s.search_in_flight)
+        {
+            self.update_finder_results();
+        }
         let Some(session) = self.close_finder() else {
             return;
         };
@@ -304,6 +316,10 @@ impl Editor {
             preview_cache: HashMap::new(),
             preview_syntax_states: HashMap::new(),
             pending_location: None,
+            search_debounce_deadline: None,
+            search_generation: 0,
+            search_in_flight: false,
+            search_rx: None,
         });
         self.update_finder_results();
     }
@@ -481,6 +497,12 @@ impl Editor {
         let Some(session) = &mut self.finder else {
             return;
         };
+        // Cancel any pending debounced or in-flight background search.
+        session.search_debounce_deadline = None;
+        session.search_in_flight = false;
+        session.search_rx = None;
+        session.search_generation = session.search_generation.wrapping_add(1);
+
         let query = self.buffers[&session.prompt_buf].text();
         let current_file = self.buffers[&self.active_buffer]
             .kind
@@ -508,6 +530,16 @@ impl Editor {
             }
             _ => filter_items(&session.all_items, &query),
         };
+
+        self.apply_finder_results();
+    }
+
+    /// Syncs `session.filtered` into `results_buf`, `preview_buf`, and `Overlay::Finder`.
+    pub(crate) fn apply_finder_results(&mut self) {
+        let Some(session) = &mut self.finder else {
+            return;
+        };
+        let query = self.buffers[&session.prompt_buf].text();
 
         if session.selected >= session.filtered.len() {
             session.selected = session.filtered.len().saturating_sub(1);
@@ -631,6 +663,107 @@ impl Editor {
         });
     }
 
+    /// Updates the finder prompt immediately without running a blocking search, then
+    /// schedules a debounced background search for `FindFiles` / `LiveGrep` (or filters
+    /// synchronously for small in-memory pickers).
+    pub(crate) fn schedule_finder_search(&mut self) {
+        let Some(session) = &mut self.finder else {
+            return;
+        };
+        if !matches!(session.kind, PickerKind::FindFiles | PickerKind::LiveGrep) {
+            self.update_finder_results();
+            return;
+        }
+        let query = self.buffers[&session.prompt_buf].text();
+        session.search_generation = session.search_generation.wrapping_add(1);
+        session.search_debounce_deadline = Some(std::time::Instant::now() + FINDER_SEARCH_DEBOUNCE);
+        if let Some(Overlay::Finder { prompt, .. }) = &mut self.overlay {
+            *prompt = query;
+        } else {
+            self.apply_finder_results();
+        }
+    }
+
+    /// Dispatches due debounced `FindFiles` / `LiveGrep` searches on a background thread
+    /// and applies completed non-stale results to the overlay.
+    pub fn poll_finder_search(&mut self) {
+        let Some(session) = &mut self.finder else {
+            return;
+        };
+        if !matches!(session.kind, PickerKind::FindFiles | PickerKind::LiveGrep) {
+            return;
+        }
+
+        // 1. Apply any completed background search result matching the current generation.
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = &session.search_rx {
+            match rx.try_recv() {
+                Ok(res) => received = Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if disconnected {
+            session.search_rx = None;
+            session.search_in_flight = false;
+        }
+        if let Some(res) = received {
+            session.search_rx = None;
+            session.search_in_flight = false;
+            if res.generation == session.search_generation {
+                session.filtered = res.items;
+                session.grep_regex_error = res.grep_regex_error;
+                self.apply_finder_results();
+            }
+        }
+
+        // 2. Dispatch a new background search once the debounce deadline has elapsed.
+        let Some(session) = &mut self.finder else {
+            return;
+        };
+        let due = session
+            .search_debounce_deadline
+            .is_some_and(|d| std::time::Instant::now() >= d);
+        if !due {
+            return;
+        }
+        session.search_debounce_deadline = None;
+        let Some(fff) = self.fff.as_ref().map(std::sync::Arc::clone) else {
+            session.filtered.clear();
+            session.grep_regex_error = None;
+            self.apply_finder_results();
+            return;
+        };
+
+        let generation = session.search_generation;
+        let kind = session.kind;
+        let grep_mode = session.grep_mode;
+        let query = self.buffers[&session.prompt_buf].text();
+        let current_file = self.buffers[&self.active_buffer]
+            .kind
+            .file_path()
+            .map(|p| p.to_string_lossy().into_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.search_in_flight = true;
+        session.search_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let (items, grep_regex_error) = match kind {
+                PickerKind::FindFiles => {
+                    (fff.find_files(&query, current_file.as_deref(), 100), None)
+                }
+                PickerKind::LiveGrep => fff.live_grep_with_mode(&query, grep_mode, 200),
+                _ => (Vec::new(), None),
+            };
+            let _ = tx.send(FinderSearchResult {
+                generation,
+                items,
+                grep_regex_error,
+            });
+        });
+    }
+
     /// Refreshes an open `FindFiles`/`LiveGrep` finder while `fff-search` is scanning a large
     /// directory and once immediately upon scan completion.
     pub(crate) fn poll_fff_scan_progress(&mut self) {
@@ -652,9 +785,16 @@ impl Editor {
         let throttled_tick =
             is_scanning && now.duration_since(self.fff_last_scan_refresh).as_millis() >= 120;
         self.fff_was_scanning = is_scanning;
-        if finished || throttled_tick {
+        if (finished || throttled_tick)
+            && self
+                .finder
+                .as_ref()
+                .is_some_and(|s| s.search_debounce_deadline.is_none() && !s.search_in_flight)
+        {
             self.fff_last_scan_refresh = now;
-            self.update_finder_results();
+            if let Some(s) = &mut self.finder {
+                s.search_debounce_deadline = Some(now);
+            }
         }
     }
 
@@ -751,6 +891,13 @@ impl Editor {
                 }
             }
             (_, KeyCode::Enter) => {
+                if self
+                    .finder
+                    .as_ref()
+                    .is_some_and(|s| s.search_debounce_deadline.is_some() || s.search_in_flight)
+                {
+                    self.update_finder_results();
+                }
                 let picker_kind = self.finder.as_ref().map(|s| s.kind);
                 let pending_location = self.finder.as_ref().and_then(|s| s.pending_location);
                 let chosen = self
@@ -798,7 +945,7 @@ impl Editor {
                         b.set_virtual_content(&t);
                     }
                 }
-                self.update_finder_results();
+                self.schedule_finder_search();
             }
             (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
                 if let Some(s) = &self.finder {
@@ -807,7 +954,7 @@ impl Editor {
                         b.set_virtual_content("");
                     }
                 }
-                self.update_finder_results();
+                self.schedule_finder_search();
             }
             (_, KeyCode::Backspace) => {
                 if let Some(s) = &self.finder {
@@ -818,7 +965,7 @@ impl Editor {
                         b.set_virtual_content(&t);
                     }
                 }
-                self.update_finder_results();
+                self.schedule_finder_search();
             }
             (m, KeyCode::Char(c)) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 if let Some(s) = &self.finder {
@@ -829,7 +976,7 @@ impl Editor {
                         b.set_virtual_content(&t);
                     }
                 }
-                self.update_finder_results();
+                self.schedule_finder_search();
             }
             _ => {}
         }
@@ -849,7 +996,7 @@ impl Editor {
                 b.set_virtual_content(&t);
             }
         }
-        self.update_finder_results();
+        self.schedule_finder_search();
     }
 }
 

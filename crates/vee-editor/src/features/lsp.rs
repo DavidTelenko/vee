@@ -263,6 +263,7 @@ impl Editor {
         self.poll_treesitter_events();
         self.poll_spell_events();
         self.poll_fff_scan_progress();
+        self.poll_finder_search();
         self.prune_expired_notifications();
         while let Ok(req) = self.git_shim_rx.try_recv() {
             self.handle_git_shim_request(req);

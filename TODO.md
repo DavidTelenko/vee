@@ -25,8 +25,6 @@
 
 ### Fuzzy finder
 
-- [!] perf(fuzzy finder): when entering into the search in fuzzy finder files in directory with a lot of files input field is laggy, make sure the input field is not tied to results, and you can enter quickly, make sure the search is debounced.
-
 ### Treesitter
 
 - [ ] feat(editor/treesitter): add special file handling, files with special names should receive highlighting of specified languages. For example `.env` file should receive same highlighting as `sh` files.
