@@ -473,6 +473,9 @@ impl Editor {
         }
 
         let abs = self.resolve_user_path(raw_path);
+        if abs.is_dir() {
+            return self.open_oil(&abs, true);
+        }
 
         if is_image_path(&abs) {
             return self.open_image(&abs);
@@ -525,6 +528,42 @@ impl Editor {
         }
 
         Ok(id)
+    }
+
+    /// Opens piped standard input in a `[Stdin]` scratch buffer.
+    ///
+    /// By default (`require_save == false`), the buffer is marked clean so `:q` exits without
+    /// requiring the user to save. When `require_save == true` (`--require-save`), the buffer is
+    /// marked dirty and the user is notified that the piped input has not been saved.
+    pub fn open_piped_input(&mut self, content: &str, require_save: bool) -> BufferId {
+        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        let reuse_initial = self.buffers.len() == 1
+            && matches!(&self.active().kind, BufferKind::Scratch(name) if name == "[No Name]")
+            && self.active().rope.len_chars() == 0
+            && !self.active().dirty;
+
+        let id = if reuse_initial {
+            let id = self.active_buffer;
+            if let Some(buf) = self.buffers.get_mut(&id) {
+                buf.kind = BufferKind::Scratch("[Stdin]".into());
+                buf.set_virtual_content(&normalized);
+                buf.dirty = require_save;
+            }
+            id
+        } else {
+            let id = self.create_buffer(BufferKind::Scratch("[Stdin]".into()), &normalized);
+            if let Some(buf) = self.buffers.get_mut(&id) {
+                buf.dirty = require_save;
+            }
+            self.switch_buffer(id);
+            id
+        };
+
+        if require_save {
+            self.status_message =
+                "Piped input is not saved — use :w <file> to save or :q! to discard".into();
+        }
+        id
     }
 
     /// Configures terminal image rendering capabilities detected at startup.

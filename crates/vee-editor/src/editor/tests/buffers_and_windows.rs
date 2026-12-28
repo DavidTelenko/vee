@@ -1475,3 +1475,56 @@ async fn ensure_configured_languages_skips_already_installed_parsers_and_dicts()
     assert!(ed.ts_installing.is_empty());
     assert!(ed.spell_installing.is_empty());
 }
+
+#[tokio::test]
+async fn open_piped_input_default_and_require_save_behavior() {
+    let dir = tempdir().unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+
+    // 1. Default (`require_save = false`): buffer is clean and `:q` quits immediately.
+    let mut ed_default = Editor::new(
+        dir.path().to_path_buf(),
+        cfg.clone(),
+        LanguagesConfig::default(),
+        false,
+    );
+    ed_default.open_piped_input("hello from pipe\r\nline 2\n", false);
+    assert_eq!(
+        ed_default.active().kind,
+        BufferKind::Scratch("[Stdin]".into())
+    );
+    assert_eq!(ed_default.active().text(), "hello from pipe\nline 2\n");
+    assert!(!ed_default.active().dirty);
+    ed_default.execute_ex_command("q").await;
+    assert!(
+        ed_default.should_quit,
+        "default piped input must allow :q without requiring save"
+    );
+
+    // 2. With flag (`require_save = true`): buffer is dirty, notifies user, blocks `:q`, allows `:q!`.
+    let mut ed_strict = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed_strict.open_piped_input("important output\n", true);
+    assert_eq!(
+        ed_strict.active().kind,
+        BufferKind::Scratch("[Stdin]".into())
+    );
+    assert!(ed_strict.active().dirty);
+    assert!(
+        ed_strict.status_message.contains("not saved"),
+        "expected unsaved notification, got: {}",
+        ed_strict.status_message
+    );
+    ed_strict.execute_ex_command("q").await;
+    assert!(
+        !ed_strict.should_quit,
+        "piped input with --require-save must block :q until saved or forced"
+    );
+    ed_strict.execute_ex_command("q!").await;
+    assert!(ed_strict.should_quit);
+}

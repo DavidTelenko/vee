@@ -1,4 +1,4 @@
-use std::io::{Write, stdout};
+use std::io::{IsTerminal, Read, Write, stdout};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -230,17 +230,79 @@ fn poll_stdin_bytes(buf: &mut Vec<u8>, timeout_ms: i32) -> Result<bool> {
     Ok(false)
 }
 
-fn parse_cli_log_level(args: &[String]) -> Option<LogLevel> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    paths: Vec<PathBuf>,
+    read_stdin: bool,
+    require_save_stdin: bool,
+    log_level: Option<LogLevel>,
+}
+
+fn parse_cli_args(args: &[String]) -> CliArgs {
+    let mut parsed = CliArgs::default();
+    let mut literal_only = false;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--log-level"
-            && let Some(val) = args.get(i + 1)
-        {
-            return LogLevel::parse(val);
+        let arg = &args[i];
+        if literal_only {
+            parsed.paths.push(PathBuf::from(arg));
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => {
+                literal_only = true;
+            }
+            "-" => {
+                parsed.read_stdin = true;
+            }
+            "--require-save" | "--confirm-stdin" => {
+                parsed.require_save_stdin = true;
+            }
+            "--log-level" => {
+                if let Some(val) = args.get(i + 1) {
+                    parsed.log_level = LogLevel::parse(val);
+                    i += 1;
+                }
+            }
+            other if other.starts_with("--log-level=") => {
+                let val = &other["--log-level=".len()..];
+                parsed.log_level = LogLevel::parse(val);
+            }
+            _ => {
+                parsed.paths.push(PathBuf::from(arg));
+            }
         }
         i += 1;
     }
-    None
+    parsed
+}
+
+fn read_piped_stdin(explicit_dash: bool) -> Result<Option<String>> {
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    if !explicit_dash && stdin_is_tty {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut bytes)?;
+    #[cfg(unix)]
+    {
+        // Reattach STDIN_FILENO to /dev/tty so interactive terminal input works after reading a pipe.
+        let tty_fd = unsafe { libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR) };
+        if tty_fd >= 0 {
+            unsafe {
+                libc::dup2(tty_fd, libc::STDIN_FILENO);
+                if tty_fd != libc::STDIN_FILENO {
+                    libc::close(tty_fd);
+                }
+            }
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+fn parse_cli_log_level(args: &[String]) -> Option<LogLevel> {
+    parse_cli_args(args).log_level
 }
 
 fn init_subprocess_logging(args: &[String]) {
@@ -270,7 +332,24 @@ async fn main() -> Result<()> {
         let code = vee_spell::run_cli(&args[1..]);
         std::process::exit(code);
     }
+    let cli = parse_cli_args(&args);
+    let piped_stdin = read_piped_stdin(cli.read_stdin)?;
+
     let cwd = std::env::current_dir()?;
+    let workspace_root = if cli.paths.len() == 1 {
+        let candidate = if cli.paths[0].is_absolute() {
+            cli.paths[0].clone()
+        } else {
+            cwd.join(&cli.paths[0])
+        };
+        if candidate.is_dir() {
+            candidate.canonicalize().unwrap_or(candidate)
+        } else {
+            cwd.clone()
+        }
+    } else {
+        cwd.clone()
+    };
     let (cfg, langs, config_err) = match try_load_config() {
         Ok((c, l)) => (c, l, None),
         Err(e) => (
@@ -280,7 +359,8 @@ async fn main() -> Result<()> {
         ),
     };
 
-    let (parsed_log_level, log_level_valid) = cfg.log.parse_level();
+    let (cfg_log_level, log_level_valid) = cfg.log.parse_level();
+    let parsed_log_level = cli.log_level.unwrap_or(cfg_log_level);
     let log_path = init_file_logger(
         cfg.log.resolved_log_path(),
         parsed_log_level,
@@ -314,7 +394,7 @@ async fn main() -> Result<()> {
         let mut stdin_buf: Vec<u8> = Vec::with_capacity(256);
         #[cfg(not(unix))]
         let _guard = &guard;
-        let mut editor = Editor::new(cwd.clone(), cfg, langs, true);
+        let mut editor = Editor::new(workspace_root.clone(), cfg, langs, true);
         editor.set_image_capabilities(guard.image_caps.clone());
         let mut image_manager = ImageManager::new(
             guard.image_caps.clone(),
@@ -340,17 +420,39 @@ async fn main() -> Result<()> {
             editor.status_message = err_msg;
         }
 
-        if let Some(first_arg) = args.first() {
-            let target = PathBuf::from(first_arg);
-            if let Err(e) = editor.open_path(&target).await {
-                let msg = format!("Error opening {}: {e}", target.display());
-                tracing::error!(target: "vee", path = %target.display(), error = %e, "failed to open initial path");
-                editor.status_message = msg;
+        if !cli.paths.is_empty() {
+            let mut first_opened = None;
+            for raw_target in &cli.paths {
+                let target = if raw_target.is_absolute() {
+                    raw_target.clone()
+                } else {
+                    cwd.join(raw_target)
+                };
+                match editor.open_path(&target).await {
+                    Ok(bid) => {
+                        if first_opened.is_none() {
+                            first_opened = Some(bid);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("Error opening {}: {e}", raw_target.display());
+                        tracing::error!(target: "vee", path = %target.display(), error = %e, "failed to open initial path");
+                        editor.status_message = msg;
+                    }
+                }
             }
-        } else {
-            // Default: open current working directory in oil.nvim view if no file given
-            if let Err(e) = editor.open_oil(&cwd, true) {
-                tracing::warn!(target: "vee", cwd = %cwd.display(), error = %e, "failed to open initial oil view");
+            if let Some(first_id) = first_opened
+                && cli.paths.len() > 1
+            {
+                editor.switch_buffer(first_id);
+            }
+        }
+        if let Some(ref piped_text) = piped_stdin {
+            editor.open_piped_input(piped_text, cli.require_save_stdin);
+        } else if cli.paths.is_empty() {
+            // Default: open current working directory in oil.nvim view if no file or stdin given
+            if let Err(e) = editor.open_oil(&workspace_root, true) {
+                tracing::warn!(target: "vee", cwd = %workspace_root.display(), error = %e, "failed to open initial oil view");
             }
         }
 
@@ -570,4 +672,35 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_args_handles_files_dirs_stdin_and_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        let parsed = parse_cli_args(&s(&["src/main.rs", "crates/vee-editor"]));
+        assert_eq!(
+            parsed.paths,
+            vec![
+                PathBuf::from("src/main.rs"),
+                PathBuf::from("crates/vee-editor")
+            ]
+        );
+        assert!(!parsed.read_stdin);
+        assert!(!parsed.require_save_stdin);
+
+        let piped = parse_cli_args(&s(&["--require-save", "-"]));
+        assert!(piped.paths.is_empty());
+        assert!(piped.read_stdin);
+        assert!(piped.require_save_stdin);
+
+        let with_log = parse_cli_args(&s(&["--log-level=debug", "--", "-literal.txt"]));
+        assert_eq!(with_log.log_level, Some(LogLevel::Debug));
+        assert!(!with_log.read_stdin);
+        assert_eq!(with_log.paths, vec![PathBuf::from("-literal.txt")]);
+    }
 }

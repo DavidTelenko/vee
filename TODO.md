@@ -53,7 +53,6 @@
 ### Core
 
 - [ ] feat(core): Add CLI arguments, version (with semver + latest commit hash on alpha) grill-me.
-- [!] feat(core): Add ability to pass filename or directory name to the parameters, add ability to pipe stdio (mimic nvim). By default piped input does not require the buffer to be saved, but with flag it'll notify user about it (the fact that input is not saved).
 - [ ] feat(core): implement meta schema for configurations, each configuration should be self documented via the schema and user should get lsp errors in case they type wrong key or value.
 
 ### Treesitter

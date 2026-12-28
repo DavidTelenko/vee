@@ -33,6 +33,7 @@
 - [x] feat: when `:<command>` does not exist, notify user about it.
 - [x] fix: In foot terminal the cursor in normal mode is invisible.
 - [x] refactor: remove capitalized and multiword commands (e.g LspInfo), every command should follow (<command> or <category> <command> or if applicable <category> <command> <subcommand...>)
+- [x] feat(core): support passing multiple file/directory CLI arguments (rooting workspace at a passed directory) and piping stdin (`cmd | vee` or `vee -`) with `/dev/tty` reattachment; piped buffers don't require saving by default, and `--require-save` marks them dirty and notifies the user.
 
 ## Editor
 
