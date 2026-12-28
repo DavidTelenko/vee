@@ -58,6 +58,7 @@ impl Editor {
         };
 
         self.buffer_mtimes.remove(&id);
+        self.moved_file_buffers.remove(&id);
         self.last_edit_at.remove(&id);
         self.buffer_w12_mtimes.remove(&id);
         if self
@@ -343,7 +344,36 @@ impl Editor {
 
     /// Jump backward through the cross-buffer jump stack (`Alt+o`).
     pub fn jump_back(&mut self) {
+        // If the active file was deleted on disk, exit to `workspace_root` (pwd).
+        // If it was moved to a new parent directory, open that new parent directory.
+        let active_id = self.active_buffer;
+        let active_file_abs = match &self.active().kind {
+            BufferKind::File(p) | BufferKind::Image(p) => Some(if p.is_absolute() {
+                p.clone()
+            } else {
+                normalize_lexical_path(&self.workspace_root.join(p))
+            }),
+            _ => None,
+        };
+        if let Some(ref abs) = active_file_abs
+            && !abs.exists()
+            && self.buffer_mtimes.contains_key(&active_id)
+        {
+            self.moved_file_buffers.remove(&active_id);
+            self.open_oil_parent_of_active();
+            return;
+        }
+        if self.moved_file_buffers.remove(&active_id) {
+            self.open_oil_parent_of_active();
+            return;
+        }
+
         if self.jumplist.is_empty() {
+            if let Some(ref abs) = active_file_abs
+                && !abs.exists()
+            {
+                self.open_oil_parent_of_active();
+            }
             return;
         }
         let cur = (self.active_buffer, self.active().cursors.primary().head);
@@ -362,7 +392,16 @@ impl Editor {
         while idx > 0 {
             idx -= 1;
             let (target_buf, target_pos) = self.jumplist[idx];
-            if self.buffers.contains_key(&target_buf) && (target_buf, target_pos) != cur {
+            if let Some(buf) = self.buffers.get(&target_buf)
+                && (target_buf, target_pos) != cur
+            {
+                // Skip stale Oil buffers whose directory was removed on disk.
+                if let BufferKind::Oil(dir) = &buf.kind
+                    && !self.archive_views.contains_key(&target_buf)
+                    && !dir.exists()
+                {
+                    continue;
+                }
                 self.jump_index = idx;
                 if target_buf != self.active_buffer {
                     self.activate_buffer_without_history(target_buf, true);
@@ -371,6 +410,13 @@ impl Editor {
                 self.active_mut().cursors = CursorSet::single(Cursor::point(clamped));
                 return;
             }
+        }
+
+        // If no valid jump target exists and the current file is gone, fall back to pwd.
+        if let Some(ref abs) = active_file_abs
+            && !abs.exists()
+        {
+            self.open_oil_parent_of_active();
         }
     }
 

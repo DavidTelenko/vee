@@ -1893,3 +1893,103 @@ async fn e2e_open_image_from_oil_and_finder_supported_and_unsupported_terminals(
         "unsupported terminals must never emit image placements"
     );
 }
+
+#[tokio::test]
+async fn alt_o_and_oil_parent_on_deleted_file_opens_pwd() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let file = sub.join("ephemeral.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_oil(&sub, true).unwrap();
+    let file_id = ed.open_path(&file).await.unwrap();
+    assert_eq!(ed.active_buffer, file_id);
+
+    // Delete both the file and its parent directory externally.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir(&sub).unwrap();
+
+    // Pressing Alt+o (`jump_back`) must exit the dead buffer into pwd (`workspace_root`).
+    let alt_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT);
+    send_keys(&mut ed, &[alt_o]).await;
+    let canon_root = dir.path().canonicalize().unwrap();
+    assert_eq!(
+        ed.active().kind,
+        BufferKind::Oil(canon_root.clone()),
+        "Alt+o on deleted file should open pwd in Oil"
+    );
+
+    // Switching back to the deleted file buffer and invoking open_oil_parent_of_active also opens pwd.
+    ed.activate_buffer_without_history(file_id, false);
+    ed.open_oil_parent_of_active();
+    assert_eq!(
+        ed.active().kind,
+        BufferKind::Oil(canon_root),
+        "open_oil_parent_of_active on deleted file should open pwd in Oil"
+    );
+}
+
+#[tokio::test]
+async fn alt_o_on_moved_file_opens_new_parent_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("dir_a");
+    let dir_b = dir.path().join("dir_b");
+    std::fs::create_dir(&dir_a).unwrap();
+    std::fs::create_dir(&dir_b).unwrap();
+    let old_path = dir_a.join("moved.txt");
+    let new_path = dir_b.join("moved.txt");
+    std::fs::write(&old_path, "content\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    // Open from dir_a's oil buffer so jumplist has oil(dir_a) -> file(dir_a/moved.txt)
+    ed.open_oil(&dir_a, true).unwrap();
+    let file_id = ed.open_path(&old_path).await.unwrap();
+    assert_eq!(ed.active_buffer, file_id);
+
+    // Move the file on disk and apply Oil's update_moved_buffers
+    std::fs::rename(&old_path, &new_path).unwrap();
+    ed.update_moved_buffers(&[vee_oil::FsOp::Rename {
+        from: old_path.clone(),
+        to: new_path.clone(),
+    }]);
+
+    // Pressing Alt+o in the moved file buffer must open dir_b (the new parent directory),
+    // with `moved.txt` selected.
+    let alt_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT);
+    send_keys(&mut ed, &[alt_o]).await;
+    let canon_b = dir_b.canonicalize().unwrap();
+    assert_eq!(
+        ed.active().kind,
+        BufferKind::Oil(canon_b),
+        "Alt+o on moved file should open its new parent directory"
+    );
+    let cur_line = ed
+        .active()
+        .rope
+        .line(
+            ed.active()
+                .rope
+                .char_to_line(ed.active().cursors.primary().head),
+        )
+        .to_string();
+    assert!(
+        cur_line.contains("moved.txt"),
+        "expected cursor on moved.txt in new parent oil buffer, got: {cur_line:?}"
+    );
+}

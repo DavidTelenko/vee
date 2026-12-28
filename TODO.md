@@ -12,7 +12,6 @@
 
 ### Editor
 
-- [!] fix(editor): after the file is moved or removed I cannot exit the buffer which opened it, with `alt+o` it does not open the parent directory, the proper way of handling this should be to open the new parent directory in which the file was moved and pwd if current file was deleted.
 - [ ] feat(editor): for the sign column use prettier devicons for errors, warnings, infos and so on (please check out the nvim config).
 - [!] fix(editor): when fold is present and I try to use `o` action to insert the line below the fold, it starts inserting within the fold. We need to ensure that actions produce effects as if the contents within the block is not in the buffer treating fold as a single line.
 - [!] feat(editor): implement toggle all folds.

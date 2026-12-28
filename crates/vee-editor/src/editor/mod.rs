@@ -465,6 +465,9 @@ pub struct Editor {
     pub buffer_history: Vec<BufferId>,
     pub buffer_history_idx: usize,
     pub buffer_mtimes: HashMap<BufferId, std::time::SystemTime>,
+    /// File/image buffers whose parent directory changed via an Oil move/rename,
+    /// so `Alt+o` opens their new parent directory instead of the stale old one.
+    pub(crate) moved_file_buffers: std::collections::HashSet<BufferId>,
     /// Tracks last edit timestamp per buffer for `AutoSaveMode::AfterDelay`.
     pub(crate) last_edit_at: HashMap<BufferId, std::time::Instant>,
     /// Last disk mtime for which a `W12` prompt was already shown for a buffer, kept separate
@@ -685,6 +688,7 @@ impl Editor {
             buffer_history: Vec::new(),
             buffer_history_idx: 0,
             buffer_mtimes: HashMap::new(),
+            moved_file_buffers: std::collections::HashSet::new(),
             last_edit_at: HashMap::new(),
             buffer_w12_mtimes: HashMap::new(),
             last_mtime_check: std::time::Instant::now(),

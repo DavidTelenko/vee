@@ -225,22 +225,33 @@ impl Editor {
             let to_canon = to.canonicalize().unwrap_or_else(|_| to.clone());
             for (bid, buf) in self.buffers.iter_mut() {
                 match &mut buf.kind {
-                    BufferKind::File(path) => {
+                    BufferKind::File(path) | BufferKind::Image(path) => {
+                        let old_parent = path.parent().map(PathBuf::from);
                         let path_norm = normalize_lexical_path(path);
-                        if *path == *from
+                        let updated = if *path == *from
                             || *path == from_canon
                             || path_norm == from_norm
                             || path_norm == from_canon_norm
                         {
                             *path = to_canon.clone();
+                            true
                         } else if let Ok(rel) = path.strip_prefix(from) {
                             *path = to_canon.join(rel);
+                            true
                         } else if let Ok(rel) = path.strip_prefix(&from_canon) {
                             *path = to_canon.join(rel);
+                            true
                         } else if let Ok(rel) = path_norm.strip_prefix(&from_norm) {
                             *path = to_canon.join(rel);
+                            true
                         } else if let Ok(rel) = path_norm.strip_prefix(&from_canon_norm) {
                             *path = to_canon.join(rel);
+                            true
+                        } else {
+                            false
+                        };
+                        if updated && path.parent().map(PathBuf::from) != old_parent {
+                            self.moved_file_buffers.insert(*bid);
                         }
                     }
                     BufferKind::Oil(dir) if !self.archive_views.contains_key(bid) => {
@@ -625,16 +636,28 @@ impl Editor {
                 let next = aview.navigate(&parent_inner);
                 self.open_archive_view(next);
             } else {
-                let parent_dir = aview
-                    .archive_path
-                    .parent()
-                    .unwrap_or(&self.workspace_root)
-                    .to_path_buf();
-                let archive_name = aview
-                    .archive_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned());
-                let _ = self.open_oil_selecting(&parent_dir, true, archive_name.as_deref());
+                let (parent_dir, archive_name) = if aview.archive_path.exists() {
+                    let parent = aview
+                        .archive_path
+                        .parent()
+                        .filter(|p| p.is_dir())
+                        .unwrap_or(&self.workspace_root)
+                        .to_path_buf();
+                    let name = aview
+                        .archive_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned());
+                    (parent, name)
+                } else {
+                    (self.workspace_root.clone(), None)
+                };
+                if self
+                    .open_oil_selecting(&parent_dir, true, archive_name.as_deref())
+                    .is_err()
+                {
+                    let root = self.workspace_root.clone();
+                    let _ = self.open_oil_selecting(root, true, None);
+                }
             }
             return;
         }
@@ -645,21 +668,34 @@ impl Editor {
                 } else {
                     normalize_lexical_path(&self.workspace_root.join(p))
                 };
-                (
-                    abs.parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .map(PathBuf::from),
-                    abs.file_name().map(|n| n.to_string_lossy().into_owned()),
-                )
+                if !abs.exists() {
+                    // File was deleted: open workspace cwd (pwd).
+                    (Some(self.workspace_root.clone()), None)
+                } else {
+                    (
+                        abs.parent()
+                            .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+                            .map(PathBuf::from),
+                        abs.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    )
+                }
             }
             BufferKind::Oil(d) => {
-                let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) else {
-                    return;
-                };
-                (
-                    Some(parent.to_path_buf()),
-                    d.file_name().map(|n| n.to_string_lossy().into_owned()),
-                )
+                if !d.exists() {
+                    (Some(self.workspace_root.clone()), None)
+                } else {
+                    let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                        return;
+                    };
+                    if parent.is_dir() {
+                        (
+                            Some(parent.to_path_buf()),
+                            d.file_name().map(|n| n.to_string_lossy().into_owned()),
+                        )
+                    } else {
+                        (Some(self.workspace_root.clone()), None)
+                    }
+                }
             }
             _ => (Some(self.workspace_root.clone()), None),
         };
@@ -669,7 +705,13 @@ impl Editor {
             .get(&self.active_buffer)
             .map(|v| v.show_hidden)
             .unwrap_or(true);
-        let _ = self.open_oil_selecting(&target_dir, show, select_entry.as_deref());
+        if self
+            .open_oil_selecting(&target_dir, show, select_entry.as_deref())
+            .is_err()
+        {
+            let root = self.workspace_root.clone();
+            let _ = self.open_oil_selecting(root, show, None);
+        }
     }
 
     /// Returns the character length of an oil entry ID prefix (`/001 `) on `line_idx`, or `0`.
