@@ -23,6 +23,9 @@ pub struct WordSpan {
 pub struct TokenGroup {
     pub full: Option<WordSpan>,
     pub parts: Vec<WordSpan>,
+    /// True when the raw identifier had at least one camelCase/PascalCase split boundary,
+    /// even if all resulting sub-words were filtered out (e.g. shorter than `min_word_length`).
+    pub was_split: bool,
 }
 
 /// Options controlling code-aware tokenization and noise filtering.
@@ -57,12 +60,10 @@ pub fn tokenize_document(text: &str, min_word_length: usize) -> Vec<WordSpan> {
     let groups = tokenize_document_groups(text, &opts);
     let mut out = Vec::new();
     for g in groups {
-        if g.parts.is_empty() {
-            if let Some(full) = g.full {
-                out.push(full);
-            }
-        } else {
+        if g.was_split {
             out.extend(g.parts);
+        } else if let Some(full) = g.full {
+            out.push(full);
         }
     }
     out
@@ -657,15 +658,17 @@ fn build_token_group(
                     end_col,
                 }),
                 parts: Vec::new(),
+                was_split: false,
             });
         }
     }
 
     let mut parts = Vec::new();
-    split_camel_case(seg, line_idx, min_word_length, inline_ignored, &mut parts);
+    let was_split = split_camel_case(seg, line_idx, min_word_length, inline_ignored, &mut parts);
 
     // If splitting produced only 1 part identical to `full`, don't duplicate it.
-    if parts.len() == 1
+    if !was_split
+        && parts.len() == 1
         && full
             .as_ref()
             .is_some_and(|f| f.word == parts[0].word && f.start_col == parts[0].start_col)
@@ -677,7 +680,11 @@ fn build_token_group(
         return None;
     }
 
-    Some(TokenGroup { full, parts })
+    Some(TokenGroup {
+        full,
+        parts,
+        was_split,
+    })
 }
 
 fn trim_apostrophes_str(slice: &[(usize, char, usize)]) -> Option<String> {
@@ -706,12 +713,13 @@ fn split_camel_case(
     min_word_length: usize,
     inline_ignored: &HashSet<String>,
     out: &mut Vec<WordSpan>,
-) {
+) -> bool {
     if seg.is_empty() {
-        return;
+        return false;
     }
 
     let mut start = 0usize;
+    let mut was_split = false;
     let len = seg.len();
 
     for idx in 1..len {
@@ -726,6 +734,7 @@ fn split_camel_case(
             || (prev.is_uppercase() && curr.is_uppercase() && next.is_some_and(char::is_lowercase));
 
         if boundary {
+            was_split = true;
             if let Some(span) = make_word_span(
                 &seg[start..idx],
                 line_idx,
@@ -747,6 +756,7 @@ fn split_camel_case(
     ) {
         out.push(span);
     }
+    was_split
 }
 
 fn make_word_span(

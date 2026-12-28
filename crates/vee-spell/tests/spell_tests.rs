@@ -1494,3 +1494,34 @@ dictionaryDefinitions:
         "noSuggest: true dictionary words must not appear in suggestions"
     );
 }
+
+#[test]
+fn camelcase_with_all_short_subwords_does_not_false_positive() {
+    let trie = Trie::from_word_list("const\nfunction\nreturn\nclick\nonward\n");
+    let engine = SpellEngine::from_tries(vec![trie], SpellOptions::default());
+
+    let ts = "const toDo = spyOn(apiKey, useRef, getId, isDOM, XMLId);\n\
+              const ok = onClick + spyOnward;\n\
+              const bad = spyOnwrd + baddword;\n";
+    let issues = engine.check_text(ts, Some("typescript"));
+    let words: Vec<&str> = issues.iter().map(|i| i.word.as_str()).collect();
+    assert_eq!(
+        words,
+        vec!["Onwrd", "baddword"],
+        "short-part camelCase identifiers like toDo and spyOn must not be flagged"
+    );
+
+    // Explicit flagWords on a short-part camelCase identifier still flags it.
+    let mut engine_flagged = SpellEngine::from_tries(
+        vec![Trie::from_word_list("const\n")],
+        SpellOptions::default(),
+    );
+    engine_flagged
+        .project_config
+        .flag_words
+        .insert("todo".into());
+    let flagged = engine_flagged.check_text("const toDo = spyOn;", Some("typescript"));
+    assert_eq!(flagged.len(), 1);
+    assert_eq!(flagged[0].word, "toDo");
+    assert!(flagged[0].is_forbidden);
+}

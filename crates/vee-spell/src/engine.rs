@@ -436,7 +436,7 @@ impl SpellEngine {
                         continue;
                     }
                     LookupResult::Unknown => {
-                        if group.parts.is_empty() {
+                        if !group.was_split && group.parts.is_empty() {
                             if !push_issue(full, false, &mut issues, &mut dup_counts) {
                                 break;
                             }
