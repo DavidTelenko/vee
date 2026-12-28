@@ -282,10 +282,11 @@ fn translate_kitty_functional(cp: u32) -> Option<KeyCode> {
     })
 }
 
-/// Decoded terminal input event from raw stdin (Kitty CSI-u / CSI / SS3 / legacy bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Decoded terminal input event from raw stdin (Kitty CSI-u / CSI / SS3 / legacy bytes / bracketed paste).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     Key(KeyInput),
+    Paste(String),
     FocusGained,
     FocusLost,
 }
@@ -317,6 +318,25 @@ pub fn parse_next_terminal_event(
         }
         match buf[1] {
             b'[' => {
+                // Bracketed paste: `ESC [ 2 0 0 ~ <payload> ESC [ 2 0 1 ~`
+                const PASTE_START: &[u8] = b"\x1b[200~";
+                const PASTE_END: &[u8] = b"\x1b[201~";
+                if buf.len() < PASTE_START.len() && PASTE_START.starts_with(buf) {
+                    return Err(IncompleteSequence);
+                }
+                if buf.starts_with(PASTE_START) {
+                    let payload = &buf[PASTE_START.len()..];
+                    if let Some(end_rel) = payload
+                        .windows(PASTE_END.len())
+                        .position(|w| w == PASTE_END)
+                    {
+                        let text = String::from_utf8_lossy(&payload[..end_rel]).into_owned();
+                        buf.drain(..PASTE_START.len() + end_rel + PASTE_END.len());
+                        return Ok(Some(TerminalEvent::Paste(text)));
+                    }
+                    return Err(IncompleteSequence);
+                }
+
                 // CSI sequence: `ESC [ <params 0x30..0x3f>* <interm 0x20..0x2f>* <final 0x40..0x7e>`
                 let mut idx = 2;
                 while idx < buf.len() && !(0x40..=0x7e).contains(&buf[idx]) {
@@ -641,6 +661,22 @@ mod tests {
         assert!(matches!(
             parse_next_terminal_event(&mut buf),
             Ok(Some(TerminalEvent::Key(k))) if k.event.code == KeyCode::Char('k')
+        ));
+    }
+
+    #[test]
+    fn bracketed_paste_parses_complete_and_chunked_payloads() {
+        // Chunked arrival returns IncompleteSequence until ESC[201~ arrives
+        let mut buf = b"\x1b[200~hello world".to_vec();
+        assert_eq!(parse_next_terminal_event(&mut buf), Err(IncompleteSequence));
+        buf.extend_from_slice(b"!\x1b[201~x");
+        assert_eq!(
+            parse_next_terminal_event(&mut buf),
+            Ok(Some(TerminalEvent::Paste("hello world!".to_string())))
+        );
+        assert!(matches!(
+            parse_next_terminal_event(&mut buf),
+            Ok(Some(TerminalEvent::Key(k))) if k.event.code == KeyCode::Char('x')
         ));
     }
 }

@@ -834,4 +834,41 @@ impl Editor {
             _ => {}
         }
     }
+
+    /// Inserts a pasted string atomically into the finder prompt buffer and updates results once.
+    pub(crate) fn finder_paste(&mut self, text: &str) {
+        let sanitized = sanitize_single_line_paste(text);
+        if sanitized.is_empty() {
+            return;
+        }
+        if let Some(s) = &self.finder {
+            let pid = s.prompt_buf;
+            if let Some(b) = self.buffers.get_mut(&pid) {
+                let mut t = b.text();
+                t.push_str(&sanitized);
+                b.set_virtual_content(&t);
+            }
+        }
+        self.update_finder_results();
+    }
+}
+
+/// Normalizes pasted text for single-line prompts (finder, command line, search):
+/// strips trailing newlines and collapses internal line breaks to a single space.
+pub(crate) fn sanitize_single_line_paste(text: &str) -> String {
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_nl = false;
+    for ch in trimmed.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_nl {
+                out.push(' ');
+                prev_nl = true;
+            }
+        } else {
+            out.push(ch);
+            prev_nl = false;
+        }
+    }
+    out
 }

@@ -1993,3 +1993,35 @@ async fn alt_o_on_moved_file_opens_new_parent_directory() {
         "expected cursor on moved.txt in new parent oil buffer, got: {cur_line:?}"
     );
 }
+
+#[tokio::test]
+async fn finder_bracketed_paste_inserts_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("alpha_target_file.rs");
+    let f2 = dir.path().join("beta_other.rs");
+    std::fs::write(&f1, "fn alpha() {}\n").unwrap();
+    std::fs::write(&f2, "fn beta() {}\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&f1).await.unwrap();
+    ed.open_path(&f2).await.unwrap();
+    ed.open_finder(PickerKind::Buffers);
+
+    // Paste a string with trailing newline atomically via handle_paste
+    ed.handle_paste("alpha_target\n".to_string());
+    let prompt = match &ed.overlay {
+        Some(Overlay::Finder { prompt, .. }) => prompt.clone(),
+        other => panic!("expected Overlay::Finder, got {other:?}"),
+    };
+    assert_eq!(prompt, "alpha_target");
+    let session = ed.finder.as_ref().unwrap();
+    assert_eq!(session.filtered.len(), 1);
+    assert!(session.filtered[0].display.contains("alpha_target_file.rs"));
+}

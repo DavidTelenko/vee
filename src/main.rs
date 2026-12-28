@@ -36,6 +36,7 @@ impl TerminalGuard {
             out,
             EnterAlternateScreen,
             event::EnableFocusChange,
+            event::EnableBracketedPaste,
             cursor::Hide
         )?;
         let (kitty_keyboard, image_caps, tmux_info) = probe_terminal_capabilities(&mut out);
@@ -185,6 +186,7 @@ impl Drop for TerminalGuard {
         }
         let _ = execute!(
             out,
+            event::DisableBracketedPaste,
             event::DisableFocusChange,
             cursor::SetCursorStyle::DefaultUserShape,
             cursor::Show,
@@ -204,12 +206,26 @@ fn poll_stdin_bytes(buf: &mut Vec<u8>, timeout_ms: i32) -> Result<bool> {
     };
     let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-        let mut tmp = [0u8; 256];
-        let n = unsafe { libc::read(libc::STDIN_FILENO, tmp.as_mut_ptr().cast(), tmp.len()) };
-        if n > 0 {
-            buf.extend_from_slice(&tmp[..n as usize]);
-            return Ok(true);
+        let mut read_any = false;
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::read(libc::STDIN_FILENO, tmp.as_mut_ptr().cast(), tmp.len()) };
+            if n > 0 {
+                buf.extend_from_slice(&tmp[..n as usize]);
+                read_any = true;
+            } else {
+                break;
+            }
+            // Drain any immediately queued bytes (e.g. large bracketed paste) without blocking.
+            if buf.len() >= 256 * 1024 {
+                break;
+            }
+            let more = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if more <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                break;
+            }
         }
+        return Ok(read_any);
     }
     Ok(false)
 }
@@ -411,6 +427,9 @@ async fn main() -> Result<()> {
                                 break;
                             }
                         }
+                        Ok(Some(TerminalEvent::Paste(text))) => {
+                            editor.handle_paste(text);
+                        }
                         Ok(Some(TerminalEvent::FocusGained)) => {
                             editor.set_terminal_focused(true);
                             if guard.image_caps.in_tmux {
@@ -427,7 +446,12 @@ async fn main() -> Result<()> {
                         }
                         Ok(None) => {}
                         Err(_) => {
-                            if !poll_stdin_bytes(&mut stdin_buf, 5)? {
+                            let wait_ms = if stdin_buf.starts_with(b"\x1b[200~") {
+                                50
+                            } else {
+                                5
+                            };
+                            if !poll_stdin_bytes(&mut stdin_buf, wait_ms)? {
                                 stdin_buf.clear();
                                 break;
                             }
@@ -451,6 +475,9 @@ async fn main() -> Result<()> {
                         if editor.should_quit {
                             break;
                         }
+                    }
+                    Event::Paste(text) => {
+                        editor.handle_paste(text);
                     }
                     Event::Resize(nw, nh) => {
                         surface.resize(nw, nh);

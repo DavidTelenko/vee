@@ -38,6 +38,51 @@ impl Editor {
             .await;
     }
 
+    /// Handles terminal bracketed paste (`Event::Paste` / `\x1b[200~...\x1b[201~`)
+    /// atomically in a single step instead of character-by-character keystrokes.
+    pub fn handle_paste(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if self.pending_prompt.is_some() {
+            return;
+        }
+        if self.finder.is_some() {
+            self.finder_paste(&text);
+            return;
+        }
+        match self.mode {
+            Mode::Command(kind) => {
+                let sanitized = crate::features::finder::sanitize_single_line_paste(&text);
+                if sanitized.is_empty() {
+                    return;
+                }
+                let len = self.cmd_char_len();
+                self.cmd_cursor = self.cmd_cursor.min(len);
+                let byte_idx = self.cmd_byte_pos();
+                self.cmd_input.insert_str(byte_idx, &sanitized);
+                self.cmd_cursor += sanitized.chars().count();
+                self.cmd_history_idx = None;
+                self.notify_cmd_input_changed(kind);
+            }
+            Mode::Insert => {
+                if !self.guard_modifiable() {
+                    return;
+                }
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                let changes: Vec<Change> = self
+                    .active()
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .map(|c| Change::insert(c.head, normalized.clone()))
+                    .collect();
+                self.apply_tx(Transaction::from_changes(changes), "paste", Assoc::After);
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) async fn handle_key_resolved(&mut self, key: KeyEvent) {
         // 0. Blocking choice prompt (`W12`, write conflict) swallows every key
         if self.handle_prompt_key(key).await {
