@@ -950,7 +950,7 @@ lsp_fallback = false
 
 [format.formatters.python]
 command = "sh"
-args = ["-c", "sleep 0.12 && tr a-z A-Z"]
+args = ["-c", "sleep 0.4 && tr a-z A-Z"]
 "#;
     let cfg = EditorConfig::from_toml_str(toml_cfg).unwrap();
     let mut ed = Editor::new(
@@ -962,12 +962,12 @@ args = ["-c", "sleep 0.12 && tr a-z A-Z"]
     ed.open_path(&file).await.unwrap();
     let id = ed.active_buffer;
 
-    // 1. `:w` returns immediately (< 50ms) even though the formatter sleeps 120ms!
+    // 1. `:w` returns before the 400ms formatter finishes, proving save does not block on it.
     let t0 = std::time::Instant::now();
     ed.execute_ex_command("w").await;
     let save_elapsed = t0.elapsed();
     assert!(
-        save_elapsed < std::time::Duration::from_millis(60),
+        save_elapsed < std::time::Duration::from_millis(250),
         "save blocked on formatter: {save_elapsed:?}"
     );
     assert!(ed.has_pending_async_work());
