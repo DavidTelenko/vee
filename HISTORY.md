@@ -95,6 +95,7 @@
 - [x] feat(editor): unfold hidden folded lines automatically when searching (`/`, `?`, `n`, `N`, `*`, `#`).
 - [x] fix(editor): when an open file is moved or deleted, `Alt+o` and oil parent navigation open the file's new parent directory (if moved) or workspace `pwd` (if deleted) instead of getting stuck in the dead buffer.
 - [x] fix(editor): treat closed folds as atomic single lines for `o`, `O`, `]space`, `[space`, `dd`, `yy`, `cc`, `p`, `P`, `>>`, `<<`, `gcc`, `V` visual line selection, and operator motions, while automatically shifting/pruning `folded_ranges` on buffer transactions.
+- [x] feat(editor): implement toggle all folds (`fold_toggle_all`, bound to `zA` and `zi` in default Normal and Visual keymaps).
 
 ## LSP
 

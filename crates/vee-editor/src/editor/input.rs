@@ -1254,6 +1254,7 @@ impl Editor {
                 KeyAction::SearchWordForward => self.search_word_under_cursor(true),
                 KeyAction::SearchWordBackward => self.search_word_under_cursor(false),
                 KeyAction::FoldToggle => self.toggle_fold_at_cursor(),
+                KeyAction::FoldToggleAll => self.toggle_all_folds(),
                 KeyAction::FoldClose => self.close_fold_at_cursor(),
                 KeyAction::FoldOpen => self.open_fold_at_cursor(),
                 KeyAction::FoldCloseAll => self.close_all_folds(),

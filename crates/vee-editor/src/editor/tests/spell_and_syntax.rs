@@ -1718,3 +1718,38 @@ async fn fold_actions_treat_closed_fold_as_single_line() {
     );
     assert_eq!(ed.active().folded_ranges, vec![(2, 5)]);
 }
+
+#[tokio::test]
+async fn toggle_all_folds_closes_and_opens_all_folds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("toggle_all_folds.rs");
+    let src = "fn one() {\n    a();\n}\n\nfn two() {\n    b();\n}\n";
+    std::fs::write(&path, src).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&path).await.unwrap();
+    assert!(ed.active().folded_ranges.is_empty());
+
+    // `zA` closes all top-level folds when none are closed.
+    send_keys(&mut ed, &[key('z'), key('A')]).await;
+    assert_eq!(ed.active().folded_ranges.len(), 2);
+
+    // `zA` again opens all folds.
+    send_keys(&mut ed, &[key('z'), key('A')]).await;
+    assert!(ed.active().folded_ranges.is_empty());
+
+    // `zi` also toggles all folds closed, and if only one fold is closed, opens all.
+    send_keys(&mut ed, &[key('z'), key('i')]).await;
+    assert_eq!(ed.active().folded_ranges.len(), 2);
+    ed.active_mut().unfold_line(0);
+    assert_eq!(ed.active().folded_ranges.len(), 1);
+    send_keys(&mut ed, &[key('z'), key('i')]).await;
+    assert!(ed.active().folded_ranges.is_empty());
+}

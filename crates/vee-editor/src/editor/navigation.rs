@@ -196,6 +196,14 @@ impl Editor {
         self.active_mut().clear_folds();
     }
 
+    pub(crate) fn toggle_all_folds(&mut self) {
+        if self.active().folded_ranges.is_empty() {
+            self.close_all_folds();
+        } else {
+            self.open_all_folds();
+        }
+    }
+
     /// Opens URL, file, or directory under cursor (or visual selection) using the OS default
     /// handler (`start` on Windows, `open` on macOS, `xdg-open` on Linux).
     pub(crate) fn open_target_externally(&mut self) {

@@ -489,6 +489,7 @@ pub enum KeyAction {
 
     // Folds
     FoldToggle,
+    FoldToggleAll,
     FoldClose,
     FoldOpen,
     FoldCloseAll,
@@ -806,6 +807,7 @@ impl KeyAction {
             "search_word_backward" => Self::SearchWordBackward,
 
             "fold_toggle" => Self::FoldToggle,
+            "fold_toggle_all" => Self::FoldToggleAll,
             "fold_close" => Self::FoldClose,
             "fold_open" => Self::FoldOpen,
             "fold_close_all" => Self::FoldCloseAll,
@@ -1163,6 +1165,7 @@ impl KeyAction {
             Self::SearchWordForward => "Search word forward".into(),
             Self::SearchWordBackward => "Search word backward".into(),
             Self::FoldToggle => "Toggle fold".into(),
+            Self::FoldToggleAll => "Toggle all folds".into(),
             Self::FoldClose => "Close fold".into(),
             Self::FoldOpen => "Open fold".into(),
             Self::FoldCloseAll => "Close all folds".into(),
