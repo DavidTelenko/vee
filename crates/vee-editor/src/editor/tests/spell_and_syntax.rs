@@ -1611,3 +1611,110 @@ async fn folds_preserve_treesitter_highlights_and_smooth_vertical_scrolling() {
         }
     }
 }
+
+#[tokio::test]
+async fn fold_actions_treat_closed_fold_as_single_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fold_ops.rs");
+    let src = "line0\nfn block() {\n    body1();\n    body2();\n}\nafter\n";
+    std::fs::write(&path, src).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&path).await.unwrap();
+    // Fold lines 1..=4 (`fn block() {` .. `}`)
+    ed.active_mut().add_fold(1, 4);
+
+    // Move to fold header (line 1)
+    send_keys(&mut ed, &[key('j')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        1
+    );
+
+    // 1. `o` inserts below the fold (line 5), NOT inside the fold, and keeps fold (1, 4) intact.
+    send_keys(
+        &mut ed,
+        &[
+            key('o'),
+            key('n'),
+            key('e'),
+            key('w'),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    assert_eq!(
+        ed.active().text(),
+        "line0\nfn block() {\n    body1();\n    body2();\n}\nnew\nafter\n"
+    );
+    assert_eq!(ed.active().folded_ranges, vec![(1, 4)]);
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        5
+    );
+
+    // 2. Move back to fold header (line 1) and press `O`: inserts above fold and shifts fold to (2, 5).
+    send_keys(&mut ed, &[key('k')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        1
+    );
+    send_keys(
+        &mut ed,
+        &[
+            key('O'),
+            key('t'),
+            key('o'),
+            key('p'),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    assert_eq!(
+        ed.active().text(),
+        "line0\ntop\nfn block() {\n    body1();\n    body2();\n}\nnew\nafter\n"
+    );
+    assert_eq!(ed.active().folded_ranges, vec![(2, 5)]);
+
+    // 3. Move to fold header (line 2), `yy` yanks entire folded block (lines 2..=5), `p` pastes below fold!
+    send_keys(&mut ed, &[key('j'), key('y'), key('y'), key('p')]).await;
+    assert_eq!(
+        ed.active().text(),
+        "line0\ntop\nfn block() {\n    body1();\n    body2();\n}\nfn block() {\n    body1();\n    body2();\n}\nnew\nafter\n"
+    );
+    assert_eq!(ed.active().folded_ranges, vec![(2, 5)]);
+
+    // 4. Move back to fold header (line 2), `dd` deletes entire folded block and removes fold!
+    let pos2 = ed.active().rope.line_to_char(2);
+    ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(pos2));
+    send_keys(&mut ed, &[key('d'), key('d')]).await;
+    assert_eq!(
+        ed.active().text(),
+        "line0\ntop\nfn block() {\n    body1();\n    body2();\n}\nnew\nafter\n"
+    );
+    assert!(ed.active().folded_ranges.is_empty());
+
+    // 5. Re-fold (2, 5), test `]space` inserts blank line below fold without opening it.
+    ed.active_mut().add_fold(2, 5);
+    let pos2 = ed.active().rope.line_to_char(2);
+    ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(pos2));
+    ed.insert_blank_lines(true);
+    assert_eq!(
+        ed.active().text(),
+        "line0\ntop\nfn block() {\n    body1();\n    body2();\n}\n\nnew\nafter\n"
+    );
+    assert_eq!(ed.active().folded_ranges, vec![(2, 5)]);
+}

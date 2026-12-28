@@ -200,8 +200,8 @@ impl Editor {
                     .iter()
                     .map(|c| {
                         let cur = buf.rope.char_to_line(c.head.min(len));
-                        let sl = cur.saturating_sub(count);
-                        (sl, cur.min(total_lines.saturating_sub(1)))
+                        let sl = motion::step_visible_lines_up(&buf.folded_ranges, cur, count);
+                        buf.expand_line_range_for_folds(sl, cur.min(total_lines.saturating_sub(1)))
                     })
                     .collect();
                 self.apply_linewise_line_ranges(op, line_ranges);
@@ -793,15 +793,22 @@ impl Editor {
 
     pub(crate) fn apply_linewise_operator(&mut self, op: Operator, count: usize) {
         let buf = self.active();
-        let total_lines = buf.line_count();
+        let max_line = buf.line_count().saturating_sub(1);
         let len = buf.rope.len_chars();
         let line_ranges: Vec<(usize, usize)> = buf
             .cursors
             .cursors()
             .iter()
             .map(|c| {
-                let sl = buf.rope.char_to_line(c.head.min(len));
-                let el = (sl + count - 1).min(total_lines.saturating_sub(1));
+                let cur = buf.rope.char_to_line(c.head.min(len));
+                let sl = buf.fold_containing(cur).map_or(cur, |(s, _)| s);
+                let end_vis = motion::step_visible_lines_down(
+                    &buf.folded_ranges,
+                    sl,
+                    count.saturating_sub(1),
+                    max_line,
+                );
+                let el = buf.fold_end_at(end_vis).unwrap_or(end_vis).min(max_line);
                 (sl, el)
             })
             .collect();
@@ -816,6 +823,13 @@ impl Editor {
         if line_ranges.is_empty() {
             return;
         }
+        let line_ranges: Vec<(usize, usize)> = {
+            let buf = self.active();
+            line_ranges
+                .into_iter()
+                .map(|(sl, el)| buf.expand_line_range_for_folds(sl, el))
+                .collect()
+        };
         if matches!(op, Operator::Indent | Operator::Outdent) {
             self.apply_indent_line_ranges(op == Operator::Indent, line_ranges, 1);
             return;

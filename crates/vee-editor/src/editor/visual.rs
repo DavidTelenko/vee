@@ -271,6 +271,7 @@ impl Editor {
                     let (s, e) = c.range();
                     let sl = buf.rope.char_to_line(s.min(len));
                     let el = buf.rope.char_to_line(e.min(len));
+                    let (sl, el) = buf.expand_line_range_for_folds(sl, el);
                     let start = buf.rope.line_to_char(sl);
                     let end = motion::line_last_char(&buf.rope, el, true);
                     ranges.push((start, end));

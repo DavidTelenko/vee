@@ -364,6 +364,85 @@ impl Buffer {
         self.folded_ranges.clear();
     }
 
+    /// Expands an inclusive line range `(start_line, end_line)` so that if either endpoint
+    /// falls on a closed fold (header or hidden body), the entire fold is included.
+    #[inline]
+    pub fn expand_line_range_for_folds(
+        &self,
+        start_line: usize,
+        end_line: usize,
+    ) -> (usize, usize) {
+        let s = self
+            .fold_containing(start_line)
+            .map_or(start_line, |(fs, _)| fs);
+        let e = self
+            .fold_containing(end_line)
+            .map_or(end_line, |(_, fe)| fe);
+        (s, e)
+    }
+
+    /// Updates `folded_ranges` for the line-level effects of `tx` using the pre-edit rope.
+    fn adjust_folds_for_transaction(&mut self, tx: &Transaction) {
+        if self.folded_ranges.is_empty() {
+            return;
+        }
+        // Apply changes in reverse order so each earlier change's pre-edit offsets stay valid.
+        for change in tx.changes().iter().rev() {
+            let from = change.from.min(self.rope.len_chars());
+            let to = change.to.min(self.rope.len_chars());
+            let old_nl = self
+                .rope
+                .slice(from..to)
+                .chars()
+                .filter(|&c| c == '\n')
+                .count();
+            let new_nl = change.insert.chars().filter(|&c| c == '\n').count();
+            let delta = new_nl as isize - old_nl as isize;
+            let is_pure_insert = from == to;
+
+            let mut updated = Vec::with_capacity(self.folded_ranges.len());
+            for &(s, e) in &self.folded_ranges {
+                let fold_start_char = self.rope.line_to_char(s);
+                let fold_end_last_char = crate::motion::line_last_char(&self.rope, e, true);
+
+                // Strictly before fold (or inserting whole line(s) right at fold start, e.g. `O` / `P`).
+                if to < fold_start_char
+                    || (is_pure_insert && from == fold_start_char && change.insert.ends_with('\n'))
+                {
+                    let ns = s as isize + delta;
+                    let ne = e as isize + delta;
+                    if ns >= 0 && ne > ns {
+                        updated.push((ns as usize, ne as usize));
+                    }
+                    continue;
+                }
+
+                // Strictly after fold (or appending new line(s) right after `fold_end`, e.g. `o` / `]space`).
+                if from > fold_end_last_char
+                    || (is_pure_insert
+                        && from == fold_end_last_char
+                        && change.insert.starts_with('\n'))
+                {
+                    updated.push((s, e));
+                    continue;
+                }
+
+                // Edit deletes/replaces the entire fold (e.g. `dd`, `cc` on a fold): drop fold.
+                if from <= fold_start_char && to >= fold_end_last_char {
+                    continue;
+                }
+
+                // Edit inside fold: preserve fold if line count unchanged (e.g. indent/comment),
+                // or adjust end line if lines were added/removed inside.
+                let ne = e as isize + delta;
+                if ne > s as isize {
+                    updated.push((s, ne as usize));
+                }
+            }
+            self.folded_ranges = updated;
+        }
+    }
+
     /// Returns `true` if user edits are allowed in this buffer (`!readonly` and
     /// `kind.traits().modifiable`).
     pub fn is_modifiable(&self) -> bool {
@@ -387,6 +466,7 @@ impl Buffer {
             return Vec::new();
         }
         let cursors_before = self.cursors.clone();
+        self.adjust_folds_for_transaction(&tx);
         let (inverse, byte_edits) = tx.apply(&mut self.rope);
         let max_pos = self.rope.len_chars();
         self.cursors.map_through(&tx, assoc, max_pos);

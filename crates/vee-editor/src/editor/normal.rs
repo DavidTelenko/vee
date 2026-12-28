@@ -261,10 +261,12 @@ impl Editor {
             }
             InsertEntry::OpenBelow => {
                 let orig_cursors = self.active().cursors.clone();
+                let folds = self.active().folded_ranges.clone();
                 self.active_mut().begin_undo_group();
                 self.move_all_cursors(|rope, c| {
                     let l = rope.char_to_line(c.head.min(rope.len_chars()));
-                    motion::line_last_char(rope, l, true)
+                    let target_l = folds.iter().find(|&&(s, _)| s == l).map_or(l, |&(_, e)| e);
+                    motion::line_last_char(rope, target_l, true)
                 });
                 self.insert_newline_at_cursors("open line below");
                 self.active_mut()
@@ -437,7 +439,8 @@ impl Editor {
             .into_iter()
             .map(|line| {
                 let pos = if below {
-                    motion::line_last_char(rope, line, true)
+                    let target_l = self.active().fold_end_at(line).unwrap_or(line);
+                    motion::line_last_char(rope, target_l, true)
                 } else {
                     motion::line_start_char(rope, line)
                 };

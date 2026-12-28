@@ -469,10 +469,11 @@ impl Editor {
                 .map(|c| {
                     let l = buf.rope.char_to_line(c.head.min(len));
                     if after {
-                        target_lines.push(l + 1 + line_shift);
+                        let target_l = buf.fold_end_at(l).unwrap_or(l);
+                        target_lines.push(target_l + 1 + line_shift);
                         line_shift += pasted_line_count;
-                        if l + 1 < total_lines {
-                            let pos = buf.rope.line_to_char(l + 1);
+                        if target_l + 1 < total_lines {
+                            let pos = buf.rope.line_to_char(target_l + 1);
                             Change::insert(pos, normalized.clone())
                         } else {
                             // Last line without trailing newline: prepend `\n` and strip trailing `\n`
