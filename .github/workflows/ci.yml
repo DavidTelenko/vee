@@ -75,8 +75,11 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Build all targets
+        run: cargo test --workspace --all-targets --all-features --locked --no-run
+
       - name: Run tests
-        run: cargo test --workspace --all-targets --all-features --locked
+        run: cargo test --workspace --lib --bins --tests --all-features --locked
 
       - name: Run doc tests
         run: cargo test --workspace --doc --all-features --locked
