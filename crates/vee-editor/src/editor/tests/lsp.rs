@@ -1023,3 +1023,99 @@ async fn lsp_pull_diagnostics_populate_buffer_and_external_format_error_skips_ls
     );
     assert_eq!(ed.active().text(), original);
 }
+
+#[tokio::test]
+async fn lsp_stop_start_restart_target_and_autocomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let html_path = dir.path().join("page.html");
+    std::fs::write(&html_path, "<div>hello</div>\n").unwrap();
+
+    let toml_src = r#"
+enable_lsp = false
+
+[spell]
+enabled = false
+
+[[lsp.servers.html]]
+command = "vscode-html-language-server"
+args = ["--stdio"]
+display_name = "html-ls"
+
+[[lsp.servers.html]]
+command = "emmet-language-server"
+args = ["--stdio"]
+display_name = "emmet"
+"#;
+    let cfg = EditorConfig::from_toml_str(toml_src).unwrap();
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&html_path).await.unwrap();
+    ed.lsp_spawning.insert("vscode-html-language-server".into());
+    ed.lsp_spawning.insert("emmet-language-server".into());
+
+    // 1. `:lsp ` suggests info, restart, stop, start
+    ed.mode = Mode::Command(CmdKind::Ex);
+    ed.cmd_set_input("lsp ".into());
+    ed.update_cmdline_suggestions_inner(true);
+    let subs: Vec<String> = ed.cmd_suggestions.iter().map(|s| s.label.clone()).collect();
+    for expected in ["info", "restart", "stop", "start"] {
+        assert!(
+            subs.iter().any(|s| s == expected),
+            "expected '{expected}' in :lsp suggestions, got {subs:?}"
+        );
+    }
+
+    // 2. `:lsp restart ` suggests both buffer LSP display names
+    ed.cmd_set_input("lsp restart ".into());
+    ed.update_cmdline_suggestions_inner(true);
+    let targets: Vec<String> = ed.cmd_suggestions.iter().map(|s| s.label.clone()).collect();
+    assert!(targets.contains(&"html-ls".to_string()), "got {targets:?}");
+    assert!(targets.contains(&"emmet".to_string()), "got {targets:?}");
+
+    // 3. `:lsp stop emmet` stops only `emmet`, leaves `html-ls` untouched
+    ed.execute_ex_command("lsp stop emmet").await;
+    assert!(
+        ed.status_message.contains("emmet"),
+        "got: {}",
+        ed.status_message
+    );
+    assert!(!ed.lsp_spawning.contains("emmet-language-server"));
+    assert!(ed.lsp_spawning.contains("vscode-html-language-server"));
+    assert!(ed.lsp_manually_stopped.contains("emmet-language-server"));
+    assert!(
+        !ed.lsp_manually_stopped
+            .contains("vscode-html-language-server")
+    );
+
+    // `:lsp stop ` now only suggests running servers (`html-ls`), not stopped `emmet`
+    ed.cmd_set_input("lsp stop ".into());
+    ed.update_cmdline_suggestions_inner(true);
+    let stop_targets: Vec<String> = ed.cmd_suggestions.iter().map(|s| s.label.clone()).collect();
+    assert_eq!(stop_targets, vec!["html-ls".to_string()]);
+
+    // 4. `:lsp start emmet` clears manually_stopped and starts emmet (when enable_lsp is true)
+    ed.config.enable_lsp = true;
+    ed.execute_ex_command("lsp start emmet").await;
+    assert!(!ed.lsp_manually_stopped.contains("emmet-language-server"));
+    assert!(
+        ed.status_message.contains("LSP starting: emmet"),
+        "got: {}",
+        ed.status_message
+    );
+
+    // 5. `:lsp restart html-ls` restarts only `html-ls`
+    ed.execute_ex_command("lsp restart html-ls").await;
+    assert_eq!(ed.status_message, "LSP restarting: html-ls");
+
+    // 6. Unknown server reports error clearly
+    ed.execute_ex_command("lsp restart nonexistent").await;
+    assert!(
+        ed.status_message.contains("unknown server 'nonexistent'"),
+        "got: {}",
+        ed.status_message
+    );
+}

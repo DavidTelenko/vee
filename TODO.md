@@ -19,7 +19,6 @@
 
 ### LSP
 
-- [!] feat(lsp): add autocomplete-able parameter for `:lsp restart <lsp>`. Since we can have multiple LSPs for a buffer we should be able to select which to restart. Also add `:lsp stop <lsp>` and `:lsp start <lsp>`.
 - [ ] fix(lsp): emmet language server does not seem to work as expected, it should expand the tag, instead it just prints it.
 
 ### Fuzzy finder

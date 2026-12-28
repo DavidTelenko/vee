@@ -579,6 +579,8 @@ pub struct Editor {
 
     pub lsp_clients: HashMap<String, Arc<LspClient>>,
     pub(crate) lsp_spawning: std::collections::HashSet<String>,
+    /// Server IDs explicitly stopped by `:lsp stop` so `ensure_lsp_for_buffer` does not respawn them.
+    pub(crate) lsp_manually_stopped: std::collections::HashSet<String>,
     pub(crate) lsp_spawn_errors: HashMap<String, String>,
     pub(crate) lsp_opened_docs: std::collections::HashSet<(String, PathBuf)>,
     pub(crate) lsp_diagnostics: HashMap<(BufferId, String), Vec<vee_core::Diagnostic>>,
@@ -776,6 +778,7 @@ impl Editor {
             grapple_store: None,
             lsp_clients: HashMap::new(),
             lsp_spawning: std::collections::HashSet::new(),
+            lsp_manually_stopped: std::collections::HashSet::new(),
             lsp_spawn_errors: HashMap::new(),
             lsp_opened_docs: std::collections::HashSet::new(),
             lsp_diagnostics: HashMap::new(),

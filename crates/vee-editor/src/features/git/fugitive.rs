@@ -1031,16 +1031,38 @@ impl Editor {
                     }
                 }
                 "lsp" => {
-                    for &(sub, desc) in LSP_SUBCOMMANDS {
-                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
-                            suggestions.push((
-                                rank,
-                                CmdSuggestion {
-                                    label: sub.to_string(),
-                                    kind: "sub".into(),
-                                    detail: Some(desc.to_string()),
-                                },
-                            ));
+                    let is_second_arg = (tokens.len() == 1 && ends_with_space) || tokens.len() >= 2;
+                    if is_second_arg && matches!(tokens[0], "restart" | "stop" | "start") {
+                        for (name, status) in
+                            self.lsp_completion_candidates_for_active_buffer(tokens[0])
+                        {
+                            if let Some(rank) =
+                                match_rank(&name.to_ascii_lowercase(), &partial_lower)
+                            {
+                                suggestions.push((
+                                    rank,
+                                    CmdSuggestion {
+                                        label: name,
+                                        kind: "lsp".into(),
+                                        detail: Some(status),
+                                    },
+                                ));
+                            }
+                        }
+                    } else if !is_second_arg {
+                        for &(sub, desc) in LSP_SUBCOMMANDS {
+                            if let Some(rank) =
+                                match_rank(&sub.to_ascii_lowercase(), &partial_lower)
+                            {
+                                suggestions.push((
+                                    rank,
+                                    CmdSuggestion {
+                                        label: sub.to_string(),
+                                        kind: "sub".into(),
+                                        detail: Some(desc.to_string()),
+                                    },
+                                ));
+                            }
                         }
                     }
                 }
@@ -3903,7 +3925,7 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
         "spell",
         "Manage CSpell dictionaries (install, uninstall, update)",
     ),
-    ("lsp", "LSP control commands (info, restart)"),
+    ("lsp", "LSP control commands (info, restart, stop, start)"),
     (
         "quickfix",
         "Quickfix list commands (open, close, next, prev, ...)",
@@ -3989,7 +4011,9 @@ const GRAPPLE_SUBCOMMANDS: &[(&str, &str)] = &[
 
 const LSP_SUBCOMMANDS: &[(&str, &str)] = &[
     ("info", "Show active LSP servers"),
-    ("restart", "Restart LSP server for current buffer"),
+    ("restart", "Restart LSP server(s) for current buffer"),
+    ("stop", "Stop LSP server(s) for current buffer"),
+    ("start", "Start LSP server(s) for current buffer"),
 ];
 
 const FINDER_SUBCOMMANDS: &[(&str, &str)] = &[

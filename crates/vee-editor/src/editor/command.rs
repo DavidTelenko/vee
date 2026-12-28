@@ -837,12 +837,21 @@ impl Editor {
             "spell" => {
                 self.execute_spell_ex_command(arg);
             }
-            "lsp" => match arg {
-                "info" => self.show_lsp_info(),
-                "restart" => self.restart_lsp_for_active_buffer(),
-                "" => self.status_message = "Usage: :lsp <info|restart>".into(),
-                other => self.status_message = format!("Unknown lsp subcommand: {other}"),
-            },
+            "lsp" => {
+                let mut lsp_parts = arg.split_whitespace();
+                let sub = lsp_parts.next().unwrap_or("");
+                let target = lsp_parts.next();
+                match sub {
+                    "info" => self.show_lsp_info(),
+                    "restart" => self.restart_lsp_for_active_buffer(target),
+                    "stop" => self.stop_lsp_for_active_buffer(target),
+                    "start" => self.start_lsp_for_active_buffer(target),
+                    "" => {
+                        self.status_message = "Usage: :lsp <info|restart|stop|start> [lsp]".into()
+                    }
+                    other => self.status_message = format!("Unknown lsp subcommand: {other}"),
+                }
+            }
             "set" => match arg {
                 "nu" | "number" => self.config.show_line_numbers = true,
                 "nonu" | "nonumber" => self.config.show_line_numbers = false,

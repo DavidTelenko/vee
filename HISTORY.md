@@ -111,6 +111,7 @@
 - [x] feat: let multiple lsp servers be configured and run at the same time.
 - [x] feat: support `display_name` in `lsp.toml` and fix `:LspInfo` (`:lsp info`) to render a floating popup overlay.
 - [x] fix(lsp): tsc does not work properly, ensure LSP works for all supported languages. The errors are not reported for tsc, and instead when I hit save with autoformat and blatant issue it reformats the whole file incorrectly.
+- [x] feat(lsp): add `:lsp restart <lsp>`, `:lsp stop <lsp>`, and `:lsp start <lsp>` with ex-command autocompletion for active/configured buffer LSP servers and manual-stop tracking.
 
 ## Treesitter
 
