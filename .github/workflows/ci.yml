@@ -66,6 +66,11 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Install taplo
+        uses: taiki-e/install-action@taplo
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
