@@ -828,7 +828,8 @@ impl Editor {
                 "files" => self.open_finder(PickerKind::FindFiles),
                 "grep" => self.open_finder(PickerKind::LiveGrep),
                 "buffers" => self.open_finder(PickerKind::Buffers),
-                "" => self.status_message = "Usage: :finder <files|grep|buffers>".into(),
+                "zoxide" => self.open_finder(PickerKind::Zoxide),
+                "" => self.status_message = "Usage: :finder <files|grep|buffers|zoxide>".into(),
                 other => self.status_message = format!("Unknown finder subcommand: {other}"),
             },
             "treesitter" => {

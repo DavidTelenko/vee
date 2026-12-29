@@ -3916,7 +3916,7 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
     ("undotree", "Open interactive non-linear undotree"),
     ("format", "Format current buffer"),
     ("grapple", "Manage per-branch Grapple quick list"),
-    ("finder", "Open fuzzy finder (files, grep, buffers)"),
+    ("finder", "Open fuzzy finder (files, grep, buffers, zoxide)"),
     (
         "treesitter",
         "Manage Tree-sitter parsers + queries (install, uninstall, update)",
@@ -4020,6 +4020,7 @@ const FINDER_SUBCOMMANDS: &[(&str, &str)] = &[
     ("files", "Open file finder"),
     ("grep", "Open live grep finder"),
     ("buffers", "Open buffer switcher"),
+    ("zoxide", "Open zoxide directory switcher"),
 ];
 
 const TREESITTER_SUBCOMMANDS: &[(&str, &str)] = &[

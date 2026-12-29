@@ -16,8 +16,6 @@
 
 ### Fuzzy finder
 
-- [!] feat: implement an integration with zoxide, if the user have it installed automatically detect it and add `<leader>sz` mapping which opens fuzzy finder for all zoxide directories and changes current working directory to selected one.
-
 ### Treesitter
 
 - [ ] feat(editor/treesitter): add special file handling, files with special names should receive highlighting of specified languages. For example `.env` file should receive same highlighting as `sh` files.
@@ -41,8 +39,8 @@
 - [ ] feat(editor): markdown code blocks should be treated properly on the system level each code block is it's own context with folds, motions, lsp, formatter. This feature should be implemented with caution and not focus only on markdown there's a lot of situations where we can write language in language, so the recursion limit should be set to reasonable amount (for now 2 levels of nesting is definitely enough). Ensure something like `=` action or `vaf` works correctly within code blocks. Ensure folding `za` works in codeblocks as well.
 - [ ] feat(editor): ensure the `<count><motion>` works for every motion (currently does not work with compound motions `^w+`/`alt+o`). This should not just be "go through every motion and fix it" it should be deliberate architectural review and platform level feature + test, this is how vim works in it's core. Add a visual indicator to pressed `<count>` in lualine.
 - [ ] fix(editor): ensure `x` action behaves similarly to `d` in terms of coping deleted character into the buffer.
-- [x] perf(editor): on really large one liner files performance is poor. We should treat one line as buffer with virtual wrapping for rendering and highlighting.
-- [x] fix(editor): `half_page_up/down` does not center on each scroll, emulate behavior of my neovim config, the idea is for it to scroll half a page and then center right away.
+- [ ] perf(editor): on really large one liner files performance is poor. We should treat one line as buffer with virtual wrapping for rendering and highlighting.
+- [ ] fix(editor): `half_page_up/down` does not center on each scroll, emulate behavior of my neovim config, the idea is for it to scroll half a page and then center right away.
 - [ ] feat(editor): add option to center the screen on each `]` / `[` motion and on `}` / `{`.
 - [ ] feat(editor): add `half_page_up/down` keybindings for buffers that are one giant wrapped line.
 

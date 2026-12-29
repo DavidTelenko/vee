@@ -908,6 +908,41 @@ impl Editor {
         self.status_message = format!("root: {}", self.workspace_root.display());
     }
 
+    /// Changes the editor's current working directory (workspace root, git/fff context,
+    /// and process cwd) with user notification. Returns `true` on success.
+    pub fn change_working_directory(&mut self, dir: PathBuf) -> bool {
+        if !dir.is_dir() {
+            let msg = format!("Directory not found: {}", dir.display());
+            self.status_message = msg.clone();
+            self.upsert_notification(
+                Some("zoxide-cd".to_string()),
+                "Zoxide",
+                msg,
+                NotificationLevel::Error,
+                Some(std::time::Duration::from_secs(4)),
+            );
+            return false;
+        }
+        self.set_workspace_root(dir);
+        #[cfg(not(test))]
+        {
+            let _ = std::env::set_current_dir(&self.workspace_root);
+        }
+        if let Some(ref bin) = self.zoxide_bin {
+            record_zoxide_visit(bin.clone(), self.workspace_root.clone());
+        }
+        let msg = format!("Directory changed to {}", self.workspace_root.display());
+        self.status_message = msg.clone();
+        self.upsert_notification(
+            Some("zoxide-cd".to_string()),
+            "Zoxide",
+            msg,
+            NotificationLevel::Info,
+            Some(std::time::Duration::from_secs(3)),
+        );
+        true
+    }
+
     pub(crate) fn record_buffer_mtime(&mut self, id: BufferId, path: &Path) {
         if let Ok(meta) = std::fs::metadata(path)
             && let Ok(mtime) = meta.modified()
@@ -1106,7 +1141,7 @@ impl Editor {
     /// Tree-sitter registry & highlights, LSP clients/caches, grapple, git caches, popups).
     pub fn apply_config(&mut self, cfg: EditorConfig, langs: LanguagesConfig) {
         self.theme = crate::config::load_theme(&cfg.theme);
-        self.default_keymaps = crate::config::defaults::bundled_default_keys().compile(cfg.leader);
+        self.default_keymaps = Self::compile_default_keymaps(cfg.leader, self.zoxide_bin.is_some());
         self.keymaps = cfg.keys.compile(cfg.leader);
         self.special_buffers = SpecialBufferRegistry::from_keymaps(&self.default_keymaps);
         self.saved_line_numbers = cfg.show_line_numbers;

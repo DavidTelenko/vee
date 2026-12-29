@@ -2501,7 +2501,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     // 3. Nerd Font devicon (icon + trailing space share exact `icon_style` so bg is seamless)
                     if any_has_icon {
                         let resolved_icon = if let Some(path) = &item.path {
-                            let is_dir_path = path.ends_with('/');
+                            let is_dir_path = path.ends_with('/') || path.ends_with('\\');
                             let devicon = if is_dir_path {
                                 icons::directory_icon(path)
                             } else {
@@ -2553,7 +2553,9 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                         && !item.display.contains(": ")
                         && item.display.contains('/');
                     if is_plain_file_path {
-                        if let Some((dir, file)) = item.display.rsplit_once('/') {
+                        if let Some((dir, file)) = item.display.rsplit_once('/')
+                            && !file.is_empty()
+                        {
                             cx = surface.put_str(cx, row_y, file, st, bar_end_x);
                             let dir_style = Style {
                                 fg: theme.line_nr.fg,

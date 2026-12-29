@@ -144,6 +144,7 @@
 - [x] feat: remove the hard limitation of `~` and `/` directories for fuzzy finder. It works fine if optimized.
 - [x] fix(fuzzy finder): enable terminal bracketed paste (`EnableBracketedPaste` / `\x1b[200~...\x1b[201~`) and `Editor::handle_paste` so pasting into the fuzzy finder (and command/insert modes) inserts atomically in one step instead of character by character.
 - [x] perf(fuzzy finder): decouple `FindFiles` / `LiveGrep` prompt input from search execution with 35ms debouncing and non-blocking background search threads (with generation cancellation and immediate flush on `<Enter>` / `<C-q>`).
+- [x] feat(fuzzy finder): auto-detect `zoxide` on `PATH` and automatically register `<leader>sz` (discoverable via `which-key`, plus `:finder zoxide`) to fuzzy-find all zoxide directories with live directory previews, multi-token/frecency ranking, and directory switching (`workspace_root`, git, `fff`, process cwd, and background `zoxide add`).
 
 ## Statusline
 

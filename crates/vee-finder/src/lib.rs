@@ -17,6 +17,13 @@ use fff_search::{
 };
 use vee_core::BufferId;
 
+pub mod zoxide;
+pub use zoxide::{
+    ZoxideEntry, filter_zoxide_items, find_zoxide_binary, find_zoxide_binary_in_path,
+    is_zoxide_installed, parse_zoxide_list, query_zoxide_entries, record_zoxide_visit,
+    zoxide_entries_to_picker_items,
+};
+
 /// Live grep mode cycling order matching `fff.nvim` (`plain` -> `regex` -> `fuzzy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FinderGrepMode {
@@ -64,6 +71,7 @@ pub enum PickerKind {
     CurrentBuffer,
     TreeSitter,
     Spell,
+    Zoxide,
 }
 
 impl PickerKind {
@@ -79,6 +87,7 @@ impl PickerKind {
             PickerKind::CurrentBuffer => "Current Buffer",
             PickerKind::TreeSitter => "Tree-sitter Languages",
             PickerKind::Spell => "Spell Dictionaries",
+            PickerKind::Zoxide => "Zoxide",
         }
     }
 }
@@ -1150,6 +1159,53 @@ fn binary_preview(title: String, size_bytes: Option<u64>) -> PreviewData {
     }
 }
 
+const MAX_DIR_PREVIEW_SCAN: usize = 512;
+
+fn directory_preview(path: &Path, title: String, max_lines: usize) -> PreviewData {
+    let Ok(read_dir) = std::fs::read_dir(path) else {
+        return PreviewData {
+            title,
+            lines: vec!["(unreadable directory)".to_string()],
+            start_line: None,
+            highlight_line: None,
+        };
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for (seen, entry) in read_dir.flatten().enumerate() {
+        if seen >= MAX_DIR_PREVIEW_SCAN {
+            truncated = true;
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        if is_dir {
+            dirs.push(format!("{name}/"));
+        } else {
+            files.push(name);
+        }
+    }
+    dirs.sort_by_key(|s| s.to_lowercase());
+    files.sort_by_key(|s| s.to_lowercase());
+    let mut lines: Vec<String> = dirs
+        .into_iter()
+        .chain(files)
+        .take(max_lines.max(1))
+        .collect();
+    if lines.is_empty() {
+        lines.push("(empty directory)".to_string());
+    } else if truncated && lines.len() < max_lines {
+        lines.push("…".to_string());
+    }
+    PreviewData {
+        title,
+        lines,
+        start_line: None,
+        highlight_line: None,
+    }
+}
+
 /// Truncates a raw byte slice at `max_bytes` on a valid UTF-8 boundary (without mid-char panic).
 fn decode_bounded_utf8_line(raw: &[u8], truncated: bool) -> Option<String> {
     let text = match std::str::from_utf8(raw) {
@@ -1205,6 +1261,9 @@ pub fn load_preview_data(item: &PickerItem, max_lines: usize) -> PreviewData {
             highlight_line: None,
         };
     };
+    if meta.is_dir() {
+        return directory_preview(path, title, max_lines);
+    }
     if !meta.is_file() {
         return PreviewData {
             title,
@@ -1506,6 +1565,18 @@ mod tests {
             data.lines[0].contains("PNG 16×8"),
             "expected image dimensions preview, got: {:?}",
             data.lines
+        );
+
+        // 7. Directories preview sorted entries (subdirectories with `/` first, then files)
+        let sub = dir.path().join("preview_dir");
+        std::fs::create_dir_all(sub.join("sub_folder")).unwrap();
+        std::fs::write(sub.join("alpha.txt"), "hi").unwrap();
+        std::fs::write(sub.join("beta.rs"), "fn main() {}").unwrap();
+        let dir_preview = load_preview_data(&make_item(sub, false), 50);
+        assert!(dir_preview.start_line.is_none());
+        assert_eq!(
+            dir_preview.lines,
+            vec!["sub_folder/", "alpha.txt", "beta.rs"]
         );
     }
 

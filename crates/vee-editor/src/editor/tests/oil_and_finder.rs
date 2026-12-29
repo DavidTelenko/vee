@@ -2107,3 +2107,153 @@ async fn finder_find_files_debounces_and_runs_async_search() {
         BufferKind::File(f2.canonicalize().unwrap())
     );
 }
+
+#[tokio::test]
+async fn zoxide_auto_detect_registers_leader_sz_and_changes_cwd() {
+    let dir = tempdir().unwrap();
+    let proj_a = dir.path().join("alpha_project");
+    let proj_b = dir.path().join("beta_workspace");
+    let missing_dir = dir.path().join("deleted_old_dir");
+    std::fs::create_dir_all(proj_a.join("src")).unwrap();
+    std::fs::write(proj_a.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    std::fs::write(proj_b.join("README.md"), "# beta\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.which_key.delay_ms = 0;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg.clone(),
+        LanguagesConfig::default(),
+        false,
+    );
+
+    // 1. When zoxide is NOT detected, `<leader>sz` is not bound and does not appear in which-key.
+    ed.set_zoxide_binary(None);
+    assert!(!ed.zoxide_installed());
+    send_keys(&mut ed, &[key(' '), key('s')]).await;
+    let wk_without = ed.active_which_key().expect("expected <leader>s which-key");
+    assert!(
+        !wk_without.items.iter().any(|it| it.key == "z"),
+        "expected no `z` binding when zoxide is absent, got: {:?}",
+        wk_without.items
+    );
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+    ed.execute_ex_command("finder zoxide").await;
+    assert!(ed.finder.is_none());
+    assert!(ed.status_message.contains("not installed"));
+
+    // 2. With a mock zoxide executable, `<leader>sz` is auto-registered & shown in which-key.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mock_zoxide = dir.path().join("mock-zoxide");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"query\" ]; then\n  printf '950.0 %s\\n420.5 %s\\n10.0 %s\\n' '{}' '{}' '{}'\nfi\n",
+            proj_a.display(),
+            proj_b.display(),
+            missing_dir.display(),
+        );
+        std::fs::write(&mock_zoxide, script).unwrap();
+        std::fs::set_permissions(&mock_zoxide, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        ed.set_zoxide_binary(Some(mock_zoxide));
+        assert!(ed.zoxide_installed());
+
+        send_keys(&mut ed, &[key(' '), key('s')]).await;
+        let wk_with = ed.active_which_key().expect("expected <leader>s which-key");
+        assert!(
+            wk_with
+                .items
+                .iter()
+                .any(|it| it.key == "z" && it.desc == "Zoxide"),
+            "expected `z: Zoxide` in which-key, got: {:?}",
+            wk_with.items
+        );
+
+        // Complete `<leader>sz` to open the Zoxide fuzzy finder.
+        send_keys(&mut ed, &[key('z')]).await;
+        let sess = ed.finder.as_ref().expect("expected Zoxide finder open");
+        assert_eq!(sess.kind, PickerKind::Zoxide);
+        assert_eq!(sess.filtered.len(), 3);
+        assert_eq!(sess.filtered[0].path.as_deref(), Some(proj_a.as_path()));
+
+        // Verify directory preview and trailing `/` path for directory devicon.
+        match &ed.overlay {
+            Some(Overlay::Finder {
+                title,
+                results,
+                preview_lines,
+                ..
+            }) => {
+                assert_eq!(title, "Zoxide");
+                assert!(
+                    results[0].path.as_deref().is_some_and(|p| p.ends_with('/')),
+                    "expected trailing slash for directory icon: {:?}",
+                    results[0].path
+                );
+                assert!(
+                    preview_lines.iter().any(|l| l == "src/"),
+                    "expected live directory preview, got: {preview_lines:?}"
+                );
+            }
+            other => panic!("expected Overlay::Finder, got {other:?}"),
+        }
+
+        // Filter to `beta` and press Enter -> changes workspace_root to proj_b.
+        send_keys(
+            &mut ed,
+            &[
+                key('b'),
+                key('e'),
+                key('t'),
+                key('a'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert!(ed.finder.is_none());
+        assert_eq!(ed.workspace_root, proj_b.canonicalize().unwrap());
+        assert!(ed.status_message.contains("Directory changed to"));
+
+        // Selecting a stale/deleted zoxide directory must NOT change workspace_root.
+        let before_root = ed.workspace_root.clone();
+        send_keys(
+            &mut ed,
+            &[
+                key(' '),
+                key('s'),
+                key('z'),
+                key('d'),
+                key('e'),
+                key('l'),
+                key('e'),
+                key('t'),
+                key('e'),
+                key('d'),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+        )
+        .await;
+        assert_eq!(ed.workspace_root, before_root);
+        assert!(ed.status_message.contains("Directory not found"));
+
+        // 3. User `"<leader>sz" = "no_op"` override still wins even when zoxide is installed.
+        let mut cfg_noop: EditorConfig = toml::from_str(
+            r#"
+[keys.normal]
+"<leader>sz" = "no_op"
+"#,
+        )
+        .unwrap();
+        cfg_noop.which_key.delay_ms = 0;
+        ed.apply_config(cfg_noop, LanguagesConfig::default());
+        send_keys(&mut ed, &[key(' '), key('s')]).await;
+        let wk_overridden = ed.active_which_key().expect("expected <leader>s which-key");
+        assert!(
+            !wk_overridden.items.iter().any(|it| it.key == "z"),
+            "user no_op must hide auto-registered zoxide binding"
+        );
+    }
+}

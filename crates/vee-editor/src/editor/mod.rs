@@ -11,7 +11,9 @@ pub(crate) use vee_core::{
     HighlightSpan, RegisterBank, RegisterContent, SpecialBufferType, Transaction, UndoNodeId,
 };
 pub(crate) use vee_finder::{
-    FffEngine, FinderGrepMode, PickerItem, PickerKind, filter_items, load_preview_data,
+    FffEngine, FinderGrepMode, PickerItem, PickerKind, filter_items, filter_zoxide_items,
+    find_zoxide_binary, load_preview_data, query_zoxide_entries, record_zoxide_visit,
+    zoxide_entries_to_picker_items,
 };
 pub(crate) use vee_format::{FormatterSpec, diff_to_transaction, run_external_formatter_for_path};
 pub(crate) use vee_git::{GitHunk, GitStatusView, StatusLineInfo};
@@ -611,6 +613,9 @@ pub struct Editor {
     pub(crate) image_placements: Vec<ImagePlacementRequest>,
     pub(crate) image_invalidations: Vec<PathBuf>,
 
+    // Optional zoxide CLI integration (auto-detected on PATH)
+    pub(crate) zoxide_bin: Option<PathBuf>,
+
     // Dot-repeat buffer
     pub(crate) recording_edit: bool,
     pub(crate) current_edit_keys: Vec<KeyEvent>,
@@ -642,8 +647,8 @@ impl Editor {
         };
 
         let theme = crate::config::load_theme(&config.theme);
-        let default_keymaps =
-            crate::config::defaults::bundled_default_keys().compile(config.leader);
+        let zoxide_bin = find_zoxide_binary();
+        let default_keymaps = Self::compile_default_keymaps(config.leader, zoxide_bin.is_some());
         let keymaps = config.keys.compile(config.leader);
         let special_buffers = SpecialBufferRegistry::from_keymaps(&default_keymaps);
         let saved_line_numbers = config.show_line_numbers;
@@ -802,6 +807,7 @@ impl Editor {
             image_infos: HashMap::new(),
             image_placements: Vec::new(),
             image_invalidations: Vec::new(),
+            zoxide_bin,
             recording_edit: false,
             current_edit_keys: Vec::new(),
             last_edit_keys: Vec::new(),
@@ -817,6 +823,31 @@ impl Editor {
             ed.toggle_zen_mode();
         }
         ed
+    }
+
+    /// Compiles bundled default keymaps plus conditionally auto-registered integrations
+    /// (such as `<leader>sz` when `zoxide` is installed on `PATH`).
+    pub(crate) fn compile_default_keymaps(leader: char, zoxide_installed: bool) -> Keymaps {
+        let mut keymaps = crate::config::defaults::bundled_default_keys().compile(leader);
+        if zoxide_installed {
+            keymaps
+                .normal
+                .bind("<leader>sz", leader, KeyAction::FindZoxide);
+        }
+        keymaps
+    }
+
+    /// Returns whether `zoxide` integration is active.
+    pub fn zoxide_installed(&self) -> bool {
+        self.zoxide_bin.is_some()
+    }
+
+    /// Overrides the detected `zoxide` binary path (rebuilding auto-registered defaults).
+    pub fn set_zoxide_binary(&mut self, bin: Option<PathBuf>) {
+        self.zoxide_bin = bin;
+        self.default_keymaps =
+            Self::compile_default_keymaps(self.config.leader, self.zoxide_bin.is_some());
+        self.special_buffers = SpecialBufferRegistry::from_keymaps(&self.default_keymaps);
     }
 
     pub fn active(&self) -> &Buffer {

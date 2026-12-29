@@ -1526,6 +1526,7 @@ impl Editor {
                 KeyAction::FindDocumentSymbols => self.lsp_document_symbols().await,
                 KeyAction::FindGitCommits => self.open_finder(PickerKind::GitCommits),
                 KeyAction::FindCurrentBuffer => self.open_finder(PickerKind::CurrentBuffer),
+                KeyAction::FindZoxide => self.open_finder(PickerKind::Zoxide),
                 KeyAction::ToggleGitStatus => self.toggle_git_status(),
                 KeyAction::ToggleGitDiff => {
                     if matches!(self.active().kind, BufferKind::GitDiff { .. }) {

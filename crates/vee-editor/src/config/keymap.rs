@@ -586,6 +586,7 @@ pub enum KeyAction {
     FindDocumentSymbols,
     FindGitCommits,
     FindCurrentBuffer,
+    FindZoxide,
 
     // Git
     ToggleGitStatus,
@@ -898,6 +899,7 @@ impl KeyAction {
             "find_document_symbols" | "symbol_picker" => Self::FindDocumentSymbols,
             "find_git_commits" => Self::FindGitCommits,
             "find_current_buffer" => Self::FindCurrentBuffer,
+            "find_zoxide" | "zoxide" => Self::FindZoxide,
 
             "toggle_git_status" | "git_status" => Self::ToggleGitStatus,
             "toggle_git_diff" | "git_diff" => Self::ToggleGitDiff,
@@ -1249,6 +1251,7 @@ impl KeyAction {
             Self::FindDocumentSymbols => "Document symbols".into(),
             Self::FindGitCommits => "Git commits".into(),
             Self::FindCurrentBuffer => "Search current buffer".into(),
+            Self::FindZoxide => "Zoxide".into(),
             Self::ToggleGitStatus => "Git status (Fugitive)".into(),
             Self::ToggleGitDiff => "Toggle Git diff".into(),
             Self::GitPreviewHunk => "Preview hunk".into(),

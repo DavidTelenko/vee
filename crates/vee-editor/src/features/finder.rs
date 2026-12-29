@@ -153,6 +153,49 @@ impl Editor {
             );
             return;
         }
+        let zoxide_items = if kind == PickerKind::Zoxide {
+            let Some(ref zoxide_bin) = self.zoxide_bin else {
+                let msg = "Zoxide is not installed or not found on PATH".to_string();
+                self.status_message = msg.clone();
+                self.upsert_notification(
+                    Some("zoxide-missing".to_string()),
+                    "Zoxide",
+                    msg,
+                    NotificationLevel::Error,
+                    Some(std::time::Duration::from_secs(4)),
+                );
+                return;
+            };
+            match query_zoxide_entries(zoxide_bin) {
+                Ok(entries) if entries.is_empty() => {
+                    let msg = "Zoxide: no directories found".to_string();
+                    self.status_message = msg.clone();
+                    self.upsert_notification(
+                        Some("zoxide-empty".to_string()),
+                        "Zoxide",
+                        msg,
+                        NotificationLevel::Info,
+                        Some(std::time::Duration::from_secs(3)),
+                    );
+                    return;
+                }
+                Ok(entries) => Some(zoxide_entries_to_picker_items(&entries)),
+                Err(err) => {
+                    let msg = format!("Zoxide error: {err}");
+                    self.status_message = msg.clone();
+                    self.upsert_notification(
+                        Some("zoxide-error".to_string()),
+                        "Zoxide",
+                        msg,
+                        NotificationLevel::Error,
+                        Some(std::time::Duration::from_secs(5)),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         self.close_finder();
 
         let prompt_buf = self.create_buffer(BufferKind::FinderPrompt, initial_query);
@@ -300,6 +343,7 @@ impl Editor {
                     Vec::new()
                 }
             }
+            PickerKind::Zoxide => zoxide_items.unwrap_or_default(),
             _ => Vec::new(),
         };
 
@@ -528,6 +572,7 @@ impl Editor {
                     Vec::new()
                 }
             }
+            PickerKind::Zoxide => filter_zoxide_items(&session.all_items, &query),
             _ => filter_items(&session.all_items, &query),
         };
 
@@ -594,6 +639,7 @@ impl Editor {
         };
         let show_finder_ln = self.config.finder.show_line_numbers;
         let is_buffers = matches!(session.kind, PickerKind::Buffers);
+        let is_zoxide = matches!(session.kind, PickerKind::Zoxide);
         let results_display: Vec<vee_ui::FinderResultItem> = session
             .filtered
             .iter()
@@ -621,9 +667,17 @@ impl Editor {
                 } else {
                     i.display.clone()
                 };
+                let item_path = i.path.as_ref().map(|p| {
+                    let s = p.to_string_lossy().into_owned();
+                    if is_zoxide && !s.ends_with('/') && !s.ends_with('\\') {
+                        format!("{s}/")
+                    } else {
+                        s
+                    }
+                });
                 vee_ui::FinderResultItem {
                     display,
-                    path: i.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    path: item_path,
                     git_status: i.git_status.clone(),
                     frecency: i.frecency,
                     grep,
@@ -917,6 +971,10 @@ impl Editor {
                             } else {
                                 self.install_spell_dictionary(&dict);
                             }
+                        }
+                    } else if picker_kind == Some(PickerKind::Zoxide) {
+                        if let Some(path) = item.path {
+                            self.change_working_directory(path);
                         }
                     } else {
                         self.record_current_jump();

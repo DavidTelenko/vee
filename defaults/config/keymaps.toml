@@ -148,6 +148,7 @@ F1 = "no_op"
 "<leader>ss" = "find_document_symbols"
 "<leader>sc" = "find_git_commits"
 "<leader>s/" = "find_current_buffer"
+# "<leader>sz" = "find_zoxide"  # auto-registered when zoxide is detected on PATH
 "<leader>gg" = "toggle_git_status"
 "<leader>gd" = "toggle_git_diff"
 "<leader>gp" = "git_preview_hunk"
