@@ -364,6 +364,14 @@ impl Editor {
                 Some((false, ranges)) => (true, false, Some(ranges)),
                 None => (false, false, None),
             };
+        let search_visual_kind = if matches!(
+            self.mode,
+            Mode::Command(CmdKind::SearchForward | CmdKind::SearchBackward)
+        ) {
+            self.search_origin.as_ref().and_then(|o| o.visual_kind)
+        } else {
+            None
+        };
 
         let mut opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
@@ -378,6 +386,10 @@ impl Editor {
             mode_name: self.mode.label().to_string(),
             is_visual: ex_is_visual
                 || matches!(
+                    search_visual_kind,
+                    Some(VisualKind::Char | VisualKind::Block)
+                )
+                || matches!(
                     self.mode,
                     Mode::Visual
                         | Mode::VisualBlock
@@ -386,6 +398,7 @@ impl Editor {
                         })
                 ),
             is_visual_line: ex_is_visual_line
+                || matches!(search_visual_kind, Some(VisualKind::Line))
                 || matches!(
                     self.mode,
                     Mode::VisualLine

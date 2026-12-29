@@ -103,6 +103,7 @@
 - [x] feat(editor): drive linked buffers directly from quickfix as the single source of truth via `:qf add`/`remove[!]`/`clear[!]` (`<leader>Qa`/`<leader>Qr`), automatically syncing additions/removals/imports/exports into the open linked buffer while preserving unsaved edits and folds and enabling linked buffer serialization for free.
 - [x] feat(editor): display dual `<linked>:<current>:<position>` cursor location in linked buffer statuslines and add `:set linkednumber` (`:set lnu`) and `:set linkedrelativenumber` (`:set lrnu`) options (plus `no*`/`!` variants, `:set` completions, and `[editor]` config keys) for whole-buffer absolute and relative line numbering in linked buffers.
 - [x] feat(editor): preserve visual selection highlighting while in Ex command mode whenever the command line uses visual-mark ranges (`'<,'>`, `'<+1,'>-1`, `'<`, etc.), keeping exact charwise/linewise/block/multicursor selection highlights alongside live substitute match previews, clearing cleanly when the range is removed or Ex mode exits, and supporting history recall after buffer edits via linewise fallback.
+- [x] feat(editor): support Vim visual search motions (`/`, `?`, `n`, `N`) in Visual (`v`), Visual-Line (`V`), and Visual-Block (`<C-v>`) modes, preserving live visual selection highlighting while typing, extending/adjusting the selection head on `<Enter>`/`n`/`N` while staying in the active visual mode (with counts and fold auto-unfolding), and restoring the original visual selection and folds on `<Esc>` or empty `<BS>`.
 
 ## LSP
 

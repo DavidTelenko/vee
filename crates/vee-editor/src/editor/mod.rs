@@ -439,6 +439,8 @@ pub(crate) struct SearchOrigin {
     pub(crate) scroll_sub_row: usize,
     pub(crate) scroll_col: usize,
     pub(crate) folded_ranges: Vec<(usize, usize)>,
+    pub(crate) visual_kind: Option<VisualKind>,
+    pub(crate) count: usize,
 }
 
 pub struct Editor {

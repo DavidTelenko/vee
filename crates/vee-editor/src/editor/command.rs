@@ -311,9 +311,12 @@ impl Editor {
             KeyCode::Esc => {
                 self.cmd_clear_input();
                 self.clear_cmdline_suggestions();
-                self.cancel_incsearch();
+                let visual_return = self.cancel_incsearch();
                 self.mode = match kind {
                     CmdKind::MulticursorMatch { visual_kind } => visual_kind.to_mode(),
+                    CmdKind::SearchForward | CmdKind::SearchBackward => {
+                        visual_return.map_or(Mode::Normal, VisualKind::to_mode)
+                    }
                     _ => Mode::Normal,
                 };
             }
@@ -342,9 +345,12 @@ impl Editor {
             KeyCode::Backspace => {
                 if !self.cmd_backspace() {
                     self.clear_cmdline_suggestions();
-                    self.cancel_incsearch();
+                    let visual_return = self.cancel_incsearch();
                     self.mode = match kind {
                         CmdKind::MulticursorMatch { visual_kind } => visual_kind.to_mode(),
+                        CmdKind::SearchForward | CmdKind::SearchBackward => {
+                            visual_return.map_or(Mode::Normal, VisualKind::to_mode)
+                        }
                         _ => Mode::Normal,
                     };
                 } else {
@@ -1390,6 +1396,8 @@ impl Editor {
     }
 
     pub(crate) fn begin_incsearch(&mut self) {
+        let visual_kind = VisualKind::from_mode(self.mode);
+        let count = self.take_count();
         let id = self.active_buffer;
         let buf = self.active();
         self.search_origin = Some(SearchOrigin {
@@ -1399,6 +1407,8 @@ impl Editor {
             scroll_sub_row: buf.scroll_sub_row,
             scroll_col: buf.scroll_col,
             folded_ranges: buf.folded_ranges.clone(),
+            visual_kind,
+            count,
         });
         self.incsearch_matches.clear();
     }
@@ -1413,10 +1423,14 @@ impl Editor {
         }
     }
 
-    pub(crate) fn cancel_incsearch(&mut self) {
+    pub(crate) fn cancel_incsearch(&mut self) -> Option<VisualKind> {
         self.incsearch_matches.clear();
         if let Some(origin) = self.search_origin.take() {
+            let vk = origin.visual_kind;
             self.restore_search_origin(&origin);
+            vk
+        } else {
+            None
         }
     }
 
@@ -1460,63 +1474,82 @@ impl Editor {
                 !self.is_linked_header_line(active_id, l)
             });
         }
-        let origin_pos = self
+
+        let origin = self
             .search_origin
             .as_ref()
             .filter(|o| o.buffer == self.active_buffer)
-            .map(|o| o.cursors.primary().head)
-            .unwrap_or_else(|| self.active().cursors.primary().head);
+            .cloned();
 
-        let target = if forward {
-            matches
-                .iter()
-                .find(|&&(s, _)| s >= origin_pos)
-                .or_else(|| matches.first())
-                .copied()
-        } else {
-            matches
-                .iter()
-                .rev()
-                .find(|&&(s, _)| s < origin_pos)
-                .or_else(|| matches.last())
-                .copied()
-        };
+        if matches.is_empty() {
+            if let Some(ref origin) = origin {
+                self.restore_search_origin(origin);
+            }
+            return;
+        }
 
-        self.incsearch_matches = matches;
-        if let Some((s, _)) = target {
-            if let Some(origin) = self.search_origin.as_ref()
-                && origin.buffer == self.active_buffer
-            {
-                let orig_folds = origin.folded_ranges.clone();
-                self.active_mut().folded_ranges = orig_folds;
+        if let Some(ref origin) = origin {
+            self.active_mut().folded_ranges = origin.folded_ranges.clone();
+        }
+
+        if let Some(ref origin) = origin
+            && origin.visual_kind.is_some()
+        {
+            let mut cursors = origin.cursors.clone();
+            let mut unfold_positions = Vec::with_capacity(cursors.len());
+            for c in cursors.cursors_mut() {
+                if let Some(s) = pick_search_match(&matches, c.head, forward, true) {
+                    c.head = s;
+                    c.sticky_col = None;
+                    unfold_positions.push(s);
+                }
             }
             let buf = self.active_mut();
-            buf.cursors = CursorSet::single(Cursor::point(s));
-            let line = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
-            if buf.is_line_hidden_by_fold(line) {
-                buf.unfold_line(line);
+            buf.cursors = cursors;
+            let len = buf.rope.len_chars();
+            for s in unfold_positions {
+                let line = buf.rope.char_to_line(s.min(len));
+                if buf.is_line_hidden_by_fold(line) {
+                    buf.unfold_line(line);
+                }
             }
-        } else if let Some(origin) = self.search_origin.clone() {
-            self.restore_search_origin(&origin);
+        } else {
+            let origin_pos = origin
+                .as_ref()
+                .map(|o| o.cursors.primary().head)
+                .unwrap_or_else(|| self.active().cursors.primary().head);
+            if let Some(s) = pick_search_match(&matches, origin_pos, forward, true) {
+                let buf = self.active_mut();
+                buf.cursors = CursorSet::single(Cursor::point(s));
+                let line = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
+                if buf.is_line_hidden_by_fold(line) {
+                    buf.unfold_line(line);
+                }
+            } else if let Some(ref origin) = origin {
+                self.restore_search_origin(origin);
+            }
         }
+
+        self.incsearch_matches = matches;
     }
 
     pub(crate) fn confirm_incsearch(&mut self, input: String, forward: bool) {
         let origin = self.search_origin.take();
+        let visual_kind = origin.as_ref().and_then(|o| o.visual_kind);
+        let count = origin.as_ref().map_or(1, |o| o.count.max(1));
         self.incsearch_matches.clear();
-        if input.is_empty() {
-            if let Some(origin) = origin {
-                self.restore_search_origin(&origin);
-            }
-            return;
-        }
-        // Restore origin momentarily so `search_next` records jump from origin and advances from it
         if let Some(origin) = origin {
             self.restore_search_origin(&origin);
         }
+        self.mode = visual_kind.map_or(Mode::Normal, VisualKind::to_mode);
+        if input.is_empty() {
+            return;
+        }
         self.last_search = input;
         self.last_search_forward = forward;
-        self.search_next(forward);
+        for _ in 0..count {
+            self.search_next(forward);
+        }
     }
 
     pub(crate) fn search_next(&mut self, forward: bool) {
@@ -1549,25 +1582,32 @@ impl Editor {
             self.status_message = format!("Pattern not found: {}", self.last_search);
             return;
         }
-        let cur = self.active().cursors.primary().head;
-        let next = if forward {
-            matches
-                .iter()
-                .find(|&&(s, _)| s > cur)
-                .or_else(|| matches.first())
-        } else {
-            matches
-                .iter()
-                .rev()
-                .find(|&&(s, _)| s < cur)
-                .or_else(|| matches.last())
-        };
-        if let Some(&(s, _)) = next {
+        if VisualKind::from_mode(self.mode).is_some() {
             let buf = self.active_mut();
-            buf.cursors = CursorSet::single(Cursor::point(s));
-            let line = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
-            if buf.is_line_hidden_by_fold(line) {
-                buf.unfold_line(line);
+            let mut unfold_positions = Vec::with_capacity(buf.cursors.len());
+            for c in buf.cursors.cursors_mut() {
+                if let Some(s) = pick_search_match(&matches, c.head, forward, false) {
+                    c.head = s;
+                    c.sticky_col = None;
+                    unfold_positions.push(s);
+                }
+            }
+            let len = buf.rope.len_chars();
+            for s in unfold_positions {
+                let line = buf.rope.char_to_line(s.min(len));
+                if buf.is_line_hidden_by_fold(line) {
+                    buf.unfold_line(line);
+                }
+            }
+        } else {
+            let cur = self.active().cursors.primary().head;
+            if let Some(s) = pick_search_match(&matches, cur, forward, false) {
+                let buf = self.active_mut();
+                buf.cursors = CursorSet::single(Cursor::point(s));
+                let line = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
+                if buf.is_line_hidden_by_fold(line) {
+                    buf.unfold_line(line);
+                }
             }
         }
     }
@@ -1803,6 +1843,28 @@ pub(crate) fn parse_sort_flags(flags: &str, reverse: bool) -> Result<motion::Sor
 
 pub(crate) fn normalize_filetype(raw: &str) -> String {
     vee_core::normalize_language_id(raw).into_owned()
+}
+
+fn pick_search_match(
+    matches: &[(usize, usize)],
+    pos: usize,
+    forward: bool,
+    inclusive: bool,
+) -> Option<usize> {
+    if forward {
+        matches
+            .iter()
+            .find(|&&(s, _)| if inclusive { s >= pos } else { s > pos })
+            .or_else(|| matches.first())
+            .map(|&(s, _)| s)
+    } else {
+        matches
+            .iter()
+            .rev()
+            .find(|&&(s, _)| s < pos)
+            .or_else(|| matches.last())
+            .map(|&(s, _)| s)
+    }
 }
 
 pub(crate) fn shell_quote_path(path: &Path) -> String {

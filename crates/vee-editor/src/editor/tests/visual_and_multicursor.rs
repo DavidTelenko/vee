@@ -1711,3 +1711,198 @@ async fn e2e_visual_selection_highlight_preserved_in_ex_cmdline() {
         "visual-block highlight must stay identical in Ex mode and never bleed to unfocused split"
     );
 }
+
+#[tokio::test]
+async fn e2e_visual_search_motion_forward_backward_next_prev_and_folds() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("vis_search.txt");
+    let content = concat!(
+        "alpha one beta\n",  // line 0 (len 15)
+        "gamma one delta\n", // line 1 (starts at 15)
+        "hidden one line\n", // line 2 (starts at 31)
+        "folded tail\n",     // line 3 (starts at 47)
+        "omega one end\n",   // line 4 (starts at 59)
+    );
+    std::fs::write(&file, content).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.zen.start_enabled = false;
+    cfg.show_signcolumn = false;
+    cfg.show_line_numbers = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    let sel_bg = ed.theme.selection.bg;
+    let match_bg = ed.theme.statusline_mode_visual.bg;
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+
+    // 1. Charwise `v` + `/one`: live incsearch extends selection preview AND highlights matches
+    send_keys(&mut ed, &[key('v'), key('/'), key('o'), key('n'), key('e')]).await;
+    assert_eq!(ed.mode, Mode::Command(CmdKind::SearchForward));
+    let first_one = "alpha ".len(); // 6
+    let second_one = "alpha one beta\ngamma ".len(); // 21
+    let third_one = "alpha one beta\ngamma one delta\nhidden ".len(); // 38
+    let fourth_one = "alpha one beta\ngamma one delta\nhidden one line\nfolded tail\nomega ".len(); // 65
+    assert_eq!(ed.active().cursors.primary().anchor, 0);
+    assert_eq!(ed.active().cursors.primary().head, first_one);
+    {
+        let mut s = Surface::new(40, 10);
+        ed.render(&mut s);
+        // Col 0 ('a') has selection bg, col 6 ('o') has live match bg
+        assert_eq!(s.cell_at(0, 0).unwrap().style.bg, sel_bg);
+        assert_eq!(s.cell_at(6, 0).unwrap().style.bg, match_bg);
+    }
+
+    // Canceling with <Esc> restores Visual mode & original cursor (0..=0)
+    send_keys(&mut ed, &[esc]).await;
+    assert_eq!(ed.mode, Mode::Visual);
+    assert_eq!(ed.active().cursors.primary().anchor, 0);
+    assert_eq!(ed.active().cursors.primary().head, 0);
+
+    // Empty backspace on `/` also cancels cleanly back to Visual mode
+    send_keys(&mut ed, &[key('/'), bs]).await;
+    assert_eq!(ed.mode, Mode::Visual);
+    assert_eq!(ed.active().cursors.primary().anchor, 0);
+    assert_eq!(ed.active().cursors.primary().head, 0);
+
+    // 2. Confirming `/one<CR>` stays in Visual mode and extends head to first match
+    send_keys(&mut ed, &[key('/'), key('o'), key('n'), key('e'), enter]).await;
+    assert_eq!(ed.mode, Mode::Visual);
+    assert_eq!(ed.active().cursors.primary().anchor, 0);
+    assert_eq!(ed.active().cursors.primary().head, first_one);
+
+    // 3. `n` and `N` in Visual mode advance/retreat head while preserving anchor and Visual mode
+    send_keys(&mut ed, &[key('n')]).await;
+    assert_eq!(ed.mode, Mode::Visual);
+    assert_eq!(ed.active().cursors.primary().anchor, 0);
+    assert_eq!(ed.active().cursors.primary().head, second_one);
+
+    send_keys(&mut ed, &[key('N')]).await;
+    assert_eq!(ed.mode, Mode::Visual);
+    assert_eq!(ed.active().cursors.primary().anchor, 0);
+    assert_eq!(ed.active().cursors.primary().head, first_one);
+
+    // Visual `d` operates on the search-extended selection ("alpha o" = chars 0..=6)
+    send_keys(&mut ed, &[key('d')]).await;
+    assert_eq!(ed.mode, Mode::Normal);
+    assert!(ed.active().text().starts_with("ne beta\n"));
+
+    // Undo to restore original buffer
+    send_keys(&mut ed, &[key('u')]).await;
+    assert_eq!(ed.active().text(), content);
+
+    // 4. Visual-Line (`V`) + backward `?` search from line 4 stays in VisualLine & highlights lines
+    ed.execute_ex_command("5").await; // line 4 ("omega one end")
+    let line4_start = ed.active().rope.line_to_char(4);
+    send_keys(
+        &mut ed,
+        &[
+            key('V'),
+            key('?'),
+            key('g'),
+            key('a'),
+            key('m'),
+            key('m'),
+            key('a'),
+        ],
+    )
+    .await;
+    assert_eq!(ed.mode, Mode::Command(CmdKind::SearchBackward));
+    {
+        let mut s = Surface::new(40, 10);
+        ed.render(&mut s);
+        // Line 0 unselected; lines 1..=4 highlighted as visual-line preview
+        assert_ne!(s.cell_at(0, 0).unwrap().style.bg, sel_bg);
+        assert_eq!(s.cell_at(0, 4).unwrap().style.bg, sel_bg);
+        assert_eq!(s.cell_at(6, 1).unwrap().style.bg, sel_bg);
+    }
+    send_keys(&mut ed, &[enter]).await;
+    assert_eq!(ed.mode, Mode::VisualLine);
+    assert_eq!(ed.active().cursors.primary().anchor, line4_start);
+    assert_eq!(ed.active().cursors.primary().head, 15); // start of "gamma" on line 1
+
+    // Pattern not found keeps VisualLine mode & selection intact
+    send_keys(&mut ed, &[key('/'), key('z'), key('z'), key('z'), enter]).await;
+    assert_eq!(ed.mode, Mode::VisualLine);
+    assert!(ed.status_message.contains("Pattern not found"));
+    assert_eq!(ed.active().cursors.primary().anchor, line4_start);
+    assert_eq!(ed.active().cursors.primary().head, 15);
+    send_keys(&mut ed, &[esc]).await;
+
+    // 5. Visual-Block (`<C-v>`) + count `2/one<CR>` jumps to second match and stays in VisualBlock
+    ed.execute_ex_command("1").await;
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            key('2'),
+            key('/'),
+            key('o'),
+            key('n'),
+            key('e'),
+            enter,
+        ],
+    )
+    .await;
+    assert_eq!(ed.mode, Mode::VisualBlock);
+    assert_eq!(ed.active().cursors.primary().anchor, 0);
+    assert_eq!(ed.active().cursors.primary().head, second_one);
+
+    // 6. Folded match auto-unfolds during visual incsearch and restores on <Esc>, unfolds on <CR>
+    send_keys(&mut ed, &[esc]).await;
+    ed.execute_ex_command("1").await;
+    ed.active_mut().add_fold(1, 3);
+    assert!(ed.active().is_line_hidden_by_fold(2));
+
+    send_keys(
+        &mut ed,
+        &[
+            key('v'),
+            key('/'),
+            key('h'),
+            key('i'),
+            key('d'),
+            key('d'),
+            key('e'),
+            key('n'),
+        ],
+    )
+    .await;
+    assert!(!ed.active().is_line_hidden_by_fold(2));
+    send_keys(&mut ed, &[esc]).await;
+    assert_eq!(ed.mode, Mode::Visual);
+    assert!(ed.active().is_line_hidden_by_fold(2));
+
+    send_keys(
+        &mut ed,
+        &[
+            key('/'),
+            key('h'),
+            key('i'),
+            key('d'),
+            key('d'),
+            key('e'),
+            key('n'),
+            enter,
+        ],
+    )
+    .await;
+    assert_eq!(ed.mode, Mode::Visual);
+    assert!(!ed.active().is_line_hidden_by_fold(2));
+    assert_eq!(ed.active().cursors.primary().anchor, 0);
+    assert_eq!(ed.active().cursors.primary().head, 31);
+
+    // `n` with `one` wraps cleanly too
+    send_keys(&mut ed, &[key('/'), key('o'), key('n'), key('e'), enter]).await;
+    assert_eq!(ed.active().cursors.primary().head, third_one);
+    send_keys(&mut ed, &[key('n')]).await;
+    assert_eq!(ed.active().cursors.primary().head, fourth_one);
+}
