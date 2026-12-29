@@ -4,6 +4,7 @@ pub mod finder;
 pub mod git;
 pub mod grapple;
 pub mod hop;
+pub mod linked;
 pub mod lsp;
 pub mod oil;
 pub mod popups;

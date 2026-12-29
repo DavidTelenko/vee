@@ -28,28 +28,54 @@ impl Editor {
         Some(session)
     }
 
-    /// Sends all currently filtered Finder results into the quickfix list (`<C-q>` by default).
+    /// Sends all matching Finder results into the quickfix list (`<C-q>` by default).
+    /// For `FindFiles` and `LiveGrep`, re-queries `fff` exhaustively so all matches are
+    /// added rather than only the interactive preview page.
     pub fn finder_send_to_quickfix(&mut self) {
-        if self
+        const QUICKFIX_MAX_RESULTS: usize = 10_000;
+        let query = self
             .finder
             .as_ref()
-            .is_some_and(|s| s.search_debounce_deadline.is_some() || s.search_in_flight)
-        {
-            self.update_finder_results();
-        }
+            .and_then(|s| self.buffers.get(&s.prompt_buf))
+            .map(|b| b.text())
+            .unwrap_or_default();
+        let current_file = self.buffers[&self.active_buffer]
+            .kind
+            .file_path()
+            .map(|p| p.to_string_lossy().into_owned());
+
         let Some(session) = self.close_finder() else {
             return;
         };
 
-        if session.filtered.is_empty() {
+        let items = match session.kind {
+            PickerKind::FindFiles => {
+                if let Some(fff) = &self.fff {
+                    fff.find_files_all(&query, current_file.as_deref(), QUICKFIX_MAX_RESULTS)
+                } else {
+                    session.filtered
+                }
+            }
+            PickerKind::LiveGrep => {
+                if let Some(fff) = &self.fff {
+                    fff.live_grep_all(&query, session.grep_mode, QUICKFIX_MAX_RESULTS)
+                        .0
+                } else {
+                    session.filtered
+                }
+            }
+            _ => session.filtered,
+        };
+
+        if items.is_empty() {
             self.status_message = "Quickfix: no finder results to add".into();
             return;
         }
 
         let mut file_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
-        let mut entries = Vec::with_capacity(session.filtered.len());
+        let mut entries = Vec::with_capacity(items.len());
 
-        for item in session.filtered {
+        for item in items {
             let line_idx = item.line.unwrap_or(0);
             let col = item.col;
             let buf_info = item.buffer_id.and_then(|bid| {

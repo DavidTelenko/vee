@@ -436,6 +436,7 @@ impl Editor {
                         Some(SpecialBufferType::Image) => Some(&self.keymaps.image),
                         Some(SpecialBufferType::UndoTree) => Some(&self.keymaps.undotree),
                         Some(SpecialBufferType::Quickfix) => Some(&self.keymaps.quickfix),
+                        Some(SpecialBufferType::Linked) => Some(&self.keymaps.linked),
                         Some(SpecialBufferType::GitOutput) => Some(&self.keymaps.git_output),
                         Some(
                             SpecialBufferType::GitStatus
@@ -1642,6 +1643,12 @@ impl Editor {
                 KeyAction::QuickfixSelect => self.quickfix_jump_at_cursor().await,
                 KeyAction::QuickfixExport => self.export_quickfix(None),
                 KeyAction::QuickfixImport => self.import_quickfix(None),
+                KeyAction::QuickfixOpenLinked => {
+                    self.open_quickfix_as_linked();
+                }
+                KeyAction::LinkedOpenFile => self.linked_open_section_file().await,
+                KeyAction::LinkedNextSection => self.linked_jump_section(true),
+                KeyAction::LinkedPrevSection => self.linked_jump_section(false),
                 KeyAction::FinderSendToQuickfix => self.finder_send_to_quickfix(),
                 KeyAction::ToggleZenMode => self.toggle_zen_mode(),
                 KeyAction::CloseAllBuffers => self.close_all_buffers(),

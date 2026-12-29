@@ -12,6 +12,19 @@ use crate::undotree::UndoTree;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BufferId(pub usize);
 
+/// ASCII Record Separator (`0x1E`) prefixing protected section header lines in `BufferKind::Linked`.
+pub const LINKED_HEADER_SENTINEL: char = '\u{1e}';
+
+/// Parses a linked-buffer header sentinel line (`\u{1e}<digits>`), returning its 1-based section ID.
+pub fn parse_linked_header_line(line: &str) -> Option<usize> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let rest = trimmed.strip_prefix(LINKED_HEADER_SENTINEL)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<usize>().ok()
+}
+
 /// Unified buffer classification ("Everything is a buffer").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BufferKind {
@@ -51,6 +64,7 @@ pub enum BufferKind {
     FinderPreview,
     CommandWindow,
     Quickfix,
+    Linked,
     Scratch(String),
 }
 
@@ -71,6 +85,7 @@ pub enum SpecialBufferType {
     Finder,
     CommandWindow,
     Quickfix,
+    Linked,
 }
 
 /// Behavioral traits describing how a buffer integrates with editing, saving,
@@ -106,6 +121,7 @@ impl BufferKind {
             }
             BufferKind::CommandWindow => Some(SpecialBufferType::CommandWindow),
             BufferKind::Quickfix => Some(SpecialBufferType::Quickfix),
+            BufferKind::Linked => Some(SpecialBufferType::Linked),
         }
     }
 
@@ -182,6 +198,12 @@ impl BufferKind {
                 reloadable: true,
                 auto_save: false,
             },
+            BufferKind::Linked => BufferTraits {
+                modifiable: true,
+                listed: true,
+                reloadable: true,
+                auto_save: false,
+            },
         }
     }
 
@@ -208,6 +230,7 @@ impl BufferKind {
             BufferKind::FinderPreview => "finder://preview".to_string(),
             BufferKind::CommandWindow => "[Command Line]".to_string(),
             BufferKind::Quickfix => "[Quickfix]".to_string(),
+            BufferKind::Linked => "[Linked]".to_string(),
             BufferKind::Scratch(name) => name.clone(),
         }
     }

@@ -12,11 +12,12 @@ pub use surface::{
 pub use theme::{Style, Theme};
 pub use viewport::{
     CmdSuggestion, CompletionKind, CompletionOverlayItem, FinderLayout, FinderResultItem,
-    GrappleItem, GrepResultInfo, HopHint, IndentGuidesOptions, IndentScope, ListCharsOptions,
-    NotificationLevel, NotificationToast, Overlay, PreviewPosition, PromptPosition,
-    QuickfixGutterRow, QuickfixViewportData, Rect, ResultsOrder, ViewportOptions,
-    VirtualTextOptions, VirtualTextSource, WhichKeyItem, WhichKeyPopup, WhichKeyPreset,
-    cursor_popup_rect, detect_indent_scope, finder_preview_inner_rect, render_buffer,
-    render_buffer_in_rect, render_cmdline_suggestions, render_cursor_popup, render_notifications,
-    render_overlay, render_split_separator, render_statusline_and_cmdline, render_which_key,
+    GrappleItem, GrepResultInfo, HopHint, IndentGuidesOptions, IndentScope, LinkedHeaderRow,
+    LinkedViewportData, ListCharsOptions, NotificationLevel, NotificationToast, Overlay,
+    PreviewPosition, PromptPosition, QuickfixGutterRow, QuickfixViewportData, Rect, ResultsOrder,
+    ViewportOptions, VirtualTextOptions, VirtualTextSource, WhichKeyItem, WhichKeyPopup,
+    WhichKeyPreset, cursor_popup_rect, detect_indent_scope, finder_preview_inner_rect,
+    render_buffer, render_buffer_in_rect, render_cmdline_suggestions, render_cursor_popup,
+    render_notifications, render_overlay, render_split_separator, render_statusline_and_cmdline,
+    render_which_key,
 };

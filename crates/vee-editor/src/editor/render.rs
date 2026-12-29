@@ -226,6 +226,11 @@ impl Editor {
                     Some(BufferKind::Quickfix)
                 ) {
                     self.refresh_quickfix_highlights(buf_id, start_line, end_line);
+                } else if matches!(
+                    self.buffers.get(&buf_id).map(|b| &b.kind),
+                    Some(BufferKind::Linked)
+                ) {
+                    self.refresh_linked_highlights(buf_id, start_line, end_line);
                 } else {
                     self.refresh_git_buffer_highlights(buf_id);
                 }
@@ -276,6 +281,18 @@ impl Editor {
                     "oil://.".to_string()
                 } else {
                     format!("oil://{s}")
+                }
+            }),
+            BufferKind::Linked => self.linked_views.get(&self.active_buffer).map(|st| {
+                let cur_line = self
+                    .active()
+                    .cursor_line_col(self.active().cursors.primary().head)
+                    .0;
+                let count = st.sections.len();
+                let noun = if count == 1 { "file" } else { "files" };
+                match st.section_at_line(cur_line) {
+                    Some(sec) => format!("Linked ({count} {noun}) › {}", sec.display_path),
+                    None => format!("Linked ({count} {noun})"),
                 }
             }),
             _ => None,
@@ -369,6 +386,7 @@ impl Editor {
             hide_cmdline: self.config.hide_cmdline,
             lualine: self.config.lualine.to_options(),
             quickfix: None,
+            linked: None,
             oil_new_lines: None,
         };
 
@@ -400,6 +418,13 @@ impl Editor {
                     self.quickfix
                         .viewport_data(max_fn_w, self.config.quickfix.vert_border_char()),
                 )
+            } else {
+                None
+            };
+            opts.linked = if matches!(buf.kind, BufferKind::Linked) {
+                self.linked_views
+                    .get(&buf_id)
+                    .map(LinkedBufferState::viewport_data)
             } else {
                 None
             };
@@ -438,6 +463,13 @@ impl Editor {
         for sep in &separators {
             render_split_separator(surface, sep.x, sep.y, sep.len, sep.vertical, &self.theme);
         }
+        opts.linked = if matches!(self.active().kind, BufferKind::Linked) {
+            self.linked_views
+                .get(&self.active_buffer)
+                .map(LinkedBufferState::viewport_data)
+        } else {
+            None
+        };
         render_statusline_and_cmdline(surface, self.active(), &self.theme, &opts);
 
         if let Some(overlay) = &self.overlay {

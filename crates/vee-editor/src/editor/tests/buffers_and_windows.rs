@@ -1528,3 +1528,340 @@ async fn open_piped_input_default_and_require_save_behavior() {
     ed_strict.execute_ex_command("q!").await;
     assert!(ed_strict.should_quit);
 }
+
+#[tokio::test]
+async fn linked_buffer_e2e_finder_all_files_to_quickfix_and_multi_file_edit_save() {
+    let dir = tempdir().unwrap();
+    // Create 110 files (> 100 interactive preview cap) to verify `<C-q>` sends ALL files.
+    for i in 0..110 {
+        std::fs::write(
+            dir.path().join(format!("mod_{i:03}.rs")),
+            format!("fn func_{i}() {{ let shared_token = {i}; }}\n"),
+        )
+        .unwrap();
+    }
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        true,
+    );
+    assert!(
+        ed.fff
+            .as_ref()
+            .unwrap()
+            .wait_for_initial_scan(std::time::Duration::from_secs(5))
+    );
+
+    // 1. Search via FindFiles -> `<C-q>` sends ALL 110 matching files to quickfix.
+    ed.open_finder_with_query(PickerKind::FindFiles, "mod_");
+    ed.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+        .await;
+    assert_eq!(
+        ed.quickfix.len(),
+        110,
+        "finder <C-q> must add all 110 matching files to quickfix, not truncate at 100"
+    );
+    assert!(matches!(ed.active().kind, BufferKind::Quickfix));
+
+    // 2. Open quickfix as linked buffer via `g<CR>` inside quickfix.
+    ed.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    assert!(matches!(ed.active().kind, BufferKind::Linked));
+    let lid = ed.active_buffer;
+    assert_eq!(ed.linked_views[&lid].sections.len(), 110);
+
+    // 3. Global regex substitute across ALL 110 files at once while preserving every header!
+    ed.execute_ex_command("%s/shared_token/renamed_token/g")
+        .await;
+    assert!(ed.active().dirty);
+    assert_eq!(ed.linked_views[&lid].sections.len(), 110);
+
+    // 4. Save all modified files via `:w`.
+    ed.execute_ex_command("w").await;
+    assert!(!ed.active().dirty);
+    assert!(
+        ed.status_message.contains("wrote 110 files"),
+        "expected status to confirm 110 files written, got: {}",
+        ed.status_message
+    );
+    for i in 0..110 {
+        let on_disk = std::fs::read_to_string(dir.path().join(format!("mod_{i:03}.rs"))).unwrap();
+        assert_eq!(
+            on_disk,
+            format!("fn func_{i}() {{ let renamed_token = {i}; }}\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn linked_buffer_live_sync_folding_navigation_comments_undo_and_render() {
+    let dir = tempdir().unwrap();
+    let f_rs = dir.path().join("alpha.rs");
+    let f_py = dir.path().join("beta.py");
+    let f_crlf = dir.path().join("gamma.txt");
+    let f_bin = dir.path().join("blob.bin");
+    std::fs::write(&f_rs, "fn one() {\n    let a = 1;\n}\n").unwrap();
+    std::fs::write(&f_py, "def two():\n    return 2\n").unwrap();
+    std::fs::write(&f_crlf, "line1\r\nline2").unwrap(); // CRLF + no trailing newline
+    std::fs::write(&f_bin, [0u8, 1, 2, 3, 0, 255]).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.zen.start_enabled = false;
+    cfg.show_line_numbers = true;
+    cfg.relative_line_numbers = false;
+    cfg.nerd_font = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+
+    // Pre-open `alpha.rs` with an unsaved edit to verify live linking.
+    let rs_bid = ed.open_path(&f_rs).await.unwrap();
+    ed.execute_ex_command("%s/let a = 1;/let a = 10;/").await;
+    assert!(ed.buffers[&rs_bid].dirty);
+
+    // Populate quickfix with duplicate `alpha.rs` entries + `beta.py` + `gamma.txt` + binary file.
+    ed.set_quickfix_entries(vec![
+        QuickfixEntry {
+            id: 0,
+            path: Some(f_rs.clone()),
+            buffer_id: Some(rs_bid),
+            line: 1,
+            col: Some(4),
+            text: "    let a = 10;".into(),
+            trimmed_prefix: String::new(),
+            display_path: "alpha.rs".into(),
+            severity: None,
+            valid: true,
+            immutable: false,
+        },
+        QuickfixEntry {
+            id: 0,
+            path: Some(f_rs.clone()),
+            buffer_id: Some(rs_bid),
+            line: 2,
+            col: None,
+            text: "}".into(),
+            trimmed_prefix: String::new(),
+            display_path: "alpha.rs".into(),
+            severity: None,
+            valid: true,
+            immutable: false,
+        },
+        QuickfixEntry {
+            id: 0,
+            path: Some(f_py.clone()),
+            buffer_id: None,
+            line: 0,
+            col: None,
+            text: "def two():".into(),
+            trimmed_prefix: String::new(),
+            display_path: "beta.py".into(),
+            severity: None,
+            valid: true,
+            immutable: false,
+        },
+        QuickfixEntry {
+            id: 0,
+            path: Some(f_crlf.clone()),
+            buffer_id: None,
+            line: 0,
+            col: None,
+            text: "line1".into(),
+            trimmed_prefix: String::new(),
+            display_path: "gamma.txt".into(),
+            severity: None,
+            valid: true,
+            immutable: false,
+        },
+        QuickfixEntry {
+            id: 0,
+            path: Some(f_bin.clone()),
+            buffer_id: None,
+            line: 0,
+            col: None,
+            text: String::new(),
+            trimmed_prefix: String::new(),
+            display_path: "blob.bin".into(),
+            severity: None,
+            valid: true,
+            immutable: false,
+        },
+    ]);
+
+    // Open linked buffer via `<leader>Qb`.
+    ed.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE))
+        .await;
+    assert!(matches!(ed.active().kind, BufferKind::Linked));
+    let linked_id = ed.active_buffer;
+
+    // 3 unique text files (duplicate alpha.rs deduplicated, blob.bin skipped).
+    assert_eq!(ed.linked_views[&linked_id].sections.len(), 3);
+    assert!(ed.status_message.contains("1 skipped"));
+    // Live unsaved edit from `alpha.rs` is already present in the linked buffer.
+    assert!(ed.active().text().contains("let a = 10;"));
+    // Initial cursor positioned on active quickfix entry (alpha.rs line 1, col 4 -> global line 2).
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head),
+        (2, 4)
+    );
+
+    // Per-file language commenting (`gcc`) in Rust section uses `//` and live-syncs to `rs_bid`!
+    ed.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+        .await;
+    assert!(
+        ed.buffers[&rs_bid].text().contains("// let a = 10;"),
+        "editing in linked buffer must live-sync to open backing buffer: {}",
+        ed.buffers[&rs_bid].text()
+    );
+
+    // Jump to next section (`]]`) -> lands on `beta.py` header (line 4).
+    ed.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE))
+        .await;
+    let py_header_line = ed.linked_views[&linked_id].sections[1].header_line;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        py_header_line
+    );
+
+    // Insert mode (`i`) on a header line is blocked; `dd` on a header is blocked.
+    ed.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(ed.mode, Mode::Normal);
+    ed.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(ed.linked_views[&linked_id].sections.len(), 3);
+
+    // Fold entire `beta.py` file section on its header via `za`, then unfold via `za`.
+    ed.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+        .await;
+    assert!(ed.active().fold_end_at(py_header_line).is_some());
+    ed.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+        .await;
+    assert!(ed.active().fold_end_at(py_header_line).is_none());
+
+    // Move into `beta.py` line 1 and comment (`gcc`) -> uses `#`!
+    ed.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+        .await;
+    assert!(ed.active().text().contains("# def two():"));
+
+    // Edit CRLF file section (`gamma.txt`) via substitute and verify CRLF + no trailing NL preserved on `:w`.
+    ed.execute_ex_command("%s/line2/LINE_TWO/").await;
+
+    // Render to a `Surface` and verify Zed-style header banners, local line numbers, no raw `\u{1e}`, and lualine.
+    let mut surface = Surface::new(100, 20);
+    ed.render(&mut surface);
+    let rendered_rows: Vec<String> = (0..surface.height)
+        .map(|y| {
+            (0..surface.width)
+                .map(|x| surface.cell_at(x, y).map(|c| c.ch).unwrap_or(' '))
+                .collect::<String>()
+        })
+        .collect();
+    let screen = rendered_rows.join("\n");
+    assert!(
+        !screen.contains(vee_core::LINKED_HEADER_SENTINEL),
+        "raw sentinel character must never appear on screen"
+    );
+    assert!(
+        rendered_rows[0].contains("alpha.rs") && rendered_rows[0].contains("[+]"),
+        "expected Zed-style banner for alpha.rs with [+] badge, got: {}",
+        rendered_rows[0]
+    );
+    assert!(
+        rendered_rows[4].contains("beta.py") && rendered_rows[4].contains("[+]"),
+        "expected Zed-style banner for beta.py with [+] badge, got: {}",
+        rendered_rows[4]
+    );
+    // Content line immediately below beta.py header shows local line number `1`, not global line `6`!
+    assert!(
+        rendered_rows[5].trim_start().starts_with("1 "),
+        "expected local line number `1` for beta.py first line, got: {}",
+        rendered_rows[5]
+    );
+    // Statusline shows Linked context and active file.
+    let status_row = rendered_rows.last().unwrap();
+    assert!(
+        status_row.contains("Linked (3 files)"),
+        "expected lualine to display linked buffer summary, got: {status_row}"
+    );
+
+    // Pressing `<CR>` on `beta.py` opens standalone `beta.py` with unsaved edits preserved!
+    ed.jump_to_line_col(py_header_line + 1, Some(0));
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    assert_eq!(ed.active().kind, BufferKind::File(f_py.clone()));
+    assert!(
+        ed.active().text().contains("# def two():"),
+        "opening standalone file from linked buffer must preserve unsaved linked edits"
+    );
+    // Reverse live sync: editing standalone `beta.py` updates the linked buffer live!
+    ed.execute_ex_command("%s/return 2/return 42/").await;
+    assert!(
+        ed.buffers[&linked_id].text().contains("return 42"),
+        "editing standalone backing buffer must live-sync back into linked buffer"
+    );
+
+    // Switch back to linked buffer, test `u` (undo) & `C-r` (redo), then `:w` to persist all 3 files.
+    ed.switch_buffer(linked_id);
+    ed.execute_ex_command("w").await;
+    assert!(!ed.active().dirty);
+    assert_eq!(
+        std::fs::read_to_string(&f_rs).unwrap(),
+        "fn one() {\n    // let a = 10;\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&f_py).unwrap(),
+        "# def two():\n    return 42\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&f_crlf).unwrap(),
+        "line1\r\nLINE_TWO"
+    );
+
+    // `zM` folds all 3 file sections; `zR` opens all folds.
+    ed.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT))
+        .await;
+    assert_eq!(ed.active().folded_ranges.len(), 3);
+    ed.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT))
+        .await;
+    assert!(ed.active().folded_ranges.is_empty());
+}

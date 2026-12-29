@@ -10,7 +10,7 @@ pub mod undotree;
 
 pub use buffer::{
     Buffer, BufferId, BufferKind, BufferTraits, Diagnostic, DiagnosticSeverity, GitSignKind,
-    HighlightSpan, SpecialBufferType,
+    HighlightSpan, LINKED_HEADER_SENTINEL, SpecialBufferType, parse_linked_header_line,
 };
 pub use language::{
     TREESITTER_LANGUAGES, comment_tokens_for_language, detect_language_from_path,

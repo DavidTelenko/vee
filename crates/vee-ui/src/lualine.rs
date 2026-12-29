@@ -335,6 +335,10 @@ fn build_component(
                     .relative_path
                     .clone()
                     .unwrap_or_else(|| format!("oil://{}", dir.display())),
+                BufferKind::Linked => opts
+                    .relative_path
+                    .clone()
+                    .unwrap_or_else(|| buf.kind.display_name()),
                 _ => buf.kind.display_name(),
             };
 
@@ -350,6 +354,18 @@ fn build_component(
                     | BufferKind::GitGrep { .. } => icons::GIT_ICON,
                     BufferKind::File(p) | BufferKind::Image(p) => {
                         icons::file_icon(&p.to_string_lossy())
+                    }
+                    BufferKind::Linked => {
+                        let icon_path = opts
+                            .linked
+                            .as_ref()
+                            .and_then(|ld| {
+                                ld.section_for_line(line)
+                                    .and_then(|(_, sid)| ld.headers.get(&sid))
+                            })
+                            .map(|h| h.display_path.as_str())
+                            .unwrap_or(raw_name.as_str());
+                        icons::file_icon(icon_path)
                     }
                     _ => icons::file_icon(&raw_name),
                 };
@@ -494,8 +510,13 @@ fn build_component(
             out
         }
         "location" => {
+            let display_line = opts
+                .linked
+                .as_ref()
+                .and_then(|ld| ld.local_line_1based(line))
+                .unwrap_or(line + 1);
             vec![Span {
-                text: format!(" {}:{} ", line + 1, col + 1),
+                text: format!(" {}:{} ", display_line, col + 1),
                 style: base,
             }]
         }

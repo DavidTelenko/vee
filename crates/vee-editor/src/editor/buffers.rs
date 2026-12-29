@@ -97,6 +97,17 @@ impl Editor {
         if self.quickfix_buffer == Some(id) {
             self.quickfix_buffer = None;
         }
+        self.linked_views.remove(&id);
+        if self.linked_buffer == Some(id) {
+            self.linked_buffer = None;
+        }
+        for state in self.linked_views.values_mut() {
+            for sec in &mut state.sections {
+                if sec.buffer_id == Some(id) {
+                    sec.buffer_id = None;
+                }
+            }
+        }
         self.git_status_views.remove(&id);
         self.git_hunks.remove(&id);
         self.git_base_cache.remove(&id);
@@ -768,6 +779,9 @@ impl Editor {
             };
             return true;
         }
+        if matches!(buf.kind, BufferKind::Linked) {
+            return self.reload_linked_buffer(id, force);
+        }
         let BufferKind::File(path) = buf.kind.clone() else {
             self.status_message = "Not a file buffer".into();
             return false;
@@ -799,6 +813,9 @@ impl Editor {
         self.reload_git_base_and_signs(id);
         self.highlight_cache.remove(&id);
         self.notify_lsp_did_change(id);
+        if !self.syncing_linked {
+            self.sync_open_buffer_to_linked(id);
+        }
         self.status_message = format!("Reloaded {}", path.display());
         true
     }
@@ -1317,8 +1334,12 @@ impl Editor {
             return 0;
         };
         let total = buf.line_count();
+        let is_linked = matches!(buf.kind, BufferKind::Linked);
         let mut changes = Vec::new();
         for l in 0..total {
+            if is_linked && self.is_linked_header_line(id, l) {
+                continue;
+            }
             let line_start = buf.rope.line_to_char(l);
             let slice = buf.rope.line(l);
             let mut end = slice.len_chars();
@@ -1375,6 +1396,9 @@ impl Editor {
             }
             BufferKind::Quickfix => {
                 self.save_quickfix_buffer();
+            }
+            BufferKind::Linked => {
+                self.save_linked_buffer(force);
             }
             BufferKind::Oil(_) => {
                 if self.archive_views.contains_key(&id) {
@@ -1549,6 +1573,9 @@ impl Editor {
                 self.reload_git_base_and_signs(id);
                 self.refresh_clean_oil_buffers_for_parent(&target);
                 self.notify_lsp_did_save(id, &target, &text);
+                if !self.syncing_linked {
+                    self.sync_open_buffer_to_linked(id);
+                }
                 // Non-blocking format_after_save: buffer remains 100% responsive while formatting.
                 if let Some(lang) = lang_opt
                     && self.config.format.should_format_on_save(&lang)
@@ -1564,6 +1591,7 @@ impl Editor {
     /// `:wa` / `:wall` / `:wa!`: writes all modified file-backed buffers.
     pub(crate) async fn save_all_buffers(&mut self, force: bool) -> Vec<BufferId> {
         let mut dirty_files: Vec<(BufferId, PathBuf)> = Vec::new();
+        let mut dirty_linked: Vec<BufferId> = Vec::new();
         let mut unnamed_dirty = 0usize;
         for &bid in &self.buffer_order {
             let Some(buf) = self.buffers.get(&bid) else {
@@ -1574,12 +1602,14 @@ impl Editor {
             }
             match &buf.kind {
                 BufferKind::File(path) => dirty_files.push((bid, path.clone())),
+                BufferKind::Linked => dirty_linked.push(bid),
                 BufferKind::Scratch(_) => unnamed_dirty += 1,
                 _ => {}
             }
         }
 
         let mut written_ids = Vec::new();
+        let mut linked_written_files = 0usize;
         let mut conflicts = 0usize;
         let mut errors: Vec<String> = Vec::new();
 
@@ -1592,15 +1622,35 @@ impl Editor {
                 }
             }
         }
+        for lid in dirty_linked {
+            let (lw, lc, lerrs) = self.save_linked_buffer_by_id(lid, force);
+            linked_written_files += lw;
+            conflicts += lc;
+            errors.extend(lerrs);
+            if lw > 0 {
+                written_ids.push(lid);
+            }
+        }
 
+        let total_written = written_ids.len()
+            + linked_written_files.saturating_sub(
+                written_ids
+                    .iter()
+                    .filter(|id| {
+                        self.buffers
+                            .get(id)
+                            .is_some_and(|b| matches!(b.kind, BufferKind::Linked))
+                    })
+                    .count(),
+            );
         let mut parts = Vec::new();
-        if !written_ids.is_empty() {
-            let noun = if written_ids.len() == 1 {
+        if total_written > 0 {
+            let noun = if total_written == 1 {
                 "buffer"
             } else {
                 "buffers"
             };
-            parts.push(format!("Wrote {} {noun}", written_ids.len()));
+            parts.push(format!("Wrote {total_written} {noun}"));
         }
         if conflicts > 0 {
             parts.push(format!("{conflicts} skipped (modified on disk, use :wa!)"));
@@ -1805,6 +1855,8 @@ impl Editor {
         self.buffer_order.clear();
         self.oil_views.clear();
         self.oil_cache.clear();
+        self.linked_views.clear();
+        self.linked_buffer = None;
         self.git_status_views.clear();
         for (_, tx) in self.git_editor_sessions.drain() {
             let _ = tx.send(1);

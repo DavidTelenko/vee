@@ -782,10 +782,16 @@ impl Editor {
                     "import" => {
                         self.import_quickfix((!sub_arg.is_empty()).then_some(sub_arg));
                     }
+                    "link" | "linked" => {
+                        self.open_quickfix_as_linked();
+                    }
                     other => {
                         self.status_message = format!("Unknown quickfix subcommand: {other}");
                     }
                 }
+            }
+            "linked" => {
+                self.open_quickfix_as_linked();
             }
             "cn" => {
                 self.quickfix_step(true).await;
@@ -1380,7 +1386,7 @@ impl Editor {
             return;
         }
 
-        let matches = match motion::search_rope(
+        let mut matches = match motion::search_rope(
             &self.active().rope,
             &self.cmd_input,
             self.search_options(),
@@ -1393,6 +1399,16 @@ impl Editor {
                 return;
             }
         };
+        if matches!(self.active().kind, BufferKind::Linked) {
+            let active_id = self.active_buffer;
+            matches.retain(|&(s, _)| {
+                let l = self
+                    .active()
+                    .rope
+                    .char_to_line(s.min(self.active().rope.len_chars()));
+                !self.is_linked_header_line(active_id, l)
+            });
+        }
         let origin_pos = self
             .search_origin
             .as_ref()
@@ -1457,7 +1473,7 @@ impl Editor {
             return;
         }
         self.record_current_jump();
-        let matches = match motion::search_rope(
+        let mut matches = match motion::search_rope(
             &self.active().rope,
             &self.last_search,
             self.search_options(),
@@ -1468,6 +1484,16 @@ impl Editor {
                 return;
             }
         };
+        if matches!(self.active().kind, BufferKind::Linked) {
+            let active_id = self.active_buffer;
+            matches.retain(|&(s, _)| {
+                let l = self
+                    .active()
+                    .rope
+                    .char_to_line(s.min(self.active().rope.len_chars()));
+                !self.is_linked_header_line(active_id, l)
+            });
+        }
         if matches.is_empty() {
             self.status_message = format!("Pattern not found: {}", self.last_search);
             return;

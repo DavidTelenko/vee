@@ -3931,6 +3931,7 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
         "Quickfix list commands (open, close, next, prev, ...)",
     ),
     ("qf", "Quickfix list commands (shorthand)"),
+    ("linked", "Open quickfix files in a linked multibuffer"),
     ("trim", "Trim trailing whitespace"),
     ("sort", "Sort lines (:sort[!] [i][n][u])"),
     ("git", "Open Fugitive status or run git command"),
@@ -4044,6 +4045,7 @@ const QUICKFIX_SUBCOMMANDS: &[(&str, &str)] = &[
     ("clear", "Clear quickfix list"),
     ("export", "Export quickfix list to file"),
     ("import", "Import quickfix list from file"),
+    ("link", "Open quickfix files in a linked multibuffer"),
 ];
 
 const CONFIG_SUBCOMMANDS: &[(&str, &str)] = &[("reload", "Reload config.toml and keymaps")];

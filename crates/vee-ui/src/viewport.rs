@@ -420,6 +420,45 @@ pub struct QuickfixGutterRow {
     pub valid: bool,
 }
 
+/// Metadata for a single file header banner inside a `BufferKind::Linked` multibuffer.
+#[derive(Debug, Clone)]
+pub struct LinkedHeaderRow {
+    pub id: usize,
+    pub display_path: String,
+    pub line_count: usize,
+    pub dirty: bool,
+    pub readonly: bool,
+}
+
+/// Precomputed section layout passed to `render_buffer_in_rect` for `BufferKind::Linked`.
+#[derive(Debug, Clone, Default)]
+pub struct LinkedViewportData {
+    /// Map from section ID (`\u{1e}<id>`) to header banner metadata.
+    pub headers: HashMap<usize, LinkedHeaderRow>,
+    /// Sorted `(header_line, section_id)` pairs for O(log S) section & local-line lookup.
+    pub section_starts: Vec<(usize, usize)>,
+}
+
+impl LinkedViewportData {
+    /// Returns `(header_line, section_id)` for the section containing `line_idx`, if any.
+    pub fn section_for_line(&self, line_idx: usize) -> Option<(usize, usize)> {
+        let pos = self
+            .section_starts
+            .partition_point(|&(hl, _)| hl <= line_idx);
+        pos.checked_sub(1).map(|i| self.section_starts[i])
+    }
+
+    /// Returns the 1-based local line number for a content line (or `None` on a header line).
+    pub fn local_line_1based(&self, line_idx: usize) -> Option<usize> {
+        let (header_line, _) = self.section_for_line(line_idx)?;
+        if line_idx == header_line {
+            None
+        } else {
+            Some(line_idx - header_line)
+        }
+    }
+}
+
 /// Precomputed quickfix gutter layout passed to `render_buffer_in_rect`.
 #[derive(Debug, Clone)]
 pub struct QuickfixViewportData {
@@ -529,6 +568,8 @@ pub struct ViewportOptions {
     pub lualine: LualineOptions,
     /// Optional gutter metadata when rendering a `BufferKind::Quickfix` buffer.
     pub quickfix: Option<QuickfixViewportData>,
+    /// Optional section header & local-line metadata when rendering a `BufferKind::Linked` buffer.
+    pub linked: Option<LinkedViewportData>,
     /// Optional 0-based line indices of unsaved oil entries (brand-new, copied, moved, or renamed).
     pub oil_new_lines: Option<std::collections::HashSet<usize>>,
 }
@@ -559,6 +600,7 @@ impl Default for ViewportOptions {
             hide_cmdline: false,
             lualine: LualineOptions::default(),
             quickfix: None,
+            linked: None,
             oil_new_lines: None,
         }
     }
@@ -749,11 +791,20 @@ pub fn render_buffer_in_rect(
 
     let is_oil = matches!(buf.kind, BufferKind::Oil(_));
     let is_qf = matches!(buf.kind, BufferKind::Quickfix);
+    let is_linked = matches!(buf.kind, BufferKind::Linked);
     let is_image = matches!(buf.kind, BufferKind::Image(_));
     if is_image && buf.rope.len_bytes() == 0 {
         return None;
     }
     let qf_data = if is_qf { opts.quickfix.as_ref() } else { None };
+    let linked_data = if is_linked {
+        opts.linked.as_ref()
+    } else {
+        None
+    };
+    let active_linked_section_id = linked_data
+        .and_then(|ld| ld.section_for_line(primary_line))
+        .map(|(_, sid)| sid);
     let show_signcolumn = opts.show_signcolumn && !is_qf && !is_image;
     let show_line_numbers = if is_qf {
         true
@@ -813,7 +864,10 @@ pub fn render_buffer_in_rect(
     let mut hop_idx = 0usize;
     let mut resolved_hops: Vec<(u16, u16, &HopHint)> = Vec::with_capacity(sorted_hops.len());
     let show_indent_guides = opts.indent_guides.enabled
-        && matches!(buf.kind, BufferKind::File(_) | BufferKind::Scratch(_));
+        && matches!(
+            buf.kind,
+            BufferKind::File(_) | BufferKind::Scratch(_) | BufferKind::Linked
+        );
     let indent_sw = opts.indent_guides.indent_width.max(1);
     let active_scope: Option<IndentScope> = if show_indent_guides
         && opts.indent_guides.scope_enabled
@@ -849,6 +903,114 @@ pub fn render_buffer_in_rect(
         let line_start_char = buf.rope.line_to_char(line_idx);
         let line_start_byte = buf.rope.line_to_byte(line_idx);
         let line_slice = buf.rope.line(line_idx);
+
+        // Linked multibuffer Zed-style file header banner row
+        if let Some(ld) = linked_data {
+            let line_cow: Cow<'_, str> = match line_slice.as_str() {
+                Some(s) => Cow::Borrowed(s),
+                None => Cow::Owned(line_slice.to_string()),
+            };
+            if let Some(sec_id) = vee_core::parse_linked_header_line(&line_cow) {
+                let line_end_char = line_start_char + line_slice.len_chars();
+                let mut has_primary = false;
+                if is_focused {
+                    while cursor_idx < cursors.len() && cursors[cursor_idx].head < line_start_char {
+                        cursor_idx += 1;
+                    }
+                    let mut scan = cursor_idx;
+                    while scan < cursors.len() && cursors[scan].head < line_end_char {
+                        if scan == primary_idx {
+                            has_primary = true;
+                        }
+                        scan += 1;
+                    }
+                }
+                let is_folded = buf.fold_end_at(line_idx).is_some();
+                let is_active_sec = active_linked_section_id == Some(sec_id);
+                let header_style = if is_active_sec {
+                    theme.linked_header_active
+                } else {
+                    theme.linked_header
+                };
+                let rule_style = theme.linked_header_rule;
+                for x in ox..max_x {
+                    surface.set(x, y, '─', rule_style);
+                }
+                let mut hx = ox;
+                let chevron = if is_folded { "▶" } else { "▼" };
+                let lead = format!("── {chevron} ");
+                surface.put_str(hx, y, &lead, rule_style, max_x);
+                hx = (hx + UnicodeWidthStr::width(lead.as_str()) as u16).min(max_x);
+
+                if let Some(hdr) = ld.headers.get(&sec_id) {
+                    if opts.nerd_font && hx + 2 <= max_x {
+                        let dev = icons::file_icon(&hdr.display_path);
+                        let icon_st = Style {
+                            fg: dev.color,
+                            bg: header_style.bg,
+                            bold: false,
+                            ..Style::default()
+                        };
+                        surface.set(hx, y, dev.glyph, icon_st);
+                        hx += 1;
+                        if hx < max_x {
+                            surface.set(hx, y, ' ', header_style);
+                            hx += 1;
+                        }
+                    }
+                    let name_text = format!("{} ", hdr.display_path);
+                    surface.put_str(hx, y, &name_text, header_style, max_x);
+                    hx = (hx + UnicodeWidthStr::width(name_text.as_str()) as u16).min(max_x);
+
+                    if hdr.dirty && hx < max_x {
+                        let badge = "[+] ";
+                        let badge_st = Style {
+                            fg: theme.git_change.fg,
+                            bg: header_style.bg,
+                            bold: true,
+                            ..Style::default()
+                        };
+                        surface.put_str(hx, y, badge, badge_st, max_x);
+                        hx = (hx + badge.len() as u16).min(max_x);
+                    }
+                    if hdr.readonly && hx < max_x {
+                        let badge = "[RO] ";
+                        let badge_st = Style {
+                            fg: theme.diag_warn.fg,
+                            bg: header_style.bg,
+                            bold: true,
+                            ..Style::default()
+                        };
+                        surface.put_str(hx, y, badge, badge_st, max_x);
+                        hx = (hx + badge.len() as u16).min(max_x);
+                    }
+
+                    let noun = if hdr.line_count == 1 { "line" } else { "lines" };
+                    let right_label = if is_folded {
+                        format!(" {} {noun} folded ──", hdr.line_count)
+                    } else {
+                        format!(" {} {noun} ──", hdr.line_count)
+                    };
+                    let right_w = UnicodeWidthStr::width(right_label.as_str()) as u16;
+                    if hx + right_w < max_x {
+                        let rx = max_x - right_w;
+                        surface.put_str(rx, y, &right_label, rule_style, max_x);
+                    }
+                }
+
+                if is_focused && has_primary && ox + 3 < max_x {
+                    let cx = ox + 3;
+                    let ch = if is_folded { '▶' } else { '▼' };
+                    surface.set(cx, y, ch, theme.cursor_primary);
+                    primary_screen_pos = Some((cx, y));
+                }
+
+                screen_row += 1;
+                line_idx += 1;
+                continue;
+            }
+        }
+
         let text_w = w.saturating_sub(gutter_w) as usize;
         let wrap_breaks = if wrap && text_w > 0 {
             vee_core::motion::wrap_line_row_starts(line_slice, text_w)
@@ -928,6 +1090,8 @@ pub fn render_buffer_in_rect(
         if skip_rows == 0 && show_line_numbers && sign_w < w {
             let num = if !is_qf && opts.relative_line_numbers && line_idx != primary_line {
                 line_idx.abs_diff(primary_line)
+            } else if let Some(local) = linked_data.and_then(|ld| ld.local_line_1based(line_idx)) {
+                local
             } else {
                 line_idx + 1
             };

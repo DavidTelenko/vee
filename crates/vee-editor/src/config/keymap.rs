@@ -655,6 +655,10 @@ pub enum KeyAction {
     QuickfixSelect,
     QuickfixExport,
     QuickfixImport,
+    QuickfixOpenLinked,
+    LinkedOpenFile,
+    LinkedNextSection,
+    LinkedPrevSection,
     FinderSendToQuickfix,
     ToggleZenMode,
     CloseAllBuffers,
@@ -964,6 +968,10 @@ impl KeyAction {
             "quickfix_select" => Self::QuickfixSelect,
             "quickfix_export" | "qexport" => Self::QuickfixExport,
             "quickfix_import" | "qimport" => Self::QuickfixImport,
+            "quickfix_open_linked" | "quickfix_link" => Self::QuickfixOpenLinked,
+            "linked_open_file" => Self::LinkedOpenFile,
+            "linked_next_section" => Self::LinkedNextSection,
+            "linked_prev_section" => Self::LinkedPrevSection,
             "finder_send_to_quickfix" => Self::FinderSendToQuickfix,
             "toggle_zen_mode" | "zen_mode" => Self::ToggleZenMode,
             "close_all_buffers" => Self::CloseAllBuffers,
@@ -1297,6 +1305,10 @@ impl KeyAction {
             Self::QuickfixSelect => "Jump to quickfix item".into(),
             Self::QuickfixExport => "Export quickfix list".into(),
             Self::QuickfixImport => "Import quickfix list".into(),
+            Self::QuickfixOpenLinked => "Open quickfix as linked buffer".into(),
+            Self::LinkedOpenFile => "Open linked file at cursor".into(),
+            Self::LinkedNextSection => "Next linked file".into(),
+            Self::LinkedPrevSection => "Previous linked file".into(),
             Self::FinderSendToQuickfix => "Send finder results to quickfix".into(),
             Self::ToggleZenMode => "Zen mode".into(),
             Self::CloseAllBuffers => "Close all buffers".into(),
@@ -1692,6 +1704,7 @@ pub struct KeysConfig {
     pub image: toml::Table,
     pub undotree: toml::Table,
     pub quickfix: toml::Table,
+    pub linked: toml::Table,
     pub git_output: toml::Table,
     pub fugitive_common: toml::Table,
     pub fugitive: toml::Table,
@@ -1715,6 +1728,7 @@ pub struct Keymaps {
     pub image: KeyTrie,
     pub undotree: KeyTrie,
     pub quickfix: KeyTrie,
+    pub linked: KeyTrie,
     pub git_output: KeyTrie,
     pub fugitive_common: KeyTrie,
     pub fugitive: KeyTrie,
@@ -1739,6 +1753,7 @@ impl KeysConfig {
         km.image.load_toml_table(&self.image, leader);
         km.undotree.load_toml_table(&self.undotree, leader);
         km.quickfix.load_toml_table(&self.quickfix, leader);
+        km.linked.load_toml_table(&self.linked, leader);
         km.git_output.load_toml_table(&self.git_output, leader);
         km.fugitive_common
             .load_toml_table(&self.fugitive_common, leader);
@@ -1768,7 +1783,7 @@ impl KeysConfig {
     }
 
     /// Returns all non-empty mode/buffer tables with their section name for validation.
-    pub fn all_sections(&self) -> [(&'static str, &toml::Table); 18] {
+    pub fn all_sections(&self) -> [(&'static str, &toml::Table); 19] {
         [
             ("normal", &self.normal),
             ("insert", &self.insert),
@@ -1777,6 +1792,7 @@ impl KeysConfig {
             ("image", &self.image),
             ("undotree", &self.undotree),
             ("quickfix", &self.quickfix),
+            ("linked", &self.linked),
             ("git_output", &self.git_output),
             ("fugitive_common", &self.fugitive_common),
             ("fugitive", &self.fugitive),

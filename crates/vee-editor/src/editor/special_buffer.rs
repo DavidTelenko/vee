@@ -194,6 +194,13 @@ impl SpecialBufferRegistry {
             visual: KeyTrie::default(),
             bypass_oil_multicursor_hl: false,
         }));
+        reg.register(Box::new(ConfiguredSpecialBuffer {
+            ty: SpecialBufferType::Linked,
+            traits: BufferKind::Linked.traits(),
+            normal: defaults.linked.clone(),
+            visual: KeyTrie::default(),
+            bypass_oil_multicursor_hl: false,
+        }));
         reg
     }
 

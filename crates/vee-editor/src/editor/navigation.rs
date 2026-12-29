@@ -146,12 +146,57 @@ impl Editor {
     }
 
     pub(crate) fn close_fold_at_cursor(&mut self) {
-        let is_md = self.active_is_markdown();
-        let tab_size = self.config.tab_size.max(1);
+        let active_id = self.active_buffer;
         let line = self
             .active()
             .cursor_line_col(self.active().cursors.primary().head)
             .0;
+
+        if matches!(self.active().kind, BufferKind::Linked)
+            && let Some(sec) = self
+                .linked_views
+                .get(&active_id)
+                .and_then(|st| st.section_at_line(line))
+                .cloned()
+        {
+            if line == sec.header_line {
+                let end = sec.end_line();
+                if end > sec.header_line {
+                    let buf = self.active_mut();
+                    buf.add_fold(sec.header_line, end);
+                    let pos = motion::line_start_char(&buf.rope, sec.header_line);
+                    buf.cursors.primary_mut().head = pos;
+                    buf.cursors.primary_mut().anchor = pos;
+                    buf.cursors.primary_mut().sticky_col = None;
+                }
+                return;
+            }
+            let is_md = sec
+                .language
+                .as_deref()
+                .is_some_and(|l| matches!(l, "markdown" | "md"));
+            let tab_size = self.config.tab_size.max(1);
+            let Some((start, end)) =
+                motion::compute_fold_range(&self.active().rope, line, is_md, tab_size)
+            else {
+                return;
+            };
+            let clamped_start = start.max(sec.content_start_line());
+            let clamped_end = end.min(sec.end_line());
+            if clamped_end <= clamped_start {
+                return;
+            }
+            let buf = self.active_mut();
+            buf.add_fold(clamped_start, clamped_end);
+            let pos = motion::line_first_non_blank(&buf.rope, clamped_start);
+            buf.cursors.primary_mut().head = pos;
+            buf.cursors.primary_mut().anchor = pos;
+            buf.cursors.primary_mut().sticky_col = None;
+            return;
+        }
+
+        let is_md = self.active_is_markdown();
+        let tab_size = self.config.tab_size.max(1);
         let Some((start, end)) =
             motion::compute_fold_range(&self.active().rope, line, is_md, tab_size)
         else {
@@ -175,6 +220,32 @@ impl Editor {
     }
 
     pub(crate) fn close_all_folds(&mut self) {
+        let active_id = self.active_buffer;
+        if matches!(self.active().kind, BufferKind::Linked)
+            && let Some(folds) = self.linked_views.get(&active_id).map(|st| {
+                st.sections
+                    .iter()
+                    .filter_map(|s| {
+                        let end = s.end_line();
+                        (end > s.header_line).then_some((s.header_line, end))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        {
+            let buf = self.active_mut();
+            buf.clear_folds();
+            for (s, e) in folds {
+                buf.add_fold(s, e);
+            }
+            let line = buf.cursor_line_col(buf.cursors.primary().head).0;
+            if let Some((s, _)) = buf.fold_containing(line) {
+                let pos = motion::line_start_char(&buf.rope, s);
+                buf.cursors.primary_mut().head = pos;
+                buf.cursors.primary_mut().anchor = pos;
+                buf.cursors.primary_mut().sticky_col = None;
+            }
+            return;
+        }
         let is_md = self.active_is_markdown();
         let tab_size = self.config.tab_size.max(1);
         let folds = motion::compute_top_level_folds(&self.active().rope, is_md, tab_size);

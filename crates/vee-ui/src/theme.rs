@@ -200,6 +200,9 @@ pub struct Theme {
     pub quickfix_border: Style,
     pub quickfix_linenr: Style,
     pub quickfix_invalid: Style,
+    pub linked_header: Style,
+    pub linked_header_active: Style,
+    pub linked_header_rule: Style,
     pub scopes: HashMap<String, Style>,
 }
 
@@ -735,6 +738,37 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let quickfix_invalid =
         resolve_on_normal(&["ui.quickfix.invalid", "ui.hidden", "comment"], hidden);
 
+    let linked_bg = match float_bg.bg {
+        Color::Reset => statusline.bg,
+        bg => bg,
+    };
+    let linked_header = resolve_on_normal(
+        &["ui.linked.header"],
+        Style {
+            fg: quickfix_filename.fg,
+            bg: linked_bg,
+            bold: true,
+            ..Style::default()
+        },
+    );
+    let linked_header_active = resolve_on_normal(
+        &["ui.linked.header.active"],
+        Style {
+            fg: quickfix_filename_active.fg,
+            bg: linked_bg,
+            bold: true,
+            ..Style::default()
+        },
+    );
+    let linked_header_rule = resolve_on_normal(
+        &["ui.linked.rule"],
+        Style {
+            fg: line_nr.fg,
+            bg: linked_bg,
+            ..Style::default()
+        },
+    );
+
     // Populate syntax scopes
     let mut scopes = HashMap::new();
     for (k, ps) in entries {
@@ -792,6 +826,9 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         quickfix_border,
         quickfix_linenr,
         quickfix_invalid,
+        linked_header,
+        linked_header_active,
+        linked_header_rule,
         scopes,
     }
 }

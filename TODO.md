@@ -60,3 +60,4 @@
 ### Editor
 
 - [ ] fix(editor): ensure no virtual text bleeds into real buffer values, I got some weird bug once when the text of an error ended up in the file itself. grill-me
+- [ ] fix(editor): ensure the history of the buffer never gets mangled.

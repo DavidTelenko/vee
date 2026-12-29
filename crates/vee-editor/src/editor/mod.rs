@@ -43,6 +43,9 @@ pub(crate) use crate::features::git::runner::{
     is_auto_close_subcommand, spawn_git_job,
 };
 pub(crate) use crate::features::grapple::{GrappleStore, GrappleTag, resolve_scope};
+pub(crate) use crate::features::linked::{
+    LinkedBufferState, sanitize_linked_transaction, strip_linked_header_lines,
+};
 pub(crate) use crate::features::quickfix::{
     QuickfixEntry, QuickfixList, QuickfixTarget, TrimWhitespaceMode, parse_concealed_id,
     shorten_display_path,
@@ -516,6 +519,9 @@ pub struct Editor {
     pub quickfix: QuickfixList,
     pub quickfix_buffer: Option<BufferId>,
     pub(crate) quickfix_syntax_states: HashMap<String, SyntaxState>,
+    pub linked_views: HashMap<BufferId, LinkedBufferState>,
+    pub linked_buffer: Option<BufferId>,
+    pub(crate) syncing_linked: bool,
     /// Blocking Vim-style choice prompt (`W12`, write conflict, ...).
     pub pending_prompt: Option<PromptKind>,
 
@@ -732,6 +738,9 @@ impl Editor {
             quickfix: QuickfixList::default(),
             quickfix_buffer: None,
             quickfix_syntax_states: HashMap::new(),
+            linked_views: HashMap::new(),
+            linked_buffer: None,
+            syncing_linked: false,
             pending_prompt: None,
             git_root,
             git_branch,
@@ -904,6 +913,29 @@ impl Editor {
         label: &str,
         assoc: Assoc,
     ) {
+        let is_linked = self
+            .buffers
+            .get(&id)
+            .is_some_and(|b| matches!(b.kind, BufferKind::Linked));
+        let tx = if is_linked && !self.syncing_linked {
+            if let (Some(buf), Some(state)) = (self.buffers.get(&id), self.linked_views.get(&id)) {
+                let (sanitized, blocked) =
+                    sanitize_linked_transaction(&buf.rope, &state.sections, tx);
+                if sanitized.is_empty() {
+                    if blocked {
+                        self.status_message =
+                            "Linked: cannot modify protected header or read-only section".into();
+                    }
+                    return;
+                }
+                sanitized
+            } else {
+                tx
+            }
+        } else {
+            tx
+        };
+
         let Some(buf) = self.buffers.get_mut(&id) else {
             return;
         };
@@ -925,12 +957,23 @@ impl Editor {
         if self
             .buffers
             .get(&id)
-            .is_some_and(|b| b.line_count() <= 2_000)
+            .is_some_and(|b| !matches!(b.kind, BufferKind::Linked) && b.line_count() <= 2_000)
         {
             self.refresh_git_signs(id);
         }
         // Notify all attached LSP clients for this buffer
         self.notify_lsp_did_change(id);
+
+        if is_linked {
+            self.sync_linked_after_edit(id);
+        } else if !self.syncing_linked
+            && self
+                .buffers
+                .get(&id)
+                .is_some_and(|b| matches!(b.kind, BufferKind::File(_) | BufferKind::Scratch(_)))
+        {
+            self.sync_open_buffer_to_linked(id);
+        }
     }
 
     fn on_mode_changed(&mut self, prev_mode: Mode, new_mode: Mode) {
@@ -988,8 +1031,19 @@ impl Editor {
             state.parse_full(&buf.rope);
         }
         self.highlight_cache.remove(&id);
+        if self
+            .buffers
+            .get(&id)
+            .is_some_and(|b| matches!(b.kind, BufferKind::Linked))
+        {
+            self.sync_linked_after_edit(id);
+            return;
+        }
         self.refresh_git_signs(id);
         self.notify_lsp_did_change(id);
+        if !self.syncing_linked {
+            self.sync_open_buffer_to_linked(id);
+        }
     }
 
     fn start_edit_recording(&mut self, first_key: KeyEvent) {

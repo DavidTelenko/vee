@@ -395,7 +395,10 @@ impl Editor {
         }
     }
 
-    pub(crate) fn register_write_yank(&mut self, reg: Option<char>, content: RegisterContent) {
+    pub(crate) fn register_write_yank(&mut self, reg: Option<char>, mut content: RegisterContent) {
+        if matches!(self.active().kind, BufferKind::Linked) {
+            content.text = strip_linked_header_lines(&content.text);
+        }
         let sync = self.should_sync_clipboard(reg);
         if sync {
             self.clipboard.set(&content.text);
@@ -404,7 +407,14 @@ impl Editor {
         self.registers.set_yank(reg, content);
     }
 
-    pub(crate) fn register_write_delete(&mut self, reg: Option<char>, content: RegisterContent) {
+    pub(crate) fn register_write_delete(
+        &mut self,
+        reg: Option<char>,
+        mut content: RegisterContent,
+    ) {
+        if matches!(self.active().kind, BufferKind::Linked) {
+            content.text = strip_linked_header_lines(&content.text);
+        }
         let sync = self.should_sync_clipboard(reg);
         if sync {
             self.clipboard.set(&content.text);

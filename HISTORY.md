@@ -99,6 +99,7 @@
 - [x] fix(editor): treat closed folds as atomic single lines for `o`, `O`, `]space`, `[space`, `dd`, `yy`, `cc`, `p`, `P`, `>>`, `<<`, `gcc`, `V` visual line selection, and operator motions, while automatically shifting/pruning `folded_ranges` on buffer transactions.
 - [x] feat(editor): implement toggle all folds (`fold_toggle_all`, bound to `zA` and `zi` in default Normal and Visual keymaps).
 - [x] fix(editor): contain rendered images strictly to vee buffers (never bleeding across tmux tabs/panes or Ghostty/Kitty tabs) via Kitty Unicode Placeholders (`U=1` + `U+10EEEE` integrated into `Surface`), PID-namespaced 24-bit image IDs, scoped per-instance `d=I` cleanup, and classic-mode `FocusLost` hiding.
+- [x] feat(editor): implement Zed-inspired linked buffers (`BufferKind::Linked`) opened from quickfix (`<leader>Qb`, `g<CR>` in quickfix, `:quickfix link` / `:qf link` / `:linked`) with exhaustive fuzzy finder-to-quickfix collection (`<C-q>`), protected full-width Zed-style file header banners, per-file local line numbers and Tree-sitter syntax highlighting, per-file folding (`za`/`zM`/`zR`), section navigation (`]]`/`[[`) and standalone file opening (`<CR>`), bidirectional live sync with open buffers, and multi-file persistence (`:w`/`:wa`) preserving LF/CRLF and trailing newlines.
 
 ## LSP
 

@@ -990,25 +990,36 @@ impl Editor {
             self.status_message = "Buffer is readonly".into();
             return;
         }
-        let Some((prefix, suffix)) =
-            Self::comment_tokens_for_language(self.active().language.as_deref())
-        else {
-            self.status_message = "No comment string for buffer language".into();
-            return;
-        };
 
-        let buf = self.active();
-        let max_line = motion::effective_line_count(&buf.rope).saturating_sub(1);
+        let active_id = self.active_buffer;
+        let is_linked = matches!(self.active().kind, BufferKind::Linked);
+        let max_line = motion::effective_line_count(&self.active().rope).saturating_sub(1);
         let mut lines: Vec<usize> = Vec::new();
         for (sl, el) in line_ranges {
             let s = sl.min(max_line);
             let e = el.min(max_line);
             for line_idx in s..=e {
+                if is_linked && self.is_linked_header_line(active_id, line_idx) {
+                    continue;
+                }
                 lines.push(line_idx);
             }
         }
         lines.sort_unstable();
         lines.dedup();
+        if lines.is_empty() {
+            return;
+        }
+
+        let lang_opt = self
+            .language_at_line(active_id, lines[0])
+            .map(str::to_string);
+        let Some((prefix, suffix)) = Self::comment_tokens_for_language(lang_opt.as_deref()) else {
+            self.status_message = "No comment string for buffer language".into();
+            return;
+        };
+
+        let buf = self.active();
 
         let non_blank: Vec<usize> = lines
             .iter()

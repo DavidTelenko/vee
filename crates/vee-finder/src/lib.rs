@@ -432,6 +432,21 @@ impl BroadRootIndex {
         mode: FinderGrepMode,
         limit: usize,
     ) -> (Vec<PickerItem>, Option<String>) {
+        self.live_grep_with_budget(
+            query_str,
+            mode,
+            limit,
+            Duration::from_millis(BROAD_ROOT_GREP_BUDGET_MS),
+        )
+    }
+
+    fn live_grep_with_budget(
+        &self,
+        query_str: &str,
+        mode: FinderGrepMode,
+        limit: usize,
+        budget: Duration,
+    ) -> (Vec<PickerItem>, Option<String>) {
         let trimmed = query_str.trim();
         if trimmed.is_empty() {
             return (Vec::new(), None);
@@ -453,7 +468,7 @@ impl BroadRootIndex {
         };
         let query_lower = trimmed.to_ascii_lowercase();
         let fuzzy_needle: Vec<char> = query_lower.chars().collect();
-        let deadline = Instant::now() + Duration::from_millis(BROAD_ROOT_GREP_BUDGET_MS);
+        let deadline = Instant::now() + budget;
 
         // Snapshot non-binary candidate relative paths quickly so we don't hold the read lock during I/O.
         let candidates: Vec<String> = {
@@ -820,6 +835,74 @@ impl FffEngine {
             .collect()
     }
 
+    /// Returns all files matching `query_str` (up to `max_results`), bypassing the
+    /// interactive preview pagination cap (used when sending finder results to quickfix).
+    pub fn find_files_all(
+        &self,
+        query_str: &str,
+        current_file: Option<&str>,
+        max_results: usize,
+    ) -> Vec<PickerItem> {
+        let cap = max_results.max(1);
+        match &self.backend {
+            EngineBackend::BroadRoot(idx) => idx.find_files(query_str, cap),
+            EngineBackend::Fff { shared_picker, .. } => {
+                let total = shared_picker
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|p| p.live_file_count()))
+                    .unwrap_or(cap);
+                self.find_files(query_str, current_file, total.max(1).min(cap))
+            }
+        }
+    }
+
+    fn grep_result_to_items(
+        &self,
+        picker: &FilePicker,
+        res: fff_search::grep::GrepResult<'_>,
+        limit: usize,
+    ) -> Vec<PickerItem> {
+        res.matches
+            .into_iter()
+            .take(limit)
+            .filter_map(|m| {
+                let file = res.files.get(m.file_index)?;
+                let rel = file.relative_path(picker);
+                let full = self.root.join(&rel);
+                let line_0 = m.line_number.saturating_sub(1) as usize;
+                let snippet = m.line_content.trim();
+                let git_status = fff_search::git::format_git_status_opt(file.git_status)
+                    .filter(|s| !matches!(*s, "clean" | "ignored"))
+                    .map(str::to_string);
+                let frecency = compute_frecency(
+                    file.total_frecency_score(),
+                    file.modification_frecency_score,
+                    file.access_frecency_score,
+                );
+                let match_ranges = m
+                    .match_byte_offsets
+                    .iter()
+                    .map(|&(s, e)| (s as usize, e as usize))
+                    .collect();
+                Some(PickerItem {
+                    display: format!("{rel}:{}: {snippet}", m.line_number),
+                    path: Some(full),
+                    relative_path: Some(rel),
+                    line: Some(line_0),
+                    col: Some(m.col),
+                    line_content: Some(m.line_content),
+                    match_ranges,
+                    buffer_id: None,
+                    preview_override: None,
+                    git_status,
+                    frecency,
+                    is_binary: file.is_binary(),
+                })
+            })
+            .collect()
+    }
+
     /// Performs live grep across indexed files using the selected [`FinderGrepMode`]
     /// (`Plain`, `Regex`, or `Fuzzy`). Returns `(matches, regex_fallback_error)`.
     pub fn live_grep_with_mode(
@@ -858,46 +941,69 @@ impl FffEngine {
 
         let res = picker.grep(&query, &opts);
         let fallback_err = res.regex_fallback_error.clone();
-        let items = res
-            .matches
-            .into_iter()
-            .take(limit)
-            .filter_map(|m| {
-                let file = res.files.get(m.file_index)?;
-                let rel = file.relative_path(picker);
-                let full = self.root.join(&rel);
-                let line_0 = m.line_number.saturating_sub(1) as usize;
-                let snippet = m.line_content.trim();
-                let git_status = fff_search::git::format_git_status_opt(file.git_status)
-                    .filter(|s| !matches!(*s, "clean" | "ignored"))
-                    .map(str::to_string);
-                let frecency = compute_frecency(
-                    file.total_frecency_score(),
-                    file.modification_frecency_score,
-                    file.access_frecency_score,
-                );
-                let match_ranges = m
-                    .match_byte_offsets
-                    .iter()
-                    .map(|&(s, e)| (s as usize, e as usize))
-                    .collect();
-                Some(PickerItem {
-                    display: format!("{rel}:{}: {snippet}", m.line_number),
-                    path: Some(full),
-                    relative_path: Some(rel),
-                    line: Some(line_0),
-                    col: Some(m.col),
-                    line_content: Some(m.line_content),
-                    match_ranges,
-                    buffer_id: None,
-                    preview_override: None,
-                    git_status,
-                    frecency,
-                    is_binary: file.is_binary(),
-                })
-            })
-            .collect();
+        let items = self.grep_result_to_items(picker, res, limit);
         (items, fallback_err)
+    }
+
+    /// Collects all grep matches across all indexed files (up to `max_results`),
+    /// paginating via `file_offset` without the interactive preview time budget.
+    pub fn live_grep_all(
+        &self,
+        query_str: &str,
+        mode: FinderGrepMode,
+        max_results: usize,
+    ) -> (Vec<PickerItem>, Option<String>) {
+        if query_str.trim().is_empty() || max_results == 0 {
+            return (Vec::new(), None);
+        }
+        let EngineBackend::Fff { shared_picker, .. } = &self.backend else {
+            return match &self.backend {
+                EngineBackend::BroadRoot(idx) => {
+                    idx.live_grep_with_budget(query_str, mode, max_results, Duration::from_secs(2))
+                }
+                EngineBackend::Fff { .. } => unreachable!(),
+            };
+        };
+        let Ok(picker_guard) = shared_picker.read() else {
+            return (Vec::new(), None);
+        };
+        let Some(picker) = picker_guard.as_ref() else {
+            return (Vec::new(), None);
+        };
+
+        let parser = QueryParser::default();
+        let query = parser.parse(query_str);
+        let mut file_offset = 0usize;
+        let mut all_items = Vec::new();
+        let mut fallback_err = None;
+
+        loop {
+            let remaining = max_results.saturating_sub(all_items.len());
+            if remaining == 0 {
+                break;
+            }
+            let opts = GrepSearchOptions {
+                max_file_size: 2 * 1024 * 1024,
+                max_matches_per_file: 200,
+                file_offset,
+                page_limit: remaining.min(200),
+                mode: mode.to_fff(),
+                time_budget_ms: 0,
+                enforce_time_budget: false,
+                ..Default::default()
+            };
+            let res = picker.grep(&query, &opts);
+            if fallback_err.is_none() {
+                fallback_err = res.regex_fallback_error.clone();
+            }
+            let next_offset = res.next_file_offset;
+            all_items.extend(self.grep_result_to_items(picker, res, remaining));
+            if next_offset == 0 || next_offset <= file_offset {
+                break;
+            }
+            file_offset = next_offset;
+        }
+        (all_items, fallback_err)
     }
 
     /// Performs plain-text live grep across indexed files.
@@ -1655,5 +1761,39 @@ mod tests {
                 eng.err()
             );
         }
+    }
+
+    #[test]
+    fn find_files_all_and_live_grep_all_exceed_interactive_page_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        // Create 125 files (> interactive FindFiles cap of 100), each with 2 grep matches (= 250 > 200 cap).
+        for i in 0..125 {
+            let p = dir.path().join(format!("item_{i:03}.rs"));
+            std::fs::write(
+                &p,
+                format!("fn alpha_{i}() {{ let needle_token = 1; }}\nfn beta_{i}() {{ let needle_token = 2; }}\n"),
+            )
+            .unwrap();
+        }
+        let eng = FffEngine::new(dir.path(), None).unwrap();
+        assert!(eng.wait_for_initial_scan(Duration::from_secs(5)));
+
+        let preview_files = eng.find_files("item_", None, 100);
+        assert_eq!(preview_files.len(), 100);
+
+        let all_files = eng.find_files_all("item_", None, 10_000);
+        assert_eq!(
+            all_files.len(),
+            125,
+            "find_files_all must return all matching files beyond 100-item preview cap"
+        );
+
+        let (all_grep, err) = eng.live_grep_all("needle_token", FinderGrepMode::Plain, 10_000);
+        assert!(err.is_none());
+        assert_eq!(
+            all_grep.len(),
+            250,
+            "live_grep_all must paginate and return all matches beyond 200-match preview cap"
+        );
     }
 }

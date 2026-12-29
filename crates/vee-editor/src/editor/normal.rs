@@ -241,6 +241,34 @@ impl Editor {
         if !self.guard_modifiable() {
             return;
         }
+        if matches!(self.active().kind, BufferKind::Linked) {
+            let line = self
+                .active()
+                .cursor_line_col(self.active().cursors.primary().head)
+                .0;
+            if self.is_linked_header_line(self.active_buffer, line) {
+                if matches!(pos, InsertEntry::OpenBelow) {
+                    // `o` on a file header opens a new first line inside that file section.
+                    let target_line =
+                        (line + 1).min(self.active().rope.len_lines().saturating_sub(1));
+                    let sol = motion::line_start_char(&self.active().rope, target_line);
+                    self.active_mut().cursors = CursorSet::single(Cursor::point(sol));
+                    self.start_edit_recording(trigger);
+                    self.active_mut().begin_undo_group();
+                    self.apply_tx(
+                        Transaction::from_changes(vec![Change::insert(sol, "\n")]),
+                        "open line at section top",
+                        Assoc::Before,
+                    );
+                    self.active_mut().cursors = CursorSet::single(Cursor::point(sol));
+                    self.mode = Mode::Insert;
+                    return;
+                }
+                self.status_message =
+                    "Linked: cannot edit file header (<CR> to open, za to fold)".into();
+                return;
+            }
+        }
         self.start_edit_recording(trigger);
         match pos {
             InsertEntry::Here => {}
