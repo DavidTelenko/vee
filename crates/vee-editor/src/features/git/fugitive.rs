@@ -862,7 +862,7 @@ impl Editor {
             return;
         }
 
-        let mut suggestions: Vec<(u8, CmdSuggestion)> = Vec::new();
+        let mut suggestions: Vec<(u16, CmdSuggestion)> = Vec::new();
 
         // 2. First token (no whitespace yet) -> Ex command name completion
         //    (strip optional leading range like `'<,'>`, `%`, `3,10` so `:'<,'>so<Tab>` completes `sort`)
@@ -887,7 +887,7 @@ impl Editor {
                         rank = rank.saturating_add(1);
                     }
                     suggestions.push((
-                        rank,
+                        u16::from(rank),
                         CmdSuggestion {
                             label: name.to_string(),
                             kind: "cmd".into(),
@@ -931,7 +931,7 @@ impl Editor {
                         for lang in langs {
                             if let Some(rank) = match_rank(&lang, ft_prefix) {
                                 suggestions.push((
-                                    rank,
+                                    u16::from(rank),
                                     CmdSuggestion {
                                         label: format!("{key}{lang}"),
                                         kind: "ft".into(),
@@ -946,7 +946,7 @@ impl Editor {
                                 match_rank(&opt.to_ascii_lowercase(), &partial_lower)
                             {
                                 suggestions.push((
-                                    rank,
+                                    u16::from(rank),
                                     CmdSuggestion {
                                         label: opt.to_string(),
                                         kind: "opt".into(),
@@ -968,7 +968,7 @@ impl Editor {
                     for lang in langs {
                         if let Some(rank) = match_rank(&lang, &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: lang,
                                     kind: "ft".into(),
@@ -984,7 +984,7 @@ impl Editor {
                         seen.insert(name.to_string());
                         if let Some(rank) = match_rank(&name.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: name.to_string(),
                                     kind: "theme".into(),
@@ -1005,7 +1005,7 @@ impl Editor {
                                     match_rank(&stem.to_ascii_lowercase(), &partial_lower)
                             {
                                 suggestions.push((
-                                    rank,
+                                    u16::from(rank),
                                     CmdSuggestion {
                                         label: stem.to_string(),
                                         kind: "theme".into(),
@@ -1020,7 +1020,7 @@ impl Editor {
                     for &(sub, desc) in GRAPPLE_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: sub.to_string(),
                                     kind: "sub".into(),
@@ -1040,7 +1040,7 @@ impl Editor {
                                 match_rank(&name.to_ascii_lowercase(), &partial_lower)
                             {
                                 suggestions.push((
-                                    rank,
+                                    u16::from(rank),
                                     CmdSuggestion {
                                         label: name,
                                         kind: "lsp".into(),
@@ -1055,7 +1055,7 @@ impl Editor {
                                 match_rank(&sub.to_ascii_lowercase(), &partial_lower)
                             {
                                 suggestions.push((
-                                    rank,
+                                    u16::from(rank),
                                     CmdSuggestion {
                                         label: sub.to_string(),
                                         kind: "sub".into(),
@@ -1070,7 +1070,7 @@ impl Editor {
                     for &(sub, desc) in FINDER_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: sub.to_string(),
                                     kind: "sub".into(),
@@ -1084,7 +1084,7 @@ impl Editor {
                     for &(sub, desc) in TREESITTER_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: sub.to_string(),
                                     kind: "sub".into(),
@@ -1098,7 +1098,7 @@ impl Editor {
                     for &(sub, desc) in SPELL_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: sub.to_string(),
                                     kind: "sub".into(),
@@ -1112,7 +1112,7 @@ impl Editor {
                     for &(sub, desc) in QUICKFIX_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: sub.to_string(),
                                     kind: "sub".into(),
@@ -1126,7 +1126,7 @@ impl Editor {
                     for &(sub, desc) in CONFIG_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: sub.to_string(),
                                     kind: "sub".into(),
@@ -1135,12 +1135,22 @@ impl Editor {
                             ));
                         }
                     }
+                }
+                "cd" | "chdir" => {
+                    push_cmp_path_suggestions(
+                        &self.config.cmp,
+                        &self.workspace_root,
+                        rest.trim_start(),
+                        true,
+                        0,
+                        &mut suggestions,
+                    );
                 }
                 "oil" => {
                     for &(sub, desc) in OIL_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
                             suggestions.push((
-                                rank,
+                                u16::from(rank),
                                 CmdSuggestion {
                                     label: sub.to_string(),
                                     kind: "sub".into(),
@@ -1149,11 +1159,25 @@ impl Editor {
                             ));
                         }
                     }
-                    complete_fs_paths(&self.workspace_root, partial, true, &mut suggestions);
+                    push_cmp_path_suggestions(
+                        &self.config.cmp,
+                        &self.workspace_root,
+                        partial,
+                        true,
+                        10,
+                        &mut suggestions,
+                    );
                 }
                 "e" | "edit" | "e!" | "edit!" | "w" | "write" | "new" | "enew" | "vnew" | "sp"
                 | "split" | "vs" | "vsp" | "vsplit" | "restart" | "restart!" => {
-                    complete_fs_paths(&self.workspace_root, partial, false, &mut suggestions);
+                    push_cmp_path_suggestions(
+                        &self.config.cmp,
+                        &self.workspace_root,
+                        partial,
+                        false,
+                        0,
+                        &mut suggestions,
+                    );
                 }
                 _ => {}
             }
@@ -1295,6 +1319,19 @@ impl Editor {
     /// Cycles Ex command-line auto-suggestions (`<Tab>`/`<C-n>` forward, `<S-Tab>`/`<C-p>` backward)
     /// and replaces the current token in `cmd_input` with the selected suggestion.
     pub(crate) fn apply_cmdline_suggestion(&mut self, forward: bool) -> bool {
+        // When a unique directory match is already inserted in `cmd_input`,
+        // pressing `<Tab>` again descends into that directory instead of staying stuck.
+        if forward
+            && self.cmd_suggestions.len() == 1
+            && self.cmd_suggestion_idx == Some(0)
+            && self.cmd_suggestions[0].label.ends_with(['/', '\\'])
+            && self.cmd_input.ends_with(&self.cmd_suggestions[0].label)
+        {
+            self.update_cmdline_suggestions_inner(true);
+            if self.cmd_suggestions.is_empty() {
+                return false;
+            }
+        }
         if self.cmd_suggestions.is_empty() {
             self.update_cmdline_suggestions_inner(true);
         }
@@ -1324,9 +1361,12 @@ impl Editor {
         let chosen = self.cmd_suggestions[next_idx].label.clone();
 
         // Replace the trailing partial token in `cmd_suggestion_base`
-        // (preserving any leading range prefix like `'<,'>` or `3,10` when completing the command)
+        // (preserving any leading range prefix like `'<,'>` or `3,10` when completing the command,
+        // and treating `:cd`'s full argument as a single path token so spaces work cleanly)
         let base = &self.cmd_suggestion_base;
-        let prefix = if base.ends_with(char::is_whitespace) {
+        let prefix = if let Some(p) = single_path_arg_prefix(base) {
+            p
+        } else if base.ends_with(char::is_whitespace) {
             base.as_str()
         } else if let Some(pos) = base.rfind(char::is_whitespace) {
             &base[..=pos]
@@ -3881,6 +3921,7 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
     ("new", "Create new empty buffer"),
     ("enew", "Create new empty buffer"),
     ("vnew", "Vertical split with new empty buffer"),
+    ("cd", "Change current working directory"),
     ("checktime", "Check buffers for external modifications"),
     ("sp", "Horizontal split"),
     ("split", "Horizontal split"),
@@ -4106,63 +4147,58 @@ const OIL_SUBCOMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
-fn complete_fs_paths(
+fn single_path_arg_prefix(base: &str) -> Option<&str> {
+    let trimmed = base.trim_start();
+    let lead_len = base.len() - trimmed.len();
+    let ws_rel = trimmed.find(char::is_whitespace)?;
+    let cmd = &trimmed[..ws_rel];
+    if !matches!(cmd, "cd" | "chdir") {
+        return None;
+    }
+    let after_cmd = &trimmed[ws_rel..];
+    let ws_len = after_cmd
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace())
+        .map(|(i, _)| i)
+        .unwrap_or(after_cmd.len());
+    Some(&base[..lead_len + ws_rel + ws_len])
+}
+
+fn push_cmp_path_suggestions(
+    cmp_cfg: &crate::config::CmpConfig,
     workspace_root: &Path,
     partial: &str,
     dirs_only: bool,
-    out: &mut Vec<(u8, CmdSuggestion)>,
+    base_rank: u16,
+    out: &mut Vec<(u16, CmdSuggestion)>,
 ) {
-    let (dir_prefix, file_prefix) = match partial.rfind(['/', '\\']) {
-        Some(idx) => (&partial[..=idx], &partial[idx + 1..]),
-        None => ("", partial),
-    };
-
-    let search_dir = if dir_prefix.is_empty() {
-        workspace_root.to_path_buf()
-    } else if let Some(rest) = dir_prefix
-        .strip_prefix("~/")
-        .or_else(|| dir_prefix.strip_prefix("~\\"))
-    {
-        crate::config::home_dir()
-            .map(|h| h.join(rest))
-            .unwrap_or_else(|| PathBuf::from(dir_prefix))
-    } else if Path::new(dir_prefix).is_absolute() {
-        PathBuf::from(dir_prefix)
-    } else {
-        workspace_root.join(dir_prefix)
-    };
-
-    let Ok(entries) = std::fs::read_dir(&search_dir) else {
-        return;
-    };
-
-    let show_hidden = file_prefix.starts_with('.');
-    let prefix_lower = file_prefix.to_ascii_lowercase();
-
-    for entry in entries.flatten().take(200) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !show_hidden && name.starts_with('.') {
-            continue;
-        }
-        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
-        if dirs_only && !is_dir {
-            continue;
-        }
-        if let Some(rank) = match_rank(&name.to_ascii_lowercase(), &prefix_lower) {
-            let label = if is_dir {
-                format!("{dir_prefix}{name}/")
-            } else {
-                format!("{dir_prefix}{name}")
-            };
-            out.push((
-                if is_dir { rank } else { rank + 1 },
-                CmdSuggestion {
-                    label,
-                    kind: if is_dir { "dir".into() } else { "file".into() },
-                    detail: None,
-                },
-            ));
-        }
+    let items = crate::features::cmp::collect_path_completions(
+        cmp_cfg,
+        workspace_root,
+        partial,
+        crate::features::cmp::PathCompletionOptions {
+            dirs_only,
+            include_dir_prefix: true,
+        },
+    );
+    for (idx, item) in items.into_iter().enumerate() {
+        let kind = match item.kind {
+            vee_ui::CompletionKind::PathDir | vee_ui::CompletionKind::Folder => "dir",
+            _ => "file",
+        };
+        let detail = if item.detail.is_empty() {
+            None
+        } else {
+            Some(item.detail)
+        };
+        out.push((
+            base_rank.saturating_add(idx as u16),
+            CmdSuggestion {
+                label: item.label,
+                kind: kind.into(),
+                detail,
+            },
+        ));
     }
 }
 

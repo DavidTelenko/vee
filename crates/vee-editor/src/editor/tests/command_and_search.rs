@@ -825,3 +825,200 @@ async fn search_unfolds_hidden_folded_lines_for_incsearch_confirm_and_next() {
     assert!(!ed.active().is_line_hidden_by_fold(5));
     assert!(ed.active().folded_ranges.is_empty());
 }
+
+#[tokio::test]
+async fn e2e_cd_command_changes_cwd_handles_special_targets_and_errors() {
+    let dir = tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let sub = root.join("sub");
+    let deep = sub.join("deep");
+    let spaced = root.join("other dir");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(&spaced).unwrap();
+    let file_in_deep = deep.join("file.txt");
+    std::fs::write(&file_in_deep, "hello\n").unwrap();
+
+    let mut ed = Editor::new(
+        root.clone(),
+        EditorConfig::default(),
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file_in_deep).await.unwrap();
+
+    // 1. `:cd -` with no previous directory reports error and leaves cwd unchanged
+    ed.execute_ex_command("cd -").await;
+    assert_eq!(ed.workspace_root, root);
+    assert!(ed.status_message.contains("No previous directory"));
+
+    // 2. Relative `:cd sub` then `:cd deep`
+    ed.execute_ex_command("cd sub").await;
+    assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
+    assert!(ed.status_message.contains("Directory changed to"));
+
+    ed.execute_ex_command("cd deep").await;
+    assert_eq!(ed.workspace_root, std::fs::canonicalize(&deep).unwrap());
+
+    // 3. `:cd -` toggles between previous and current directory
+    ed.execute_ex_command("cd -").await;
+    assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
+    ed.execute_ex_command("cd -").await;
+    assert_eq!(ed.workspace_root, std::fs::canonicalize(&deep).unwrap());
+
+    // 4. `:cd ..` traverses parent directories
+    ed.execute_ex_command("cd ..").await;
+    assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
+    ed.execute_ex_command("cd ..").await;
+    assert_eq!(ed.workspace_root, root);
+
+    // 5. Quoted and unquoted paths containing spaces
+    ed.execute_ex_command("cd \"other dir\"").await;
+    assert_eq!(ed.workspace_root, std::fs::canonicalize(&spaced).unwrap());
+    ed.execute_ex_command("cd ..").await;
+    assert_eq!(ed.workspace_root, root);
+    ed.execute_ex_command("cd other dir").await;
+    assert_eq!(ed.workspace_root, std::fs::canonicalize(&spaced).unwrap());
+
+    // 6. `:cd %:h` jumps to the active buffer's parent directory
+    ed.execute_ex_command("cd %:h").await;
+    assert_eq!(ed.workspace_root, std::fs::canonicalize(&deep).unwrap());
+
+    // 7. Absolute path & `:chdir` alias
+    ed.execute_ex_command(&format!("chdir {}", root.display()))
+        .await;
+    assert_eq!(ed.workspace_root, root);
+
+    // 8. Missing directory & regular file targets fail without changing cwd
+    ed.execute_ex_command("cd does_not_exist_xyz").await;
+    assert_eq!(ed.workspace_root, root);
+    assert!(ed.status_message.contains("Directory not found"));
+
+    ed.execute_ex_command(&format!("cd {}", file_in_deep.display()))
+        .await;
+    assert_eq!(ed.workspace_root, root);
+    assert!(ed.status_message.contains("Not a directory"));
+
+    // 9. Bare `:cd` changes to `$HOME` when home dir exists
+    if let Some(home) = crate::config::home_dir()
+        && home.is_dir()
+    {
+        ed.execute_ex_command("cd").await;
+        assert_eq!(
+            ed.workspace_root,
+            std::fs::canonicalize(&home).unwrap_or(home)
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_cd_cmdline_autocomplete_uses_cmp_path_source() {
+    let dir = tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(root.join("crates/vee-core")).unwrap();
+    std::fs::create_dir_all(root.join("crates/vee-editor")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::create_dir_all(root.join("My Folder")).unwrap();
+    std::fs::create_dir_all(root.join(".secret_dir")).unwrap();
+    std::fs::write(root.join("README.md"), "# hi\n").unwrap();
+
+    let mut ed = Editor::new(
+        root.clone(),
+        EditorConfig::default(),
+        LanguagesConfig::default(),
+        false,
+    );
+
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 1. `:cd` is suggested as an Ex command
+    send_keys(&mut ed, &[key(':'), key('c'), key('d')]).await;
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "cd"));
+
+    // 2. `:cd ` suggests only non-hidden directories (no files) via `cmp` path source
+    send_keys(&mut ed, &[key(' ')]).await;
+    let labels: Vec<&str> = ed
+        .cmd_suggestions
+        .iter()
+        .map(|s| s.label.as_str())
+        .collect();
+    assert!(labels.contains(&"crates/"));
+    assert!(labels.contains(&"docs/"));
+    assert!(labels.contains(&"My Folder/"));
+    assert!(!labels.contains(&"README.md"));
+    assert!(!labels.contains(&".secret_dir/"));
+    assert!(ed.cmd_suggestions.iter().all(|s| s.kind == "dir"));
+
+    // 3. Typing `.` reveals hidden directories
+    send_keys(&mut ed, &[key('.')]).await;
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == ".secret_dir/"));
+    send_keys(&mut ed, &[esc]).await;
+
+    // 4. Unique directory match `<Tab>` completes then second `<Tab>` descends into subdirectories
+    send_keys(
+        &mut ed,
+        &[key(':'), key('c'), key('d'), key(' '), key('c'), key('r')],
+    )
+    .await;
+    assert_eq!(ed.cmd_suggestions.len(), 1);
+    assert_eq!(ed.cmd_suggestions[0].label, "crates/");
+    send_keys(&mut ed, &[tab]).await;
+    assert_eq!(ed.cmd_input, "cd crates/");
+    send_keys(&mut ed, &[tab]).await;
+    assert_eq!(ed.cmd_input, "cd crates/vee-core/");
+    send_keys(&mut ed, &[tab]).await;
+    assert_eq!(ed.cmd_input, "cd crates/vee-editor/");
+    send_keys(&mut ed, &[esc]).await;
+
+    // 5. Completing a directory with spaces and pressing `<Enter>` changes cwd cleanly
+    send_keys(
+        &mut ed,
+        &[
+            key(':'),
+            key('c'),
+            key('d'),
+            key(' '),
+            key('M'),
+            key('y'),
+            key(' '),
+            key('F'),
+        ],
+    )
+    .await;
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "My Folder/"));
+    send_keys(&mut ed, &[tab]).await;
+    assert_eq!(ed.cmd_input, "cd My Folder/");
+    send_keys(&mut ed, &[enter]).await;
+    assert_eq!(ed.workspace_root, root.join("My Folder"));
+
+    // 6. `:cd ..<Tab>` completes `../` and `<Enter>` returns to root
+    send_keys(
+        &mut ed,
+        &[key(':'), key('c'), key('d'), key(' '), key('.'), key('.')],
+    )
+    .await;
+    assert_eq!(ed.cmd_suggestions[0].label, "../");
+    send_keys(&mut ed, &[tab]).await;
+    assert_eq!(ed.cmd_input, "cd ../");
+    send_keys(&mut ed, &[enter]).await;
+    assert_eq!(ed.workspace_root, root);
+
+    // 7. Respects `cmp` `"path"` source configuration (`max_item_count` and `enabled`)
+    if let Some(s) = ed.config.cmp.sources.iter_mut().find(|s| s.name == "path") {
+        s.max_item_count = Some(1);
+    }
+    send_keys(&mut ed, &[key(':'), key('c'), key('d'), key(' ')]).await;
+    assert_eq!(ed.cmd_suggestions.len(), 1);
+    send_keys(&mut ed, &[esc]).await;
+
+    if let Some(s) = ed.config.cmp.sources.iter_mut().find(|s| s.name == "path") {
+        s.enabled = false;
+    }
+    send_keys(&mut ed, &[key(':'), key('c'), key('d'), key(' ')]).await;
+    assert!(
+        ed.cmd_suggestions.is_empty(),
+        "disabling cmp path source must disable :cd path autocomplete"
+    );
+    send_keys(&mut ed, &[esc]).await;
+}

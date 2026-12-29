@@ -1035,7 +1035,7 @@ impl Editor {
                         }
                     } else if picker_kind == Some(PickerKind::Zoxide) {
                         if let Some(path) = item.path {
-                            self.change_working_directory(path);
+                            self.change_working_directory_with_source(path, "zoxide-cd", "Zoxide");
                         }
                     } else {
                         self.record_current_jump();

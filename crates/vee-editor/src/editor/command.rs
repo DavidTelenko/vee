@@ -867,6 +867,9 @@ impl Editor {
                     }
                 }
             }
+            "cd" | "chdir" => {
+                self.execute_cd_command(arg);
+            }
             "checktime" => {
                 self.check_external_modifications(true);
             }
@@ -1173,6 +1176,73 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Executes `:cd [path]` / `:chdir [path]`:
+    /// - empty arg: change to `$HOME`
+    /// - `-`: swap to `previous_workspace_root`
+    /// - `%:h` / `%:p:h`: change to the active buffer's directory
+    /// - otherwise: unquote/unescape, expand `~` & env vars, resolve relative to `workspace_root`
+    pub(crate) fn execute_cd_command(&mut self, arg: &str) {
+        let trimmed = arg.trim();
+        let target = if trimmed.is_empty() {
+            let Some(home) = crate::config::home_dir() else {
+                let msg = "Could not determine home directory".to_string();
+                self.status_message = msg.clone();
+                self.upsert_notification(
+                    Some("cwd".to_string()),
+                    "Directory",
+                    msg,
+                    NotificationLevel::Error,
+                    Some(std::time::Duration::from_secs(4)),
+                );
+                return;
+            };
+            home
+        } else if trimmed == "-" {
+            let Some(prev) = self.previous_workspace_root.clone() else {
+                let msg = "E186: No previous directory".to_string();
+                self.status_message = msg.clone();
+                self.upsert_notification(
+                    Some("cwd".to_string()),
+                    "Directory",
+                    msg,
+                    NotificationLevel::Error,
+                    Some(std::time::Duration::from_secs(4)),
+                );
+                return;
+            };
+            prev
+        } else if matches!(trimmed, "%:h" | "%:p:h") {
+            let cur_dir = match &self.active().kind {
+                BufferKind::File(p) | BufferKind::Image(p) => p.parent().map(PathBuf::from),
+                BufferKind::Oil(d) => Some(d.clone()),
+                _ => None,
+            };
+            let Some(dir) = cur_dir else {
+                let msg = "No file path for current buffer".to_string();
+                self.status_message = msg.clone();
+                self.upsert_notification(
+                    Some("cwd".to_string()),
+                    "Directory",
+                    msg,
+                    NotificationLevel::Error,
+                    Some(std::time::Duration::from_secs(4)),
+                );
+                return;
+            };
+            dir
+        } else {
+            let unquoted = unquote_cd_arg(trimmed);
+            let expanded = crate::config::expand_path_vars(Path::new(&unquoted));
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                self.workspace_root.join(expanded)
+            }
+        };
+
+        self.change_working_directory(target);
     }
 
     /// Sorts inclusive 0-based lines `start_line..=end_line` in the active buffer using `opts`
@@ -2032,6 +2102,20 @@ fn pick_search_match(
             .or_else(|| matches.last())
             .map(|&(s, _)| s)
     }
+}
+
+fn unquote_cd_arg(raw: &str) -> String {
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        return raw[1..raw.len() - 1].to_string();
+    }
+    #[cfg(not(windows))]
+    if raw.contains("\\ ") {
+        return raw.replace("\\ ", " ");
+    }
+    raw.to_string()
 }
 
 pub(crate) fn shell_quote_path(path: &Path) -> String {

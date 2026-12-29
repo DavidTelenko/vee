@@ -912,10 +912,16 @@ impl Editor {
     /// Updates the editor's workspace root directory (and refreshes git/fff context).
     pub fn set_workspace_root(&mut self, dir: PathBuf) {
         let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let prev_canonical = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        if canonical != prev_canonical {
+            self.previous_workspace_root = Some(prev_canonical);
+        }
         self.workspace_root = canonical.clone();
         self.git_root = vee_git::find_repo_root(&self.workspace_root);
         self.git_index_stamp = self.git_root.as_deref().map(read_git_index_stamp);
         self.git_branch = self.git_root.as_deref().and_then(vee_git::current_branch);
+        self.invalidate_git_completion_caches();
         if self.fff_enabled {
             let (fff, err) = Self::init_fff_engine(&self.workspace_root);
             self.fff = fff;
@@ -928,12 +934,33 @@ impl Editor {
     /// Changes the editor's current working directory (workspace root, git/fff context,
     /// and process cwd) with user notification. Returns `true` on success.
     pub fn change_working_directory(&mut self, dir: PathBuf) -> bool {
-        if !dir.is_dir() {
+        self.change_working_directory_with_source(dir, "cwd", "Directory")
+    }
+
+    pub(crate) fn change_working_directory_with_source(
+        &mut self,
+        dir: PathBuf,
+        notif_key: &str,
+        notif_title: &str,
+    ) -> bool {
+        if !dir.exists() {
             let msg = format!("Directory not found: {}", dir.display());
             self.status_message = msg.clone();
             self.upsert_notification(
-                Some("zoxide-cd".to_string()),
-                "Zoxide",
+                Some(notif_key.to_string()),
+                notif_title,
+                msg,
+                NotificationLevel::Error,
+                Some(std::time::Duration::from_secs(4)),
+            );
+            return false;
+        }
+        if !dir.is_dir() {
+            let msg = format!("Not a directory: {}", dir.display());
+            self.status_message = msg.clone();
+            self.upsert_notification(
+                Some(notif_key.to_string()),
+                notif_title,
                 msg,
                 NotificationLevel::Error,
                 Some(std::time::Duration::from_secs(4)),
@@ -943,7 +970,14 @@ impl Editor {
         self.set_workspace_root(dir);
         #[cfg(not(test))]
         {
-            let _ = std::env::set_current_dir(&self.workspace_root);
+            if let Err(e) = std::env::set_current_dir(&self.workspace_root) {
+                tracing::warn!(
+                    target: "vee_editor::cwd",
+                    dir = %self.workspace_root.display(),
+                    error = %e,
+                    "failed to update process current directory"
+                );
+            }
         }
         if let Some(ref bin) = self.zoxide_bin {
             record_zoxide_visit(bin.clone(), self.workspace_root.clone());
@@ -951,8 +985,8 @@ impl Editor {
         let msg = format!("Directory changed to {}", self.workspace_root.display());
         self.status_message = msg.clone();
         self.upsert_notification(
-            Some("zoxide-cd".to_string()),
-            "Zoxide",
+            Some(notif_key.to_string()),
+            notif_title,
             msg,
             NotificationLevel::Info,
             Some(std::time::Duration::from_secs(3)),

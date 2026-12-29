@@ -6,7 +6,17 @@ use vee_core::BufferKind;
 use vee_lsp::{LspCompletionItem, LspCompletionKind};
 use vee_ui::{CompletionKind, CompletionOverlayItem};
 
-use crate::config::{CmpConfig, CmpSourceConfig, expand_tilde};
+use crate::config::{CmpConfig, CmpSourceConfig, expand_path_vars, home_dir};
+
+/// Options controlling filesystem path completion via the `cmp` `"path"` source.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PathCompletionOptions {
+    /// When `true`, only directory entries (including symlinks to directories) are suggested.
+    pub dirs_only: bool,
+    /// When `true`, prepend the typed directory prefix to each item's `label` and `insert_text`
+    /// (used by Ex command-line completion, which replaces the full argument token).
+    pub include_dir_prefix: bool,
+}
 
 /// Maps an LSP 3.17 `CompletionItemKind` to `vee_ui::CompletionKind`.
 pub fn map_lsp_kind(kind: Option<LspCompletionKind>) -> CompletionKind {
@@ -178,6 +188,26 @@ pub fn extract_path_prefix(line_before_cursor: &str) -> Option<(&str, &str)> {
     Some((dir_part, file_prefix))
 }
 
+/// Splits a path argument (e.g. `src/ma`, `~/Pro`, `crates`) at the last path separator
+/// into `(dir_part_including_sep, file_prefix)`.
+pub fn split_path_partial(partial: &str) -> (&str, &str) {
+    match partial.rfind(['/', '\\']) {
+        Some(idx) => (&partial[..=idx], &partial[idx + 1..]),
+        None => ("", partial),
+    }
+}
+
+/// Detects a `:cd` / `:chdir` path argument in a `BufferKind::CommandWindow` (`q:`) line,
+/// allowing bare relative directory prefixes (before any `/`) to trigger the `cmp` `"path"` source.
+fn extract_cmdwin_cd_path_prefix(line_before_cursor: &str) -> Option<(&str, &str)> {
+    let trimmed = line_before_cursor.trim_start();
+    let rest = trimmed
+        .strip_prefix("cd")
+        .or_else(|| trimmed.strip_prefix("chdir"))?;
+    let after_ws = rest.strip_prefix(|c: char| c.is_whitespace())?.trim_start();
+    Some(split_path_partial(after_ws))
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -290,7 +320,13 @@ pub fn collect_completions(cfg: &CmpConfig, ctx: &CompletionContext<'_>) -> Vec<
         .take(ctx.cursor_col)
         .collect();
 
-    let path_ctx = extract_path_prefix(&before_cursor);
+    let cmdwin_cd_path = if matches!(ctx.buffer_kind, BufferKind::CommandWindow) {
+        extract_cmdwin_cd_path_prefix(&before_cursor)
+    } else {
+        None
+    };
+    let path_ctx = cmdwin_cd_path.or_else(|| extract_path_prefix(&before_cursor));
+    let path_dirs_only = cmdwin_cd_path.is_some();
     let in_path_context = path_ctx.is_some();
     let word_prefix = extract_word_prefix(&before_cursor);
     let word_len = word_prefix.chars().count();
@@ -315,7 +351,7 @@ pub fn collect_completions(cfg: &CmpConfig, ctx: &CompletionContext<'_>) -> Vec<
                 let Some((dir_part, file_prefix)) = path_ctx else {
                     continue;
                 };
-                collect_path_source(ctx, dir_part, file_prefix, src_rank)
+                collect_path_source(ctx, dir_part, file_prefix, src_rank, path_dirs_only)
             }
             "buffer" => {
                 if !ctx.manual && word_len < min_kw {
@@ -422,46 +458,121 @@ fn collect_spell_source(
     out
 }
 
-fn collect_path_source(
-    ctx: &CompletionContext<'_>,
+/// Evaluates the configured `cmp` `"path"` source for an explicit path argument
+/// (used by Ex commands such as `:cd`, `:oil`, `:e`, `:w`, `:sp`, `:vs`).
+///
+/// Honors `cfg.enabled`, `"path"` source enablement, `group_index`/`priority`,
+/// and `max_item_count` / `cfg.max_items`.
+pub fn collect_path_completions(
+    cfg: &CmpConfig,
+    base_dir: &Path,
+    partial: &str,
+    opts: PathCompletionOptions,
+) -> Vec<CompletionItem> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let Some(src) = cfg.sources.iter().find(|s| s.name == "path" && s.enabled) else {
+        return Vec::new();
+    };
+    let group_base = (10_i64.saturating_sub(src.group_index as i64)) * 100_000;
+    let prio_base = src.priority as i64 * 100;
+    let src_rank = group_base + prio_base + 300_000;
+    let max_items = src.max_item_count.unwrap_or(cfg.max_items);
+
+    let (dir_part, file_prefix) = split_path_partial(partial);
+    let mut out = collect_path_entries(base_dir, dir_part, file_prefix, src_rank, opts);
+    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
+    out.truncate(max_items);
+    out
+}
+
+fn collect_path_entries(
+    base_dir: &Path,
     dir_part: &str,
     file_prefix: &str,
     src_rank: i64,
+    opts: PathCompletionOptions,
 ) -> Vec<CompletionItem> {
-    let base_dir: PathBuf = match ctx.buffer_kind {
-        BufferKind::File(p) => p
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ctx.workspace_root.to_path_buf()),
-        BufferKind::Oil(d) => d.clone(),
-        _ => ctx.workspace_root.to_path_buf(),
-    };
-
-    let target_dir = if dir_part.starts_with("~/") {
-        expand_tilde(Path::new(dir_part))
-    } else if dir_part.starts_with('/') {
-        PathBuf::from(dir_part)
+    let replace_len = if opts.include_dir_prefix {
+        dir_part.chars().count() + file_prefix.chars().count()
     } else {
-        base_dir.join(dir_part)
+        file_prefix.chars().count()
+    };
+    let mut out = Vec::new();
+
+    if dir_part.is_empty() && file_prefix == "~" && home_dir().is_some() {
+        out.push(CompletionItem {
+            insert_text: "~/".to_string(),
+            label: "~/".to_string(),
+            detail: String::new(),
+            kind: CompletionKind::PathDir,
+            source: "path",
+            replace_len,
+            score: src_rank + 1020,
+        });
+    }
+
+    if file_prefix == ".." {
+        let label = if opts.include_dir_prefix {
+            format!("{dir_part}../")
+        } else {
+            "../".to_string()
+        };
+        out.push(CompletionItem {
+            insert_text: label.clone(),
+            label,
+            detail: String::new(),
+            kind: CompletionKind::PathDir,
+            source: "path",
+            replace_len,
+            score: src_rank + 1020,
+        });
+    }
+
+    let target_dir = if dir_part.is_empty() {
+        base_dir.to_path_buf()
+    } else {
+        let expanded = expand_path_vars(Path::new(dir_part));
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            base_dir.join(expanded)
+        }
     };
 
     let Ok(entries) = std::fs::read_dir(&target_dir) else {
-        return Vec::new();
+        return out;
     };
 
     let show_hidden = file_prefix.starts_with('.');
-    let replace_len = file_prefix.chars().count();
-    let mut out = Vec::new();
 
     for entry in entries.flatten().take(256) {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let label = if is_dir { format!("{name}/") } else { name };
-        let Some(ms) = match_score(file_prefix, &label) else {
+        let is_dir = entry
+            .file_type()
+            .map(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()))
+            .unwrap_or(false);
+        if opts.dirs_only && !is_dir {
             continue;
+        }
+        let entry_label = if is_dir {
+            format!("{name}/")
+        } else {
+            name.clone()
+        };
+        let Some(ms) =
+            match_score(file_prefix, &name).or_else(|| match_score(file_prefix, &entry_label))
+        else {
+            continue;
+        };
+        let label = if opts.include_dir_prefix {
+            format!("{dir_part}{entry_label}")
+        } else {
+            entry_label
         };
         let dir_bonus = if is_dir { 20 } else { 0 };
         out.push(CompletionItem {
@@ -480,6 +591,34 @@ fn collect_path_source(
     }
 
     out
+}
+
+fn collect_path_source(
+    ctx: &CompletionContext<'_>,
+    dir_part: &str,
+    file_prefix: &str,
+    src_rank: i64,
+    dirs_only: bool,
+) -> Vec<CompletionItem> {
+    let base_dir: PathBuf = match ctx.buffer_kind {
+        BufferKind::File(p) => p
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| ctx.workspace_root.to_path_buf()),
+        BufferKind::Oil(d) => d.clone(),
+        _ => ctx.workspace_root.to_path_buf(),
+    };
+
+    collect_path_entries(
+        &base_dir,
+        dir_part,
+        file_prefix,
+        src_rank,
+        PathCompletionOptions {
+            dirs_only,
+            include_dir_prefix: false,
+        },
+    )
 }
 
 fn collect_buffer_source(
@@ -699,5 +838,124 @@ mod tests {
         }
         let items_3 = collect_completions(&cfg, &ctx);
         assert_eq!(items_3.len(), 3);
+    }
+
+    #[test]
+    fn cmp_path_completions_dirs_only_symlinks_config_and_special_prefixes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join("alpha_beta")).unwrap();
+        std::fs::create_dir_all(root.join("nested/sub")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+        std::fs::write(root.join("alpha.txt"), "").unwrap();
+        std::fs::write(root.join("README.md"), "").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("nested"), root.join("link_dir")).unwrap();
+            std::os::unix::fs::symlink(root.join("README.md"), root.join("link_file")).unwrap();
+        }
+
+        let mut cfg = CmpConfig::default();
+        let opts = PathCompletionOptions {
+            dirs_only: true,
+            include_dir_prefix: true,
+        };
+
+        // Empty prefix lists non-hidden dirs (including symlinks to dirs), excluding files
+        let all_dirs = collect_path_completions(&cfg, root, "", opts);
+        let labels: Vec<&str> = all_dirs.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"alpha/"));
+        assert!(labels.contains(&"alpha_beta/"));
+        assert!(labels.contains(&"nested/"));
+        #[cfg(unix)]
+        {
+            assert!(labels.contains(&"link_dir/"));
+            assert!(!labels.contains(&"link_file"));
+        }
+        assert!(!labels.contains(&"alpha.txt"));
+        assert!(!labels.contains(&"README.md"));
+        assert!(!labels.contains(&".hidden_dir/"));
+        assert!(
+            all_dirs
+                .iter()
+                .all(|i| i.source == "path" && i.kind == CompletionKind::PathDir)
+        );
+
+        // Exact directory match ranks ahead of longer prefix
+        let alpha = collect_path_completions(&cfg, root, "alpha", opts);
+        assert_eq!(alpha[0].label, "alpha/");
+        assert!(alpha.iter().any(|i| i.label == "alpha_beta/"));
+
+        // Fuzzy subsequence match (`ab` -> `alpha_beta/`)
+        let fuzzy = collect_path_completions(&cfg, root, "ab", opts);
+        assert!(fuzzy.iter().any(|i| i.label == "alpha_beta/"));
+
+        // Hidden directories shown when prefix starts with `.`
+        let hidden = collect_path_completions(&cfg, root, ".", opts);
+        assert!(hidden.iter().any(|i| i.label == ".hidden_dir/"));
+
+        // Nested directory prefix preserves dir_part
+        let nested = collect_path_completions(&cfg, root, "nested/", opts);
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].label, "nested/sub/");
+
+        // Special navigational prefixes `..` and `~`
+        let parent = collect_path_completions(&cfg, root, "..", opts);
+        assert_eq!(parent[0].label, "../");
+        if home_dir().is_some() {
+            let tilde = collect_path_completions(&cfg, root, "~", opts);
+            assert_eq!(tilde[0].label, "~/");
+        }
+
+        // Honors `path` source `max_item_count`
+        if let Some(s) = cfg.sources.iter_mut().find(|s| s.name == "path") {
+            s.max_item_count = Some(2);
+        }
+        let capped = collect_path_completions(&cfg, root, "", opts);
+        assert_eq!(capped.len(), 2);
+
+        // Disabling `path` source disables completions
+        if let Some(s) = cfg.sources.iter_mut().find(|s| s.name == "path") {
+            s.enabled = false;
+        }
+        assert!(collect_path_completions(&cfg, root, "", opts).is_empty());
+
+        // Re-enabling `path` but disabling `cmp` globally disables completions
+        if let Some(s) = cfg.sources.iter_mut().find(|s| s.name == "path") {
+            s.enabled = true;
+        }
+        cfg.enabled = false;
+        assert!(collect_path_completions(&cfg, root, "", opts).is_empty());
+    }
+
+    #[test]
+    fn cmp_command_window_cd_triggers_path_dirs_only() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("alpha")).unwrap();
+        std::fs::write(root.join("alpha.txt"), "").unwrap();
+
+        let rope = Rope::from_str("cd al");
+        let kind = BufferKind::CommandWindow;
+        let cfg = CmpConfig::default();
+        let ctx = CompletionContext {
+            rope: &rope,
+            buffer_kind: &kind,
+            workspace_root: root,
+            cursor_line: 0,
+            cursor_col: 5,
+            has_lsp: false,
+            manual: false,
+            lsp_items: &[],
+            spell_items: &[],
+        };
+        let items = collect_completions(&cfg, &ctx);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "alpha/");
+        assert_eq!(items[0].source, "path");
+        assert_eq!(items[0].kind, CompletionKind::PathDir);
+        assert_eq!(items[0].replace_len, 2);
     }
 }
