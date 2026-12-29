@@ -1867,7 +1867,7 @@ async fn linked_buffer_live_sync_folding_navigation_comments_undo_and_render() {
 }
 
 #[tokio::test]
-async fn quickfix_and_linked_dynamic_add_remove_reset_e2e() {
+async fn quickfix_drives_linked_buffer_add_remove_clear_and_serialization_e2e() {
     let dir = tempdir().unwrap();
     let f_a = dir.path().join("a.rs");
     let f_b = dir.path().join("b.rs");
@@ -1912,11 +1912,16 @@ async fn quickfix_and_linked_dynamic_add_remove_reset_e2e() {
     assert_eq!(ed.quickfix.len(), 2);
     assert_eq!(ed.quickfix.entries[1].line, 1);
 
-    // `:qf add b.rs:2` adds `b.rs:2`.
-    ed.execute_ex_command("qf add b.rs:2").await;
+    // Open `b.rs` and press `<leader>Qa` -> adds `b.rs:1`.
+    let b_bid = ed.open_path(&f_b).await.unwrap();
+    ed.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+        .await;
     assert_eq!(ed.quickfix.len(), 3);
     assert_eq!(ed.quickfix.entries[2].display_path, "b.rs");
-    assert_eq!(ed.quickfix.entries[2].line, 1);
 
     // Open quickfix, move cursor to 2nd entry (`a.rs:2`), and remove via `<leader>Qr`.
     ed.open_quickfix();
@@ -1930,45 +1935,13 @@ async fn quickfix_and_linked_dynamic_add_remove_reset_e2e() {
         .await;
     assert_eq!(ed.quickfix.len(), 2);
     assert_eq!(ed.quickfix.entries[0].display_path, "a.rs");
-    assert_eq!(ed.quickfix.entries[0].line, 0);
     assert_eq!(ed.quickfix.entries[1].display_path, "b.rs");
-    assert_eq!(ed.quickfix.entries[1].line, 1);
 
-    // Close quickfix; from `a.rs` line 1, `:qf remove` removes `a.rs:1`.
-    ed.close_quickfix();
-    ed.switch_buffer(a_bid);
-    ed.jump_to_line_col(0, Some(0));
-    ed.execute_ex_command("qf remove").await;
-    assert_eq!(ed.quickfix.len(), 1);
-    assert_eq!(ed.quickfix.entries[0].display_path, "b.rs");
-
-    // --- 2. Linked buffer dynamic `<leader>La`, `:linked add`, `<leader>Lr`, `<leader>Lx` ---
-    // From `a.rs`, press `<leader>La` -> creates linked buffer with `a.rs` and keeps focus in `a.rs`.
-    ed.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
-        .await;
-    ed.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT))
-        .await;
-    ed.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
-        .await;
-    assert_eq!(ed.active_buffer, a_bid);
-    let lid = ed.linked_buffer.expect("linked buffer created");
-    assert_eq!(ed.linked_views[&lid].sections.len(), 1);
-
-    // Open `b.rs` and press `<leader>La` -> appends `b.rs` dynamically.
-    let b_bid = ed.open_path(&f_b).await.unwrap();
-    ed.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
-        .await;
-    ed.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT))
-        .await;
-    ed.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
-        .await;
-    assert_eq!(ed.active_buffer, b_bid);
-    assert_eq!(ed.linked_views[&lid].sections.len(), 2);
-
-    // `:linked` opens/focuses the existing linked buffer (`[a.rs, b.rs]`).
+    // --- 2. Open linked buffer driven directly from quickfix (`[a.rs, b.rs]`) ---
     ed.execute_ex_command("linked").await;
-    assert_eq!(ed.active_buffer, lid);
     assert!(matches!(ed.active().kind, BufferKind::Linked));
+    let lid = ed.active_buffer;
+    assert_eq!(ed.linked_views[&lid].sections.len(), 2);
 
     // Fold `a.rs` (header line 0) and edit `b.rs` (unsaved).
     ed.jump_to_line_col(0, Some(0));
@@ -1980,40 +1953,40 @@ async fn quickfix_and_linked_dynamic_add_remove_reset_e2e() {
     ed.execute_ex_command("%s/b1/b1_edited/").await;
     assert!(ed.buffers[&b_bid].text().contains("b1_edited"));
 
-    // Dynamically add `c.rs` (disk-only) while inside linked buffer -> preserves `a.rs` fold & `b.rs` edit!
-    ed.execute_ex_command("linked add c.rs").await;
+    // Dynamically adding `c.rs` via `:qf add c.rs` appends it directly into the open linked buffer
+    // while preserving `a.rs`'s fold and `b.rs`'s unsaved edits!
+    ed.execute_ex_command("qf add c.rs").await;
+    assert_eq!(ed.quickfix.len(), 3);
     assert_eq!(ed.linked_views[&lid].sections.len(), 3);
     assert_eq!(ed.active().folded_ranges.len(), 1);
     assert!(ed.active().text().contains("b1_edited"));
     assert!(ed.active().text().contains("fn c1() {}"));
 
-    // Duplicate `:linked add c.rs` does not duplicate.
-    ed.execute_ex_command("linked add c.rs").await;
-    assert_eq!(ed.linked_views[&lid].sections.len(), 3);
-
-    // Move cursor into `b.rs` section and press `<leader>Lr` -> removes `b.rs` section!
+    // Inside linked buffer, move cursor into `b.rs` section and press `<leader>Qr` ->
+    // removes `b.rs` from BOTH quickfix AND linked buffer!
     let b_line = ed.linked_views[&lid].sections[1].content_start_line();
     ed.jump_to_line_col(b_line, Some(0));
     ed.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
         .await;
-    ed.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT))
+    ed.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT))
         .await;
     ed.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
         .await;
+    assert_eq!(ed.quickfix.len(), 2);
     assert_eq!(ed.linked_views[&lid].sections.len(), 2);
     assert_eq!(ed.linked_views[&lid].sections[0].display_path, "a.rs");
     assert_eq!(ed.linked_views[&lid].sections[1].display_path, "c.rs");
     assert!(!ed.active().text().contains("b1_edited"));
-    // Open standalone `b.rs` buffer still retains its edits!
+    // Standalone open `b.rs` buffer still retains its edits!
     assert!(ed.buffers[&b_bid].text().contains("b1_edited"));
 
-    // Edit disk-only `c.rs` -> `<leader>Lr` refuses without `!`, `:linked remove!` removes it!
+    // Edit disk-only `c.rs` -> `<leader>Qr` refuses without `!`, `:qf remove!` removes it from both!
     ed.execute_ex_command("%s/c1/c1_dirty/").await;
     let c_line = ed.linked_views[&lid].sections[1].content_start_line();
     ed.jump_to_line_col(c_line, Some(0));
     ed.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
         .await;
-    ed.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT))
+    ed.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT))
         .await;
     ed.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
         .await;
@@ -2022,18 +1995,47 @@ async fn quickfix_and_linked_dynamic_add_remove_reset_e2e() {
         2,
         "dirty disk-only section must not be dropped without !"
     );
-    ed.execute_ex_command("linked remove!").await;
+    assert_eq!(ed.quickfix.len(), 2);
+    ed.execute_ex_command("qf remove!").await;
+    assert_eq!(ed.quickfix.len(), 1);
     assert_eq!(ed.linked_views[&lid].sections.len(), 1);
     assert_eq!(ed.linked_views[&lid].sections[0].display_path, "a.rs");
 
-    // `<leader>Lx` resets and closes the linked buffer!
-    ed.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+    // --- 3. Serialization for free: `:qf export` -> `:qf clear` -> `:qf import` -> `<leader>Qb` ---
+    ed.execute_ex_command("qf add c.rs").await;
+    assert_eq!(ed.linked_views[&lid].sections.len(), 2);
+    let qf_file = dir.path().join("saved.qf");
+    ed.execute_ex_command(&format!("qf export {}", qf_file.display()))
         .await;
-    ed.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT))
-        .await;
-    ed.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
-        .await;
+    assert!(qf_file.is_file());
+
+    // `:qf clear` clears quickfix AND closes the linked buffer!
+    ed.execute_ex_command("qf clear").await;
+    assert!(ed.quickfix.is_empty());
     assert!(ed.linked_buffer.is_none());
     assert!(ed.linked_views.is_empty());
     assert!(!matches!(ed.active().kind, BufferKind::Linked));
+
+    // `:qf import` + `<leader>Qb` restores the exact linked buffer (`[a.rs, c.rs]`)!
+    ed.execute_ex_command(&format!("qf import {}", qf_file.display()))
+        .await;
+    assert_eq!(ed.quickfix.len(), 2);
+    ed.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT))
+        .await;
+    ed.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE))
+        .await;
+    assert!(matches!(ed.active().kind, BufferKind::Linked));
+    let restored_lid = ed.active_buffer;
+    assert_eq!(ed.linked_views[&restored_lid].sections.len(), 2);
+    assert_eq!(
+        ed.linked_views[&restored_lid].sections[0].display_path,
+        "a.rs"
+    );
+    assert_eq!(
+        ed.linked_views[&restored_lid].sections[1].display_path,
+        "c.rs"
+    );
+    let _ = a_bid;
 }

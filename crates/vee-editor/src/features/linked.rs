@@ -580,341 +580,260 @@ mod editor_impl {
             ))
         }
 
-        /// Opens the existing linked buffer if already populated, otherwise builds one from quickfix (`:linked`).
-        pub fn open_or_focus_linked(&mut self) -> Option<BufferId> {
-            if let Some(lid) = self.linked_buffer
-                && self.buffers.contains_key(&lid)
-                && self
-                    .linked_views
-                    .get(&lid)
-                    .is_some_and(|st| !st.sections.is_empty())
-            {
-                if matches!(self.active().kind, BufferKind::Quickfix)
-                    && let Some(target_win) = self.windows.find_window(|w| {
-                        self.buffers
-                            .get(&w.buffer)
-                            .is_some_and(|b| !matches!(b.kind, BufferKind::Quickfix))
-                    })
-                {
-                    self.windows.active = target_win;
-                    self.sync_active_buffer_from_window();
-                }
-                self.switch_buffer(lid);
-                return Some(lid);
-            }
-            self.open_quickfix_as_linked()
-        }
-
-        /// Dynamically adds a file or buffer to the linked buffer (`:linked add [path]` / `<leader>La`).
-        /// Preserves existing unsaved edits and folds if a linked buffer is already active.
-        pub fn linked_add(&mut self, arg: Option<&str>) -> Option<BufferId> {
-            let trimmed_arg = arg.map(str::trim).filter(|s| !s.is_empty());
-            let target: LinkedTarget = if let Some(raw) = trimmed_arg {
-                LinkedTarget::File(self.resolve_user_path(Path::new(raw)))
-            } else {
-                let active_id = self.active_buffer;
-                match self.active().kind.clone() {
-                    BufferKind::File(p) => LinkedTarget::File(normalize_lexical_path(&p)),
-                    BufferKind::Scratch(_) => LinkedTarget::Buffer(active_id),
-                    BufferKind::Oil(_) => {
-                        if self.archive_views.contains_key(&active_id) {
-                            self.status_message =
-                                "Linked: cannot add archive entries directly".into();
-                            return None;
-                        }
-                        let (line_idx, _) = self
-                            .active()
-                            .cursor_line_col(self.active().cursors.primary().head);
-                        let buf_text = self.active().text();
-                        let Some((path, _)) = self
-                            .oil_views
-                            .get(&active_id)
-                            .and_then(|v| v.path_at_line(&buf_text, line_idx))
-                        else {
-                            self.status_message = "Linked: no file under cursor in oil".into();
-                            return None;
-                        };
-                        LinkedTarget::File(normalize_lexical_path(&path))
-                    }
-                    BufferKind::Quickfix => {
-                        let Some(idx) = self.quickfix_cursor_index() else {
-                            self.status_message = "Linked: no quickfix entry under cursor".into();
-                            return None;
-                        };
-                        let entry = self.quickfix.entries[idx].clone();
-                        if let Some(p) = entry.path {
-                            let abs = if p.is_absolute() {
-                                normalize_lexical_path(&p)
-                            } else {
-                                self.resolve_user_path(&p)
-                            };
-                            LinkedTarget::File(abs)
-                        } else if let Some(bid) = entry.buffer_id {
-                            LinkedTarget::Buffer(bid)
-                        } else {
-                            self.status_message = "Linked: quickfix entry has no target".into();
-                            return None;
-                        }
-                    }
-                    BufferKind::Linked => {
-                        self.status_message =
-                            "Linked: switch to a file or use :linked add <path>".into();
-                        return self.linked_buffer;
-                    }
-                    other => {
-                        self.status_message =
-                            format!("Linked: cannot add {}", other.display_name());
-                        return None;
-                    }
-                }
-            };
-
-            let existing_lid = self
-                .linked_buffer
-                .filter(|id| self.buffers.contains_key(id) && self.linked_views.contains_key(id));
-
-            // Deduplicate if already present in the existing linked buffer.
-            if let Some(lid) = existing_lid
-                && let Some(dup_name) = self.linked_views[&lid].sections.iter().find_map(|s| {
-                    let matches = match &target {
-                        LinkedTarget::File(p) => s.path.as_ref() == Some(p),
-                        LinkedTarget::Buffer(bid) => s.buffer_id == Some(*bid),
-                    };
-                    matches.then(|| s.display_path.clone())
-                })
-            {
-                self.status_message = format!("Linked: {dup_name} is already in linked buffer");
-                return Some(lid);
-            }
-
-            let next_id = existing_lid
-                .and_then(|lid| self.linked_views[&lid].sections.iter().map(|s| s.id).max())
-                .unwrap_or(0)
-                + 1;
-
-            let built = match &target {
-                LinkedTarget::File(p) => self.build_linked_section_for_path(next_id, p),
-                LinkedTarget::Buffer(bid) => self.build_linked_section_for_buffer(next_id, *bid),
-            };
-            let (sec, body) = match built {
-                Ok(v) => v,
-                Err(msg) => {
-                    self.status_message = format!("Linked: {msg}");
+        /// Returns `true` if `target` is a dirty disk-only section in the active linked buffer
+        /// (meaning removing it would discard unsaved edits not backed by an open buffer).
+        pub(crate) fn linked_target_has_unsaved_disk_only(
+            &self,
+            target: &LinkedTarget,
+        ) -> Option<String> {
+            let lid = self.linked_buffer?;
+            let st = self.linked_views.get(&lid)?;
+            st.sections.iter().find_map(|s| {
+                if !s.dirty || s.buffer_id.is_some() {
                     return None;
                 }
-            };
-            let display_name = sec.display_path.clone();
-
-            let lid = if let Some(lid) = existing_lid {
-                let sanitized_body = body.replace(LINKED_HEADER_SENTINEL, "");
-                let append_str = format!("\n{LINKED_HEADER_SENTINEL}{}\n{sanitized_body}", sec.id);
-                let eof = self.buffers[&lid].rope.len_chars();
-                self.syncing_linked = true;
-                if let Some(buf) = self.buffers.get_mut(&lid) {
-                    buf.apply_transaction(
-                        Transaction::from_changes(vec![Change::insert(eof, append_str)]),
-                        "linked add",
-                        Assoc::Before,
-                    );
-                }
-                self.syncing_linked = false;
-
-                let linked_rope = self.buffers[&lid].rope.clone();
-                let mut any_dirty = false;
-                if let Some(st) = self.linked_views.get_mut(&lid) {
-                    st.sections.push(sec);
-                    recompute_section_layout(&linked_rope, &mut st.sections);
-                    any_dirty = st.sections.iter().any(|s| s.dirty);
-                }
-                if let Some(buf) = self.buffers.get_mut(&lid) {
-                    buf.dirty = any_dirty;
-                }
-                self.mirror_backing_decorations_to_linked(lid);
-                self.highlight_cache.remove(&lid);
-                lid
-            } else {
-                let mut sections = vec![sec];
-                let doc = build_linked_document(&mut sections, &[body]);
-                let any_dirty = sections.iter().any(|s| s.dirty);
-                let lid = self.create_buffer(BufferKind::Linked, &doc);
-                if let Some(b) = self.buffers.get_mut(&lid) {
-                    b.dirty = any_dirty;
-                }
-                self.linked_buffer = Some(lid);
-                self.linked_views
-                    .insert(lid, LinkedBufferState { sections });
-                self.mirror_backing_decorations_to_linked(lid);
-                lid
-            };
-
-            let total = self.linked_views[&lid].sections.len();
-            let noun = if total == 1 { "file" } else { "files" };
-            // If user invoked `:linked add <path>` while already inside the linked buffer,
-            // jump straight to the newly appended section.
-            if self.active_buffer == lid
-                && let Some(new_sec) = self.linked_views[&lid].sections.last()
-            {
-                let start = new_sec.content_start_line();
-                self.jump_to_line_col(start, Some(0));
-            }
-            self.status_message = format!("Linked: added {display_name} ({total} {noun})");
-            Some(lid)
+                let matches = match target {
+                    LinkedTarget::File(p) => s.path.as_ref() == Some(p),
+                    LinkedTarget::Buffer(bid) => s.buffer_id == Some(*bid),
+                };
+                matches.then(|| s.display_path.clone())
+            })
         }
 
-        /// Dynamically removes a section from the linked buffer (`:linked remove[!] [path]` / `<leader>Lr`).
-        /// Inside `BufferKind::Linked` (with no arg), removes the section containing the cursor;
-        /// outside, removes the section matching the current buffer.
-        pub fn linked_remove(&mut self, arg: Option<&str>, force: bool) {
+        /// Returns `true` if any section in the active linked buffer has unsaved disk-only edits.
+        pub(crate) fn linked_has_unsaved_disk_only(&self) -> bool {
+            self.linked_buffer
+                .and_then(|lid| self.linked_views.get(&lid))
+                .is_some_and(|st| st.sections.iter().any(|s| s.dirty && s.buffer_id.is_none()))
+        }
+
+        /// Collects the ordered list of unique candidate `LinkedTarget`s from `self.quickfix.entries`.
+        pub(crate) fn quickfix_linked_targets(&self) -> (Vec<LinkedTarget>, usize) {
+            let mut seen: HashSet<LinkedTarget> = HashSet::new();
+            let mut targets: Vec<LinkedTarget> = Vec::new();
+            let mut skipped = 0usize;
+            for entry in &self.quickfix.entries {
+                if !entry.valid {
+                    skipped += 1;
+                    continue;
+                }
+                let target = if let Some(raw_path) = &entry.path {
+                    let abs = if raw_path.is_absolute() {
+                        normalize_lexical_path(raw_path)
+                    } else {
+                        self.resolve_user_path(raw_path)
+                    };
+                    LinkedTarget::File(abs)
+                } else if let Some(bid) = entry.buffer_id {
+                    LinkedTarget::Buffer(bid)
+                } else {
+                    skipped += 1;
+                    continue;
+                };
+                if seen.insert(target.clone()) {
+                    targets.push(target);
+                }
+            }
+            (targets, skipped)
+        }
+
+        /// Returns the `LinkedTarget` represented by a `LinkedSection`.
+        fn section_target(sec: &LinkedSection) -> Option<LinkedTarget> {
+            sec.path
+                .clone()
+                .map(LinkedTarget::File)
+                .or_else(|| sec.buffer_id.map(LinkedTarget::Buffer))
+        }
+
+        /// Reconciles an open `BufferKind::Linked` buffer in-place with `self.quickfix`
+        /// (quickfix is the single source of truth). Preserves unsaved edits and folds for
+        /// sections that remain in quickfix, appends newly added files, removes dropped files,
+        /// and closes the linked buffer if no valid files remain.
+        pub(crate) fn sync_linked_with_quickfix(&mut self) -> usize {
             let Some(lid) = self
                 .linked_buffer
                 .filter(|id| self.buffers.contains_key(id) && self.linked_views.contains_key(id))
             else {
-                self.status_message = "Linked: no active linked buffer".into();
-                return;
+                return 0;
             };
 
-            let trimmed_arg = arg.map(str::trim).filter(|s| !s.is_empty());
-            let sec_idx = if let Some(raw) = trimmed_arg {
-                let resolved = self.resolve_user_path(Path::new(raw));
-                let raw_norm = raw.replace('\\', "/");
-                self.linked_views[&lid].sections.iter().position(|s| {
-                    s.path.as_ref() == Some(&resolved)
-                        || s.display_path == raw_norm
-                        || s.display_path.ends_with(&format!("/{raw_norm}"))
-                })
-            } else if self.active_buffer == lid {
-                let (cur_line, _) = self
-                    .active()
-                    .cursor_line_col(self.active().cursors.primary().head);
-                self.linked_views[&lid].section_index_at_line(cur_line)
-            } else {
-                let active_id = self.active_buffer;
-                let active_path = self.active().kind.file_path().map(normalize_lexical_path);
-                self.linked_views[&lid].sections.iter().position(|s| {
-                    s.buffer_id == Some(active_id)
-                        || (active_path.is_some() && s.path == active_path)
-                })
-            };
+            let (desired_targets, mut skipped) = self.quickfix_linked_targets();
+            let desired_set: HashSet<LinkedTarget> = desired_targets.iter().cloned().collect();
 
-            let Some(sec_idx) = sec_idx else {
-                self.status_message = "Linked: buffer not found in linked buffer".into();
-                return;
-            };
+            let cur_sections = self.linked_views[&lid].sections.clone();
+            let kept_count = cur_sections
+                .iter()
+                .filter(|s| Self::section_target(s).is_some_and(|t| desired_set.contains(&t)))
+                .count();
 
-            let sec = self.linked_views[&lid].sections[sec_idx].clone();
-            if !force && sec.dirty && sec.buffer_id.is_none() {
-                self.status_message = format!(
-                    "Linked: {} has unsaved changes (save with :w or use :linked remove!)",
-                    sec.display_path
-                );
-                return;
-            }
-
-            let display_name = sec.display_path.clone();
-            let total_before = self.linked_views[&lid].sections.len();
-
-            if total_before <= 1 {
-                self.close_and_purge_buffer(lid);
-                self.linked_buffer = None;
-                self.status_message =
-                    format!("Linked: removed {display_name} (linked buffer closed)");
-                return;
-            }
-
-            let (del_start, del_end) = {
-                let rope = &self.buffers[&lid].rope;
-                let sections = &self.linked_views[&lid].sections;
-                if sec_idx == 0 {
-                    (0, rope.line_to_char(sections[1].header_line))
-                } else {
-                    let start = rope
-                        .line_to_char(sections[sec_idx].header_line)
-                        .saturating_sub(1);
-                    let end = if sec_idx + 1 < sections.len() {
-                        rope.line_to_char(sections[sec_idx + 1].header_line)
-                            .saturating_sub(1)
-                    } else {
-                        rope.len_chars()
+            // If quickfix no longer overlaps any existing section (e.g. cleared or fresh search),
+            // either close the linked buffer or rebuild it cleanly in-place.
+            if kept_count == 0 {
+                let mut sections: Vec<LinkedSection> = Vec::new();
+                let mut bodies: Vec<String> = Vec::new();
+                let mut next_id = 0usize;
+                for target in &desired_targets {
+                    let built = match target {
+                        LinkedTarget::File(p) => self.build_linked_section_for_path(next_id + 1, p),
+                        LinkedTarget::Buffer(bid) => {
+                            self.build_linked_section_for_buffer(next_id + 1, *bid)
+                        }
                     };
-                    (start, end)
+                    match built {
+                        Ok((sec, body)) => {
+                            next_id += 1;
+                            sections.push(sec);
+                            bodies.push(body);
+                        }
+                        Err(_) => skipped += 1,
+                    }
                 }
-            };
-
-            self.syncing_linked = true;
-            if let Some(buf) = self.buffers.get_mut(&lid) {
-                buf.apply_transaction(
-                    Transaction::from_changes(vec![Change::delete(del_start, del_end)]),
-                    "linked remove",
-                    Assoc::Before,
-                );
-                buf.cursors.clamp_all(buf.rope.len_chars());
+                if sections.is_empty() {
+                    self.close_and_purge_buffer(lid);
+                    self.linked_buffer = None;
+                    return skipped;
+                }
+                let doc = build_linked_document(&mut sections, &bodies);
+                let any_dirty = sections.iter().any(|s| s.dirty);
+                if let Some(buf) = self.buffers.get_mut(&lid) {
+                    buf.set_virtual_content(&doc);
+                    buf.dirty = any_dirty;
+                    buf.readonly = false;
+                    buf.folded_ranges.clear();
+                    buf.highlights.clear();
+                }
+                self.linked_views
+                    .insert(lid, LinkedBufferState { sections });
+                self.mirror_backing_decorations_to_linked(lid);
+                self.highlight_cache.remove(&lid);
+                return skipped;
             }
-            self.syncing_linked = false;
 
-            let linked_rope = self.buffers[&lid].rope.clone();
-            let mut any_dirty = false;
-            if let Some(st) = self.linked_views.get_mut(&lid) {
-                st.sections.remove(sec_idx);
-                recompute_section_layout(&linked_rope, &mut st.sections);
-                any_dirty = st.sections.iter().any(|s| s.dirty);
+            // 1. Remove sections no longer present in quickfix (in reverse index order).
+            let remove_indices: Vec<usize> = cur_sections
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let still_present =
+                        Self::section_target(s).is_some_and(|t| desired_set.contains(&t));
+                    (!still_present).then_some(i)
+                })
+                .rev()
+                .collect();
+
+            for sec_idx in remove_indices {
+                let (del_start, del_end) = {
+                    let rope = &self.buffers[&lid].rope;
+                    let sections = &self.linked_views[&lid].sections;
+                    if sec_idx == 0 {
+                        (0, rope.line_to_char(sections[1].header_line))
+                    } else {
+                        let start = rope
+                            .line_to_char(sections[sec_idx].header_line)
+                            .saturating_sub(1);
+                        let end = if sec_idx + 1 < sections.len() {
+                            rope.line_to_char(sections[sec_idx + 1].header_line)
+                                .saturating_sub(1)
+                        } else {
+                            rope.len_chars()
+                        };
+                        (start, end)
+                    }
+                };
+                self.syncing_linked = true;
+                if let Some(buf) = self.buffers.get_mut(&lid) {
+                    buf.apply_transaction(
+                        Transaction::from_changes(vec![Change::delete(del_start, del_end)]),
+                        "quickfix sync remove",
+                        Assoc::Before,
+                    );
+                    buf.cursors.clamp_all(buf.rope.len_chars());
+                }
+                self.syncing_linked = false;
+
+                let linked_rope = self.buffers[&lid].rope.clone();
+                if let Some(st) = self.linked_views.get_mut(&lid) {
+                    st.sections.remove(sec_idx);
+                    recompute_section_layout(&linked_rope, &mut st.sections);
+                }
             }
+
+            // 2. Append any newly added quickfix targets not yet in the linked buffer.
+            let existing_targets: HashSet<LinkedTarget> = self.linked_views[&lid]
+                .sections
+                .iter()
+                .filter_map(Self::section_target)
+                .collect();
+            let mut next_id = self.linked_views[&lid]
+                .sections
+                .iter()
+                .map(|s| s.id)
+                .max()
+                .unwrap_or(0);
+
+            let mut appended_any = false;
+            for target in &desired_targets {
+                if existing_targets.contains(target) {
+                    continue;
+                }
+                let built = match target {
+                    LinkedTarget::File(p) => self.build_linked_section_for_path(next_id + 1, p),
+                    LinkedTarget::Buffer(bid) => {
+                        self.build_linked_section_for_buffer(next_id + 1, *bid)
+                    }
+                };
+                match built {
+                    Ok((sec, body)) => {
+                        next_id = sec.id;
+                        let sanitized_body = body.replace(LINKED_HEADER_SENTINEL, "");
+                        let append_str =
+                            format!("\n{LINKED_HEADER_SENTINEL}{}\n{sanitized_body}", sec.id);
+                        let eof = self.buffers[&lid].rope.len_chars();
+                        self.syncing_linked = true;
+                        if let Some(buf) = self.buffers.get_mut(&lid) {
+                            buf.apply_transaction(
+                                Transaction::from_changes(vec![Change::insert(eof, append_str)]),
+                                "quickfix sync add",
+                                Assoc::Before,
+                            );
+                        }
+                        self.syncing_linked = false;
+                        let linked_rope = self.buffers[&lid].rope.clone();
+                        if let Some(st) = self.linked_views.get_mut(&lid) {
+                            st.sections.push(sec);
+                            recompute_section_layout(&linked_rope, &mut st.sections);
+                        }
+                        appended_any = true;
+                    }
+                    Err(_) => skipped += 1,
+                }
+            }
+
+            let any_dirty = self.linked_views[&lid].sections.iter().any(|s| s.dirty);
             if let Some(buf) = self.buffers.get_mut(&lid) {
                 buf.dirty = any_dirty;
             }
             self.mirror_backing_decorations_to_linked(lid);
             self.highlight_cache.remove(&lid);
-
-            if self.active_buffer == lid {
-                let target_sec = sec_idx.min(self.linked_views[&lid].sections.len() - 1);
-                let target_line = self.linked_views[&lid].sections[target_sec].content_start_line();
-                self.jump_to_line_col(target_line, Some(0));
-            }
-
-            let remaining = self.linked_views[&lid].sections.len();
-            self.status_message = format!("Linked: removed {display_name} ({remaining} remaining)");
-        }
-
-        /// Resets/clears the active linked buffer (`:linked reset[!]` / `<leader>Lx`).
-        pub fn linked_reset(&mut self, force: bool) {
-            let Some(lid) = self
-                .linked_buffer
-                .filter(|id| self.buffers.contains_key(id))
-            else {
-                self.linked_buffer = None;
-                self.linked_views.clear();
-                self.status_message = "Linked: already empty".into();
-                return;
-            };
-
-            if !force
-                && let Some(st) = self.linked_views.get(&lid)
-                && st.sections.iter().any(|s| s.dirty && s.buffer_id.is_none())
+            if appended_any
+                && self.active_buffer == lid
+                && let Some(last) = self.linked_views[&lid].sections.last()
             {
-                self.status_message =
-                    "Linked: unsaved changes in linked buffer (save with :w or use :linked reset!)"
-                        .into();
-                return;
+                let start = last.content_start_line();
+                self.jump_to_line_col(start, Some(0));
             }
-
-            self.close_and_purge_buffer(lid);
-            self.linked_buffer = None;
-            self.linked_views.clear();
-            self.status_message = "Linked: reset".into();
+            skipped
         }
 
         /// Opens all unique editable files/buffers from `self.quickfix` as one unified
-        /// Zed-inspired linked multibuffer (`BufferKind::Linked`).
+        /// Zed-inspired linked multibuffer (`BufferKind::Linked`). If a linked buffer is
+        /// already open, reconciles it in-place with `self.quickfix` (preserving unsaved edits
+        /// and folds) and focuses it.
         pub fn open_quickfix_as_linked(&mut self) -> Option<BufferId> {
             if self.quickfix.is_empty() {
                 self.status_message = "Linked: quickfix list is empty".into();
                 return None;
             }
-
-            let mut seen: HashSet<LinkedTarget> = HashSet::new();
-            let mut sections: Vec<LinkedSection> = Vec::new();
-            let mut bodies: Vec<String> = Vec::new();
-            let mut skipped = 0usize;
-            let mut next_id = 0usize;
 
             let active_qf_entry = self
                 .quickfix
@@ -922,61 +841,64 @@ mod editor_impl {
                 .and_then(|i| self.quickfix.entries.get(i))
                 .cloned();
 
-            let qf_entries = self.quickfix.entries.clone();
-            for entry in &qf_entries {
-                if !entry.valid {
-                    skipped += 1;
-                    continue;
-                }
-
-                // Resolve canonical target: prefer file path, fall back to open scratch buffer.
-                if let Some(raw_path) = &entry.path {
-                    let abs = if raw_path.is_absolute() {
-                        normalize_lexical_path(raw_path)
+            let (linked_id, skipped) = if let Some(existing_id) = self.linked_buffer
+                && self.buffers.contains_key(&existing_id)
+                && self.linked_views.contains_key(&existing_id)
+            {
+                let skipped = self.sync_linked_with_quickfix();
+                let Some(lid) = self.linked_buffer.filter(|id| {
+                    self.buffers.contains_key(id) && self.linked_views.contains_key(id)
+                }) else {
+                    self.status_message = if skipped > 0 {
+                        format!("Linked: no editable text files in quickfix ({skipped} skipped)")
                     } else {
-                        self.resolve_user_path(raw_path)
+                        "Linked: no editable text files in quickfix".into()
                     };
-                    let target = LinkedTarget::File(abs.clone());
-                    if !seen.insert(target) {
-                        continue;
-                    }
-                    match self.build_linked_section_for_path(next_id + 1, &abs) {
-                        Ok((sec, body)) => {
-                            next_id += 1;
-                            sections.push(sec);
-                            bodies.push(body);
-                        }
-                        Err(_) => skipped += 1,
-                    }
-                } else if let Some(bid) = entry.buffer_id {
-                    let target = LinkedTarget::Buffer(bid);
-                    if !seen.insert(target) {
-                        continue;
-                    }
-                    match self.build_linked_section_for_buffer(next_id + 1, bid) {
-                        Ok((sec, body)) => {
-                            next_id += 1;
-                            sections.push(sec);
-                            bodies.push(body);
-                        }
-                        Err(_) => skipped += 1,
-                    }
-                } else {
-                    skipped += 1;
-                }
-            }
-
-            if sections.is_empty() {
-                self.status_message = if skipped > 0 {
-                    format!("Linked: no editable text files in quickfix ({skipped} skipped)")
-                } else {
-                    "Linked: no editable text files in quickfix".into()
+                    return None;
                 };
-                return None;
-            }
+                (lid, skipped)
+            } else {
+                let (targets, mut skipped) = self.quickfix_linked_targets();
+                let mut sections: Vec<LinkedSection> = Vec::new();
+                let mut bodies: Vec<String> = Vec::new();
+                let mut next_id = 0usize;
+                for target in &targets {
+                    let built = match target {
+                        LinkedTarget::File(p) => self.build_linked_section_for_path(next_id + 1, p),
+                        LinkedTarget::Buffer(bid) => {
+                            self.build_linked_section_for_buffer(next_id + 1, *bid)
+                        }
+                    };
+                    match built {
+                        Ok((sec, body)) => {
+                            next_id += 1;
+                            sections.push(sec);
+                            bodies.push(body);
+                        }
+                        Err(_) => skipped += 1,
+                    }
+                }
+                if sections.is_empty() {
+                    self.status_message = if skipped > 0 {
+                        format!("Linked: no editable text files in quickfix ({skipped} skipped)")
+                    } else {
+                        "Linked: no editable text files in quickfix".into()
+                    };
+                    return None;
+                }
+                let doc = build_linked_document(&mut sections, &bodies);
+                let any_dirty = sections.iter().any(|s| s.dirty);
+                let id = self.create_buffer(BufferKind::Linked, &doc);
+                if let Some(b) = self.buffers.get_mut(&id) {
+                    b.dirty = any_dirty;
+                }
+                self.linked_buffer = Some(id);
+                self.linked_views.insert(id, LinkedBufferState { sections });
+                self.mirror_backing_decorations_to_linked(id);
+                (id, skipped)
+            };
 
-            let doc = build_linked_document(&mut sections, &bodies);
-            let any_dirty = sections.iter().any(|s| s.dirty);
+            let sections = &self.linked_views[&linked_id].sections;
             let file_count = sections.len();
 
             // Determine initial cursor position from active quickfix entry (if matched).
@@ -1014,31 +936,6 @@ mod editor_impl {
                 self.windows.active = target_win;
                 self.sync_active_buffer_from_window();
             }
-
-            let linked_id = if let Some(existing_id) = self.linked_buffer
-                && self.buffers.contains_key(&existing_id)
-            {
-                if let Some(b) = self.buffers.get_mut(&existing_id) {
-                    b.set_virtual_content(&doc);
-                    b.dirty = any_dirty;
-                    b.readonly = false;
-                    b.folded_ranges.clear();
-                    b.highlights.clear();
-                }
-                self.highlight_cache.remove(&existing_id);
-                existing_id
-            } else {
-                let id = self.create_buffer(BufferKind::Linked, &doc);
-                if let Some(b) = self.buffers.get_mut(&id) {
-                    b.dirty = any_dirty;
-                }
-                self.linked_buffer = Some(id);
-                id
-            };
-
-            self.linked_views
-                .insert(linked_id, LinkedBufferState { sections });
-            self.mirror_backing_decorations_to_linked(linked_id);
 
             self.switch_buffer(linked_id);
             self.jump_to_line_col(initial_line, Some(initial_col));

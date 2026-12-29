@@ -775,7 +775,8 @@ impl Editor {
                     "toggle" => self.toggle_quickfix(),
                     "next" => self.quickfix_step(true).await,
                     "prev" => self.quickfix_step(false).await,
-                    "clear" => self.clear_quickfix(),
+                    "clear" => self.clear_quickfix(false),
+                    "clear!" => self.clear_quickfix(true),
                     "export" => {
                         self.export_quickfix((!sub_arg.is_empty()).then_some(sub_arg));
                     }
@@ -786,7 +787,10 @@ impl Editor {
                         self.quickfix_add((!sub_arg.is_empty()).then_some(sub_arg));
                     }
                     "remove" => {
-                        self.quickfix_remove();
+                        self.quickfix_remove(false);
+                    }
+                    "remove!" => {
+                        self.quickfix_remove(true);
                     }
                     "link" | "linked" => {
                         self.open_quickfix_as_linked();
@@ -797,32 +801,7 @@ impl Editor {
                 }
             }
             "linked" => {
-                let mut sub_parts = arg.splitn(2, char::is_whitespace);
-                let sub = sub_parts.next().unwrap_or("");
-                let sub_arg = sub_parts.next().unwrap_or("").trim();
-                match sub {
-                    "" | "open" => {
-                        self.open_or_focus_linked();
-                    }
-                    "add" => {
-                        self.linked_add((!sub_arg.is_empty()).then_some(sub_arg));
-                    }
-                    "remove" => {
-                        self.linked_remove((!sub_arg.is_empty()).then_some(sub_arg), false);
-                    }
-                    "remove!" => {
-                        self.linked_remove((!sub_arg.is_empty()).then_some(sub_arg), true);
-                    }
-                    "reset" => {
-                        self.linked_reset(false);
-                    }
-                    "reset!" => {
-                        self.linked_reset(true);
-                    }
-                    other => {
-                        self.status_message = format!("Unknown linked subcommand: {other}");
-                    }
-                }
+                self.open_quickfix_as_linked();
             }
             "cn" => {
                 self.quickfix_step(true).await;

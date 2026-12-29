@@ -631,13 +631,14 @@ mod editor_impl {
             }
         }
 
-        /// Replaces the quickfix list entries and syncs the quickfix buffer.
+        /// Replaces the quickfix list entries and syncs the quickfix and linked buffers.
         pub fn set_quickfix_entries(&mut self, entries: Vec<QuickfixEntry>) {
             let trim_mode =
                 TrimWhitespaceMode::parse(&self.config.quickfix.trim_leading_whitespace);
             self.quickfix
                 .set_entries(entries, &self.workspace_root, trim_mode);
             self.sync_quickfix_buffer();
+            self.sync_linked_with_quickfix();
         }
 
         /// Opens the quickfix list in a bottom horizontal split (or focuses it if already open).
@@ -704,12 +705,19 @@ mod editor_impl {
             }
         }
 
-        /// Clears all quickfix entries (`:qclear`).
-        pub fn clear_quickfix(&mut self) {
+        /// Clears all quickfix entries (`:qf clear[!]`) and closes any open linked buffer.
+        pub fn clear_quickfix(&mut self, force: bool) {
+            if !force && self.linked_has_unsaved_disk_only() {
+                self.status_message =
+                    "Quickfix: unsaved changes in linked buffer (save with :w or use :qf clear!)"
+                        .into();
+                return;
+            }
             self.quickfix.clear();
             if self.quickfix_buffer.is_some() {
                 self.sync_quickfix_buffer();
             }
+            self.sync_linked_with_quickfix();
             self.status_message = "Quickfix: cleared".into();
         }
 
@@ -941,6 +949,7 @@ mod editor_impl {
                     if self.quickfix_buffer.is_some() {
                         self.sync_quickfix_buffer();
                     }
+                    self.sync_linked_with_quickfix();
                     self.status_message = format!(
                         "Quickfix: added {display_loc} ({} total)",
                         self.quickfix.len()
@@ -955,12 +964,102 @@ mod editor_impl {
             }
         }
 
-        /// Removes an entry from the quickfix list (`:qf remove` / `<leader>Qr`).
-        /// Inside `BufferKind::Quickfix`, removes the focused entry under the cursor;
-        /// outside, removes the entry matching the current file/line (or `quickfix.current`).
-        pub fn quickfix_remove(&mut self) {
+        /// Removes an entry from the quickfix list (`:qf remove[!]` / `<leader>Qr`) and syncs
+        /// any open linked buffer (quickfix is the single source of truth).
+        /// - Inside `BufferKind::Quickfix`: removes the focused entry under the cursor.
+        /// - Inside `BufferKind::Linked`: removes all quickfix entries for the section under the
+        ///   cursor (and removes that section from the linked buffer).
+        /// - Outside both: removes the entry matching the current file/line (or `quickfix.current`).
+        pub fn quickfix_remove(&mut self, force: bool) {
             if self.quickfix.is_empty() {
                 self.status_message = "Quickfix list is empty".into();
+                return;
+            }
+            let trim_mode =
+                TrimWhitespaceMode::parse(&self.config.quickfix.trim_leading_whitespace);
+
+            // Inside a linked buffer: remove the entire section under the cursor from quickfix
+            // (which removes all quickfix entries belonging to that file and syncs the linked buffer).
+            if matches!(self.active().kind, BufferKind::Linked) {
+                let lid = self.active_buffer;
+                let (cur_line, _) = self
+                    .active()
+                    .cursor_line_col(self.active().cursors.primary().head);
+                let Some((sec_idx, sec)) = self.linked_views.get(&lid).and_then(|st| {
+                    let idx = st.section_index_at_line(cur_line)?;
+                    Some((idx, st.sections[idx].clone()))
+                }) else {
+                    self.status_message = "Quickfix: no linked section under cursor".into();
+                    return;
+                };
+                if !force && sec.dirty && sec.buffer_id.is_none() {
+                    self.status_message = format!(
+                        "Quickfix: {} has unsaved changes in linked buffer (save with :w or use :qf remove!)",
+                        sec.display_path
+                    );
+                    return;
+                }
+
+                let target = if let Some(ref p) = sec.path {
+                    crate::features::linked::LinkedTarget::File(p.clone())
+                } else if let Some(bid) = sec.buffer_id {
+                    crate::features::linked::LinkedTarget::Buffer(bid)
+                } else {
+                    return;
+                };
+
+                let matching_indices: Vec<usize> = self
+                    .quickfix
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| {
+                        let e_target = if let Some(ref p) = e.path {
+                            let abs = if p.is_absolute() {
+                                normalize_lexical_path(p)
+                            } else {
+                                self.resolve_user_path(p)
+                            };
+                            Some(crate::features::linked::LinkedTarget::File(abs))
+                        } else {
+                            e.buffer_id
+                                .map(crate::features::linked::LinkedTarget::Buffer)
+                        };
+                        (e_target.as_ref() == Some(&target)).then_some(i)
+                    })
+                    .rev()
+                    .collect();
+
+                for idx in matching_indices {
+                    self.quickfix.remove_entry(idx, trim_mode);
+                }
+                if self.quickfix_buffer.is_some() {
+                    self.sync_quickfix_buffer();
+                }
+                self.sync_linked_with_quickfix();
+
+                if self.linked_buffer == Some(lid)
+                    && self.active_buffer == lid
+                    && let Some(st) = self.linked_views.get(&lid)
+                    && !st.sections.is_empty()
+                {
+                    let next_sec = sec_idx.min(st.sections.len() - 1);
+                    let target_line = st.sections[next_sec].content_start_line();
+                    self.jump_to_line_col(target_line, Some(0));
+                }
+
+                if self.linked_buffer.is_none() {
+                    self.status_message = format!(
+                        "Quickfix: removed {} (linked buffer closed)",
+                        sec.display_path
+                    );
+                } else {
+                    self.status_message = format!(
+                        "Quickfix: removed {} ({} entries left)",
+                        sec.display_path,
+                        self.quickfix.len()
+                    );
+                }
                 return;
             }
 
@@ -971,33 +1070,17 @@ mod editor_impl {
                 let (cur_line, _) = self
                     .active()
                     .cursor_line_col(self.active().cursors.primary().head);
-                let (cur_target, match_line) = match &self.active().kind {
-                    BufferKind::File(p) => (Some(QuickfixTarget::File(p.clone())), cur_line),
-                    BufferKind::Scratch(_) => (Some(QuickfixTarget::Buffer(active_id)), cur_line),
-                    BufferKind::Linked => {
-                        if let Some(sec) = self
-                            .linked_views
-                            .get(&active_id)
-                            .and_then(|st| st.section_at_line(cur_line))
-                        {
-                            let tgt = sec
-                                .path
-                                .clone()
-                                .map(QuickfixTarget::File)
-                                .or_else(|| sec.buffer_id.map(QuickfixTarget::Buffer));
-                            (tgt, cur_line.saturating_sub(sec.content_start_line()))
-                        } else {
-                            (None, cur_line)
-                        }
-                    }
-                    _ => (None, cur_line),
+                let cur_target = match &self.active().kind {
+                    BufferKind::File(p) => Some(QuickfixTarget::File(p.clone())),
+                    BufferKind::Scratch(_) => Some(QuickfixTarget::Buffer(active_id)),
+                    _ => None,
                 };
 
                 if let Some(tgt) = cur_target {
                     self.quickfix
                         .entries
                         .iter()
-                        .position(|e| e.target().as_ref() == Some(&tgt) && e.line == match_line)
+                        .position(|e| e.target().as_ref() == Some(&tgt) && e.line == cur_line)
                         .or_else(|| {
                             self.quickfix.current.filter(|&i| {
                                 self.quickfix
@@ -1024,12 +1107,62 @@ mod editor_impl {
                 self.status_message = "Quickfix: no entry selected to remove".into();
                 return;
             };
-            let trim_mode =
-                TrimWhitespaceMode::parse(&self.config.quickfix.trim_leading_whitespace);
+
+            // Guard: if removing this entry removes the last quickfix reference to a file that has
+            // unsaved disk-only changes in the linked buffer, refuse unless `force` (`!`).
+            if !force && let Some(entry) = self.quickfix.entries.get(idx) {
+                let linked_tgt = if let Some(ref p) = entry.path {
+                    let abs = if p.is_absolute() {
+                        normalize_lexical_path(p)
+                    } else {
+                        self.resolve_user_path(p)
+                    };
+                    Some(crate::features::linked::LinkedTarget::File(abs))
+                } else {
+                    entry
+                        .buffer_id
+                        .map(crate::features::linked::LinkedTarget::Buffer)
+                };
+                if let Some(ref lt) = linked_tgt {
+                    let remaining_for_target = self
+                        .quickfix
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, e)| {
+                            if i == idx {
+                                return false;
+                            }
+                            let et = if let Some(ref p) = e.path {
+                                let abs = if p.is_absolute() {
+                                    normalize_lexical_path(p)
+                                } else {
+                                    self.resolve_user_path(p)
+                                };
+                                Some(crate::features::linked::LinkedTarget::File(abs))
+                            } else {
+                                e.buffer_id
+                                    .map(crate::features::linked::LinkedTarget::Buffer)
+                            };
+                            et.as_ref() == Some(lt)
+                        })
+                        .count();
+                    if remaining_for_target == 0
+                        && let Some(dirty_name) = self.linked_target_has_unsaved_disk_only(lt)
+                    {
+                        self.status_message = format!(
+                            "Quickfix: {dirty_name} has unsaved changes in linked buffer (save with :w or use :qf remove!)"
+                        );
+                        return;
+                    }
+                }
+            }
+
             if let Some(removed) = self.quickfix.remove_entry(idx, trim_mode) {
                 if self.quickfix_buffer.is_some() {
                     self.sync_quickfix_buffer();
                 }
+                self.sync_linked_with_quickfix();
                 self.status_message = format!(
                     "Quickfix: removed {}:{} ({} left)",
                     removed.display_path,
@@ -1443,6 +1576,7 @@ mod editor_impl {
                 self.quickfix.current = Some(c.min(self.quickfix.len() - 1));
             }
             self.sync_quickfix_buffer();
+            self.sync_linked_with_quickfix();
 
             if !errors.is_empty() {
                 self.status_message = format!(
