@@ -782,6 +782,12 @@ impl Editor {
                     "import" => {
                         self.import_quickfix((!sub_arg.is_empty()).then_some(sub_arg));
                     }
+                    "add" => {
+                        self.quickfix_add((!sub_arg.is_empty()).then_some(sub_arg));
+                    }
+                    "remove" => {
+                        self.quickfix_remove();
+                    }
                     "link" | "linked" => {
                         self.open_quickfix_as_linked();
                     }
@@ -791,7 +797,32 @@ impl Editor {
                 }
             }
             "linked" => {
-                self.open_quickfix_as_linked();
+                let mut sub_parts = arg.splitn(2, char::is_whitespace);
+                let sub = sub_parts.next().unwrap_or("");
+                let sub_arg = sub_parts.next().unwrap_or("").trim();
+                match sub {
+                    "" | "open" => {
+                        self.open_or_focus_linked();
+                    }
+                    "add" => {
+                        self.linked_add((!sub_arg.is_empty()).then_some(sub_arg));
+                    }
+                    "remove" => {
+                        self.linked_remove((!sub_arg.is_empty()).then_some(sub_arg), false);
+                    }
+                    "remove!" => {
+                        self.linked_remove((!sub_arg.is_empty()).then_some(sub_arg), true);
+                    }
+                    "reset" => {
+                        self.linked_reset(false);
+                    }
+                    "reset!" => {
+                        self.linked_reset(true);
+                    }
+                    other => {
+                        self.status_message = format!("Unknown linked subcommand: {other}");
+                    }
+                }
             }
             "cn" => {
                 self.quickfix_step(true).await;

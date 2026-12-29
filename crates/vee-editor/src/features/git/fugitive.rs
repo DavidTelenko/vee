@@ -1122,6 +1122,20 @@ impl Editor {
                         }
                     }
                 }
+                "linked" => {
+                    for &(sub, desc) in LINKED_SUBCOMMANDS {
+                        if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
+                            suggestions.push((
+                                rank,
+                                CmdSuggestion {
+                                    label: sub.to_string(),
+                                    kind: "sub".into(),
+                                    detail: Some(desc.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                }
                 "config" => {
                     for &(sub, desc) in CONFIG_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
@@ -3931,7 +3945,10 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
         "Quickfix list commands (open, close, next, prev, ...)",
     ),
     ("qf", "Quickfix list commands (shorthand)"),
-    ("linked", "Open quickfix files in a linked multibuffer"),
+    (
+        "linked",
+        "Manage linked multibuffer (open, add, remove, reset)",
+    ),
     ("trim", "Trim trailing whitespace"),
     ("sort", "Sort lines (:sort[!] [i][n][u])"),
     ("git", "Open Fugitive status or run git command"),
@@ -4045,7 +4062,22 @@ const QUICKFIX_SUBCOMMANDS: &[(&str, &str)] = &[
     ("clear", "Clear quickfix list"),
     ("export", "Export quickfix list to file"),
     ("import", "Import quickfix list from file"),
+    (
+        "add",
+        "Add current file/location (or path) to quickfix list",
+    ),
+    ("remove", "Remove focused entry from quickfix list"),
     ("link", "Open quickfix files in a linked multibuffer"),
+];
+
+const LINKED_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("open", "Open linked multibuffer (or build from quickfix)"),
+    ("add", "Add current file (or path) to linked buffer"),
+    (
+        "remove",
+        "Remove current section (or path) from linked buffer",
+    ),
+    ("reset", "Clear and close linked buffer"),
 ];
 
 const CONFIG_SUBCOMMANDS: &[(&str, &str)] = &[("reload", "Reload config.toml and keymaps")];

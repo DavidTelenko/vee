@@ -1643,12 +1643,19 @@ impl Editor {
                 KeyAction::QuickfixSelect => self.quickfix_jump_at_cursor().await,
                 KeyAction::QuickfixExport => self.export_quickfix(None),
                 KeyAction::QuickfixImport => self.import_quickfix(None),
+                KeyAction::QuickfixAdd => self.quickfix_add(None),
+                KeyAction::QuickfixRemove => self.quickfix_remove(),
                 KeyAction::QuickfixOpenLinked => {
                     self.open_quickfix_as_linked();
                 }
                 KeyAction::LinkedOpenFile => self.linked_open_section_file().await,
                 KeyAction::LinkedNextSection => self.linked_jump_section(true),
                 KeyAction::LinkedPrevSection => self.linked_jump_section(false),
+                KeyAction::LinkedAdd => {
+                    self.linked_add(None);
+                }
+                KeyAction::LinkedRemove => self.linked_remove(None, false),
+                KeyAction::LinkedReset => self.linked_reset(false),
                 KeyAction::FinderSendToQuickfix => self.finder_send_to_quickfix(),
                 KeyAction::ToggleZenMode => self.toggle_zen_mode(),
                 KeyAction::CloseAllBuffers => self.close_all_buffers(),

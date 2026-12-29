@@ -164,6 +164,61 @@ impl QuickfixList {
         self.entries = entries;
     }
 
+    /// Appends a single entry to the quickfix list, deduplicating exact `(target, line)`
+    /// locations. Returns `Ok(new_index)` if inserted or `Err(existing_index)` if already present.
+    pub fn add_entry(
+        &mut self,
+        mut entry: QuickfixEntry,
+        root: &Path,
+        trim_mode: TrimWhitespaceMode,
+    ) -> std::result::Result<usize, usize> {
+        let new_target = entry.target();
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .position(|e| e.target() == new_target && e.line == entry.line)
+        {
+            self.current = Some(existing);
+            return Err(existing);
+        }
+        self.next_id += 1;
+        entry.id = self.next_id;
+        if entry.display_path.is_empty()
+            && let Some(p) = &entry.path
+        {
+            entry.display_path = shorten_display_path(p, root);
+        }
+        entry.text = entry.text.trim_end_matches(['\r', '\n']).to_string();
+        self.entries.push(entry);
+        apply_whitespace_trimming(&mut self.entries, trim_mode);
+        let idx = self.entries.len() - 1;
+        self.current = Some(idx);
+        Ok(idx)
+    }
+
+    /// Removes the entry at `idx`, updating `current` and whitespace trimming.
+    pub fn remove_entry(
+        &mut self,
+        idx: usize,
+        trim_mode: TrimWhitespaceMode,
+    ) -> Option<QuickfixEntry> {
+        if idx >= self.entries.len() {
+            return None;
+        }
+        let removed = self.entries.remove(idx);
+        apply_whitespace_trimming(&mut self.entries, trim_mode);
+        if self.entries.is_empty() {
+            self.current = None;
+        } else {
+            self.current = Some(match self.current {
+                Some(cur) if cur > idx => cur - 1,
+                Some(cur) => cur.min(self.entries.len() - 1),
+                None => idx.min(self.entries.len() - 1),
+            });
+        }
+        Some(removed)
+    }
+
     /// Advances to the next entry (wrapping around) and returns a reference to it.
     pub fn next_entry(&mut self) -> Option<(usize, &QuickfixEntry)> {
         if self.entries.is_empty() {
@@ -658,6 +713,332 @@ mod editor_impl {
             self.status_message = "Quickfix: cleared".into();
         }
 
+        /// Resolves the quickfix entry index currently under the cursor inside `BufferKind::Quickfix`.
+        pub(crate) fn quickfix_cursor_index(&self) -> Option<usize> {
+            if !matches!(self.active().kind, BufferKind::Quickfix) {
+                return None;
+            }
+            let (line_idx, _) = self
+                .active()
+                .cursor_line_col(self.active().cursors.primary().head);
+            if line_idx >= self.active().rope.len_lines() {
+                return None;
+            }
+            let line_str = self.active().rope.line(line_idx).to_string();
+            let idx = parse_concealed_id(line_str.trim_end_matches(['\r', '\n']))
+                .and_then(|(id, _)| self.quickfix.index_of_id(id))
+                .or(Some(line_idx))?;
+            (idx < self.quickfix.len()).then_some(idx)
+        }
+
+        /// Adds an entry to the quickfix list (`:qf add [path[:line[:col]]]` / `<leader>Qa`).
+        /// Without an argument, adds the active file/buffer location under the cursor
+        /// (including the active section inside a linked buffer or the file under cursor in Oil).
+        pub fn quickfix_add(&mut self, arg: Option<&str>) {
+            let trimmed_arg = arg.map(str::trim).filter(|s| !s.is_empty());
+            let entry = if let Some(raw) = trimmed_arg {
+                let (path, line, col) =
+                    if let Some(parsed) = super::parse_import_line(raw, &self.workspace_root) {
+                        (
+                            normalize_lexical_path(&parsed.path),
+                            parsed.line,
+                            parsed.col,
+                        )
+                    } else {
+                        (self.resolve_user_path(Path::new(raw)), 0, None)
+                    };
+                if path.is_dir() {
+                    self.status_message =
+                        format!("Quickfix: cannot add directory {}", path.display());
+                    return;
+                }
+                let open_match = self.buffers.iter().find_map(|(&bid, b)| {
+                    (b.kind.file_path() == Some(path.as_path())).then(|| {
+                        let txt = if line < b.rope.len_lines() {
+                            b.rope
+                                .line(line)
+                                .to_string()
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string()
+                        } else {
+                            String::new()
+                        };
+                        (bid, b.readonly, txt)
+                    })
+                });
+                let (buffer_id, immutable, text) = if let Some((bid, ro, txt)) = open_match {
+                    (Some(bid), ro, txt)
+                } else {
+                    let Ok(content) = std::fs::read_to_string(&path) else {
+                        self.status_message = format!("Quickfix: cannot read {}", path.display());
+                        return;
+                    };
+                    let txt = content.lines().nth(line).unwrap_or("").to_string();
+                    (None, false, txt)
+                };
+                QuickfixEntry {
+                    id: 0,
+                    path: Some(path.clone()),
+                    buffer_id,
+                    line,
+                    col,
+                    text,
+                    trimmed_prefix: String::new(),
+                    display_path: shorten_display_path(&path, &self.workspace_root),
+                    severity: None,
+                    valid: true,
+                    immutable,
+                }
+            } else {
+                let active_id = self.active_buffer;
+                let (line_idx, col_idx) = self
+                    .active()
+                    .cursor_line_col(self.active().cursors.primary().head);
+                match self.active().kind.clone() {
+                    BufferKind::File(path) => {
+                        let text = if line_idx < self.active().rope.len_lines() {
+                            self.active()
+                                .rope
+                                .line(line_idx)
+                                .to_string()
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string()
+                        } else {
+                            String::new()
+                        };
+                        QuickfixEntry {
+                            id: 0,
+                            path: Some(path.clone()),
+                            buffer_id: Some(active_id),
+                            line: line_idx,
+                            col: Some(col_idx),
+                            text,
+                            trimmed_prefix: String::new(),
+                            display_path: shorten_display_path(&path, &self.workspace_root),
+                            severity: None,
+                            valid: true,
+                            immutable: self.active().readonly,
+                        }
+                    }
+                    BufferKind::Scratch(name) => {
+                        let text = if line_idx < self.active().rope.len_lines() {
+                            self.active()
+                                .rope
+                                .line(line_idx)
+                                .to_string()
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string()
+                        } else {
+                            String::new()
+                        };
+                        QuickfixEntry {
+                            id: 0,
+                            path: None,
+                            buffer_id: Some(active_id),
+                            line: line_idx,
+                            col: Some(col_idx),
+                            text,
+                            trimmed_prefix: String::new(),
+                            display_path: name,
+                            severity: None,
+                            valid: true,
+                            immutable: self.active().readonly,
+                        }
+                    }
+                    BufferKind::Linked => {
+                        let Some(sec) = self
+                            .linked_views
+                            .get(&active_id)
+                            .and_then(|st| st.section_at_line(line_idx))
+                            .cloned()
+                        else {
+                            self.status_message = "Quickfix: no linked section under cursor".into();
+                            return;
+                        };
+                        let local_line = line_idx.saturating_sub(sec.content_start_line());
+                        let local_col = if line_idx == sec.header_line {
+                            0
+                        } else {
+                            col_idx
+                        };
+                        let text_line = (sec.content_start_line() + local_line)
+                            .min(self.active().rope.len_lines().saturating_sub(1));
+                        let text = self
+                            .active()
+                            .rope
+                            .line(text_line)
+                            .to_string()
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
+                        QuickfixEntry {
+                            id: 0,
+                            path: sec.path.clone(),
+                            buffer_id: sec.buffer_id,
+                            line: local_line,
+                            col: Some(local_col),
+                            text,
+                            trimmed_prefix: String::new(),
+                            display_path: sec.display_path.clone(),
+                            severity: None,
+                            valid: true,
+                            immutable: sec.readonly,
+                        }
+                    }
+                    BufferKind::Oil(_) => {
+                        if self.archive_views.contains_key(&active_id) {
+                            self.status_message =
+                                "Quickfix: cannot add archive entries directly".into();
+                            return;
+                        }
+                        let buf_text = self.active().text();
+                        let Some((path, _)) = self
+                            .oil_views
+                            .get(&active_id)
+                            .and_then(|v| v.path_at_line(&buf_text, line_idx))
+                        else {
+                            self.status_message = "Quickfix: no file under cursor in oil".into();
+                            return;
+                        };
+                        if !path.is_file() {
+                            self.status_message =
+                                format!("Quickfix: cannot add directory {}", path.display());
+                            return;
+                        }
+                        let text = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|s| s.lines().next().map(ToString::to_string))
+                            .unwrap_or_default();
+                        QuickfixEntry {
+                            id: 0,
+                            path: Some(path.clone()),
+                            buffer_id: None,
+                            line: 0,
+                            col: None,
+                            text,
+                            trimmed_prefix: String::new(),
+                            display_path: shorten_display_path(&path, &self.workspace_root),
+                            severity: None,
+                            valid: true,
+                            immutable: false,
+                        }
+                    }
+                    other => {
+                        self.status_message =
+                            format!("Quickfix: cannot add from {}", other.display_name());
+                        return;
+                    }
+                }
+            };
+
+            let display_loc = format!("{}:{}", entry.display_path, entry.line + 1);
+            let trim_mode =
+                TrimWhitespaceMode::parse(&self.config.quickfix.trim_leading_whitespace);
+            match self
+                .quickfix
+                .add_entry(entry, &self.workspace_root, trim_mode)
+            {
+                Ok(_) => {
+                    if self.quickfix_buffer.is_some() {
+                        self.sync_quickfix_buffer();
+                    }
+                    self.status_message = format!(
+                        "Quickfix: added {display_loc} ({} total)",
+                        self.quickfix.len()
+                    );
+                }
+                Err(_) => {
+                    if self.quickfix_buffer.is_some() {
+                        self.sync_quickfix_buffer();
+                    }
+                    self.status_message = format!("Quickfix: already contains {display_loc}");
+                }
+            }
+        }
+
+        /// Removes an entry from the quickfix list (`:qf remove` / `<leader>Qr`).
+        /// Inside `BufferKind::Quickfix`, removes the focused entry under the cursor;
+        /// outside, removes the entry matching the current file/line (or `quickfix.current`).
+        pub fn quickfix_remove(&mut self) {
+            if self.quickfix.is_empty() {
+                self.status_message = "Quickfix list is empty".into();
+                return;
+            }
+
+            let target_idx = if matches!(self.active().kind, BufferKind::Quickfix) {
+                self.quickfix_cursor_index()
+            } else {
+                let active_id = self.active_buffer;
+                let (cur_line, _) = self
+                    .active()
+                    .cursor_line_col(self.active().cursors.primary().head);
+                let (cur_target, match_line) = match &self.active().kind {
+                    BufferKind::File(p) => (Some(QuickfixTarget::File(p.clone())), cur_line),
+                    BufferKind::Scratch(_) => (Some(QuickfixTarget::Buffer(active_id)), cur_line),
+                    BufferKind::Linked => {
+                        if let Some(sec) = self
+                            .linked_views
+                            .get(&active_id)
+                            .and_then(|st| st.section_at_line(cur_line))
+                        {
+                            let tgt = sec
+                                .path
+                                .clone()
+                                .map(QuickfixTarget::File)
+                                .or_else(|| sec.buffer_id.map(QuickfixTarget::Buffer));
+                            (tgt, cur_line.saturating_sub(sec.content_start_line()))
+                        } else {
+                            (None, cur_line)
+                        }
+                    }
+                    _ => (None, cur_line),
+                };
+
+                if let Some(tgt) = cur_target {
+                    self.quickfix
+                        .entries
+                        .iter()
+                        .position(|e| e.target().as_ref() == Some(&tgt) && e.line == match_line)
+                        .or_else(|| {
+                            self.quickfix.current.filter(|&i| {
+                                self.quickfix
+                                    .entries
+                                    .get(i)
+                                    .and_then(QuickfixEntry::target)
+                                    .as_ref()
+                                    == Some(&tgt)
+                            })
+                        })
+                        .or_else(|| {
+                            self.quickfix
+                                .entries
+                                .iter()
+                                .position(|e| e.target().as_ref() == Some(&tgt))
+                        })
+                        .or(self.quickfix.current)
+                } else {
+                    self.quickfix.current
+                }
+            };
+
+            let Some(idx) = target_idx else {
+                self.status_message = "Quickfix: no entry selected to remove".into();
+                return;
+            };
+            let trim_mode =
+                TrimWhitespaceMode::parse(&self.config.quickfix.trim_leading_whitespace);
+            if let Some(removed) = self.quickfix.remove_entry(idx, trim_mode) {
+                if self.quickfix_buffer.is_some() {
+                    self.sync_quickfix_buffer();
+                }
+                self.status_message = format!(
+                    "Quickfix: removed {}:{} ({} left)",
+                    removed.display_path,
+                    removed.line + 1,
+                    self.quickfix.len()
+                );
+            }
+        }
+
         /// Steps to the next (`forward = true`, `:qnext` / `]q`) or previous (`:qprev` / `[q`) entry.
         pub async fn quickfix_step(&mut self, forward: bool) {
             let next = if forward {
@@ -674,23 +1055,7 @@ mod editor_impl {
 
         /// Jumps to the quickfix entry under the cursor in the quickfix buffer (`<CR>`).
         pub async fn quickfix_jump_at_cursor(&mut self) {
-            if !matches!(self.active().kind, BufferKind::Quickfix) {
-                return;
-            }
-            let (line_idx, _) = self
-                .active()
-                .cursor_line_col(self.active().cursors.primary().head);
-            let idx = if line_idx < self.active().rope.len_lines() {
-                let line_str = self.active().rope.line(line_idx).to_string();
-                parse_concealed_id(line_str.trim_end_matches(['\r', '\n']))
-                    .and_then(|(id, _)| self.quickfix.index_of_id(id))
-                    .or(Some(line_idx))
-            } else {
-                None
-            };
-            if let Some(i) = idx
-                && i < self.quickfix.len()
-            {
+            if let Some(i) = self.quickfix_cursor_index() {
                 self.quickfix_jump_to_index(i).await;
             }
         }

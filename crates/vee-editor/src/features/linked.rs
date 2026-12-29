@@ -452,6 +452,456 @@ mod editor_impl {
                 .is_some_and(|st| st.is_header_line(line))
         }
 
+        /// Builds a `(LinkedSection, body)` for a file path (preferring an already-open buffer).
+        pub(crate) fn build_linked_section_for_path(
+            &self,
+            id: usize,
+            abs: &Path,
+        ) -> std::result::Result<(LinkedSection, String), String> {
+            if is_image_path(abs) || abs.is_dir() {
+                return Err(format!("cannot link image or directory {}", abs.display()));
+            }
+            let open_bid = self
+                .buffers
+                .iter()
+                .find_map(|(&bid, b)| (b.kind.file_path() == Some(abs)).then_some(bid));
+
+            if let Some(bid) = open_bid {
+                let b = &self.buffers[&bid];
+                let raw = b.text();
+                let (body, trailing_newline, crlf) = split_file_text(&raw);
+                let saved_text = if b.dirty {
+                    std::fs::read_to_string(abs)
+                        .map(|disk| split_file_text(&disk).0)
+                        .unwrap_or_default()
+                } else {
+                    body.clone()
+                };
+                let disk_mtime = self
+                    .buffer_mtimes
+                    .get(&bid)
+                    .copied()
+                    .or_else(|| std::fs::metadata(abs).and_then(|m| m.modified()).ok());
+                let lang = b
+                    .language
+                    .clone()
+                    .or_else(|| vee_core::detect_language_from_path(abs).map(String::from));
+                Ok((
+                    LinkedSection {
+                        id,
+                        path: Some(abs.to_path_buf()),
+                        buffer_id: Some(bid),
+                        display_path: shorten_display_path(abs, &self.workspace_root),
+                        language: lang,
+                        crlf,
+                        trailing_newline,
+                        readonly: b.readonly,
+                        dirty: b.dirty,
+                        saved_text,
+                        disk_mtime,
+                        header_line: 0,
+                        line_count: 1,
+                    },
+                    body,
+                ))
+            } else {
+                if !abs.is_file() {
+                    return Err(format!("file not found: {}", abs.display()));
+                }
+                let bytes = std::fs::read(abs)
+                    .map_err(|e| format!("failed to read {}: {e}", abs.display()))?;
+                if is_binary_content(&bytes) {
+                    return Err(format!("cannot link binary file {}", abs.display()));
+                }
+                let raw = String::from_utf8(bytes)
+                    .map_err(|_| format!("cannot link non-UTF-8 file {}", abs.display()))?;
+                let (body, trailing_newline, crlf) = split_file_text(&raw);
+                let disk_mtime = std::fs::metadata(abs).and_then(|m| m.modified()).ok();
+                let lang = vee_core::detect_language_from_path(abs).map(String::from);
+                Ok((
+                    LinkedSection {
+                        id,
+                        path: Some(abs.to_path_buf()),
+                        buffer_id: None,
+                        display_path: shorten_display_path(abs, &self.workspace_root),
+                        language: lang,
+                        crlf,
+                        trailing_newline,
+                        readonly: false,
+                        dirty: false,
+                        saved_text: body.clone(),
+                        disk_mtime,
+                        header_line: 0,
+                        line_count: 1,
+                    },
+                    body,
+                ))
+            }
+        }
+
+        /// Builds a `(LinkedSection, body)` for an open non-file scratch buffer.
+        pub(crate) fn build_linked_section_for_buffer(
+            &self,
+            id: usize,
+            bid: BufferId,
+        ) -> std::result::Result<(LinkedSection, String), String> {
+            let b = self
+                .buffers
+                .get(&bid)
+                .ok_or_else(|| "buffer no longer exists".to_string())?;
+            if b.kind.is_special() {
+                return Err(format!(
+                    "cannot link special buffer {}",
+                    b.kind.display_name()
+                ));
+            }
+            if let Some(p) = b.kind.file_path() {
+                return self.build_linked_section_for_path(id, p);
+            }
+            let raw = b.text();
+            let (body, trailing_newline, crlf) = split_file_text(&raw);
+            Ok((
+                LinkedSection {
+                    id,
+                    path: None,
+                    buffer_id: Some(bid),
+                    display_path: b.kind.display_name(),
+                    language: b.language.clone(),
+                    crlf,
+                    trailing_newline,
+                    readonly: b.readonly,
+                    dirty: b.dirty,
+                    saved_text: body.clone(),
+                    disk_mtime: None,
+                    header_line: 0,
+                    line_count: 1,
+                },
+                body,
+            ))
+        }
+
+        /// Opens the existing linked buffer if already populated, otherwise builds one from quickfix (`:linked`).
+        pub fn open_or_focus_linked(&mut self) -> Option<BufferId> {
+            if let Some(lid) = self.linked_buffer
+                && self.buffers.contains_key(&lid)
+                && self
+                    .linked_views
+                    .get(&lid)
+                    .is_some_and(|st| !st.sections.is_empty())
+            {
+                if matches!(self.active().kind, BufferKind::Quickfix)
+                    && let Some(target_win) = self.windows.find_window(|w| {
+                        self.buffers
+                            .get(&w.buffer)
+                            .is_some_and(|b| !matches!(b.kind, BufferKind::Quickfix))
+                    })
+                {
+                    self.windows.active = target_win;
+                    self.sync_active_buffer_from_window();
+                }
+                self.switch_buffer(lid);
+                return Some(lid);
+            }
+            self.open_quickfix_as_linked()
+        }
+
+        /// Dynamically adds a file or buffer to the linked buffer (`:linked add [path]` / `<leader>La`).
+        /// Preserves existing unsaved edits and folds if a linked buffer is already active.
+        pub fn linked_add(&mut self, arg: Option<&str>) -> Option<BufferId> {
+            let trimmed_arg = arg.map(str::trim).filter(|s| !s.is_empty());
+            let target: LinkedTarget = if let Some(raw) = trimmed_arg {
+                LinkedTarget::File(self.resolve_user_path(Path::new(raw)))
+            } else {
+                let active_id = self.active_buffer;
+                match self.active().kind.clone() {
+                    BufferKind::File(p) => LinkedTarget::File(normalize_lexical_path(&p)),
+                    BufferKind::Scratch(_) => LinkedTarget::Buffer(active_id),
+                    BufferKind::Oil(_) => {
+                        if self.archive_views.contains_key(&active_id) {
+                            self.status_message =
+                                "Linked: cannot add archive entries directly".into();
+                            return None;
+                        }
+                        let (line_idx, _) = self
+                            .active()
+                            .cursor_line_col(self.active().cursors.primary().head);
+                        let buf_text = self.active().text();
+                        let Some((path, _)) = self
+                            .oil_views
+                            .get(&active_id)
+                            .and_then(|v| v.path_at_line(&buf_text, line_idx))
+                        else {
+                            self.status_message = "Linked: no file under cursor in oil".into();
+                            return None;
+                        };
+                        LinkedTarget::File(normalize_lexical_path(&path))
+                    }
+                    BufferKind::Quickfix => {
+                        let Some(idx) = self.quickfix_cursor_index() else {
+                            self.status_message = "Linked: no quickfix entry under cursor".into();
+                            return None;
+                        };
+                        let entry = self.quickfix.entries[idx].clone();
+                        if let Some(p) = entry.path {
+                            let abs = if p.is_absolute() {
+                                normalize_lexical_path(&p)
+                            } else {
+                                self.resolve_user_path(&p)
+                            };
+                            LinkedTarget::File(abs)
+                        } else if let Some(bid) = entry.buffer_id {
+                            LinkedTarget::Buffer(bid)
+                        } else {
+                            self.status_message = "Linked: quickfix entry has no target".into();
+                            return None;
+                        }
+                    }
+                    BufferKind::Linked => {
+                        self.status_message =
+                            "Linked: switch to a file or use :linked add <path>".into();
+                        return self.linked_buffer;
+                    }
+                    other => {
+                        self.status_message =
+                            format!("Linked: cannot add {}", other.display_name());
+                        return None;
+                    }
+                }
+            };
+
+            let existing_lid = self
+                .linked_buffer
+                .filter(|id| self.buffers.contains_key(id) && self.linked_views.contains_key(id));
+
+            // Deduplicate if already present in the existing linked buffer.
+            if let Some(lid) = existing_lid
+                && let Some(dup_name) = self.linked_views[&lid].sections.iter().find_map(|s| {
+                    let matches = match &target {
+                        LinkedTarget::File(p) => s.path.as_ref() == Some(p),
+                        LinkedTarget::Buffer(bid) => s.buffer_id == Some(*bid),
+                    };
+                    matches.then(|| s.display_path.clone())
+                })
+            {
+                self.status_message = format!("Linked: {dup_name} is already in linked buffer");
+                return Some(lid);
+            }
+
+            let next_id = existing_lid
+                .and_then(|lid| self.linked_views[&lid].sections.iter().map(|s| s.id).max())
+                .unwrap_or(0)
+                + 1;
+
+            let built = match &target {
+                LinkedTarget::File(p) => self.build_linked_section_for_path(next_id, p),
+                LinkedTarget::Buffer(bid) => self.build_linked_section_for_buffer(next_id, *bid),
+            };
+            let (sec, body) = match built {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.status_message = format!("Linked: {msg}");
+                    return None;
+                }
+            };
+            let display_name = sec.display_path.clone();
+
+            let lid = if let Some(lid) = existing_lid {
+                let sanitized_body = body.replace(LINKED_HEADER_SENTINEL, "");
+                let append_str = format!("\n{LINKED_HEADER_SENTINEL}{}\n{sanitized_body}", sec.id);
+                let eof = self.buffers[&lid].rope.len_chars();
+                self.syncing_linked = true;
+                if let Some(buf) = self.buffers.get_mut(&lid) {
+                    buf.apply_transaction(
+                        Transaction::from_changes(vec![Change::insert(eof, append_str)]),
+                        "linked add",
+                        Assoc::Before,
+                    );
+                }
+                self.syncing_linked = false;
+
+                let linked_rope = self.buffers[&lid].rope.clone();
+                let mut any_dirty = false;
+                if let Some(st) = self.linked_views.get_mut(&lid) {
+                    st.sections.push(sec);
+                    recompute_section_layout(&linked_rope, &mut st.sections);
+                    any_dirty = st.sections.iter().any(|s| s.dirty);
+                }
+                if let Some(buf) = self.buffers.get_mut(&lid) {
+                    buf.dirty = any_dirty;
+                }
+                self.mirror_backing_decorations_to_linked(lid);
+                self.highlight_cache.remove(&lid);
+                lid
+            } else {
+                let mut sections = vec![sec];
+                let doc = build_linked_document(&mut sections, &[body]);
+                let any_dirty = sections.iter().any(|s| s.dirty);
+                let lid = self.create_buffer(BufferKind::Linked, &doc);
+                if let Some(b) = self.buffers.get_mut(&lid) {
+                    b.dirty = any_dirty;
+                }
+                self.linked_buffer = Some(lid);
+                self.linked_views
+                    .insert(lid, LinkedBufferState { sections });
+                self.mirror_backing_decorations_to_linked(lid);
+                lid
+            };
+
+            let total = self.linked_views[&lid].sections.len();
+            let noun = if total == 1 { "file" } else { "files" };
+            // If user invoked `:linked add <path>` while already inside the linked buffer,
+            // jump straight to the newly appended section.
+            if self.active_buffer == lid
+                && let Some(new_sec) = self.linked_views[&lid].sections.last()
+            {
+                let start = new_sec.content_start_line();
+                self.jump_to_line_col(start, Some(0));
+            }
+            self.status_message = format!("Linked: added {display_name} ({total} {noun})");
+            Some(lid)
+        }
+
+        /// Dynamically removes a section from the linked buffer (`:linked remove[!] [path]` / `<leader>Lr`).
+        /// Inside `BufferKind::Linked` (with no arg), removes the section containing the cursor;
+        /// outside, removes the section matching the current buffer.
+        pub fn linked_remove(&mut self, arg: Option<&str>, force: bool) {
+            let Some(lid) = self
+                .linked_buffer
+                .filter(|id| self.buffers.contains_key(id) && self.linked_views.contains_key(id))
+            else {
+                self.status_message = "Linked: no active linked buffer".into();
+                return;
+            };
+
+            let trimmed_arg = arg.map(str::trim).filter(|s| !s.is_empty());
+            let sec_idx = if let Some(raw) = trimmed_arg {
+                let resolved = self.resolve_user_path(Path::new(raw));
+                let raw_norm = raw.replace('\\', "/");
+                self.linked_views[&lid].sections.iter().position(|s| {
+                    s.path.as_ref() == Some(&resolved)
+                        || s.display_path == raw_norm
+                        || s.display_path.ends_with(&format!("/{raw_norm}"))
+                })
+            } else if self.active_buffer == lid {
+                let (cur_line, _) = self
+                    .active()
+                    .cursor_line_col(self.active().cursors.primary().head);
+                self.linked_views[&lid].section_index_at_line(cur_line)
+            } else {
+                let active_id = self.active_buffer;
+                let active_path = self.active().kind.file_path().map(normalize_lexical_path);
+                self.linked_views[&lid].sections.iter().position(|s| {
+                    s.buffer_id == Some(active_id)
+                        || (active_path.is_some() && s.path == active_path)
+                })
+            };
+
+            let Some(sec_idx) = sec_idx else {
+                self.status_message = "Linked: buffer not found in linked buffer".into();
+                return;
+            };
+
+            let sec = self.linked_views[&lid].sections[sec_idx].clone();
+            if !force && sec.dirty && sec.buffer_id.is_none() {
+                self.status_message = format!(
+                    "Linked: {} has unsaved changes (save with :w or use :linked remove!)",
+                    sec.display_path
+                );
+                return;
+            }
+
+            let display_name = sec.display_path.clone();
+            let total_before = self.linked_views[&lid].sections.len();
+
+            if total_before <= 1 {
+                self.close_and_purge_buffer(lid);
+                self.linked_buffer = None;
+                self.status_message =
+                    format!("Linked: removed {display_name} (linked buffer closed)");
+                return;
+            }
+
+            let (del_start, del_end) = {
+                let rope = &self.buffers[&lid].rope;
+                let sections = &self.linked_views[&lid].sections;
+                if sec_idx == 0 {
+                    (0, rope.line_to_char(sections[1].header_line))
+                } else {
+                    let start = rope
+                        .line_to_char(sections[sec_idx].header_line)
+                        .saturating_sub(1);
+                    let end = if sec_idx + 1 < sections.len() {
+                        rope.line_to_char(sections[sec_idx + 1].header_line)
+                            .saturating_sub(1)
+                    } else {
+                        rope.len_chars()
+                    };
+                    (start, end)
+                }
+            };
+
+            self.syncing_linked = true;
+            if let Some(buf) = self.buffers.get_mut(&lid) {
+                buf.apply_transaction(
+                    Transaction::from_changes(vec![Change::delete(del_start, del_end)]),
+                    "linked remove",
+                    Assoc::Before,
+                );
+                buf.cursors.clamp_all(buf.rope.len_chars());
+            }
+            self.syncing_linked = false;
+
+            let linked_rope = self.buffers[&lid].rope.clone();
+            let mut any_dirty = false;
+            if let Some(st) = self.linked_views.get_mut(&lid) {
+                st.sections.remove(sec_idx);
+                recompute_section_layout(&linked_rope, &mut st.sections);
+                any_dirty = st.sections.iter().any(|s| s.dirty);
+            }
+            if let Some(buf) = self.buffers.get_mut(&lid) {
+                buf.dirty = any_dirty;
+            }
+            self.mirror_backing_decorations_to_linked(lid);
+            self.highlight_cache.remove(&lid);
+
+            if self.active_buffer == lid {
+                let target_sec = sec_idx.min(self.linked_views[&lid].sections.len() - 1);
+                let target_line = self.linked_views[&lid].sections[target_sec].content_start_line();
+                self.jump_to_line_col(target_line, Some(0));
+            }
+
+            let remaining = self.linked_views[&lid].sections.len();
+            self.status_message = format!("Linked: removed {display_name} ({remaining} remaining)");
+        }
+
+        /// Resets/clears the active linked buffer (`:linked reset[!]` / `<leader>Lx`).
+        pub fn linked_reset(&mut self, force: bool) {
+            let Some(lid) = self
+                .linked_buffer
+                .filter(|id| self.buffers.contains_key(id))
+            else {
+                self.linked_buffer = None;
+                self.linked_views.clear();
+                self.status_message = "Linked: already empty".into();
+                return;
+            };
+
+            if !force
+                && let Some(st) = self.linked_views.get(&lid)
+                && st.sections.iter().any(|s| s.dirty && s.buffer_id.is_none())
+            {
+                self.status_message =
+                    "Linked: unsaved changes in linked buffer (save with :w or use :linked reset!)"
+                        .into();
+                return;
+            }
+
+            self.close_and_purge_buffer(lid);
+            self.linked_buffer = None;
+            self.linked_views.clear();
+            self.status_message = "Linked: reset".into();
+        }
+
         /// Opens all unique editable files/buffers from `self.quickfix` as one unified
         /// Zed-inspired linked multibuffer (`BufferKind::Linked`).
         pub fn open_quickfix_as_linked(&mut self) -> Option<BufferId> {
@@ -490,121 +940,27 @@ mod editor_impl {
                     if !seen.insert(target) {
                         continue;
                     }
-                    if is_image_path(&abs) || abs.is_dir() {
-                        skipped += 1;
-                        continue;
-                    }
-
-                    // Prefer already-open buffer (preserves live unsaved edits).
-                    let open_bid = self.buffers.iter().find_map(|(&bid, b)| {
-                        (b.kind.file_path() == Some(abs.as_path())).then_some(bid)
-                    });
-
-                    if let Some(bid) = open_bid {
-                        let b = &self.buffers[&bid];
-                        let raw = b.text();
-                        let (body, trailing_newline, crlf) = split_file_text(&raw);
-                        let saved_text = if b.dirty {
-                            std::fs::read_to_string(&abs)
-                                .map(|disk| split_file_text(&disk).0)
-                                .unwrap_or_default()
-                        } else {
-                            body.clone()
-                        };
-                        let disk_mtime =
-                            self.buffer_mtimes.get(&bid).copied().or_else(|| {
-                                std::fs::metadata(&abs).and_then(|m| m.modified()).ok()
-                            });
-                        let lang = b.language.clone().or_else(|| {
-                            vee_core::detect_language_from_path(&abs).map(String::from)
-                        });
-                        next_id += 1;
-                        sections.push(LinkedSection {
-                            id: next_id,
-                            path: Some(abs.clone()),
-                            buffer_id: Some(bid),
-                            display_path: shorten_display_path(&abs, &self.workspace_root),
-                            language: lang,
-                            crlf,
-                            trailing_newline,
-                            readonly: b.readonly,
-                            dirty: b.dirty,
-                            saved_text,
-                            disk_mtime,
-                            header_line: 0,
-                            line_count: 1,
-                        });
-                        bodies.push(body);
-                    } else {
-                        if !abs.is_file() {
-                            skipped += 1;
-                            continue;
+                    match self.build_linked_section_for_path(next_id + 1, &abs) {
+                        Ok((sec, body)) => {
+                            next_id += 1;
+                            sections.push(sec);
+                            bodies.push(body);
                         }
-                        let Ok(bytes) = std::fs::read(&abs) else {
-                            skipped += 1;
-                            continue;
-                        };
-                        if is_binary_content(&bytes) {
-                            skipped += 1;
-                            continue;
-                        }
-                        let Ok(raw) = String::from_utf8(bytes) else {
-                            skipped += 1;
-                            continue;
-                        };
-                        let (body, trailing_newline, crlf) = split_file_text(&raw);
-                        let disk_mtime = std::fs::metadata(&abs).and_then(|m| m.modified()).ok();
-                        let lang = vee_core::detect_language_from_path(&abs).map(String::from);
-                        next_id += 1;
-                        sections.push(LinkedSection {
-                            id: next_id,
-                            path: Some(abs.clone()),
-                            buffer_id: None,
-                            display_path: shorten_display_path(&abs, &self.workspace_root),
-                            language: lang,
-                            crlf,
-                            trailing_newline,
-                            readonly: false,
-                            dirty: false,
-                            saved_text: body.clone(),
-                            disk_mtime,
-                            header_line: 0,
-                            line_count: 1,
-                        });
-                        bodies.push(body);
+                        Err(_) => skipped += 1,
                     }
                 } else if let Some(bid) = entry.buffer_id {
                     let target = LinkedTarget::Buffer(bid);
                     if !seen.insert(target) {
                         continue;
                     }
-                    let Some(b) = self.buffers.get(&bid) else {
-                        skipped += 1;
-                        continue;
-                    };
-                    if b.kind.is_special() {
-                        skipped += 1;
-                        continue;
+                    match self.build_linked_section_for_buffer(next_id + 1, bid) {
+                        Ok((sec, body)) => {
+                            next_id += 1;
+                            sections.push(sec);
+                            bodies.push(body);
+                        }
+                        Err(_) => skipped += 1,
                     }
-                    let raw = b.text();
-                    let (body, trailing_newline, crlf) = split_file_text(&raw);
-                    next_id += 1;
-                    sections.push(LinkedSection {
-                        id: next_id,
-                        path: None,
-                        buffer_id: Some(bid),
-                        display_path: b.kind.display_name(),
-                        language: b.language.clone(),
-                        crlf,
-                        trailing_newline,
-                        readonly: b.readonly,
-                        dirty: b.dirty,
-                        saved_text: body.clone(),
-                        disk_mtime: None,
-                        header_line: 0,
-                        line_count: 1,
-                    });
-                    bodies.push(body);
                 } else {
                     skipped += 1;
                 }
