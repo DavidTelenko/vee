@@ -12,12 +12,14 @@ impl Editor {
                 self.pending = Pending::None;
                 if let KeyCode::Char(c) = key.code {
                     self.active_register = Some(c);
+                } else {
+                    self.clear_count();
                 }
             }
             Pending::FindChar { forward, till } => {
                 self.pending = Pending::None;
+                let count = self.take_count();
                 if let KeyCode::Char(ch) = key.code {
-                    let count = self.take_count();
                     let is_oil = Self::has_concealed_id_prefix(&self.active().kind);
                     self.last_find_char = Some((ch, forward, till));
                     self.move_all_cursors(|rope, c| {
@@ -95,8 +97,8 @@ impl Editor {
             }
             Pending::OperatorFindChar { op, forward, till } => {
                 self.pending = Pending::None;
+                let count = self.take_count();
                 if let KeyCode::Char(ch) = key.code {
-                    let count = self.take_count();
                     self.last_find_char = Some((ch, forward, till));
                     self.apply_operator_find_char(op, ch, forward, till, count);
                 }

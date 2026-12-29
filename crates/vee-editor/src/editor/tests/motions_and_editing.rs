@@ -1706,3 +1706,273 @@ fn popup_notifications_and_overlays_are_logged_with_verbosity_filtering() {
     assert!(contents.contains("fn demo() -> usize"));
     assert!(contents.contains("rust-analyzer: active"));
 }
+
+#[tokio::test]
+async fn e2e_universal_count_motion_compound_window_jump_buffer_and_no_leak() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("f1.txt");
+    let f2 = dir.path().join("f2.txt");
+    let f3 = dir.path().join("f3.txt");
+    let f4 = dir.path().join("f4.txt");
+    let body: String = (0..60).map(|i| format!("word_{i} alpha beta\n")).collect();
+    std::fs::write(&f1, &body).unwrap();
+    std::fs::write(&f2, "file two\n").unwrap();
+    std::fs::write(&f3, "file three\n").unwrap();
+    std::fs::write(&f4, "file four\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.zen.start_enabled = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&f1).await.unwrap();
+    ed.last_viewport_height = 20;
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+    let esc = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 1. Compound window resize motions: `3<C-w>+`, `<C-w>3-`, `2<C-w>2+`, `3<C-w>>`, `<C-w>2<`
+    send_keys(&mut ed, &[ctrl('w'), key('s')]).await; // horizontal split (2 panes, 50/50)
+    let rect = Rect::new(0, 0, 100, 40);
+    let active_height = |ed: &Editor| -> u16 {
+        let (rects, _) = ed.windows.layout(rect);
+        rects
+            .iter()
+            .find(|&&(id, _)| id == ed.windows.active)
+            .unwrap()
+            .1
+            .height
+    };
+    let h_base = active_height(&ed);
+    send_keys(&mut ed, &[key('3'), ctrl('w'), key('+')]).await;
+    let h_after_pre = active_height(&ed);
+    assert!(
+        h_after_pre >= h_base + 4,
+        "3<C-w>+ must increase height by 3 steps (base={h_base}, after={h_after_pre})"
+    );
+    assert_eq!(ed.count, None);
+
+    // Post-prefix count `<C-w>3-` restores height back to base
+    send_keys(&mut ed, &[ctrl('w'), key('3'), key('-')]).await;
+    let h_after_post = active_height(&ed);
+    assert_eq!(
+        h_after_post, h_base,
+        "<C-w>3- must decrease height by 3 steps back to {h_base}"
+    );
+    assert_eq!(ed.count, None);
+    assert_eq!(ed.pending_prefix_count, None);
+
+    // Multiplicative `2<C-w>2+` (= 4 steps) increases height more than 3 steps
+    send_keys(&mut ed, &[key('2'), ctrl('w'), key('2'), key('+')]).await;
+    let h_after_mul = active_height(&ed);
+    assert!(
+        h_after_mul > h_after_pre,
+        "2<C-w>2+ (4 steps) must grow taller than 3<C-w>+ (3={h_after_pre}, 4={h_after_mul})"
+    );
+    send_keys(&mut ed, &[ctrl('w'), key('o')]).await; // back to single window
+
+    // Vertical split width resize: `3<C-w>>` and `<C-w>3<`
+    send_keys(&mut ed, &[ctrl('w'), key('v')]).await;
+    let active_width = |ed: &Editor| -> u16 {
+        let (rects, _) = ed.windows.layout(rect);
+        rects
+            .iter()
+            .find(|&&(id, _)| id == ed.windows.active)
+            .unwrap()
+            .1
+            .width
+    };
+    let w_base = active_width(&ed);
+    send_keys(&mut ed, &[key('3'), ctrl('w'), key('>')]).await;
+    let w_grown = active_width(&ed);
+    assert!(w_grown >= w_base + 10, "3<C-w>> must widen pane by 3 steps");
+    send_keys(&mut ed, &[ctrl('w'), key('3'), key('<')]).await;
+    assert_eq!(active_width(&ed), w_base);
+    send_keys(&mut ed, &[ctrl('w'), key('o')]).await;
+
+    // 2. Cross-buffer jump history (`3<A-o>` and `2<A-i>`)
+    // Record 4 distinct line jumps in f1 via `10G`, `20G`, `30G`, `40G`
+    send_keys(&mut ed, &[key('1'), key('0'), key('G')]).await;
+    send_keys(&mut ed, &[key('2'), key('0'), key('G')]).await;
+    send_keys(&mut ed, &[key('3'), key('0'), key('G')]).await;
+    send_keys(&mut ed, &[key('4'), key('0'), key('G')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        39
+    );
+    // `3<A-o>` jumps back 3 jump entries (line 39 -> 29 -> 19 -> 9)
+    send_keys(&mut ed, &[key('3'), alt('o')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        9,
+        "3<A-o> must step back 3 entries in jumplist"
+    );
+    // `2<A-i>` jumps forward 2 entries (line 9 -> 19 -> 29)
+    send_keys(&mut ed, &[key('2'), alt('i')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        29,
+        "2<A-i> must step forward 2 entries in jumplist"
+    );
+
+    // 3. Buffer stack navigation (`3<C-o>` and `2<C-i>`)
+    let b1 = ed.active_buffer;
+    ed.open_path(&f2).await.unwrap();
+    let _b2 = ed.active_buffer;
+    ed.open_path(&f3).await.unwrap();
+    let b3 = ed.active_buffer;
+    ed.open_path(&f4).await.unwrap();
+    let _b4 = ed.active_buffer;
+    send_keys(&mut ed, &[key('3'), ctrl('o')]).await;
+    assert_eq!(ed.active_buffer, b1, "3<C-o> must go back 3 buffers to f1");
+    send_keys(&mut ed, &[key('2'), ctrl('i')]).await;
+    assert_eq!(
+        ed.active_buffer, b3,
+        "2<C-i> must go forward 2 buffers to f3"
+    );
+
+    // 4. Undo/Redo with count (`3u`, `2<C-r>`), half-page scroll (`2<A-d>`), `$` with count (`3$`),
+    //    diagnostics with count (`3]d`, `2[d`), word search (`3*`), register+count (`3"ap`), and
+    //    no-leak invariants!
+    send_keys(&mut ed, &[key('2'), ctrl('o')]).await; // back to f1
+    assert_eq!(ed.active_buffer, b1);
+    send_keys(&mut ed, &[key('g'), key('g')]).await;
+
+    // `2<A-d>` scrolls 2 half-pages (20 lines)
+    send_keys(&mut ed, &[key('2'), alt('d')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        20,
+        "2<A-d> must scroll 2 half-pages down"
+    );
+
+    // `3$` moves to EOL 2 lines below (line 22)
+    send_keys(&mut ed, &[key('3'), key('$')]).await;
+    let (l, c) = ed
+        .active()
+        .cursor_line_col(ed.active().cursors.primary().head);
+    assert_eq!(l, 22, "3$ must move 2 lines down to EOL");
+    assert!(c > 10);
+
+    // `3*` jumps 3 occurrences of `alpha` forward
+    send_keys(&mut ed, &[key('g'), key('g'), key('0'), key('W')]).await; // land on `alpha` on line 0
+    send_keys(&mut ed, &[key('3'), key('*')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        3,
+        "3* must jump 3 occurrences forward"
+    );
+
+    // `3]d` / `2[d` jump across diagnostics
+    for line in [5usize, 10, 15, 25] {
+        ed.active_mut().diagnostics.push(vee_core::Diagnostic {
+            line,
+            col: 0,
+            end_line: line,
+            end_col: 4,
+            severity: vee_core::DiagnosticSeverity::Error,
+            message: format!("err {line}"),
+            source: None,
+            code: None,
+        });
+    }
+    send_keys(&mut ed, &[key('g'), key('g')]).await;
+    send_keys(&mut ed, &[key('3'), key(']'), key('d')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        15,
+        "3]d must jump to the 3rd diagnostic"
+    );
+    send_keys(&mut ed, &[key('2'), key('['), key('d')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        5,
+        "2[d must jump back 2 diagnostics"
+    );
+
+    // `3u` undoes 3 edits and `2<C-r>` redoes 2 edits
+    send_keys(&mut ed, &[key('g'), key('g')]).await;
+    let orig_line0 = ed.active().rope.line(0).to_string();
+    send_keys(&mut ed, &[key('x')]).await;
+    send_keys(&mut ed, &[key('x')]).await;
+    send_keys(&mut ed, &[key('x')]).await;
+    assert_eq!(ed.active().rope.line(0).to_string(), orig_line0[3..]);
+    send_keys(&mut ed, &[key('3'), key('u')]).await;
+    assert_eq!(
+        ed.active().rope.line(0).to_string(),
+        orig_line0,
+        "3u must undo 3 edits"
+    );
+    send_keys(&mut ed, &[key('2'), ctrl('r')]).await;
+    assert_eq!(
+        ed.active().rope.line(0).to_string(),
+        orig_line0[2..],
+        "2<C-r> must redo 2 edits"
+    );
+
+    // `3"ap` preserves count across `Pending::Register`
+    ed.registers
+        .set_yank(Some('a'), vee_core::RegisterContent::charwise("Z"));
+    send_keys(&mut ed, &[key('g'), key('g')]).await;
+    let before_paste = ed.active().rope.line(0).to_string();
+    send_keys(&mut ed, &[key('3'), key('"'), key('a'), key('p')]).await;
+    assert!(
+        ed.active().rope.line(0).to_string().contains("ZZZ"),
+        "3\"ap must paste register 'a' 3 times (got {:?}, before={before_paste:?})",
+        ed.active().rope.line(0).to_string()
+    );
+
+    // 5. No-leak invariants: `<Esc>`, `<C-w>3<Esc>`, `3f<Esc>`, and unbound key all clear count!
+    send_keys(&mut ed, &[key('g'), key('g')]).await;
+    send_keys(&mut ed, &[key('5'), esc(), key('j')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        1,
+        "5<Esc> must clear count so subsequent j moves only 1 line"
+    );
+    send_keys(&mut ed, &[ctrl('w'), key('5'), esc(), key('j')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        2,
+        "<C-w>5<Esc> must clear pending prefix count"
+    );
+    send_keys(&mut ed, &[key('5'), key('f'), esc(), key('j')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        3,
+        "5f<Esc> must clear count"
+    );
+    send_keys(&mut ed, &[key('5'), key('Q'), key('j')]).await;
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        4,
+        "5 + unbound key must clear count"
+    );
+}

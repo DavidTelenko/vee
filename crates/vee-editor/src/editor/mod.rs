@@ -33,7 +33,9 @@ pub(crate) use vee_ui::{
     render_split_separator, render_statusline_and_cmdline, render_which_key,
 };
 
-pub(crate) use crate::config::keymap::{KeyAction, KeyCombo, KeyTrie, Keymaps, LookupResult};
+pub(crate) use crate::config::keymap::{
+    CountPolicy, KeyAction, KeyCombo, KeyTrie, Keymaps, LookupResult,
+};
 pub(crate) use crate::config::{CursorShape, EditorConfig, LanguagesConfig};
 pub(crate) use crate::editor::clipboard::{ClipboardBackend, MemoryClipboard, SystemClipboard};
 pub(crate) use crate::editor::special_buffer::SpecialBufferRegistry;
@@ -458,6 +460,8 @@ pub struct Editor {
     pub mode: Mode,
     pub pending: Pending,
     pub count: Option<usize>,
+    /// Numeric count accumulated after a compound command prefix (e.g. `<C-w>3+` or `2<C-w>3+`).
+    pub(crate) pending_prefix_count: Option<usize>,
     pub active_register: Option<char>,
     pub registers: RegisterBank,
     pub clipboard: Arc<dyn ClipboardBackend>,
@@ -691,6 +695,7 @@ impl Editor {
             mode: Mode::Normal,
             pending: Pending::None,
             count: None,
+            pending_prefix_count: None,
             active_register: None,
             registers: RegisterBank::new(),
             clipboard: if cfg!(test) {
@@ -1029,8 +1034,44 @@ impl Editor {
     // `hop.nvim` jump motions (`sd`, `sf`, `sl`, `s/`)
     // ========================================================================
 
+    pub(crate) fn clear_count(&mut self) {
+        self.count = None;
+        self.pending_prefix_count = None;
+    }
+
+    /// Combines any post-prefix count (e.g. `<C-w>3+` or `2<C-w>3+`) into `self.count`
+    /// using Vim's multiplicative count rule.
+    pub(crate) fn finalize_pending_prefix_count(&mut self) {
+        if let Some(post) = self.pending_prefix_count.take() {
+            let combined = match self.count {
+                Some(pre) => pre.max(1).saturating_mul(post.max(1)),
+                None => post,
+            };
+            self.count = Some(combined);
+        }
+    }
+
     pub(crate) fn take_count(&mut self) -> usize {
+        self.finalize_pending_prefix_count();
         self.count.take().unwrap_or(1).max(1)
+    }
+
+    /// Returns the currently active numeric count (if any) across pre-count, operator count,
+    /// and mid-prefix count (`<C-w>3+`).
+    #[allow(dead_code)]
+    pub(crate) fn active_count(&self) -> Option<usize> {
+        let op_count = match self.pending {
+            Pending::Operator { op_count, .. } => op_count,
+            _ => None,
+        };
+        match (op_count, self.count, self.pending_prefix_count) {
+            (Some(a), Some(b), _) => Some(a.max(1).saturating_mul(b.max(1))),
+            (Some(a), None, _) => Some(a),
+            (None, Some(a), Some(b)) => Some(a.max(1).saturating_mul(b.max(1))),
+            (None, Some(a), None) => Some(a),
+            (None, None, Some(b)) => Some(b),
+            (None, None, None) => None,
+        }
     }
 
     fn resync_after_undo(&mut self) {

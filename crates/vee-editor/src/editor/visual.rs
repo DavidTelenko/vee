@@ -8,6 +8,7 @@ impl Editor {
         match self.pending.clone() {
             Pending::VisualTextObj(inner) => {
                 self.pending = Pending::None;
+                self.clear_count();
                 if let KeyCode::Char(obj) = key.code {
                     self.select_visual_text_object(inner, obj);
                 } else {
@@ -17,8 +18,8 @@ impl Editor {
             Pending::FindChar { forward, till } => {
                 self.pending = Pending::None;
                 self.visual_tag_selected = false;
+                let count = self.take_count();
                 if let KeyCode::Char(ch) = key.code {
-                    let count = self.take_count();
                     self.last_find_char = Some((ch, forward, till));
                     self.move_visual_heads(|rope, c| {
                         motion::find_char_on_line(rope, c.head, ch, forward, till, count)

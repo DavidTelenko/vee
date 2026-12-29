@@ -309,8 +309,38 @@ impl Editor {
                 && key.modifiers.is_empty()
             {
                 self.pending_custom_keys.clear();
+                self.clear_count();
                 self.update_pending_timestamp();
                 return;
+            }
+            // Vim compound-prefix count (e.g. `<C-w>3+`, `<C-w>10>`, `2<C-w>3+`):
+            // when inside `<C-w>` prefix and the digit has no trie binding, accumulate
+            // it into `pending_prefix_count` instead of aborting the prefix.
+            if self.pending_custom_keys.len() == 1
+                && self.pending_custom_keys[0].0
+                    == KeyCombo::new(KeyCode::Char('w'), KeyModifiers::CONTROL)
+                && matches!(
+                    self.mode,
+                    Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                )
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && let KeyCode::Char(d @ '0'..='9') = key.code
+                && (d != '0' || self.pending_prefix_count.is_some())
+            {
+                let probe = [self.pending_custom_keys[0].0, KeyCombo::from_event(key)];
+                if matches!(self.lookup_custom_keymap(&probe), LookupResult::NoMatch) {
+                    let digit = (d as u8 - b'0') as usize;
+                    let next = self
+                        .pending_prefix_count
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(digit);
+                    self.pending_prefix_count = Some(next);
+                    self.update_pending_timestamp();
+                    return;
+                }
             }
             let combo = KeyCombo::from_event(key);
             self.pending_custom_keys.push((combo, key));
@@ -350,8 +380,15 @@ impl Editor {
                         self.maybe_auto_dismiss_cursor_popup();
                         return;
                     }
-                    // No bound keymap matched: only literal text input in Insert/Replace/Command
-                    // falls through to `dispatch_builtin_key`.
+                    // No bound keymap matched: clear any dangling count in Normal/Visual mode
+                    // so unbound keys never leak a stale count into future commands.
+                    if matches!(
+                        self.mode,
+                        Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                    ) {
+                        self.clear_count();
+                    }
+                    // Only literal text input in Insert/Replace/Command falls through to `dispatch_builtin_key`.
                     for (_, ev) in buffered {
                         self.dispatch_builtin_key(ev).await;
                         self.clamp_oil_cursors();
@@ -370,7 +407,29 @@ impl Editor {
     async fn run_key_action(&mut self, action: KeyAction, trigger: KeyEvent) {
         let prev_mode = self.mode;
         self.last_action_trigger = Some(trigger);
-        self.execute_key_action(action).await;
+        match action.count_policy() {
+            CountPolicy::Repeat => {
+                let count = self.take_count();
+                for _ in 0..count {
+                    self.execute_key_action(action.clone()).await;
+                }
+            }
+            CountPolicy::Native => {
+                self.finalize_pending_prefix_count();
+                self.execute_key_action(action).await;
+                if self.pending == Pending::None {
+                    self.clear_count();
+                }
+            }
+            CountPolicy::PreserveForPending => {
+                self.finalize_pending_prefix_count();
+                self.execute_key_action(action).await;
+            }
+            CountPolicy::Discard => {
+                self.clear_count();
+                self.execute_key_action(action).await;
+            }
+        }
         if matches!(self.mode, Mode::Insert | Mode::Replace) && !self.active().is_modifiable() {
             self.mode = Mode::Normal;
             self.status_message = "Cannot make changes, buffer is not modifiable".into();
@@ -780,10 +839,7 @@ impl Editor {
                     }
                 }
                 KeyAction::RepeatLastEdit => {
-                    let count = self.take_count();
-                    for _ in 0..count {
-                        self.replay_dot_repeat().await;
-                    }
+                    self.replay_dot_repeat().await;
                 }
                 KeyAction::MoveLeft => {
                     let count = self.take_count();
@@ -834,10 +890,12 @@ impl Editor {
                     self.move_vertical(true, count, is_visual, is_insert && !is_visual, true);
                 }
                 KeyAction::MoveLeftOrMulticursorPrev => {
+                    let count = self.take_count();
                     if self.active().cursors.is_multi() {
-                        self.multicursor_cycle_primary(-1);
+                        for _ in 0..count {
+                            self.multicursor_cycle_primary(-1);
+                        }
                     } else {
-                        let count = self.take_count();
                         self.move_all_cursors(|rope, c| {
                             c.sticky_col = None;
                             motion::move_left(rope, c.head, count)
@@ -845,10 +903,12 @@ impl Editor {
                     }
                 }
                 KeyAction::MoveRightOrMulticursorNext => {
+                    let count = self.take_count();
                     if self.active().cursors.is_multi() {
-                        self.multicursor_cycle_primary(1);
+                        for _ in 0..count {
+                            self.multicursor_cycle_primary(1);
+                        }
                     } else {
-                        let count = self.take_count();
                         self.move_all_cursors(|rope, c| {
                             c.sticky_col = None;
                             motion::move_right(rope, c.head, count, false)
@@ -856,18 +916,22 @@ impl Editor {
                     }
                 }
                 KeyAction::MoveUpOrMulticursorAbove => {
+                    let count = self.take_count();
                     if self.active().cursors.is_multi() {
-                        self.multicursor_add_vertical(-1);
+                        for _ in 0..count {
+                            self.multicursor_add_vertical(-1);
+                        }
                     } else {
-                        let count = self.take_count();
                         self.move_vertical(false, count, false, false, true);
                     }
                 }
                 KeyAction::MoveDownOrMulticursorBelow => {
+                    let count = self.take_count();
                     if self.active().cursors.is_multi() {
-                        self.multicursor_add_vertical(1);
+                        for _ in 0..count {
+                            self.multicursor_add_vertical(1);
+                        }
                     } else {
-                        let count = self.take_count();
                         self.move_vertical(true, count, false, false, true);
                     }
                 }
@@ -1143,12 +1207,20 @@ impl Editor {
                     }
                 }
                 KeyAction::GotoLineEnd => {
+                    let count = self.take_count();
                     if is_insert {
                         self.active_mut().break_undo_group();
                     }
+                    let extra_lines = if is_insert {
+                        0
+                    } else {
+                        count.saturating_sub(1)
+                    };
                     let f = |rope: &ropey::Rope, c: &mut Cursor| {
                         c.sticky_col = None;
-                        let l = rope.char_to_line(c.head.min(rope.len_chars()));
+                        let max_line = motion::effective_line_count(rope).saturating_sub(1);
+                        let l = (rope.char_to_line(c.head.min(rope.len_chars())) + extra_lines)
+                            .min(max_line);
                         motion::line_last_char(rope, l, is_insert)
                     };
                     if is_visual {
@@ -1198,8 +1270,14 @@ impl Editor {
                         self.move_all_cursors(f);
                     }
                 }
-                KeyAction::HalfPageUp => self.half_page_scroll(false, is_visual),
-                KeyAction::HalfPageDown => self.half_page_scroll(true, is_visual),
+                KeyAction::HalfPageUp => {
+                    let count = self.take_count();
+                    self.half_page_scroll(false, is_visual, count);
+                }
+                KeyAction::HalfPageDown => {
+                    let count = self.take_count();
+                    self.half_page_scroll(true, is_visual, count);
+                }
                 KeyAction::CenterCursor => self.scroll_cursor_viewport(0),
                 KeyAction::ScrollCursorTop => self.scroll_cursor_viewport(-1),
                 KeyAction::ScrollCursorBottom => self.scroll_cursor_viewport(1),
@@ -1245,19 +1323,19 @@ impl Editor {
                     self.mode = Mode::Command(CmdKind::SearchBackward);
                 }
                 KeyAction::SearchNext => {
-                    let count = self.take_count();
-                    for _ in 0..count {
-                        self.search_next(true);
-                    }
+                    self.search_next(true);
                 }
                 KeyAction::SearchPrev => {
-                    let count = self.take_count();
-                    for _ in 0..count {
-                        self.search_next(false);
-                    }
+                    self.search_next(false);
                 }
-                KeyAction::SearchWordForward => self.search_word_under_cursor(true),
-                KeyAction::SearchWordBackward => self.search_word_under_cursor(false),
+                KeyAction::SearchWordForward => {
+                    let count = self.take_count();
+                    self.search_word_under_cursor(true, count);
+                }
+                KeyAction::SearchWordBackward => {
+                    let count = self.take_count();
+                    self.search_word_under_cursor(false, count);
+                }
                 KeyAction::FoldToggle => self.toggle_fold_at_cursor(),
                 KeyAction::FoldToggleAll => self.toggle_all_folds(),
                 KeyAction::FoldClose => self.close_fold_at_cursor(),

@@ -1662,13 +1662,15 @@ impl Editor {
         }
     }
 
-    pub(crate) fn search_word_under_cursor(&mut self, forward: bool) {
+    pub(crate) fn search_word_under_cursor(&mut self, forward: bool, count: usize) {
         let buf = self.active();
         if let Some((s, e)) = motion::word_range_at(&buf.rope, buf.cursors.primary().head, false) {
             let word = buf.rope.slice(s..e).to_string();
             self.last_search = format!(r"\<{}\>", motion::escape_regex(&word));
             self.last_search_forward = forward;
-            self.search_next(forward);
+            for _ in 0..count.max(1) {
+                self.search_next(forward);
+            }
         }
     }
 }

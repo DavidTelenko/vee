@@ -104,9 +104,9 @@ impl Editor {
     }
 
     /// Half-page scroll (`<A-u>`/`<PageUp>`, `<A-d>`/`<PageDown>`), optionally centering cursor (`zz`).
-    pub(crate) fn half_page_scroll(&mut self, down: bool, visual: bool) {
+    pub(crate) fn half_page_scroll(&mut self, down: bool, visual: bool, count: usize) {
         self.record_current_jump();
-        let half = (self.last_viewport_height / 2).max(1);
+        let half = ((self.last_viewport_height / 2).max(1)).saturating_mul(count.max(1));
         self.move_vertical(down, half, visual, false, false);
         if self.config.center_on_half_page_scroll {
             self.scroll_cursor_viewport(0);

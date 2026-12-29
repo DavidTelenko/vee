@@ -87,6 +87,26 @@ impl KeyCombo {
     }
 }
 
+/// Declares how the central key dispatcher handles a numeric `<count>` prefix for an action.
+///
+/// Every `KeyAction` and `FugitiveAction` must exhaustively specify its policy so that:
+/// - repeatable motions and compound commands (`3<C-w>+`, `<C-w>3+`, `3<A-o>`, `3]d`, ...)
+///   automatically honor `<count>` with zero per-action boilerplate;
+/// - specialized actions (`3gg`, `3dd`, `3p`, `3<A-d>`, ...) consume `<count>` atomically;
+/// - argument-taking transitions (`3f`, `3"`, `3d`, `3/`) preserve `<count>` for `Pending`;
+/// - non-countable actions discard any leftover `<count>` so stale counts never leak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountPolicy {
+    /// Action consumes `self.count` directly with specialized or atomic semantics.
+    Native,
+    /// Dispatcher takes the effective count and invokes the action `count` times.
+    Repeat,
+    /// Action transitions into an argument-taking `Pending` or search state and preserves `self.count`.
+    PreserveForPending,
+    /// Action is non-countable; dispatcher clears any active count before running.
+    Discard,
+}
+
 /// Built-in contextual actions for `vim-fugitive` special buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FugitiveAction {
@@ -392,6 +412,110 @@ impl FugitiveAction {
             Self::LogOpenCommit => "Show commit",
             Self::LogResetParent => "Reset to parent",
             Self::GrepOpenLocation => "Open match",
+        }
+    }
+
+    /// Exhaustive count-handling policy for Fugitive actions.
+    pub fn count_policy(self) -> CountPolicy {
+        match self {
+            // Repeatable navigation inside Fugitive buffers
+            Self::PrevItem
+            | Self::NextItem
+            | Self::NextHunkAutoExpand
+            | Self::PrevHunkAutoExpand
+            | Self::PrevFile
+            | Self::NextFile
+            | Self::PrevSection
+            | Self::NextSection => CountPolicy::Repeat,
+
+            // Non-countable mutations, views, and help actions
+            Self::Stage
+            | Self::Unstage
+            | Self::ToggleStage
+            | Self::UnstageAll
+            | Self::Discard
+            | Self::InlineDiffToggle
+            | Self::InlineDiffExpand
+            | Self::InlineDiffCollapse
+            | Self::IntentToAddOrExpand
+            | Self::OpenItem
+            | Self::Refresh
+            | Self::CmdlinePrepopulate
+            | Self::Close
+            | Self::GotoUntracked
+            | Self::GotoUnstaged
+            | Self::GotoStaged
+            | Self::GotoUnpushed
+            | Self::GotoUnpulled
+            | Self::GotoRecent
+            | Self::OpenGitignore
+            | Self::AddToExclude
+            | Self::Help
+            | Self::HelpCommit
+            | Self::HelpRevert
+            | Self::HelpMerge
+            | Self::HelpBranch
+            | Self::HelpPush
+            | Self::HelpRebase
+            | Self::HelpDiff
+            | Self::HelpStash
+            | Self::Commit
+            | Self::CommitAmend
+            | Self::CommitAmendNoEdit
+            | Self::CommitReword
+            | Self::CommitRewordTarget
+            | Self::CommitFixup
+            | Self::CommitFixupRebase
+            | Self::CommitSquash
+            | Self::CommitSquashRebase
+            | Self::CommitInstantFixup
+            | Self::CommitVerbose
+            | Self::CommitVerboseAmend
+            | Self::CommitResetAuthorAmend
+            | Self::CommitResetAuthorNoEdit
+            | Self::CommitResetAuthorReword
+            | Self::RevertCommit
+            | Self::RevertCommitNoCommit
+            | Self::CheckoutCommit
+            | Self::StashPush
+            | Self::StashPushWorktree
+            | Self::StashPushAll
+            | Self::StashPop
+            | Self::StashApply
+            | Self::StashShow
+            | Self::StashDrop
+            | Self::Push
+            | Self::PushSetUpstream
+            | Self::PushForceWithLease
+            | Self::PushForce
+            | Self::PushTags
+            | Self::RebaseContinue
+            | Self::RebaseSkip
+            | Self::RebaseAbort
+            | Self::RebaseEditTodo
+            | Self::RebaseAutosquash
+            | Self::RebaseDrop
+            | Self::RebaseInteractive
+            | Self::RebaseInteractiveReword
+            | Self::RebaseInteractiveModify
+            | Self::DiffOpen
+            | Self::DiffClose
+            | Self::VisualStage
+            | Self::VisualUnstage
+            | Self::VisualToggleStage
+            | Self::VisualDiscard
+            | Self::VisualInlineDiffToggle
+            | Self::VisualInlineDiffExpand
+            | Self::VisualInlineDiffCollapse
+            | Self::BlameOpenCommit
+            | Self::BlameReblame
+            | Self::BlameParentTilde
+            | Self::BlameParentCaret
+            | Self::BlameCmdlinePrepopulate
+            | Self::BlameResetParent
+            | Self::LogOpenCommit
+            | Self::LogResetParent
+            | Self::GrepOpenLocation => CountPolicy::Discard,
         }
     }
 }
@@ -711,6 +835,296 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
+    /// Exhaustive platform-level count policy for every editor action.
+    /// No wildcard arm is used so adding a new `KeyAction` forces an explicit count decision.
+    pub fn count_policy(&self) -> CountPolicy {
+        match self {
+            // Delegate Fugitive actions to their own exhaustive policy
+            Self::Fugitive(act) => act.count_policy(),
+
+            // Actions that consume `self.count` natively (atomic undo step, line addressing, etc.)
+            Self::UndoEarlier
+            | Self::UndoLater
+            | Self::MoveLeft
+            | Self::MoveRight
+            | Self::MoveUp
+            | Self::MoveDown
+            | Self::MoveLeftOrMulticursorPrev
+            | Self::MoveRightOrMulticursorNext
+            | Self::MoveUpOrMulticursorAbove
+            | Self::MoveDownOrMulticursorBelow
+            | Self::MoveWordForward
+            | Self::MoveWordEnd
+            | Self::MoveWordBackward
+            | Self::MoveWordEndBackward
+            | Self::MoveBigWordForward
+            | Self::MoveBigWordEnd
+            | Self::MoveBigWordBackward
+            | Self::MoveBigWordEndBackward
+            | Self::GotoLineEnd
+            | Self::GotoFirstLine
+            | Self::GotoLastLine
+            | Self::MoveParagraphNext
+            | Self::MoveParagraphPrev
+            | Self::HalfPageUp
+            | Self::HalfPageDown
+            | Self::RepeatFindChar
+            | Self::RepeatFindCharReverse
+            | Self::SearchWordForward
+            | Self::SearchWordBackward
+            | Self::DeleteChar
+            | Self::DeleteCharBackward
+            | Self::DeleteToEol
+            | Self::ChangeToEol
+            | Self::YankToEol
+            | Self::SubstituteLine
+            | Self::PasteAfter
+            | Self::PasteBefore
+            | Self::JoinLines
+            | Self::JoinLinesNoSpace
+            | Self::ToggleCharCase
+            | Self::IncrementNumber
+            | Self::DecrementNumber
+            | Self::IncrementNumbersSequential
+            | Self::DecrementNumbersSequential
+            | Self::VisualIndent
+            | Self::VisualOutdent
+            | Self::InsertBlankLineBelow
+            | Self::InsertBlankLineAbove => CountPolicy::Native,
+
+            // Inherently repeatable actions & compound motions: dispatcher repeats `count` times
+            Self::Sequence(_)
+            | Self::Undo
+            | Self::Redo
+            | Self::RepeatLastEdit
+            | Self::SpiderW
+            | Self::SpiderE
+            | Self::SpiderB
+            | Self::SpiderGe
+            | Self::JumpBack
+            | Self::JumpForward
+            | Self::BufferPrev
+            | Self::BufferNext
+            | Self::SearchNext
+            | Self::SearchPrev
+            | Self::OilParent
+            | Self::ImageZoomIn
+            | Self::ImageZoomOut
+            | Self::NextGitHunk
+            | Self::PrevGitHunk
+            | Self::GrappleCycleNext
+            | Self::GrappleCyclePrev
+            | Self::NextDiagnostic
+            | Self::PrevDiagnostic
+            | Self::NextError
+            | Self::PrevError
+            | Self::NextWarning
+            | Self::PrevWarning
+            | Self::MulticursorAddNext
+            | Self::MulticursorAddPrev
+            | Self::MulticursorSkipNext
+            | Self::MulticursorSkipPrev
+            | Self::MulticursorAddAbove
+            | Self::MulticursorAddBelow
+            | Self::MulticursorPrevPrimary
+            | Self::MulticursorNextPrimary
+            | Self::QuickfixNext
+            | Self::QuickfixPrev
+            | Self::LinkedNextSection
+            | Self::LinkedPrevSection
+            | Self::WindowFocusLeft
+            | Self::WindowFocusDown
+            | Self::WindowFocusUp
+            | Self::WindowFocusRight
+            | Self::WindowNext
+            | Self::WindowPrev
+            | Self::WindowSwap
+            | Self::WindowHeightIncrease
+            | Self::WindowHeightDecrease
+            | Self::WindowWidthIncrease
+            | Self::WindowWidthDecrease
+            | Self::JumpTextObjectNextStart(_)
+            | Self::JumpTextObjectNextEnd(_)
+            | Self::JumpTextObjectPrevStart(_)
+            | Self::JumpTextObjectPrevEnd(_)
+            | Self::NextTag
+            | Self::PrevTag
+            | Self::NextGitHunkOrClass
+            | Self::PrevGitHunkOrClass
+            | Self::SwapTextObjectNext(_)
+            | Self::SwapTextObjectPrev(_) => CountPolicy::Repeat,
+
+            // Transitions into argument-taking `Pending` or search states that consume `self.count`
+            Self::FindCharForward
+            | Self::FindCharBackward
+            | Self::TillCharForward
+            | Self::TillCharBackward
+            | Self::SearchForward
+            | Self::SearchBackward
+            | Self::ReplaceChar
+            | Self::SelectRegister
+            | Self::OperatorDelete
+            | Self::OperatorChange
+            | Self::OperatorYank
+            | Self::OperatorIndent
+            | Self::OperatorOutdent
+            | Self::OperatorAutoIndent
+            | Self::OperatorComment
+            | Self::OperatorLowercase
+            | Self::OperatorUppercase
+            | Self::OperatorToggleCase
+            | Self::VisualTextObjInner
+            | Self::VisualTextObjAround
+            | Self::SurroundNormal
+            | Self::SurroundNormalCur
+            | Self::SurroundNormalLine
+            | Self::SurroundNormalCurLine
+            | Self::SurroundDelete
+            | Self::SurroundChange
+            | Self::SurroundChangeLine
+            | Self::SurroundVisual
+            | Self::SurroundVisualLine
+            | Self::SurroundInsert
+            | Self::SurroundInsertLine => CountPolicy::PreserveForPending,
+
+            // Non-countable modal, toggle, UI, and single-shot actions (clear stale count)
+            Self::NoOp
+            | Self::ExCommand(_)
+            | Self::CmdlinePrefill(_)
+            | Self::NormalMode
+            | Self::EnterInsert
+            | Self::EnterInsertLineStart
+            | Self::EnterInsertAfter
+            | Self::EnterInsertLineEnd
+            | Self::OpenLineBelow
+            | Self::OpenLineAbove
+            | Self::EnterReplace
+            | Self::EnterVisual
+            | Self::EnterVisualLine
+            | Self::EnterVisualBlock
+            | Self::EnterCommand
+            | Self::OpenCommandWindow
+            | Self::SaveIfModified
+            | Self::Quit
+            | Self::HopWord
+            | Self::HopChar1
+            | Self::HopLine
+            | Self::HopPattern
+            | Self::GotoLineStart
+            | Self::GotoFirstNonBlank
+            | Self::GotoLastNonBlank
+            | Self::MatchBracket
+            | Self::CenterCursor
+            | Self::ScrollCursorTop
+            | Self::ScrollCursorBottom
+            | Self::OpenFileUnderCursor
+            | Self::FoldToggle
+            | Self::FoldToggleAll
+            | Self::FoldClose
+            | Self::FoldOpen
+            | Self::FoldCloseAll
+            | Self::FoldOpenAll
+            | Self::VisualSwapAnchor
+            | Self::VisualDelete
+            | Self::VisualChange
+            | Self::VisualYank
+            | Self::VisualPaste
+            | Self::VisualAutoIndent
+            | Self::VisualComment
+            | Self::VisualLowercase
+            | Self::VisualUppercase
+            | Self::VisualToggleCase
+            | Self::VisualInsertStart
+            | Self::VisualInsertEnd
+            | Self::InsertNewline
+            | Self::InsertBackspace
+            | Self::InsertDelete
+            | Self::InsertTab
+            | Self::InsertTriggerCompletion
+            | Self::InsertBreakUndoGroup
+            | Self::DeleteWordBackward
+            | Self::DeleteWordForward
+            | Self::VisualPasteNoYank
+            | Self::OpenOil
+            | Self::OilSelect
+            | Self::OilSelectVsplit
+            | Self::OilSelectSplit
+            | Self::OilOpenCwd
+            | Self::OilCd
+            | Self::OilUnpack
+            | Self::OilArchive
+            | Self::OilRefresh
+            | Self::OilClose
+            | Self::OilToggleHidden
+            | Self::OilHelp
+            | Self::OpenExternal
+            | Self::ImageZoomReset
+            | Self::ImageReload
+            | Self::ImageClose
+            | Self::FindFiles
+            | Self::LiveGrep
+            | Self::LiveGrepSelection
+            | Self::FindBuffers
+            | Self::FindDiagnostics
+            | Self::FindErrors
+            | Self::FindDocumentSymbols
+            | Self::FindGitCommits
+            | Self::FindCurrentBuffer
+            | Self::FindZoxide
+            | Self::ToggleGitStatus
+            | Self::ToggleGitDiff
+            | Self::GitPreviewHunk
+            | Self::GitStageHunk
+            | Self::GitResetHunk
+            | Self::GitBlameLine
+            | Self::GitBlameFile
+            | Self::LspGotoDefinition
+            | Self::LspReferences
+            | Self::LspHover
+            | Self::LspRename
+            | Self::LspCodeAction
+            | Self::SpellSuggest
+            | Self::LspRefactorExtract
+            | Self::LspRefactorInline
+            | Self::DiagnosticFloat
+            | Self::FormatBuffer
+            | Self::GrappleToggle
+            | Self::GrappleToggleTags
+            | Self::GrappleReset
+            | Self::ReplaceWord
+            | Self::ReplaceSelection
+            | Self::MulticursorAddAll
+            | Self::MulticursorAddVisual
+            | Self::MulticursorMatch
+            | Self::MulticursorRestore
+            | Self::MulticursorAlign
+            | Self::MulticursorToggle
+            | Self::MulticursorDeletePrimary
+            | Self::OpenUndotree
+            | Self::UndoTreeJump
+            | Self::UndoTreeClose
+            | Self::QuickfixToggle
+            | Self::QuickfixOpen
+            | Self::QuickfixClose
+            | Self::QuickfixSelect
+            | Self::QuickfixExport
+            | Self::QuickfixImport
+            | Self::QuickfixAdd
+            | Self::QuickfixRemove
+            | Self::QuickfixOpenLinked
+            | Self::LinkedOpenFile
+            | Self::FinderSendToQuickfix
+            | Self::ToggleZenMode
+            | Self::CloseAllBuffers
+            | Self::YankRelativePath
+            | Self::WindowSplitHorizontal
+            | Self::WindowSplitVertical
+            | Self::WindowClose
+            | Self::WindowOnly
+            | Self::WindowEqualize => CountPolicy::Discard,
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed_start = raw.trim_start();
         if let Some(rest) = trimmed_start
