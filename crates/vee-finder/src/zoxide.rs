@@ -111,19 +111,49 @@ pub fn query_zoxide_entries(zoxide_bin: &Path) -> Result<Vec<ZoxideEntry>> {
     Ok(parse_zoxide_list(&stdout))
 }
 
-/// Best-effort asynchronous `zoxide add <dir>` so jumping via `vee` updates zoxide frecency.
+/// Best-effort asynchronous `zoxide add -- <dir>` so jumping via `vee` (including `:cd`
+/// and `<leader>sz`) bumps the directory's frecency score in zoxide's database.
 pub fn record_zoxide_visit(zoxide_bin: PathBuf, dir: PathBuf) {
-    let _ = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("vee-zoxide-add".into())
         .spawn(move || {
-            let _ = Command::new(&zoxide_bin)
+            match Command::new(&zoxide_bin)
                 .arg("add")
+                .arg("--")
                 .arg(&dir)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    tracing::warn!(
+                        target: "vee_finder::zoxide",
+                        bin = %zoxide_bin.display(),
+                        dir = %dir.display(),
+                        code = ?status.code(),
+                        "zoxide add exited with non-zero status"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "vee_finder::zoxide",
+                        bin = %zoxide_bin.display(),
+                        dir = %dir.display(),
+                        %error,
+                        "failed to spawn zoxide add"
+                    );
+                }
+            }
         });
+    if let Err(error) = spawn_res {
+        tracing::warn!(
+            target: "vee_finder::zoxide",
+            %error,
+            "failed to spawn background thread for zoxide add"
+        );
+    }
 }
 
 fn home_dir() -> Option<PathBuf> {

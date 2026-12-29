@@ -844,6 +844,7 @@ async fn e2e_cd_command_changes_cwd_handles_special_targets_and_errors() {
         LanguagesConfig::default(),
         false,
     );
+    ed.set_zoxide_binary(None);
     ed.open_path(&file_in_deep).await.unwrap();
 
     // 1. `:cd -` with no previous directory reports error and leaves cwd unchanged
@@ -927,6 +928,7 @@ async fn e2e_cd_cmdline_autocomplete_uses_cmp_path_source() {
         LanguagesConfig::default(),
         false,
     );
+    ed.set_zoxide_binary(None);
 
     let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -1021,4 +1023,88 @@ async fn e2e_cd_cmdline_autocomplete_uses_cmp_path_source() {
         "disabling cmp path source must disable :cd path autocomplete"
     );
     send_keys(&mut ed, &[esc]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_cd_bumps_zoxide_score_when_installed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let sub = root.join("sub");
+    let deep = sub.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    let file = root.join("note.txt");
+    std::fs::write(&file, "hi\n").unwrap();
+
+    let log_file = root.join("zoxide_calls.log");
+    let mock_zoxide = root.join("mock-zoxide");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" >> '{}'\n",
+        log_file.display()
+    );
+    std::fs::write(&mock_zoxide, script).unwrap();
+    std::fs::set_permissions(&mock_zoxide, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ed = Editor::new(
+        root.clone(),
+        EditorConfig::default(),
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.set_zoxide_binary(Some(mock_zoxide));
+
+    let wait_for_lines = |expected: usize| -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let lines: Vec<String> = std::fs::read_to_string(&log_file)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if lines.len() >= expected || std::time::Instant::now() >= deadline {
+                return lines;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    };
+
+    // 1. Successful `:cd` commands invoke `zoxide add -- <canonical_dir>`
+    ed.execute_ex_command("cd sub").await;
+    let lines = wait_for_lines(1);
+    assert_eq!(lines, vec![format!("add|--|{}", sub.display())]);
+
+    ed.execute_ex_command("cd deep").await;
+    let lines = wait_for_lines(2);
+    assert_eq!(
+        lines,
+        vec![
+            format!("add|--|{}", sub.display()),
+            format!("add|--|{}", deep.display()),
+        ]
+    );
+
+    ed.execute_ex_command("cd -").await;
+    let lines = wait_for_lines(3);
+    assert_eq!(lines[2], format!("add|--|{}", sub.display()));
+
+    // 2. Failed `:cd` (missing dir or regular file) must NOT bump zoxide
+    ed.execute_ex_command("cd nonexistent_dir").await;
+    ed.execute_ex_command(&format!("cd {}", file.display()))
+        .await;
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let lines_after_fail = wait_for_lines(3);
+    assert_eq!(
+        lines_after_fail.len(),
+        3,
+        "failed :cd must not call zoxide add: {lines_after_fail:?}"
+    );
+
+    // 3. When zoxide is not installed, `:cd` still changes cwd without calling zoxide
+    ed.set_zoxide_binary(None);
+    ed.execute_ex_command("cd ..").await;
+    assert_eq!(ed.workspace_root, root);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(wait_for_lines(3).len(), 3);
 }

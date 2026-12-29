@@ -23,6 +23,7 @@ Add the `:cd` (and `:chdir`) Ex command to change the editor's current working d
   - Distinguishes `"Directory not found: ..."` vs `"Not a directory: ..."`.
   - Logs OS `set_current_dir` errors with `tracing::warn!`.
   - Keeps zoxide's `"Zoxide"` notification title in `features/finder.rs`, and uses `"Directory"` for `:cd`.
+  - Bumps the directory's frecency score via asynchronous `zoxide add -- <canonical_dir>` (`record_zoxide_visit` in `vee-finder/src/zoxide.rs`, with `tracing::warn!` on failure) whenever `zoxide` is installed.
 - Add `"cd" | "chdir"` in `execute_ex_command` calling `execute_cd_command(arg)`:
   - Empty arg -> `$HOME` (`crate::config::home_dir()`).
   - `"-"` -> swap to `previous_workspace_root` (error if none).
