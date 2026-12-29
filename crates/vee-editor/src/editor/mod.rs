@@ -27,10 +27,10 @@ pub(crate) use vee_spell::{DictSpec, SpellInstallEvent};
 pub(crate) use vee_syntax::{InstallEvent, ParserSpec, SyntaxRegistry, SyntaxState};
 pub(crate) use vee_ui::{
     BorderStyle, CmdSuggestion, GrappleItem, HopHint, IndentScope, NotificationLevel,
-    NotificationToast, Overlay, Rect, Surface, Theme, ViewportOptions, cursor_popup_rect,
-    finder_preview_inner_rect, render_buffer_in_rect, render_cmdline_suggestions,
-    render_cursor_popup, render_notifications, render_overlay, render_split_separator,
-    render_statusline_and_cmdline, render_which_key,
+    NotificationToast, Overlay, Rect, SubstitutePreview, Surface, Theme, ViewportOptions,
+    cursor_popup_rect, finder_preview_inner_rect, render_buffer_in_rect,
+    render_cmdline_suggestions, render_cursor_popup, render_notifications, render_overlay,
+    render_split_separator, render_statusline_and_cmdline, render_which_key,
 };
 
 pub(crate) use crate::config::keymap::{KeyAction, KeyCombo, KeyTrie, Keymaps, LookupResult};
@@ -523,6 +523,8 @@ pub struct Editor {
     pub(crate) search_origin: Option<SearchOrigin>,
     /// Live match char ranges highlighted while typing a `/` or `?` search query.
     pub incsearch_matches: Vec<(usize, usize)>,
+    /// Live inline replacement previews rendered in-place while typing `:s/pat/rep`.
+    pub substitute_previews: Vec<SubstitutePreview>,
 
     // Subsystem state
     pub oil_cache: OilCache,
@@ -744,6 +746,7 @@ impl Editor {
             yank_highlight: None,
             search_origin: None,
             incsearch_matches: Vec::new(),
+            substitute_previews: Vec::new(),
             oil_cache: OilCache::new(),
             oil_views: HashMap::new(),
             archive_views: HashMap::new(),

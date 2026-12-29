@@ -547,6 +547,15 @@ impl Default for VirtualTextOptions {
     }
 }
 
+/// An inline replacement preview rendered directly in-place over buffer char range
+/// `[start_char, end_char)` while typing `:s/pattern/replacement` (without mutating the buffer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubstitutePreview {
+    pub start_char: usize,
+    pub end_char: usize,
+    pub replacement: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ViewportOptions {
     pub show_line_numbers: bool,
@@ -575,6 +584,8 @@ pub struct ViewportOptions {
     pub hop_dim_unmatched: bool,
     /// Temporary char ranges `[start, end)` to highlight (e.g. highlight-on-yank, incremental search).
     pub highlight_ranges: Vec<(usize, usize)>,
+    /// Sorted, non-overlapping inline substitute previews rendered directly in-place on the focused pane.
+    pub substitute_previews: Vec<SubstitutePreview>,
     pub relative_path: Option<String>,
     pub lsp_clients: Vec<String>,
     /// When `true`, hide the dedicated bottom command-line row (`cmdheight = 0`) and
@@ -613,6 +624,7 @@ impl Default for ViewportOptions {
             hop_hints: Vec::new(),
             hop_dim_unmatched: true,
             highlight_ranges: Vec::new(),
+            substitute_previews: Vec::new(),
             relative_path: None,
             lsp_clients: Vec::new(),
             hide_cmdline: false,
@@ -1035,9 +1047,33 @@ pub fn render_buffer_in_rect(
             }
         }
 
+        let line_visible_len = vee_core::motion::line_slice_visible_len(line_slice);
+        let line_visible_end_char = line_start_char + line_visible_len;
+        let line_previews: &[SubstitutePreview] =
+            if is_focused && !opts.substitute_previews.is_empty() {
+                let first = opts.substitute_previews.partition_point(|p| {
+                    p.end_char < line_start_char
+                        || (p.end_char == line_start_char && p.start_char < line_start_char)
+                });
+                let count = opts.substitute_previews[first..]
+                    .partition_point(|p| p.start_char <= line_visible_end_char);
+                &opts.substitute_previews[first..first + count]
+            } else {
+                &[]
+            };
+
         let text_w = w.saturating_sub(gutter_w) as usize;
         let wrap_breaks = if wrap && text_w > 0 {
-            vee_core::motion::wrap_line_row_starts(line_slice, text_w)
+            if line_previews.is_empty() {
+                vee_core::motion::wrap_line_row_starts(line_slice, text_w)
+            } else {
+                let previewed =
+                    build_previewed_line_text(line_slice, line_start_char, line_previews);
+                vee_core::motion::wrap_line_row_starts(
+                    vee_core::RopeSlice::from(previewed.as_str()),
+                    text_w,
+                )
+            }
         } else {
             Vec::new()
         };
@@ -1215,12 +1251,19 @@ pub fn render_buffer_in_rect(
             }
         }
 
-        let start_char_in_line = if skip_rows == 0 {
+        let skip_visible_col = if skip_rows == 0 {
             0
         } else if skip_rows <= wrap_breaks.len() {
             wrap_breaks[skip_rows - 1]
         } else {
-            vee_core::motion::line_slice_visible_len(line_slice)
+            usize::MAX
+        };
+        let start_char_in_line = if !line_previews.is_empty() || skip_rows == 0 {
+            0
+        } else if skip_rows <= wrap_breaks.len() {
+            wrap_breaks[skip_rows - 1]
+        } else {
+            line_visible_len
         };
         let mut x = gutter_w;
         let mut byte_offset = line_start_byte + line_slice.char_to_byte(start_char_in_line);
@@ -1292,6 +1335,62 @@ pub fn render_buffer_in_rect(
             usize::MAX
         };
         let mut next_wrap_idx = skip_rows;
+        let mut preview_idx = 0usize;
+        let emit_preview = |replacement: &str,
+                            surface: &mut Surface,
+                            next_wrap_idx: &mut usize,
+                            screen_row: &mut usize,
+                            y: &mut u16,
+                            x: &mut u16,
+                            visible_col: &mut usize,
+                            line_clipped_bottom: &mut bool| {
+            for pch in replacement.chars() {
+                let display_ch = match pch {
+                    '\n' => '↵',
+                    '\r' => continue,
+                    '\t' => ' ',
+                    other => other,
+                };
+                if *visible_col < skip_visible_col {
+                    *visible_col += 1;
+                    continue;
+                }
+                let at_word_break = wrap
+                    && *next_wrap_idx < wrap_breaks.len()
+                    && *visible_col == wrap_breaks[*next_wrap_idx];
+                if at_word_break {
+                    *next_wrap_idx += 1;
+                    *screen_row += 1;
+                    if *screen_row >= text_height {
+                        *line_clipped_bottom = true;
+                        break;
+                    }
+                    *y = oy + *screen_row as u16;
+                    *x = gutter_w;
+                }
+                let in_view = if wrap {
+                    *x < w
+                } else {
+                    *visible_col >= buf.scroll_col && *x < w
+                };
+                if in_view {
+                    let cw = UnicodeWidthChar::width(display_ch).unwrap_or(0);
+                    if cw == 2 {
+                        if ox + *x + 1 < max_x {
+                            surface.set(ox + *x, *y, display_ch, theme.statusline_mode_visual);
+                            surface.set(ox + *x + 1, *y, '\0', theme.statusline_mode_visual);
+                            *x += 2;
+                        } else {
+                            *x += 1;
+                        }
+                    } else if cw == 1 {
+                        surface.set(ox + *x, *y, display_ch, theme.statusline_mode_visual);
+                        *x += 1;
+                    }
+                }
+                *visible_col += 1;
+            }
+        };
         for ch in line_slice.chars_at(start_char_in_line) {
             if ch == '\n' || ch == '\r' {
                 break;
@@ -1313,6 +1412,66 @@ pub fn render_buffer_in_rect(
                 }
                 byte_offset += ch.len_utf8();
                 char_offset += 1;
+                continue;
+            }
+            if !line_previews.is_empty() {
+                while preview_idx < line_previews.len()
+                    && line_previews[preview_idx].end_char <= abs_char
+                    && !(line_previews[preview_idx].start_char == abs_char
+                        && line_previews[preview_idx].end_char == abs_char)
+                {
+                    preview_idx += 1;
+                }
+                while preview_idx < line_previews.len()
+                    && line_previews[preview_idx].start_char == abs_char
+                    && line_previews[preview_idx].end_char == abs_char
+                {
+                    emit_preview(
+                        &line_previews[preview_idx].replacement,
+                        surface,
+                        &mut next_wrap_idx,
+                        &mut screen_row,
+                        &mut y,
+                        &mut x,
+                        &mut visible_col,
+                        &mut line_clipped_bottom,
+                    );
+                    preview_idx += 1;
+                    if line_clipped_bottom {
+                        break;
+                    }
+                }
+                if line_clipped_bottom {
+                    break;
+                }
+                if preview_idx < line_previews.len() {
+                    let p = &line_previews[preview_idx];
+                    if p.start_char <= abs_char && abs_char < p.end_char {
+                        if p.start_char == abs_char {
+                            emit_preview(
+                                &p.replacement,
+                                surface,
+                                &mut next_wrap_idx,
+                                &mut screen_row,
+                                &mut y,
+                                &mut x,
+                                &mut visible_col,
+                                &mut line_clipped_bottom,
+                            );
+                            if line_clipped_bottom {
+                                break;
+                            }
+                        }
+                        byte_offset += ch.len_utf8();
+                        char_offset += 1;
+                        continue;
+                    }
+                }
+            }
+            if !line_previews.is_empty() && visible_col < skip_visible_col {
+                byte_offset += ch.len_utf8();
+                char_offset += 1;
+                visible_col += 1;
                 continue;
             }
             let at_word_break = wrap
@@ -1550,6 +1709,37 @@ pub fn render_buffer_in_rect(
             visible_col += 1;
         }
 
+        // Emit any zero-width substitute previews anchored at end-of-line (e.g. `:%s/$/_end/`).
+        if !line_clipped_bottom && !line_previews.is_empty() {
+            let eol_char = line_start_char + char_offset;
+            while preview_idx < line_previews.len()
+                && line_previews[preview_idx].end_char <= eol_char
+                && !(line_previews[preview_idx].start_char == eol_char
+                    && line_previews[preview_idx].end_char == eol_char)
+            {
+                preview_idx += 1;
+            }
+            while preview_idx < line_previews.len()
+                && line_previews[preview_idx].start_char == eol_char
+                && line_previews[preview_idx].end_char == eol_char
+            {
+                emit_preview(
+                    &line_previews[preview_idx].replacement,
+                    surface,
+                    &mut next_wrap_idx,
+                    &mut screen_row,
+                    &mut y,
+                    &mut x,
+                    &mut visible_col,
+                    &mut line_clipped_bottom,
+                );
+                preview_idx += 1;
+                if line_clipped_bottom {
+                    break;
+                }
+            }
+        }
+
         // Render virtual indent guides on blank lines (beyond actual line characters)
         if !line_clipped_bottom && show_indent_guides && line_is_blank {
             let max_col = line_effective_indent.max(line_scope_col.map_or(0, |c| c + 1));
@@ -1756,6 +1946,85 @@ pub fn render_buffer_in_rect(
     }
 
     primary_screen_pos
+}
+
+/// Builds the displayed single-line text after applying inline `SubstitutePreview`
+/// replacements on `line_slice`, used to compute accurate word-wrap breakpoints.
+fn build_previewed_line_text(
+    line_slice: vee_core::RopeSlice<'_>,
+    line_start_char: usize,
+    previews: &[SubstitutePreview],
+) -> String {
+    let mut out = String::with_capacity(line_slice.len_bytes());
+    let mut pidx = 0usize;
+    let mut char_off = 0usize;
+    for ch in line_slice.chars() {
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        let abs = line_start_char + char_off;
+        while pidx < previews.len()
+            && previews[pidx].end_char <= abs
+            && !(previews[pidx].start_char == abs && previews[pidx].end_char == abs)
+        {
+            pidx += 1;
+        }
+        while pidx < previews.len()
+            && previews[pidx].start_char == abs
+            && previews[pidx].end_char == abs
+        {
+            for pch in previews[pidx].replacement.chars() {
+                match pch {
+                    '\n' => out.push('↵'),
+                    '\r' => {}
+                    '\t' => out.push(' '),
+                    other => out.push(other),
+                }
+            }
+            pidx += 1;
+        }
+        if pidx < previews.len()
+            && previews[pidx].start_char <= abs
+            && abs < previews[pidx].end_char
+        {
+            if previews[pidx].start_char == abs {
+                for pch in previews[pidx].replacement.chars() {
+                    match pch {
+                        '\n' => out.push('↵'),
+                        '\r' => {}
+                        '\t' => out.push(' '),
+                        other => out.push(other),
+                    }
+                }
+            }
+            char_off += 1;
+            continue;
+        }
+        out.push(ch);
+        char_off += 1;
+    }
+    let eol = line_start_char + char_off;
+    while pidx < previews.len()
+        && previews[pidx].end_char <= eol
+        && !(previews[pidx].start_char == eol && previews[pidx].end_char == eol)
+    {
+        pidx += 1;
+    }
+    while pidx < previews.len()
+        && previews[pidx].start_char == eol
+        && previews[pidx].end_char == eol
+    {
+        for pch in previews[pidx].replacement.chars() {
+            match pch {
+                '\n' => out.push('↵'),
+                '\r' => {}
+                '\t' => out.push(' '),
+                other => out.push(other),
+            }
+        }
+        pidx += 1;
+    }
+    out
 }
 
 /// Renders the global bottom statusline and command-line / message line.
@@ -5486,6 +5755,7 @@ mod tests {
         let mut opts = ViewportOptions::default();
         opts.show_signcolumn = false;
         opts.show_line_numbers = false;
+        opts.list_chars.enabled = false;
         opts.is_visual = true;
         opts.visual_selections = Some(vec![(2, 7)]); // "pha\nbe"
 
@@ -5516,5 +5786,92 @@ mod tests {
         assert_eq!(s_line.cell_at(3, 1).unwrap().style.bg, sel_bg);
         assert_eq!(s_line.cell_at(0, 2).unwrap().style.bg, sel_bg);
         assert_eq!(s_line.cell_at(4, 2).unwrap().style.bg, sel_bg);
+    }
+
+    #[test]
+    fn substitute_previews_render_inline_replacements_highlighted() {
+        let theme = Theme::gruvbox();
+        let buf = Buffer::new(
+            vee_core::BufferId(1),
+            BufferKind::Scratch("sub.txt".into()),
+            "let foo = foo + 1;\n",
+        );
+
+        let mut opts = ViewportOptions::default();
+        opts.show_signcolumn = false;
+        opts.show_line_numbers = false;
+        opts.list_chars.enabled = false;
+        // Replace both `foo` (4..7 and 10..13) with longer `barbaz`
+        opts.substitute_previews = vec![
+            SubstitutePreview {
+                start_char: 4,
+                end_char: 7,
+                replacement: "barbaz".into(),
+            },
+            SubstitutePreview {
+                start_char: 10,
+                end_char: 13,
+                replacement: "barbaz".into(),
+            },
+        ];
+
+        let mut s = Surface::new(40, 5);
+        render_buffer(&mut s, &buf, &theme, &opts);
+        let row0: String = (0..24)
+            .map(|x| s.cell_at(x, 0).map_or(' ', |c| c.ch))
+            .collect();
+        assert_eq!(row0, "let barbaz = barbaz + 1;");
+        // Replacement cells use visual/incsearch highlight style; surrounding text does not
+        assert_ne!(
+            s.cell_at(0, 0).unwrap().style.bg,
+            theme.statusline_mode_visual.bg
+        );
+        for x in 4..10 {
+            assert_eq!(
+                s.cell_at(x, 0).unwrap().style.bg,
+                theme.statusline_mode_visual.bg,
+                "first replacement cell at col {x} should be highlighted"
+            );
+        }
+        assert_ne!(
+            s.cell_at(11, 0).unwrap().style.bg,
+            theme.statusline_mode_visual.bg
+        );
+        for x in 13..19 {
+            assert_eq!(
+                s.cell_at(x, 0).unwrap().style.bg,
+                theme.statusline_mode_visual.bg,
+                "second replacement cell at col {x} should be highlighted"
+            );
+        }
+
+        // Empty replacement previews deletion in-place
+        opts.substitute_previews = vec![SubstitutePreview {
+            start_char: 4,
+            end_char: 8,
+            replacement: String::new(),
+        }];
+        let mut s_del = Surface::new(40, 5);
+        render_buffer(&mut s_del, &buf, &theme, &opts);
+        let row_del: String = (0..14)
+            .map(|x| s_del.cell_at(x, 0).map_or(' ', |c| c.ch))
+            .collect();
+        assert_eq!(row_del, "let = foo + 1;");
+
+        // Unfocused pane does not render substitute previews
+        let mut s_unfocused = Surface::new(40, 5);
+        s_unfocused.clear(theme.normal);
+        render_buffer_in_rect(
+            &mut s_unfocused,
+            Rect::new(0, 0, 40, 3),
+            &buf,
+            &theme,
+            &opts,
+            false,
+        );
+        let row_unf: String = (0..18)
+            .map(|x| s_unfocused.cell_at(x, 0).map_or(' ', |c| c.ch))
+            .collect();
+        assert_eq!(row_unf, "let foo = foo + 1;");
     }
 }

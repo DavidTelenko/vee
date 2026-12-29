@@ -415,6 +415,11 @@ impl Editor {
             hop_hints,
             hop_dim_unmatched: self.config.hop.dim_unmatched,
             highlight_ranges,
+            substitute_previews: if self.mode == Mode::Command(CmdKind::Ex) {
+                self.substitute_previews.clone()
+            } else {
+                Vec::new()
+            },
             relative_path,
             lsp_clients,
             hide_cmdline: self.config.hide_cmdline,

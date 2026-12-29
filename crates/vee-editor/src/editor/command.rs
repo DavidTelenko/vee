@@ -250,7 +250,7 @@ impl Editor {
                     self.cmd_cursor = 0;
                     self.cmd_history_idx = None;
                     self.clear_cmdline_suggestions();
-                    self.incsearch_matches.clear();
+                    self.clear_search_preview();
                     self.mode = Mode::Normal;
                     self.open_command_window(Some(&text));
                     return;
@@ -369,7 +369,7 @@ impl Editor {
                 self.mode = Mode::Normal;
                 match kind {
                     CmdKind::Ex => {
-                        self.incsearch_matches.clear();
+                        self.clear_search_preview();
                         self.execute_ex_command(&input).await;
                     }
                     CmdKind::SearchForward => {
@@ -384,7 +384,7 @@ impl Editor {
                         }
                     }
                     CmdKind::MulticursorMatch { visual_kind } => {
-                        self.incsearch_matches.clear();
+                        self.clear_search_preview();
                         self.execute_multicursor_match(&input, visual_kind);
                     }
                 }
@@ -1283,21 +1283,26 @@ impl Editor {
         Some((true, vec![(start_char, end_char)]))
     }
 
+    pub(crate) fn clear_search_preview(&mut self) {
+        self.incsearch_matches.clear();
+        self.substitute_previews.clear();
+    }
+
     pub(crate) fn update_substitute_preview(&mut self) {
         let trimmed = self.cmd_input.trim_start();
         let Some(spec) = parse_substitute_cmd(trimmed) else {
-            self.incsearch_matches.clear();
+            self.clear_search_preview();
             return;
         };
         if spec.pattern.is_empty() {
-            self.incsearch_matches.clear();
+            self.clear_search_preview();
             return;
         }
         let (s_line, e_line) = match spec.range {
             Some(range) => match self.resolve_ex_range(range) {
                 Ok(bounds) => bounds,
                 Err(_) => {
-                    self.incsearch_matches.clear();
+                    self.clear_search_preview();
                     return;
                 }
             },
@@ -1311,24 +1316,69 @@ impl Editor {
             }
         };
         let opts = self.substitute_search_options(&spec.flags);
-        let matches = match motion::search_rope(&self.active().rope, &spec.pattern, opts) {
-            Ok(m) => m,
-            Err(_) => {
-                self.incsearch_matches.clear();
-                return;
-            }
+        let (start_char, slice_text) = {
+            let buf = self.active();
+            let sc = buf.rope.line_to_char(s_line);
+            let ec = if e_line + 1 < buf.rope.len_lines() {
+                buf.rope.line_to_char(e_line + 1)
+            } else {
+                buf.rope.len_chars()
+            };
+            (sc, buf.rope.slice(sc..ec).to_string())
         };
-        let buf = self.active();
-        let start_char = buf.rope.line_to_char(s_line);
-        let end_char = if e_line + 1 < buf.rope.len_lines() {
-            buf.rope.line_to_char(e_line + 1)
+
+        // Preview inline replacements whenever replacement text is non-empty, or when the
+        // user explicitly typed the closing delimiter (`:%s/pat//`) to preview deletion.
+        // Keeping `:%s/pat/` (like `<leader>rr` prefill) as match-only highlight avoids
+        // making matched words vanish before the user starts typing a replacement.
+        let active_replacement = spec
+            .replacement
+            .as_deref()
+            .filter(|rep| !rep.is_empty() || spec.has_flags_delim);
+
+        if let Some(rep) = active_replacement {
+            let spans = match motion::substitute_preview_spans(
+                &slice_text,
+                start_char,
+                &spec.pattern,
+                rep,
+                opts,
+            ) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.clear_search_preview();
+                    return;
+                }
+            };
+            self.incsearch_matches = spans.iter().map(|&(s, e, _)| (s, e)).collect();
+            self.substitute_previews = spans
+                .into_iter()
+                .map(|(start_char, end_char, replacement)| SubstitutePreview {
+                    start_char,
+                    end_char,
+                    replacement,
+                })
+                .collect();
         } else {
-            buf.rope.len_chars()
-        };
-        self.incsearch_matches = matches
-            .into_iter()
-            .filter(|&(s, e)| s >= start_char && e <= end_char)
-            .collect();
+            self.substitute_previews.clear();
+            let matches = match motion::search_rope(&self.active().rope, &spec.pattern, opts) {
+                Ok(m) => m,
+                Err(_) => {
+                    self.incsearch_matches.clear();
+                    return;
+                }
+            };
+            let buf = self.active();
+            let end_char = if e_line + 1 < buf.rope.len_lines() {
+                buf.rope.line_to_char(e_line + 1)
+            } else {
+                buf.rope.len_chars()
+            };
+            self.incsearch_matches = matches
+                .into_iter()
+                .filter(|&(s, e)| s >= start_char && e <= end_char)
+                .collect();
+        }
     }
 
     pub(crate) fn execute_substitute(&mut self, spec: &SubstituteSpec) {
@@ -1410,7 +1460,7 @@ impl Editor {
             visual_kind,
             count,
         });
-        self.incsearch_matches.clear();
+        self.clear_search_preview();
     }
 
     pub(crate) fn restore_search_origin(&mut self, origin: &SearchOrigin) {
@@ -1424,7 +1474,7 @@ impl Editor {
     }
 
     pub(crate) fn cancel_incsearch(&mut self) -> Option<VisualKind> {
-        self.incsearch_matches.clear();
+        self.clear_search_preview();
         if let Some(origin) = self.search_origin.take() {
             let vk = origin.visual_kind;
             self.restore_search_origin(&origin);
@@ -1537,7 +1587,7 @@ impl Editor {
         let origin = self.search_origin.take();
         let visual_kind = origin.as_ref().and_then(|o| o.visual_kind);
         let count = origin.as_ref().map_or(1, |o| o.count.max(1));
-        self.incsearch_matches.clear();
+        self.clear_search_preview();
         if let Some(origin) = origin {
             self.restore_search_origin(&origin);
         }
@@ -1770,6 +1820,7 @@ pub(crate) struct SubstituteSpec {
     pattern: String,
     replacement: Option<String>,
     flags: String,
+    has_flags_delim: bool,
 }
 
 pub(crate) fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
@@ -1809,11 +1860,13 @@ pub(crate) fn parse_substitute_cmd(input: &str) -> Option<SubstituteSpec> {
     let pattern = segments.first().cloned().unwrap_or_default();
     let replacement = segments.get(1).cloned();
     let flags = segments.get(2).cloned().unwrap_or_default();
+    let has_flags_delim = segments.len() >= 3;
     Some(SubstituteSpec {
         range,
         pattern,
         replacement,
         flags,
+        has_flags_delim,
     })
 }
 

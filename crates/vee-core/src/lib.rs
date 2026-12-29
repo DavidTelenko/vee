@@ -18,6 +18,7 @@ pub use language::{
 };
 pub use logging::{LogLevel, default_log_path, vee_data_dir};
 pub use registers::{RegisterBank, RegisterContent};
+pub use ropey::{Rope, RopeSlice};
 pub use selection::{Cursor, CursorSet};
 pub use transaction::{Assoc, ByteEdit, Change, Transaction};
 pub use undotree::{UndoNode, UndoNodeId, UndoTree, undo_file_path_for};

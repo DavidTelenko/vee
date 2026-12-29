@@ -1778,21 +1778,17 @@ fn normalize_substitute_replacement(rep: &str) -> String {
     out
 }
 
-/// Replaces all regex matches of `pattern` in `text` with `replacement`, returning
-/// `(new_text, match_count)` or a regex error string.
-pub fn substitute_regex(
-    text: &str,
+fn compile_substitute_regex(
     pattern: &str,
-    replacement: &str,
     opts: SearchOptions,
-) -> Result<(String, usize), String> {
+) -> Result<Option<regex::Regex>, String> {
     if pattern.is_empty() {
-        return Ok((text.to_string(), 0));
+        return Ok(None);
     }
 
     let (processed, case_insensitive) = preprocess_search_pattern(pattern, opts);
     if processed.is_empty() {
-        return Ok((text.to_string(), 0));
+        return Ok(None);
     }
 
     let effective = if opts.regex {
@@ -1801,11 +1797,25 @@ pub fn substitute_regex(
         regex::escape(&processed)
     };
 
-    let re = regex::RegexBuilder::new(&effective)
+    regex::RegexBuilder::new(&effective)
         .case_insensitive(case_insensitive)
         .multi_line(true)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// Replaces all regex matches of `pattern` in `text` with `replacement`, returning
+/// `(new_text, match_count)` or a regex error string.
+pub fn substitute_regex(
+    text: &str,
+    pattern: &str,
+    replacement: &str,
+    opts: SearchOptions,
+) -> Result<(String, usize), String> {
+    let Some(re) = compile_substitute_regex(pattern, opts)? else {
+        return Ok((text.to_string(), 0));
+    };
 
     let count = re.find_iter(text).count();
     if count == 0 {
@@ -1814,6 +1824,47 @@ pub fn substitute_regex(
     let norm_rep = normalize_substitute_replacement(replacement);
     let replaced = re.replace_all(text, norm_rep.as_str()).into_owned();
     Ok((replaced, count))
+}
+
+/// Computes sorted, non-overlapping `(start_char, end_char, expanded_replacement)` preview
+/// spans for `pattern` -> `replacement` across `text` (whose first character is at buffer
+/// offset `base_char`), honoring the same regex options and backreference rules as
+/// [`substitute_regex`].
+pub fn substitute_preview_spans(
+    text: &str,
+    base_char: usize,
+    pattern: &str,
+    replacement: &str,
+    opts: SearchOptions,
+) -> Result<Vec<(usize, usize, String)>, String> {
+    let Some(re) = compile_substitute_regex(pattern, opts)? else {
+        return Ok(Vec::new());
+    };
+
+    let norm_rep = normalize_substitute_replacement(replacement);
+    let mut out = Vec::new();
+    let mut last_byte = 0usize;
+    let mut last_char = base_char;
+
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        if m.start() > last_byte {
+            last_char += text[last_byte..m.start()].chars().count();
+            last_byte = m.start();
+        }
+        let start_char = last_char;
+        if m.end() > last_byte {
+            last_char += text[last_byte..m.end()].chars().count();
+            last_byte = m.end();
+        }
+        let end_char = last_char;
+        let mut expanded = String::new();
+        caps.expand(&norm_rep, &mut expanded);
+        out.push((start_char, end_char, expanded));
+    }
+    Ok(out)
 }
 
 /// Options for Vim-style `:sort[!] [i][n][u]`.
@@ -3039,5 +3090,47 @@ mod tests {
         assert_eq!(compute_fold_range(&md, 4, true, 2), Some((3, 5)));
         // Second H1 folds (7..=8)
         assert_eq!(compute_fold_range(&md, 7, true, 2), Some((7, 8)));
+    }
+
+    #[test]
+    fn substitute_preview_spans_expands_backreferences_and_handles_edge_cases() {
+        let text = "foo1 bar foo2\nFOO3 baz\n";
+        let spans = substitute_preview_spans(
+            text,
+            10,
+            r"foo(\d+)",
+            r"qux_\1",
+            SearchOptions {
+                ignore_case: true,
+                smart_case: false,
+                regex: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            spans,
+            vec![
+                (10, 14, "qux_1".to_string()),
+                (19, 23, "qux_2".to_string()),
+                (24, 28, "qux_3".to_string()),
+            ]
+        );
+
+        // Zero-width start-of-line insertion
+        let zw =
+            substitute_preview_spans("a\nb\n", 0, "^", "> ", SearchOptions::default()).unwrap();
+        assert_eq!(
+            zw,
+            vec![
+                (0, 0, "> ".to_string()),
+                (2, 2, "> ".to_string()),
+                (4, 4, "> ".to_string()),
+            ]
+        );
+
+        // Empty replacement previews deletion
+        let del =
+            substitute_preview_spans("ab cd ab", 0, "ab", "", SearchOptions::default()).unwrap();
+        assert_eq!(del, vec![(0, 2, String::new()), (6, 8, String::new())]);
     }
 }

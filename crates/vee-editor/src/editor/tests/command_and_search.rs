@@ -72,7 +72,94 @@ async fn e2e_substitute_live_highlights_regex_matches_and_replaces() {
     )
     .await;
     assert!(ed.incsearch_matches.is_empty());
+    assert!(ed.substitute_previews.is_empty());
     assert_eq!(ed.active().text(), "qux_1 bar qux_2\nqux_3 baz\n");
+}
+
+#[tokio::test]
+async fn e2e_substitute_renders_inline_replacement_preview_in_buffer() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("preview.txt");
+    std::fs::write(&file, "foo1 bar foo2\nfoo3 baz\n").unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.zen.start_enabled = false;
+    cfg.show_line_numbers = false;
+    cfg.show_signcolumn = false;
+    cfg.listchars.enabled = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    let render_row =
+        |ed: &mut Editor, row: u16, len: u16| -> (String, Vec<crossterm::style::Color>) {
+            let mut s = vee_ui::Surface::new(60, 8);
+            ed.render(&mut s);
+            let text: String = (0..len)
+                .map(|x| s.cell_at(x, row).map_or(' ', |c| c.ch))
+                .collect();
+            let bgs: Vec<_> = (0..len)
+                .map(|x| s.cell_at(x, row).unwrap().style.bg)
+                .collect();
+            (text, bgs)
+        };
+    let hl_bg = ed.theme.statusline_mode_visual.bg;
+
+    // 1. Typing `:%s/foo(\d+)/` (empty replacement without 3rd delim) keeps original words highlighted
+    send_keys(&mut ed, &[key(':')]).await;
+    for ch in r"%s/foo(\d+)/".chars() {
+        send_keys(&mut ed, &[key(ch)]).await;
+    }
+    assert!(ed.substitute_previews.is_empty());
+    let (r0, bgs0) = render_row(&mut ed, 0, 13);
+    assert_eq!(r0, "foo1 bar foo2");
+    assert_eq!(bgs0[0], hl_bg);
+    assert_eq!(bgs0[3], hl_bg);
+    assert_ne!(bgs0[5], hl_bg);
+
+    // 2. Typing replacement `qux_\1` previews expanded replacement inline directly in buffer
+    for ch in r"qux_\1".chars() {
+        send_keys(&mut ed, &[key(ch)]).await;
+    }
+    assert_eq!(ed.substitute_previews.len(), 3);
+    let (r0_prev, bgs0_prev) = render_row(&mut ed, 0, 15);
+    assert_eq!(r0_prev, "qux_1 bar qux_2");
+    assert_eq!(bgs0_prev[0], hl_bg);
+    assert_eq!(bgs0_prev[4], hl_bg);
+    assert_ne!(bgs0_prev[6], hl_bg);
+    assert_eq!(bgs0_prev[10], hl_bg);
+    assert_eq!(bgs0_prev[14], hl_bg);
+
+    let (r1_prev, bgs1_prev) = render_row(&mut ed, 1, 9);
+    assert_eq!(r1_prev, "qux_3 baz");
+    assert_eq!(bgs1_prev[0], hl_bg);
+    assert_eq!(bgs1_prev[4], hl_bg);
+    assert_ne!(bgs1_prev[6], hl_bg);
+    // Underlying buffer is untouched until <Enter>
+    assert_eq!(ed.active().text(), "foo1 bar foo2\nfoo3 baz\n");
+
+    // 3. Pressing <Esc> clears inline preview and restores original display
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    assert!(ed.substitute_previews.is_empty());
+    let (r0_after, bgs0_after) = render_row(&mut ed, 0, 13);
+    assert_eq!(r0_after, "foo1 bar foo2");
+    assert_ne!(bgs0_after[0], hl_bg);
+
+    // 4. Typing `:%s/foo\d+ //` (explicit 3rd delim with empty replacement) previews deletion inline
+    send_keys(&mut ed, &[key(':')]).await;
+    for ch in r"%s/foo\d+ //".chars() {
+        send_keys(&mut ed, &[key(ch)]).await;
+    }
+    assert_eq!(ed.substitute_previews.len(), 2);
+    let (r0_del, _) = render_row(&mut ed, 0, 8);
+    assert_eq!(r0_del, "bar foo2");
+    let (r1_del, _) = render_row(&mut ed, 1, 3);
+    assert_eq!(r1_del, "baz");
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
 }
 
 #[tokio::test]
