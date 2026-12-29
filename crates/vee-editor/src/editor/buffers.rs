@@ -14,7 +14,7 @@ impl Editor {
     /// Callers must ensure no window still displays `id` before invoking this.
     pub(crate) fn purge_buffer_metadata(&mut self, id: BufferId) {
         let removed = self.buffers.remove(&id);
-        self.last_visual_line_range.remove(&id);
+        self.last_visual_selection.remove(&id);
         self.buffer_order.retain(|&b| b != id);
         if self.previous_buffer == Some(id) {
             self.previous_buffer = None;

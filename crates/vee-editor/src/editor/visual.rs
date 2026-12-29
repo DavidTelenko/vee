@@ -399,25 +399,34 @@ impl Editor {
         }
     }
 
-    /// Records the inclusive 0-based line range touched by the current visual selection (`'<`, `'>`).
+    /// Records the current visual selection & inclusive 0-based line marks (`'<`, `'>`).
     pub(crate) fn record_visual_marks(&mut self) {
+        let kind = VisualKind::from_mode(self.mode).unwrap_or(VisualKind::Char);
         let buf = self.active();
         let len = buf.rope.len_chars();
         let max_line = buf.line_count().saturating_sub(1);
         let mut min_line = max_line;
         let mut max_sel_line = 0usize;
-        let mut any = false;
+        let mut char_ranges = Vec::with_capacity(buf.cursors.len());
         for c in buf.cursors.cursors() {
             let (s, e) = c.range();
             let sl = buf.rope.char_to_line(s.min(len)).min(max_line);
             let el = buf.rope.char_to_line(e.min(len)).min(max_line);
             min_line = min_line.min(sl);
             max_sel_line = max_sel_line.max(el);
-            any = true;
+            char_ranges.push((s, e));
         }
-        if any {
-            self.last_visual_line_range
-                .insert(self.active_buffer, (min_line, max_sel_line));
+        if !char_ranges.is_empty() {
+            let buf_version = buf.version;
+            self.last_visual_selection.insert(
+                self.active_buffer,
+                LastVisualSelection {
+                    kind,
+                    line_range: (min_line, max_sel_line),
+                    char_ranges,
+                    buf_version,
+                },
+            );
         }
     }
 

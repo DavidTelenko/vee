@@ -1505,3 +1505,209 @@ async fn equal_motion_auto_indents_line_file_and_visual_selection() {
     assert_eq!(ed.active().rope.line(1).to_string(), "    let x = 1;\n");
     assert_eq!(ed.active().rope.line(2).to_string(), "    if x > 0 {\n");
 }
+
+#[tokio::test]
+async fn e2e_visual_selection_highlight_preserved_in_ex_cmdline() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("vis_cmd.txt");
+    std::fs::write(
+        &file,
+        "alpha foo\nbeta foo\ngamma foo\ndelta foo\nepsilon foo\n",
+    )
+    .unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.zen.start_enabled = false;
+    cfg.show_signcolumn = false;
+    cfg.show_line_numbers = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    let sel_bg = ed.theme.selection.bg;
+    let match_bg = ed.theme.statusline_mode_visual.bg;
+    let selected_cells = |ed: &mut Editor| -> Vec<(u16, u16)> {
+        let mut surface = Surface::new(40, 10);
+        ed.render(&mut surface);
+        let mut cells = Vec::new();
+        for y in 0..5 {
+            for x in 0..20 {
+                if surface.cell_at(x, y).is_some_and(|c| c.style.bg == sel_bg) {
+                    cells.push((x, y));
+                }
+            }
+        }
+        cells
+    };
+
+    // 1. Charwise visual (`v`): select from col 2 on line 0 through col 4 on line 1
+    send_keys(
+        &mut ed,
+        &[key('l'), key('l'), key('v'), key('j'), key('l'), key('l')],
+    )
+    .await;
+    assert_eq!(ed.mode, Mode::Visual);
+    let before_charwise = selected_cells(&mut ed);
+    assert!(!before_charwise.is_empty());
+
+    // Pressing `:` must keep the exact same visual selection cells highlighted
+    send_keys(&mut ed, &[key(':')]).await;
+    assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+    assert_eq!(ed.cmd_input, "'<,'>");
+    let during_charwise = selected_cells(&mut ed);
+    assert_eq!(
+        during_charwise, before_charwise,
+        "charwise visual highlight must remain identical after pressing ':'"
+    );
+    // Cursors stay cleanly collapsed while in Ex mode
+    assert_eq!(
+        ed.active().cursors.primary().anchor,
+        ed.active().cursors.primary().head
+    );
+
+    // 2. Backspacing `>` to `'<,'` clears the highlight; typing `>` restores it
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)],
+    )
+    .await;
+    assert_eq!(ed.cmd_input, "'<,'");
+    assert!(
+        selected_cells(&mut ed).is_empty(),
+        "incomplete range `'<,'` must not highlight"
+    );
+    send_keys(&mut ed, &[key('>')]).await;
+    assert_eq!(ed.cmd_input, "'<,'>");
+    assert_eq!(selected_cells(&mut ed), before_charwise);
+
+    // 3. Clearing cmdline with `<C-u>` clears the highlight
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)],
+    )
+    .await;
+    assert_eq!(ed.cmd_input, "");
+    assert!(selected_cells(&mut ed).is_empty());
+
+    // 4. Escaping Ex mode leaves Normal mode with no highlight
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    assert_eq!(ed.mode, Mode::Normal);
+    assert!(selected_cells(&mut ed).is_empty());
+
+    // 5. Visual-line (`V`) on lines 1..=3 -> `:` preserves full-line highlight
+    ed.execute_ex_command("2").await;
+    send_keys(&mut ed, &[key('V'), key('2'), key('j')]).await;
+    assert_eq!(ed.mode, Mode::VisualLine);
+    let before_vline = selected_cells(&mut ed);
+    assert!(before_vline.iter().all(|&(_, y)| (1..=3).contains(&y)));
+    assert!(before_vline.iter().any(|&(_, y)| y == 1));
+    assert!(before_vline.iter().any(|&(_, y)| y == 3));
+
+    send_keys(&mut ed, &[key(':')]).await;
+    assert_eq!(ed.mode, Mode::Command(CmdKind::Ex));
+    assert_eq!(ed.cmd_input, "'<,'>");
+    assert_eq!(
+        selected_cells(&mut ed),
+        before_vline,
+        "visual-line highlight must remain identical after pressing ':'"
+    );
+
+    // 6. Typing `s/foo/BAR/g` keeps selection bg on non-match text AND highlights live matches
+    for ch in "s/foo/BAR/g".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    {
+        let mut surface = Surface::new(40, 10);
+        ed.render(&mut surface);
+        // Line 1 ("beta foo"): 'b' (col 0) still has selection bg, 'f' (col 5) has match bg
+        assert_eq!(surface.cell_at(0, 1).unwrap().style.bg, sel_bg);
+        assert_eq!(surface.cell_at(5, 1).unwrap().style.bg, match_bg);
+        // Line 0 ("alpha foo") is outside selection: neither selection nor match bg
+        assert_ne!(surface.cell_at(0, 0).unwrap().style.bg, sel_bg);
+        assert_ne!(surface.cell_at(6, 0).unwrap().style.bg, match_bg);
+    }
+
+    // Pressing Enter executes the substitution and clears visual highlighting
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+    )
+    .await;
+    assert_eq!(ed.mode, Mode::Normal);
+    assert!(selected_cells(&mut ed).is_empty());
+    assert_eq!(
+        ed.active().text(),
+        "alpha foo\nbeta BAR\ngamma BAR\ndelta BAR\nepsilon foo\n"
+    );
+
+    // 7. Recalling `'<,'>s/foo/BAR/g` from history after buffer edit highlights resolved lines 1..=3
+    send_keys(
+        &mut ed,
+        &[key(':'), KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)],
+    )
+    .await;
+    assert_eq!(ed.cmd_input, "'<,'>s/foo/BAR/g");
+    let recalled = selected_cells(&mut ed);
+    assert!(!recalled.is_empty());
+    assert!(recalled.iter().all(|&(_, y)| (1..=3).contains(&y)));
+
+    // 8. Shifted visual range `'<+1,'>-1` highlights only line 2
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)],
+    )
+    .await;
+    for ch in "'<+1,'>-1".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    let shifted = selected_cells(&mut ed);
+    assert!(!shifted.is_empty());
+    assert!(
+        shifted.iter().all(|&(_, y)| y == 2),
+        "expected only line 2 highlighted for '<+1,'>-1, got {shifted:?}"
+    );
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+
+    // 9. Visual-block (`<C-v>`) -> `:` preserves highlight and does not bleed into unfocused split
+    ed.execute_ex_command("vsplit").await;
+    ed.execute_ex_command("1").await;
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            key('j'),
+            key('l'),
+        ],
+    )
+    .await;
+    assert_eq!(ed.mode, Mode::VisualBlock);
+    let mut s_before = Surface::new(60, 10);
+    ed.render(&mut s_before);
+    send_keys(&mut ed, &[key(':')]).await;
+    assert_eq!(ed.cmd_input, "'<,'>");
+    let mut s_during = Surface::new(60, 10);
+    ed.render(&mut s_during);
+    let collect_bg = |s: &Surface| -> Vec<(u16, u16)> {
+        let mut out = Vec::new();
+        for y in 0..5 {
+            for x in 0..60 {
+                if s.cell_at(x, y).is_some_and(|c| c.style.bg == sel_bg) {
+                    out.push((x, y));
+                }
+            }
+        }
+        out
+    };
+    let block_before = collect_bg(&s_before);
+    let block_during = collect_bg(&s_during);
+    assert!(!block_before.is_empty());
+    assert_eq!(
+        block_during, block_before,
+        "visual-block highlight must stay identical in Ex mode and never bleed to unfocused split"
+    );
+}

@@ -636,6 +636,7 @@ impl Editor {
                     if is_insert {
                         self.leave_insert_mode();
                     } else if is_visual {
+                        self.record_visual_marks();
                         self.mode = Mode::Normal;
                         self.active_mut().cursors.collapse_selections();
                     } else {
@@ -681,6 +682,7 @@ impl Editor {
                 }
                 KeyAction::EnterVisual => {
                     if self.mode == Mode::Visual {
+                        self.record_visual_marks();
                         self.mode = Mode::Normal;
                         self.active_mut().cursors.collapse_selections();
                     } else if is_visual {
@@ -692,6 +694,7 @@ impl Editor {
                 }
                 KeyAction::EnterVisualLine => {
                     if self.mode == Mode::VisualLine {
+                        self.record_visual_marks();
                         self.mode = Mode::Normal;
                         self.active_mut().cursors.collapse_selections();
                     } else if is_visual {
@@ -703,6 +706,7 @@ impl Editor {
                 }
                 KeyAction::EnterVisualBlock => {
                     if self.mode == Mode::VisualBlock {
+                        self.record_visual_marks();
                         self.mode = Mode::Normal;
                         self.active_mut().cursors.collapse_selections();
                     } else if is_visual {

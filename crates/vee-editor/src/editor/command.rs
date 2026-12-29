@@ -1219,9 +1219,9 @@ impl Editor {
             .char_to_line(buf.cursors.primary().head.min(buf.rope.len_chars()))
             .min(last_line);
         let marks = self
-            .last_visual_line_range
+            .last_visual_selection
             .get(&self.active_buffer)
-            .copied();
+            .map(|sel| sel.line_range);
 
         let resolve_addr = |addr: ExLineAddrSpec| -> Result<usize, String> {
             let base = match addr.base {
@@ -1251,6 +1251,30 @@ impl Editor {
                 Ok((la.min(lb), la.max(lb)))
             }
         }
+    }
+
+    /// Returns `(is_visual_line, selection_ranges)` to keep highlighted while in Ex command mode
+    /// whenever `cmd_input` begins with a visual-mark range (`'<,'>`, `'<+1,'>-1`, `'<`, etc.).
+    pub(crate) fn ex_cmdline_visual_highlight(&self) -> Option<(bool, Vec<(usize, usize)>)> {
+        if self.mode != Mode::Command(CmdKind::Ex) {
+            return None;
+        }
+        let (Some(range), after_range) = split_ex_range(&self.cmd_input) else {
+            return None;
+        };
+        // Avoid mis-highlighting while the second address is half-deleted (e.g. `'<,'`).
+        if !range.uses_visual_marks() || after_range.starts_with([',', ';']) {
+            return None;
+        }
+        let buf = self.active();
+        let sel = self.last_visual_selection.get(&self.active_buffer)?;
+        if range.is_exact_visual_span() && sel.buf_version == buf.version {
+            return Some((sel.kind == VisualKind::Line, sel.char_ranges.clone()));
+        }
+        let (sl, el) = self.resolve_ex_range(range).ok()?;
+        let start_char = buf.rope.line_to_char(sl);
+        let end_char = buf.rope.line_to_char(el);
+        Some((true, vec![(start_char, end_char)]))
     }
 
     pub(crate) fn update_substitute_preview(&mut self) {
@@ -1604,6 +1628,31 @@ pub(crate) enum ExRangeSpec {
     WholeBuffer,
     Single(ExLineAddrSpec),
     Span(ExLineAddrSpec, ExLineAddrSpec),
+}
+
+impl ExRangeSpec {
+    /// Returns `true` when the range references a visual mark (`'<` or `'>`).
+    pub(crate) fn uses_visual_marks(self) -> bool {
+        let is_vis =
+            |a: ExLineAddrSpec| matches!(a.base, ExLineBase::VisualStart | ExLineBase::VisualEnd);
+        match self {
+            Self::WholeBuffer => false,
+            Self::Single(a) => is_vis(a),
+            Self::Span(a, b) => is_vis(a) || is_vis(b),
+        }
+    }
+
+    /// Returns `true` for an unmodified `'<,'>` (or `'>, '<`) visual span.
+    pub(crate) fn is_exact_visual_span(self) -> bool {
+        match self {
+            Self::Span(a, b) if a.offset == 0 && b.offset == 0 => matches!(
+                (a.base, b.base),
+                (ExLineBase::VisualStart, ExLineBase::VisualEnd)
+                    | (ExLineBase::VisualEnd, ExLineBase::VisualStart)
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn parse_ex_line_addr(input: &str) -> Option<(ExLineAddrSpec, &str)> {

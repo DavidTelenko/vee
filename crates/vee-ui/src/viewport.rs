@@ -561,6 +561,10 @@ pub struct ViewportOptions {
     pub mode_name: String,
     pub is_visual: bool,
     pub is_visual_line: bool,
+    /// Optional explicit inclusive char selection ranges `(start, end)` to highlight
+    /// when `is_visual` or `is_visual_line` is set (e.g. preserving visual selection
+    /// highlighting for `:'<,'>` in Ex command mode while cursors stay collapsed).
+    pub visual_selections: Option<Vec<(usize, usize)>>,
     pub is_insert: bool,
     /// Soft-wrap long lines across visual rows (`:set wrap`).
     pub wrap: bool,
@@ -600,6 +604,7 @@ impl Default for ViewportOptions {
             mode_name: "NORMAL".to_string(),
             is_visual: false,
             is_visual_line: false,
+            visual_selections: None,
             is_insert: false,
             wrap: false,
             git_branch: None,
@@ -851,7 +856,11 @@ pub fn render_buffer_in_rect(
 
     // Precompute selection ranges for visual mode (only in focused pane)
     let selections: Vec<(usize, usize)> = if is_focused && (opts.is_visual || opts.is_visual_line) {
-        buf.cursors.cursors().iter().map(|c| c.range()).collect()
+        if let Some(ref custom) = opts.visual_selections {
+            custom.clone()
+        } else {
+            buf.cursors.cursors().iter().map(|c| c.range()).collect()
+        }
     } else {
         Vec::new()
     };
@@ -5463,5 +5472,49 @@ mod tests {
             status_row.contains("6:1:2"),
             "expected fallback statusline to show 6:1:2, got: {status_row:?}"
         );
+    }
+
+    #[test]
+    fn visual_selections_override_highlights_charwise_and_linewise() {
+        let theme = Theme::gruvbox();
+        let buf = Buffer::new(
+            vee_core::BufferId(1),
+            BufferKind::Scratch("sel.txt".into()),
+            "alpha\nbeta\ngamma\n",
+        );
+
+        let mut opts = ViewportOptions::default();
+        opts.show_signcolumn = false;
+        opts.show_line_numbers = false;
+        opts.is_visual = true;
+        opts.visual_selections = Some(vec![(2, 7)]); // "pha\nbe"
+
+        let mut s = Surface::new(20, 6);
+        render_buffer(&mut s, &buf, &theme, &opts);
+
+        let sel_bg = theme.selection.bg;
+        // Row 0 ("alpha"): cols 0..2 unselected, cols 2..5 selected
+        assert_ne!(s.cell_at(0, 0).unwrap().style.bg, sel_bg);
+        assert_ne!(s.cell_at(1, 0).unwrap().style.bg, sel_bg);
+        assert_eq!(s.cell_at(2, 0).unwrap().style.bg, sel_bg);
+        assert_eq!(s.cell_at(4, 0).unwrap().style.bg, sel_bg);
+        // Row 1 ("beta"): cols 0..2 ("be") selected, cols 2..4 ("ta") unselected
+        assert_eq!(s.cell_at(0, 1).unwrap().style.bg, sel_bg);
+        assert_eq!(s.cell_at(1, 1).unwrap().style.bg, sel_bg);
+        assert_ne!(s.cell_at(2, 1).unwrap().style.bg, sel_bg);
+        // Row 2 ("gamma"): unselected
+        assert_ne!(s.cell_at(0, 2).unwrap().style.bg, sel_bg);
+
+        // Linewise override highlights entire lines 1..=2
+        opts.is_visual = false;
+        opts.is_visual_line = true;
+        opts.visual_selections = Some(vec![(6, 11)]);
+        let mut s_line = Surface::new(20, 6);
+        render_buffer(&mut s_line, &buf, &theme, &opts);
+        assert_ne!(s_line.cell_at(0, 0).unwrap().style.bg, sel_bg);
+        assert_eq!(s_line.cell_at(0, 1).unwrap().style.bg, sel_bg);
+        assert_eq!(s_line.cell_at(3, 1).unwrap().style.bg, sel_bg);
+        assert_eq!(s_line.cell_at(0, 2).unwrap().style.bg, sel_bg);
+        assert_eq!(s_line.cell_at(4, 2).unwrap().style.bg, sel_bg);
     }
 }

@@ -131,6 +131,17 @@ impl VisualKind {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct LastVisualSelection {
+    pub kind: VisualKind,
+    /// Inclusive 0-based line range (`'<`..=`'>`) for Ex range resolution.
+    pub line_range: (usize, usize),
+    /// Inclusive char ranges `(start, end)` from `Cursor::range()` when visual mode ended.
+    pub char_ranges: Vec<(usize, usize)>,
+    /// Buffer version when this selection was recorded.
+    pub buf_version: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdKind {
     Ex,
@@ -559,8 +570,8 @@ pub struct Editor {
     /// Tracks whether the last visual operation selected a tag text object (`vit`/`vat`),
     /// allowing repeated `it`/`at` to expand outward even from a 1-char tag body.
     pub(crate) visual_tag_selected: bool,
-    /// Per-buffer last visual line range (`'<`..=`'>`, inclusive 0-based lines).
-    pub(crate) last_visual_line_range: HashMap<BufferId, (usize, usize)>,
+    /// Per-buffer last visual selection & marks (`'<`..=`'>`).
+    pub(crate) last_visual_selection: HashMap<BufferId, LastVisualSelection>,
     pub notifications: Vec<EditorNotification>,
     pub ts_catalog: Option<Vec<ParserSpec>>,
     pub(crate) ts_catalog_loading: bool,
@@ -767,7 +778,7 @@ impl Editor {
             syntax_ready_rx,
             highlight_cache: HashMap::new(),
             visual_tag_selected: false,
-            last_visual_line_range: HashMap::new(),
+            last_visual_selection: HashMap::new(),
             notifications: Vec::new(),
             ts_catalog: None,
             ts_catalog_loading: false,

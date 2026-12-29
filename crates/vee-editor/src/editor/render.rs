@@ -358,6 +358,13 @@ impl Editor {
             self.status_message.clone()
         };
 
+        let (ex_is_visual, ex_is_visual_line, visual_selections) =
+            match self.ex_cmdline_visual_highlight() {
+                Some((true, ranges)) => (false, true, Some(ranges)),
+                Some((false, ranges)) => (true, false, Some(ranges)),
+                None => (false, false, None),
+            };
+
         let mut opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
             relative_line_numbers: self.config.relative_line_numbers,
@@ -369,21 +376,24 @@ impl Editor {
             indent_guides: self.config.indent.to_options(self.config.tab_size),
             virtual_text: self.config.virtual_text.to_options(),
             mode_name: self.mode.label().to_string(),
-            is_visual: matches!(
-                self.mode,
-                Mode::Visual
-                    | Mode::VisualBlock
-                    | Mode::Command(CmdKind::MulticursorMatch {
-                        visual_kind: VisualKind::Char | VisualKind::Block
-                    })
-            ),
-            is_visual_line: matches!(
-                self.mode,
-                Mode::VisualLine
-                    | Mode::Command(CmdKind::MulticursorMatch {
-                        visual_kind: VisualKind::Line
-                    })
-            ),
+            is_visual: ex_is_visual
+                || matches!(
+                    self.mode,
+                    Mode::Visual
+                        | Mode::VisualBlock
+                        | Mode::Command(CmdKind::MulticursorMatch {
+                            visual_kind: VisualKind::Char | VisualKind::Block
+                        })
+                ),
+            is_visual_line: ex_is_visual_line
+                || matches!(
+                    self.mode,
+                    Mode::VisualLine
+                        | Mode::Command(CmdKind::MulticursorMatch {
+                            visual_kind: VisualKind::Line
+                        })
+                ),
+            visual_selections,
             is_insert: self.mode == Mode::Insert,
             wrap: self.config.wrap,
             git_branch: display_git_branch,
