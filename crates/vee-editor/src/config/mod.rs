@@ -348,6 +348,8 @@ impl Default for CursorShapeConfig {
 struct EditorOverrides {
     show_line_numbers: Option<bool>,
     relative_line_numbers: Option<bool>,
+    linked_line_numbers: Option<bool>,
+    linked_relative_line_numbers: Option<bool>,
     show_signcolumn: Option<bool>,
     nerd_font: Option<bool>,
     scrolloff: Option<usize>,
@@ -1645,6 +1647,8 @@ pub struct EditorConfig {
     pub theme: String,
     pub show_line_numbers: bool,
     pub relative_line_numbers: bool,
+    pub linked_line_numbers: bool,
+    pub linked_relative_line_numbers: bool,
     pub show_signcolumn: bool,
     pub nerd_font: bool,
     pub scrolloff: usize,
@@ -2046,6 +2050,8 @@ impl Default for EditorConfig {
             theme: "gruvbox".to_string(),
             show_line_numbers: true,
             relative_line_numbers: true,
+            linked_line_numbers: false,
+            linked_relative_line_numbers: false,
             show_signcolumn: true,
             nerd_font: true,
             scrolloff: 8,
@@ -2100,6 +2106,12 @@ impl EditorConfig {
             }
             if let Some(v) = ov.relative_line_numbers {
                 self.relative_line_numbers = v;
+            }
+            if let Some(v) = ov.linked_line_numbers {
+                self.linked_line_numbers = v;
+            }
+            if let Some(v) = ov.linked_relative_line_numbers {
+                self.linked_relative_line_numbers = v;
             }
             if let Some(v) = ov.show_signcolumn {
                 self.show_signcolumn = v;
@@ -2576,6 +2588,11 @@ enabled = false
         // Core defaults stay actualized with EditorConfig::default()
         assert_eq!(cfg.theme, defaults.theme);
         assert_eq!(cfg.relative_line_numbers, defaults.relative_line_numbers);
+        assert_eq!(cfg.linked_line_numbers, defaults.linked_line_numbers);
+        assert_eq!(
+            cfg.linked_relative_line_numbers,
+            defaults.linked_relative_line_numbers
+        );
         assert_eq!(
             cfg.cmdline_completion_delay_ms,
             defaults.cmdline_completion_delay_ms

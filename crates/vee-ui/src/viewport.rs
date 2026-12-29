@@ -457,6 +457,15 @@ impl LinkedViewportData {
             Some(line_idx - header_line)
         }
     }
+
+    /// Formats the statusline cursor location as `<linked>:<current>:<position>`
+    /// (1-based whole-buffer line including headers, 1-based file-local line with `0`
+    /// on section header rows, and 1-based column).
+    pub fn format_location(&self, line_idx: usize, col: usize) -> String {
+        let linked_line = line_idx + 1;
+        let current_line = self.local_line_1based(line_idx).unwrap_or(0);
+        format!("{linked_line}:{current_line}:{}", col + 1)
+    }
 }
 
 /// Precomputed quickfix gutter layout passed to `render_buffer_in_rect`.
@@ -542,6 +551,8 @@ impl Default for VirtualTextOptions {
 pub struct ViewportOptions {
     pub show_line_numbers: bool,
     pub relative_line_numbers: bool,
+    pub linked_line_numbers: bool,
+    pub linked_relative_line_numbers: bool,
     pub show_signcolumn: bool,
     pub nerd_font: bool,
     pub list_chars: ListCharsOptions,
@@ -579,6 +590,8 @@ impl Default for ViewportOptions {
         Self {
             show_line_numbers: true,
             relative_line_numbers: true,
+            linked_line_numbers: false,
+            linked_relative_line_numbers: false,
             show_signcolumn: true,
             nerd_font: true,
             list_chars: ListCharsOptions::default(),
@@ -810,6 +823,8 @@ pub fn render_buffer_in_rect(
         true
     } else if is_image {
         false
+    } else if is_linked {
+        opts.show_line_numbers || opts.linked_line_numbers || opts.linked_relative_line_numbers
     } else {
         opts.show_line_numbers
     };
@@ -1088,10 +1103,19 @@ pub fn render_buffer_in_rect(
 
         // 2. Line numbers
         if skip_rows == 0 && show_line_numbers && sign_w < w {
-            let num = if !is_qf && opts.relative_line_numbers && line_idx != primary_line {
+            let num = if let Some(ld) = linked_data {
+                let use_rel = opts.linked_relative_line_numbers || opts.relative_line_numbers;
+                if use_rel && line_idx != primary_line {
+                    line_idx.abs_diff(primary_line)
+                } else if opts.linked_line_numbers {
+                    line_idx + 1
+                } else if opts.show_line_numbers {
+                    ld.local_line_1based(line_idx).unwrap_or(line_idx + 1)
+                } else {
+                    0
+                }
+            } else if !is_qf && opts.relative_line_numbers && line_idx != primary_line {
                 line_idx.abs_diff(primary_line)
-            } else if let Some(local) = linked_data.and_then(|ld| ld.local_line_1based(line_idx)) {
-                local
             } else {
                 line_idx + 1
             };
@@ -1832,7 +1856,11 @@ fn render_statusline(
     };
 
     let lang = buf.language.as_deref().unwrap_or("plain");
-    let right = format!("{diag_str}{lang}  {}:{} ", line + 1, col + 1);
+    let loc = match &opts.linked {
+        Some(ld) => ld.format_location(line, col),
+        None => format!("{}:{}", line + 1, col + 1),
+    };
+    let right = format!("{diag_str}{lang}  {loc} ");
     let right_len = right.chars().count() as u16;
     if right_len < w {
         surface.put_str(w - right_len, y, &right, theme.statusline, w);
@@ -5314,5 +5342,126 @@ mod tests {
         render_buffer(&mut s_sev, &buf, &theme, &opts_sev);
         assert!(!row_text(&s_sev, 0).contains("spell issue"));
         assert!(row_text(&s_sev, 1).contains("● rust-analyzer: type error"));
+    }
+
+    #[test]
+    fn linked_gutter_supports_local_linked_and_relative_line_numbers_and_fallback_statusline() {
+        use vee_core::{Buffer, BufferId, BufferKind, Cursor, CursorSet};
+
+        let doc = "\u{1e}1\na1\na2\na3\n\u{1e}2\nb1\nb2";
+        let mut buf = Buffer::new(BufferId(1), BufferKind::Linked, doc);
+        // Place cursor on rope line 5 (`b1`, local line 1 of beta.py, col 1 -> 6:1:2).
+        let pos = buf.rope.line_to_char(5) + 1;
+        buf.cursors = CursorSet::single(Cursor::point(pos));
+
+        let mut headers = HashMap::new();
+        headers.insert(
+            1,
+            LinkedHeaderRow {
+                id: 1,
+                display_path: "alpha.rs".into(),
+                line_count: 3,
+                dirty: false,
+                readonly: false,
+            },
+        );
+        headers.insert(
+            2,
+            LinkedHeaderRow {
+                id: 2,
+                display_path: "beta.py".into(),
+                line_count: 2,
+                dirty: false,
+                readonly: false,
+            },
+        );
+        let ld = LinkedViewportData {
+            headers,
+            section_starts: vec![(0, 1), (4, 2)],
+        };
+
+        let theme = Theme::gruvbox();
+        let gutter_nums = |opts: &ViewportOptions| -> Vec<String> {
+            let mut s = Surface::new(60, 10);
+            render_buffer(&mut s, &buf, &theme, opts);
+            // Content rows are 1, 2, 3 (alpha) and 5, 6 (beta).
+            [1u16, 2, 3, 5, 6]
+                .into_iter()
+                .map(|y| {
+                    let row: String = (0..10)
+                        .map(|x| s.cell_at(x, y).map_or(' ', |c| c.ch))
+                        .collect();
+                    row.split_whitespace().next().unwrap_or("").to_string()
+                })
+                .collect()
+        };
+
+        // 1. Default (`nu=true, rnu=false, lnu=false, lrnu=false`): per-file local numbers.
+        let mut opts = ViewportOptions::default();
+        opts.show_signcolumn = false;
+        opts.show_line_numbers = true;
+        opts.relative_line_numbers = false;
+        opts.linked_line_numbers = false;
+        opts.linked_relative_line_numbers = false;
+        opts.linked = Some(ld.clone());
+        assert_eq!(gutter_nums(&opts), vec!["1", "2", "3", "1", "2"]);
+
+        // 2. `:set lnu`: whole-buffer 1-based line numbers (headers included).
+        opts.linked_line_numbers = true;
+        assert_eq!(gutter_nums(&opts), vec!["2", "3", "4", "6", "7"]);
+
+        // 3. `:set lnu lrnu`: hybrid whole-buffer relative + whole-buffer line on cursor line.
+        opts.linked_relative_line_numbers = true;
+        assert_eq!(gutter_nums(&opts), vec!["4", "3", "2", "6", "1"]);
+
+        // 4. `:set nolnu lrnu` with `nu=true`: whole-buffer relative + local line on cursor line.
+        opts.linked_line_numbers = false;
+        assert_eq!(gutter_nums(&opts), vec!["4", "3", "2", "1", "1"]);
+
+        // 5. `:set nonu nolnu lrnu`: gutter still shown, `0` on cursor line, relative elsewhere.
+        opts.show_line_numbers = false;
+        assert_eq!(gutter_nums(&opts), vec!["4", "3", "2", "0", "1"]);
+
+        // 6. `:set nonu lnu nolrnu`: gutter still shown, whole-buffer absolute numbers.
+        opts.linked_relative_line_numbers = false;
+        opts.linked_line_numbers = true;
+        assert_eq!(gutter_nums(&opts), vec!["2", "3", "4", "6", "7"]);
+
+        // 7. Non-linked buffer ignores `linked_line_numbers` & `linked_relative_line_numbers`.
+        let normal_buf = Buffer::new(
+            BufferId(2),
+            BufferKind::Scratch("plain.txt".into()),
+            "one\ntwo\nthree\n",
+        );
+        let mut normal_opts = ViewportOptions::default();
+        normal_opts.show_signcolumn = false;
+        normal_opts.show_line_numbers = false;
+        normal_opts.relative_line_numbers = false;
+        normal_opts.linked_line_numbers = true;
+        normal_opts.linked_relative_line_numbers = true;
+        let mut s_norm = Surface::new(40, 6);
+        render_buffer(&mut s_norm, &normal_buf, &theme, &normal_opts);
+        let first_row: String = (0..10)
+            .map(|x| s_norm.cell_at(x, 0).map_or(' ', |c| c.ch))
+            .collect();
+        assert!(
+            first_row.starts_with("one"),
+            "non-linked buffer must stay unnumbered when show_line_numbers=false, got: {first_row:?}"
+        );
+
+        // 8. Fallback statusline (lualine disabled) also renders `<linked>:<current>:<position>`.
+        let mut fb_opts = ViewportOptions::default();
+        fb_opts.lualine.enabled = false;
+        fb_opts.linked = Some(ld);
+        let mut s_fb = Surface::new(80, 10);
+        render_buffer(&mut s_fb, &buf, &theme, &fb_opts);
+        let status_y = s_fb.height - 2;
+        let status_row: String = (0..s_fb.width)
+            .map(|x| s_fb.cell_at(x, status_y).map_or(' ', |c| c.ch))
+            .collect();
+        assert!(
+            status_row.contains("6:1:2"),
+            "expected fallback statusline to show 6:1:2, got: {status_row:?}"
+        );
     }
 }

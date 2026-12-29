@@ -872,8 +872,25 @@ impl Editor {
             "set" => match arg {
                 "nu" | "number" => self.config.show_line_numbers = true,
                 "nonu" | "nonumber" => self.config.show_line_numbers = false,
+                "nu!" | "number!" => self.config.show_line_numbers = !self.config.show_line_numbers,
                 "rnu" | "relativenumber" => self.config.relative_line_numbers = true,
                 "nornu" | "norelativenumber" => self.config.relative_line_numbers = false,
+                "rnu!" | "relativenumber!" => {
+                    self.config.relative_line_numbers = !self.config.relative_line_numbers;
+                }
+                "lnu" | "linkednumber" => self.config.linked_line_numbers = true,
+                "nolnu" | "nolinkednumber" => self.config.linked_line_numbers = false,
+                "lnu!" | "linkednumber!" => {
+                    self.config.linked_line_numbers = !self.config.linked_line_numbers;
+                }
+                "lrnu" | "linkedrelativenumber" => self.config.linked_relative_line_numbers = true,
+                "nolrnu" | "nolinkedrelativenumber" => {
+                    self.config.linked_relative_line_numbers = false;
+                }
+                "lrnu!" | "linkedrelativenumber!" => {
+                    self.config.linked_relative_line_numbers =
+                        !self.config.linked_relative_line_numbers;
+                }
                 "wrap" => {
                     self.config.wrap = true;
                     self.active_mut().scroll_col = 0;

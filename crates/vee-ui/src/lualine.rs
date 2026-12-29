@@ -510,13 +510,12 @@ fn build_component(
             out
         }
         "location" => {
-            let display_line = opts
-                .linked
-                .as_ref()
-                .and_then(|ld| ld.local_line_1based(line))
-                .unwrap_or(line + 1);
+            let loc = match &opts.linked {
+                Some(ld) => ld.format_location(line, col),
+                None => format!("{}:{}", line + 1, col + 1),
+            };
             vec![Span {
-                text: format!(" {}:{} ", display_line, col + 1),
+                text: format!(" {loc} "),
                 style: base,
             }]
         }
@@ -978,5 +977,63 @@ mod tests {
         assert!(row.contains("tsc"), "missing lsp_status widget in {row:?}");
         assert!(row.contains("+1"), "missing git diff widget in {row:?}");
         assert!(row.contains("12:5"), "missing location widget in {row:?}");
+    }
+
+    #[test]
+    fn lualine_renders_dual_linked_location_on_content_and_header_lines() {
+        use crate::{LinkedHeaderRow, LinkedViewportData};
+        use std::collections::HashMap;
+
+        let doc = "\u{1e}1\na1\na2\na3\n\u{1e}2\nb1\nb2";
+        let buf = Buffer::new(BufferId(4), BufferKind::Linked, doc);
+
+        let mut headers = HashMap::new();
+        headers.insert(
+            1,
+            LinkedHeaderRow {
+                id: 1,
+                display_path: "alpha.rs".into(),
+                line_count: 3,
+                dirty: false,
+                readonly: false,
+            },
+        );
+        headers.insert(
+            2,
+            LinkedHeaderRow {
+                id: 2,
+                display_path: "beta.py".into(),
+                line_count: 2,
+                dirty: false,
+                readonly: false,
+            },
+        );
+        let ld = LinkedViewportData {
+            headers,
+            section_starts: vec![(0, 1), (4, 2)],
+        };
+
+        assert_eq!(ld.format_location(0, 0), "1:0:1");
+        assert_eq!(ld.format_location(1, 4), "2:1:5");
+        assert_eq!(ld.format_location(4, 0), "5:0:1");
+        assert_eq!(ld.format_location(5, 2), "6:1:3");
+        assert_eq!(ld.format_location(6, 0), "7:2:1");
+
+        let mut opts = ViewportOptions::default();
+        opts.nerd_font = false;
+        opts.relative_path = Some("Linked (2 files) › beta.py".into());
+        opts.linked = Some(ld);
+
+        let render_row = |line: usize, col: usize| -> String {
+            let mut surface = Surface::new(80, 3);
+            render_lualine(&mut surface, &buf, &Theme::gruvbox(), &opts, line, col, 1);
+            (0..80)
+                .filter_map(|x| surface.cell_at(x, 1).map(|c| c.ch))
+                .collect()
+        };
+
+        assert!(render_row(1, 4).contains(" 2:1:5 "));
+        assert!(render_row(4, 0).contains(" 5:0:1 "));
+        assert!(render_row(5, 2).contains(" 6:1:3 "));
     }
 }

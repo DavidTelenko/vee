@@ -15,6 +15,8 @@ imports = [
 [editor]
 show_line_numbers = true
 relative_line_numbers = true
+linked_line_numbers = false
+linked_relative_line_numbers = false
 show_signcolumn = true
 nerd_font = true
 scrolloff = 8
@@ -27,7 +29,7 @@ highlight_yank = true
 highlight_yank_timeout_ms = 200
 hide_cmdline = true
 cmdline_completion_delay_ms = 500
-clipboard = "unnamedplus"         # "unnamedplus" | "unnamed" | "none"
+clipboard = "unnamedplus"            # "unnamedplus" | "unnamed" | "none"
 undofile = true
 # undodir = "~/.local/state/vee/undo"
 ignorecase = true

@@ -2039,3 +2039,152 @@ async fn quickfix_drives_linked_buffer_add_remove_clear_and_serialization_e2e() 
     );
     let _ = a_bid;
 }
+
+#[tokio::test]
+async fn linked_buffer_dual_location_and_set_lnu_lrnu_e2e() {
+    let dir = tempdir().unwrap();
+    let f_rs = dir.path().join("alpha.rs");
+    let f_py = dir.path().join("beta.py");
+    std::fs::write(&f_rs, "fn one() {\n    let a = 1;\n}\n").unwrap();
+    std::fs::write(&f_py, "def two():\n    return 2\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.zen.start_enabled = false;
+    cfg.show_line_numbers = true;
+    cfg.relative_line_numbers = false;
+    cfg.show_signcolumn = false;
+    cfg.hide_cmdline = true;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+
+    ed.open_path(&f_rs).await.unwrap();
+    ed.execute_ex_command("qf add").await;
+    ed.execute_ex_command("qf add beta.py").await;
+    ed.execute_ex_command("linked").await;
+    assert!(matches!(ed.active().kind, BufferKind::Linked));
+
+    let render_screen = |ed: &mut Editor| -> Vec<String> {
+        let mut surface = Surface::new(100, 14);
+        ed.render(&mut surface);
+        (0..surface.height)
+            .map(|y| {
+                (0..surface.width)
+                    .map(|x| surface.cell_at(x, y).map_or(' ', |c| c.ch))
+                    .collect::<String>()
+            })
+            .collect()
+    };
+    let gutter_nums = |rows: &[String]| -> Vec<String> {
+        [1usize, 2, 3, 5, 6]
+            .into_iter()
+            .map(|r| rows[r].split_whitespace().next().unwrap_or("").to_string())
+            .collect()
+    };
+
+    // Cursor on `alpha.rs` line 2 (rope line 2), col 4 -> statusline shows `3:2:5`.
+    ed.jump_to_line_col(2, Some(4));
+    let rows = render_screen(&mut ed);
+    assert!(
+        rows.last().unwrap().contains("3:2:5"),
+        "expected linked location 3:2:5 in statusline, got: {}",
+        rows.last().unwrap()
+    );
+    assert_eq!(gutter_nums(&rows), vec!["1", "2", "3", "1", "2"]);
+
+    // Cursor on `beta.py` header banner (rope line 4), col 0 -> statusline shows `5:0:1`.
+    ed.jump_to_line_col(4, Some(0));
+    let rows = render_screen(&mut ed);
+    assert!(
+        rows.last().unwrap().contains("5:0:1"),
+        "expected header location 5:0:1 in statusline, got: {}",
+        rows.last().unwrap()
+    );
+
+    // Cursor on `beta.py` line 1 (rope line 5), col 2 -> statusline shows `6:1:3`.
+    ed.jump_to_line_col(5, Some(2));
+    let rows = render_screen(&mut ed);
+    assert!(
+        rows.last().unwrap().contains("6:1:3"),
+        "expected linked location 6:1:3 in statusline, got: {}",
+        rows.last().unwrap()
+    );
+
+    // `:set lnu` / `:set linkednumber` switches gutter to whole-buffer 1-based line numbers.
+    ed.execute_ex_command("set lnu").await;
+    assert!(ed.config.linked_line_numbers);
+    assert_eq!(
+        gutter_nums(&render_screen(&mut ed)),
+        vec!["2", "3", "4", "6", "7"]
+    );
+
+    // `:set lrnu` combined with `:set lnu` shows whole-buffer relative numbers + linked line on cursor.
+    ed.execute_ex_command("set lrnu").await;
+    assert!(ed.config.linked_relative_line_numbers);
+    assert_eq!(
+        gutter_nums(&render_screen(&mut ed)),
+        vec!["4", "3", "2", "6", "1"]
+    );
+
+    // `:set nolnu` keeps `:set lrnu` active with file-local number on cursor line (`1`).
+    ed.execute_ex_command("set nolnu").await;
+    assert!(!ed.config.linked_line_numbers);
+    assert_eq!(
+        gutter_nums(&render_screen(&mut ed)),
+        vec!["4", "3", "2", "1", "1"]
+    );
+
+    // `:set nonu` with `:set lrnu` still shows relative gutter in linked buffer (`0` on cursor line).
+    ed.execute_ex_command("set nonu").await;
+    assert_eq!(
+        gutter_nums(&render_screen(&mut ed)),
+        vec!["4", "3", "2", "0", "1"]
+    );
+
+    // Toggle commands (`:set lnu!`, `:set lrnu!`, `:set linkednumber`, `:set nolinkedrelativenumber`).
+    ed.execute_ex_command("set lnu!").await;
+    assert!(ed.config.linked_line_numbers);
+    ed.execute_ex_command("set lrnu!").await;
+    assert!(!ed.config.linked_relative_line_numbers);
+    assert_eq!(
+        gutter_nums(&render_screen(&mut ed)),
+        vec!["2", "3", "4", "6", "7"]
+    );
+
+    ed.execute_ex_command("set nolinkednumber").await;
+    ed.execute_ex_command("set linkedrelativenumber").await;
+    assert!(!ed.config.linked_line_numbers);
+    assert!(ed.config.linked_relative_line_numbers);
+    ed.execute_ex_command("set nolinkedrelativenumber").await;
+    assert!(!ed.config.linked_relative_line_numbers);
+
+    // `:set` completion exposes `lnu`, `linkednumber`, `lrnu`, and `linkedrelativenumber`.
+    for ch in [':', 's', 'e', 't', ' ', 'l'] {
+        ed.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+            .await;
+    }
+    let set_completions: Vec<String> = ed.cmd_suggestions.iter().map(|s| s.label.clone()).collect();
+    for expected in ["lnu", "linkednumber", "lrnu", "linkedrelativenumber"] {
+        assert!(
+            set_completions.iter().any(|s| s == expected),
+            "expected `:set l` completion to include `{expected}`, got: {set_completions:?}"
+        );
+    }
+    ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await;
+
+    // Config file parsing for `[editor]` `linked_line_numbers` / `linked_relative_line_numbers`.
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[editor]\nlinked_line_numbers = true\nlinked_relative_line_numbers = true\n",
+    )
+    .unwrap();
+    let parsed = EditorConfig::from_file(&cfg_path).unwrap();
+    assert!(parsed.linked_line_numbers);
+    assert!(parsed.linked_relative_line_numbers);
+}

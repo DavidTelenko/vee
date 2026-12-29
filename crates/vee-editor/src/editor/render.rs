@@ -24,6 +24,8 @@ impl Editor {
         // Prepare scroll & viewport-scoped syntax highlights for each visible window
         let show_signcolumn = self.config.show_signcolumn;
         let show_line_numbers = self.config.show_line_numbers;
+        let linked_line_numbers = self.config.linked_line_numbers;
+        let linked_relative_line_numbers = self.config.linked_relative_line_numbers;
         let nerd_font = self.config.nerd_font;
         let wrap = self.config.wrap;
         let cfg_scrolloff = self.config.scrolloff;
@@ -49,6 +51,7 @@ impl Editor {
 
                 let is_oil = matches!(buf.kind, BufferKind::Oil(_));
                 let is_qf = matches!(buf.kind, BufferKind::Quickfix);
+                let is_linked = matches!(buf.kind, BufferKind::Linked);
                 let sign_w: usize = if show_signcolumn && !is_qf { 2 } else { 0 };
                 let render_lines = buf.line_count().max(line + 1).min(buf.rope.len_lines());
                 let num_digits = if is_qf {
@@ -56,7 +59,13 @@ impl Editor {
                 } else {
                     render_lines.to_string().len().max(3)
                 };
-                let show_ln = if is_qf { true } else { show_line_numbers };
+                let show_ln = if is_qf {
+                    true
+                } else if is_linked {
+                    show_line_numbers || linked_line_numbers || linked_relative_line_numbers
+                } else {
+                    show_line_numbers
+                };
                 let linenr_w: usize = if show_ln { num_digits + 1 } else { 0 };
                 let icon_w: usize = if is_oil && nerd_font { 3 } else { 0 };
                 let gutter_w = sign_w + linenr_w + icon_w;
@@ -352,6 +361,8 @@ impl Editor {
         let mut opts = ViewportOptions {
             show_line_numbers: self.config.show_line_numbers,
             relative_line_numbers: self.config.relative_line_numbers,
+            linked_line_numbers: self.config.linked_line_numbers,
+            linked_relative_line_numbers: self.config.linked_relative_line_numbers,
             show_signcolumn: self.config.show_signcolumn,
             nerd_font: self.config.nerd_font,
             list_chars: self.config.listchars.to_options(),
