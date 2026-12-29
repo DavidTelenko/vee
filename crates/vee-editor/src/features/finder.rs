@@ -224,7 +224,11 @@ impl Editor {
         };
         self.close_finder();
 
+        let prompt_cursor = initial_query.chars().count();
         let prompt_buf = self.create_buffer(BufferKind::FinderPrompt, initial_query);
+        if let Some(b) = self.buffers.get_mut(&prompt_buf) {
+            b.cursors = CursorSet::single(Cursor::point(prompt_cursor));
+        }
         let results_buf = self.create_buffer(BufferKind::FinderResults, "");
         let preview_buf = self.create_buffer(BufferKind::FinderPreview, "");
 
@@ -376,6 +380,7 @@ impl Editor {
         self.finder = Some(FinderSession {
             kind,
             prompt_buf,
+            prompt_cursor,
             results_buf,
             preview_buf,
             all_items,
@@ -716,6 +721,7 @@ impl Editor {
             })
             .collect();
         let selected = session.selected;
+        let prompt_cursor = session.prompt_cursor;
 
         if let Some(rb) = self.buffers.get_mut(&results_id) {
             rb.set_virtual_content(&results_text);
@@ -731,6 +737,7 @@ impl Editor {
         self.overlay = Some(Overlay::Finder {
             title,
             prompt: query,
+            prompt_cursor,
             prompt_hint,
             results: results_display,
             selected,
@@ -755,12 +762,34 @@ impl Editor {
             return;
         }
         let query = self.buffers[&session.prompt_buf].text();
+        let cursor = session.prompt_cursor;
         session.search_generation = session.search_generation.wrapping_add(1);
         session.search_debounce_deadline = Some(std::time::Instant::now() + FINDER_SEARCH_DEBOUNCE);
-        if let Some(Overlay::Finder { prompt, .. }) = &mut self.overlay {
+        if let Some(Overlay::Finder {
+            prompt,
+            prompt_cursor,
+            ..
+        }) = &mut self.overlay
+        {
             *prompt = query;
+            *prompt_cursor = cursor;
         } else {
             self.apply_finder_results();
+        }
+    }
+
+    /// Syncs `session.prompt_cursor` to `prompt_buf` and `Overlay::Finder` without re-searching.
+    pub(crate) fn sync_finder_prompt_cursor(&mut self) {
+        let Some(session) = &self.finder else {
+            return;
+        };
+        let cursor = session.prompt_cursor;
+        let pid = session.prompt_buf;
+        if let Some(b) = self.buffers.get_mut(&pid) {
+            b.cursors = CursorSet::single(Cursor::point(cursor.min(b.rope.len_chars())));
+        }
+        if let Some(Overlay::Finder { prompt_cursor, .. }) = &mut self.overlay {
+            *prompt_cursor = cursor;
         }
     }
 
@@ -903,6 +932,7 @@ impl Editor {
             }
             (KeyModifiers::CONTROL, KeyCode::Char('n'))
             | (KeyModifiers::CONTROL, KeyCode::Char('j'))
+            | (KeyModifiers::ALT, KeyCode::Char('j'))
             | (_, KeyCode::Down) => {
                 let bottom_to_top = vee_ui::ResultsOrder::parse(&self.config.finder.results_order)
                     == vee_ui::ResultsOrder::BottomToTop;
@@ -923,6 +953,7 @@ impl Editor {
             }
             (KeyModifiers::CONTROL, KeyCode::Char('p'))
             | (KeyModifiers::CONTROL, KeyCode::Char('k'))
+            | (KeyModifiers::ALT, KeyCode::Char('k'))
             | (_, KeyCode::Up) => {
                 let bottom_to_top = vee_ui::ResultsOrder::parse(&self.config.finder.results_order)
                     == vee_ui::ResultsOrder::BottomToTop;
@@ -941,7 +972,11 @@ impl Editor {
                 }
                 self.update_finder_selection();
             }
-            (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+            (KeyModifiers::CONTROL, KeyCode::Char('d' | 'D'))
+                if self.finder.as_ref().is_some_and(|s| {
+                    matches!(s.kind, PickerKind::TreeSitter | PickerKind::Spell)
+                }) =>
+            {
                 if let Some(s) = &self.finder
                     && s.kind == PickerKind::TreeSitter
                     && let Some(item) = s.filtered.get(s.selected).cloned()
@@ -1017,67 +1052,64 @@ impl Editor {
                     }
                 }
             }
-            (KeyModifiers::CONTROL, KeyCode::Backspace)
-            | (KeyModifiers::ALT, KeyCode::Backspace)
-            | (KeyModifiers::CONTROL, KeyCode::Char('h'))
-            | (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
-                if let Some(s) = &self.finder {
+            _ => {
+                let outcome = if let Some(s) = &mut self.finder {
                     let pid = s.prompt_buf;
+                    let allow_ctrl_d =
+                        !matches!(s.kind, PickerKind::TreeSitter | PickerKind::Spell);
                     if let Some(b) = self.buffers.get_mut(&pid) {
                         let mut t = b.text();
-                        delete_last_word_in_string(&mut t);
-                        b.set_virtual_content(&t);
+                        let mut edit = LineInputMut {
+                            text: &mut t,
+                            cursor: &mut s.prompt_cursor,
+                        };
+                        let outcome = edit.handle_key(
+                            key,
+                            LineEditKeyOptions {
+                                allow_ctrl_k_kill: false,
+                                allow_ctrl_d_delete_word: allow_ctrl_d,
+                            },
+                        );
+                        if outcome == LineEditOutcome::Edited {
+                            b.set_virtual_content(&t);
+                            b.cursors = CursorSet::single(Cursor::point(
+                                s.prompt_cursor.min(b.rope.len_chars()),
+                            ));
+                        }
+                        outcome
+                    } else {
+                        LineEditOutcome::Unhandled
                     }
+                } else {
+                    LineEditOutcome::Unhandled
+                };
+                match outcome {
+                    LineEditOutcome::Edited => self.schedule_finder_search(),
+                    LineEditOutcome::Moved => self.sync_finder_prompt_cursor(),
+                    LineEditOutcome::BackspaceOnEmpty | LineEditOutcome::Unhandled => {}
                 }
-                self.schedule_finder_search();
             }
-            (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
-                if let Some(s) = &self.finder {
-                    let pid = s.prompt_buf;
-                    if let Some(b) = self.buffers.get_mut(&pid) {
-                        b.set_virtual_content("");
-                    }
-                }
-                self.schedule_finder_search();
-            }
-            (_, KeyCode::Backspace) => {
-                if let Some(s) = &self.finder {
-                    let pid = s.prompt_buf;
-                    if let Some(b) = self.buffers.get_mut(&pid) {
-                        let mut t = b.text();
-                        t.pop();
-                        b.set_virtual_content(&t);
-                    }
-                }
-                self.schedule_finder_search();
-            }
-            (m, KeyCode::Char(c)) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                if let Some(s) = &self.finder {
-                    let pid = s.prompt_buf;
-                    if let Some(b) = self.buffers.get_mut(&pid) {
-                        let mut t = b.text();
-                        t.push(c);
-                        b.set_virtual_content(&t);
-                    }
-                }
-                self.schedule_finder_search();
-            }
-            _ => {}
         }
     }
 
-    /// Inserts a pasted string atomically into the finder prompt buffer and updates results once.
+    /// Inserts a pasted string atomically at the finder prompt cursor and updates results once.
     pub(crate) fn finder_paste(&mut self, text: &str) {
         let sanitized = sanitize_single_line_paste(text);
         if sanitized.is_empty() {
             return;
         }
-        if let Some(s) = &self.finder {
+        if let Some(s) = &mut self.finder {
             let pid = s.prompt_buf;
             if let Some(b) = self.buffers.get_mut(&pid) {
                 let mut t = b.text();
-                t.push_str(&sanitized);
+                let mut edit = LineInputMut {
+                    text: &mut t,
+                    cursor: &mut s.prompt_cursor,
+                };
+                edit.insert_str(&sanitized);
                 b.set_virtual_content(&t);
+                b.cursors =
+                    CursorSet::single(Cursor::point(s.prompt_cursor.min(b.rope.len_chars())));
             }
         }
         self.schedule_finder_search();

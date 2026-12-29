@@ -2351,6 +2351,8 @@ pub enum Overlay {
     Finder {
         title: String,
         prompt: String,
+        /// Char index of the cursor within `prompt`.
+        prompt_cursor: usize,
         /// Optional right-aligned hint inside the prompt box (e.g. `"<S-Tab> plain"`).
         prompt_hint: Option<String>,
         results: Vec<FinderResultItem>,
@@ -2460,17 +2462,22 @@ pub fn finder_preview_inner_rect(w: u16, h: u16, layout: &FinderLayout) -> Optio
     Some(Rect::new(px + 1, py + 1, iw, ih))
 }
 
-pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
+pub fn render_overlay(
+    surface: &mut Surface,
+    overlay: &Overlay,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
     let w = surface.width;
     let h = surface.height;
     if w < 10 || h < 6 {
-        return;
+        return None;
     }
 
     match overlay {
         Overlay::Finder {
             title,
             prompt,
+            prompt_cursor,
             prompt_hint,
             results,
             selected,
@@ -2539,13 +2546,53 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             } else {
                 mx + mw.saturating_sub(1)
             };
-            surface.put_str(
+            let input_start_x = surface.put_str(
                 mx + 2,
                 prompt_y + 1,
-                &format!("{}{prompt}", layout.prompt_prefix),
+                &layout.prompt_prefix,
                 theme.finder_prompt,
                 prompt_right_limit,
             );
+            let avail_w = prompt_right_limit.saturating_sub(input_start_x) as usize;
+            let cursor_x = if avail_w == 0 {
+                input_start_x.min(w.saturating_sub(1))
+            } else {
+                let mut cursor_col = 0usize;
+                for ch in prompt.chars().take(*prompt_cursor) {
+                    if ch == '\n' || ch == '\r' {
+                        break;
+                    }
+                    cursor_col += UnicodeWidthChar::width(ch).unwrap_or(0);
+                }
+                let min_scroll_col = cursor_col.saturating_sub(avail_w.saturating_sub(1));
+                let mut scroll_col = 0usize;
+                let mut start_byte = 0usize;
+                if min_scroll_col > 0 {
+                    for (byte_idx, ch) in prompt.char_indices() {
+                        if scroll_col >= min_scroll_col {
+                            break;
+                        }
+                        if ch == '\n' || ch == '\r' {
+                            break;
+                        }
+                        scroll_col += UnicodeWidthChar::width(ch).unwrap_or(0);
+                        start_byte = byte_idx + ch.len_utf8();
+                    }
+                }
+                surface.put_str(
+                    input_start_x,
+                    prompt_y + 1,
+                    &prompt[start_byte..],
+                    theme.finder_prompt,
+                    prompt_right_limit,
+                );
+                let rel_col = cursor_col.saturating_sub(scroll_col) as u16;
+                input_start_x
+                    .saturating_add(rel_col)
+                    .min(prompt_right_limit.saturating_sub(1))
+                    .min(w.saturating_sub(1))
+            };
+            let finder_cursor = Some((cursor_x, (prompt_y + 1).min(h.saturating_sub(1))));
 
             // Results box
             surface.draw_box_styled(
@@ -3173,6 +3220,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     byte_offset += line.len() + 1;
                 }
             }
+            finder_cursor
         }
         Overlay::Popup { title, lines } | Overlay::Confirm { title, lines } => {
             let max_line = lines
@@ -3203,6 +3251,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     x0 + box_w - 1,
                 );
             }
+            None
         }
         Overlay::Completion {
             items,
@@ -3212,7 +3261,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
             anchor_y,
         } => {
             if items.is_empty() || w < 10 || h < 4 {
-                return;
+                return None;
             }
             let avail_h = h.saturating_sub(1);
             let desired_h = (items.len() as u16 + 2).min(12).min(avail_h.max(3));
@@ -3372,6 +3421,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                     surface.set(right_limit, y0 + 1 + row as u16, '┃', thumb_style);
                 }
             }
+            None
         }
         Overlay::Grapple {
             title,
@@ -3509,6 +3559,7 @@ pub fn render_overlay(surface: &mut Surface, overlay: &Overlay, theme: &Theme) {
                 };
                 surface.put_str(inner_x, foot_y, footer, foot_st, max_x);
             }
+            None
         }
     }
 }
@@ -4214,6 +4265,7 @@ mod tests {
         let overlay = Overlay::Finder {
             title: "Files".into(),
             prompt: "main".into(),
+            prompt_cursor: 4,
             prompt_hint: None,
             results: vec![
                 FinderResultItem {
@@ -4241,7 +4293,9 @@ mod tests {
             preview_highlights: vec![],
             layout: FinderLayout::default(),
         };
-        render_overlay(&mut surface, &overlay, &theme);
+        let cursor = render_overlay(&mut surface, &overlay, &theme);
+        // Bottom prompt at y=28, prefix "> " at x=2..4, prompt "main" at x=4..8 -> cursor at (8, 28)
+        assert_eq!(cursor, Some((8, 28)));
 
         // Full-screen (1.0 x 1.0): top-left corner at (0, 0) has rounded border on pure black bg
         let tl = surface.cell_at(0, 0).unwrap();
@@ -4309,6 +4363,7 @@ mod tests {
         let overlay = Overlay::Finder {
             title: "Search".into(),
             prompt: "abc".into(),
+            prompt_cursor: 3,
             prompt_hint: None,
             results: vec!["one".into()],
             selected: 0,
@@ -4319,12 +4374,72 @@ mod tests {
             preview_highlights: vec![],
             layout,
         };
-        render_overlay(&mut surface, &overlay, &theme);
+        let cursor = render_overlay(&mut surface, &overlay, &theme);
+        // 80x18 centered in 100x30 -> x0 = 10, y0 = 6; prompt at y = 7, prefix "? " at x = 12..14, "abc" -> cursor (17, 7)
+        assert_eq!(cursor, Some((17, 7)));
 
         // 80x18 centered in 100x30 -> x0 = 10, y0 = 6
         assert_eq!(surface.cell_at(10, 6).unwrap().ch, '╔');
         // Prompt at top -> y = 7, prefix '?' at x = 12
         assert_eq!(surface.cell_at(12, 7).unwrap().ch, '?');
+    }
+
+    #[test]
+    fn finder_prompt_cursor_handles_midline_wide_chars_and_overflow_scroll() {
+        let theme = Theme::gruvbox();
+        let mut layout = FinderLayout::default();
+        layout.preview_position = PreviewPosition::None;
+        layout.prompt_prefix = "> ".into();
+
+        // Surface width = 20 -> box x=0..20, border at 0 & 19, prefix "> " at x=2..4,
+        // writable prompt cols x=4..19 (avail_w = 15).
+        let mut surface = Surface::new(20, 10);
+        let mk_overlay = |prompt: &str, prompt_cursor: usize, hint: Option<&str>| Overlay::Finder {
+            title: "Files".into(),
+            prompt: prompt.into(),
+            prompt_cursor,
+            prompt_hint: hint.map(str::to_string),
+            results: vec![],
+            selected: 0,
+            preview_title: String::new(),
+            preview_lines: vec![],
+            preview_start_line: None,
+            preview_highlight_line: None,
+            preview_highlights: vec![],
+            layout: layout.clone(),
+        };
+
+        // 1. Mid-line cursor on wide CJK characters ("你好ab", cursor=2 -> width 4 -> x=4+4=8, y=8)
+        let cur_wide = render_overlay(&mut surface, &mk_overlay("你好ab", 2, None), &theme);
+        assert_eq!(cur_wide, Some((8, 8)));
+
+        // 2. Overflowing prompt ("0123456789abcdefghij", len=20 > avail_w=15) scrolls horizontally
+        //    so cursor stays strictly inside x=4..19 (max x=18) and tail chars are visible.
+        let long_q = "0123456789abcdefghij";
+        let cur_end = render_overlay(
+            &mut surface,
+            &mk_overlay(long_q, long_q.len(), None),
+            &theme,
+        );
+        assert_eq!(cur_end, Some((18, 8)));
+        assert_eq!(surface.cell_at(17, 8).unwrap().ch, 'j');
+
+        // 3. Moving cursor back to start (0) scrolls back so leading '0' is visible at x=4.
+        let cur_home = render_overlay(&mut surface, &mk_overlay(long_q, 0, None), &theme);
+        assert_eq!(cur_home, Some((4, 8)));
+        assert_eq!(surface.cell_at(4, 8).unwrap().ch, '0');
+
+        // 4. With a right-aligned hint ("<S-Tab>", len=7 -> hint_x=11, limit=10 -> avail_w=6),
+        //    cursor never overlaps the hint column.
+        let cur_hint = render_overlay(
+            &mut surface,
+            &mk_overlay("abcdefghijkl", 12, Some("<S-Tab>")),
+            &theme,
+        );
+        assert!(
+            cur_hint.is_some_and(|(cx, cy)| cx < 10 && cy == 8),
+            "cursor must stay left of prompt hint, got {cur_hint:?}"
+        );
     }
 
     #[test]
@@ -4336,6 +4451,7 @@ mod tests {
         let overlay = Overlay::Finder {
             title: "Grep".into(),
             prompt: "show_line_numbers".into(),
+            prompt_cursor: 17,
             prompt_hint: Some("<S-Tab> plain".into()),
             results: vec![
                 FinderResultItem {
@@ -4396,7 +4512,7 @@ mod tests {
             preview_highlights: vec![],
             layout: FinderLayout::default(),
         };
-        render_overlay(&mut surface, &overlay, &theme);
+        let _ = render_overlay(&mut surface, &overlay, &theme);
 
         let row_text = |y: u16, x_end: u16| -> String {
             (0..x_end)
@@ -4474,6 +4590,7 @@ mod tests {
         let overlay = Overlay::Finder {
             title: "Buffers".into(),
             prompt: String::new(),
+            prompt_cursor: 0,
             prompt_hint: None,
             results: vec![
                 FinderResultItem {
@@ -4517,7 +4634,7 @@ mod tests {
             preview_highlights: vec![],
             layout,
         };
-        render_overlay(&mut surface, &overlay, &theme);
+        let _ = render_overlay(&mut surface, &overlay, &theme);
 
         // TopToBottom results start at y=1..=4 with `bar_start_x = 2`.
         // Numbers have max width 3 (`105`), so:
@@ -5302,7 +5419,7 @@ mod tests {
             anchor_x: 2,
             anchor_y: 1,
         };
-        render_overlay(&mut surface, &overlay, &theme);
+        assert_eq!(render_overlay(&mut surface, &overlay, &theme), None);
 
         // Box top at y=2 (rounded border), rows at y=3..=6
         assert_eq!(surface.cell_at(2, 2).unwrap().ch, '╭');

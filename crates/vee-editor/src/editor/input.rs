@@ -57,11 +57,7 @@ impl Editor {
                 if sanitized.is_empty() {
                     return;
                 }
-                let len = self.cmd_char_len();
-                self.cmd_cursor = self.cmd_cursor.min(len);
-                let byte_idx = self.cmd_byte_pos();
-                self.cmd_input.insert_str(byte_idx, &sanitized);
-                self.cmd_cursor += sanitized.chars().count();
+                self.cmd_line_mut().insert_str(&sanitized);
                 self.cmd_history_idx = None;
                 self.notify_cmd_input_changed(kind);
             }

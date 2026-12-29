@@ -16,8 +16,6 @@
 
 ### Fuzzy finder
 
-- [ ] feat(fuzzy): ensure the input in fuzzy finder has basic navigation similar to command entry.
-
 ### Treesitter
 
 - [ ] feat(editor/treesitter): add special file handling, files with special names should receive highlighting of specified languages. For example `.env` file should receive same highlighting as `sh` files.

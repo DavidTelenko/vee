@@ -2257,3 +2257,215 @@ async fn zoxide_auto_detect_registers_leader_sz_and_changes_cwd() {
         );
     }
 }
+
+#[tokio::test]
+async fn e2e_finder_prompt_navigation_editing_and_cursor_rendering() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("alpha_one.rs");
+    let f2 = dir.path().join("beta_two.rs");
+    std::fs::write(&f1, "fn alpha() {}\n").unwrap();
+    std::fs::write(&f2, "fn beta() {}\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&f1).await.unwrap();
+    ed.open_path(&f2).await.unwrap();
+    ed.open_finder(PickerKind::Buffers);
+
+    let prompt_state = |ed: &Editor| match &ed.overlay {
+        Some(Overlay::Finder {
+            prompt,
+            prompt_cursor,
+            ..
+        }) => (prompt.clone(), *prompt_cursor),
+        other => panic!("expected Finder overlay, got {other:?}"),
+    };
+
+    // 1. Backspace on empty prompt must NOT close the finder (unlike cmdline).
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)],
+    )
+    .await;
+    assert!(ed.finder.is_some());
+    assert_eq!(prompt_state(&ed), ("".to_string(), 0));
+
+    // 2. Type "foo bar baz", verify cursor at end (11) and rendered cursor position.
+    for ch in "foo bar baz".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    assert_eq!(prompt_state(&ed), ("foo bar baz".to_string(), 11));
+    assert_eq!(ed.finder.as_ref().unwrap().prompt_cursor, 11);
+    let mut surface = Surface::new(100, 30);
+    let pos_end = ed.render(&mut surface).expect("finder cursor must render");
+    // Full-screen default bottom prompt: y = 28, prefix "> " at x = 2..4, cursor = 4 + 11 = 15
+    assert_eq!(pos_end, (15, 28));
+
+    // 3. Word/char navigation (`<A-b>`, `<A-h>`, `<Left>`, `<Right>`, `<A-l>`, `<Home>`, `<End>`,
+    //    `<C-a>`, `<C-e>`, `<C-Left>`, `<C-Right>`, `<A-w>`) moves cursor without re-running search.
+    let gen_before_moves = ed.finder.as_ref().unwrap().search_generation;
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT), // 11 -> 8 ("foo bar |baz")
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), // 8 -> 7 ("foo bar| baz")
+        ],
+    )
+    .await;
+    assert_eq!(prompt_state(&ed), ("foo bar baz".to_string(), 7));
+    assert_eq!(
+        ed.finder.as_ref().unwrap().search_generation,
+        gen_before_moves,
+        "cursor-only movement must not re-trigger finder search"
+    );
+    let pos_mid = ed.render(&mut surface).expect("finder cursor must render");
+    assert_eq!(pos_mid, (11, 28)); // 4 + 7
+
+    // Insert mid-line at cursor=7 -> "foo barX baz", cursor=8
+    send_keys(&mut ed, &[key('X')]).await;
+    assert_eq!(prompt_state(&ed), ("foo barX baz".to_string(), 8));
+
+    // `<C-a>` -> 0, `<C-Right>` -> 4 ("foo |barX baz"), `<Right>` -> 5, `<Delete>` deletes 'a'
+    send_keys(
+        &mut ed,
+        &[
+            ctrl('a'),
+            KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    assert_eq!(prompt_state(&ed), ("foo brX baz".to_string(), 5));
+
+    // `<Home>` -> 0, `<Backspace>` at col 0 is a no-op, `<C-d>` deletes "foo " forward
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            ctrl('d'),
+        ],
+    )
+    .await;
+    assert_eq!(prompt_state(&ed), ("brX baz".to_string(), 0));
+
+    // `<A-w>` -> 4 ("brX |baz"), `<A-l>` -> 5, `<Left>` -> 4, mid-line paste "mid " -> "brX mid baz"
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+        ],
+    )
+    .await;
+    assert_eq!(prompt_state(&ed), ("brX baz".to_string(), 4));
+    ed.handle_paste("mid \n".to_string());
+    assert_eq!(prompt_state(&ed), ("brX mid baz".to_string(), 8));
+
+    // `<C-u>` deletes only BEFORE cursor (0..8), keeping "baz" and setting cursor=0
+    send_keys(&mut ed, &[ctrl('u')]).await;
+    assert_eq!(prompt_state(&ed), ("baz".to_string(), 0));
+
+    // `<End>` -> 3, `<C-Left>` -> 0, `<C-e>` -> 3
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
+        ],
+    )
+    .await;
+    assert_eq!(prompt_state(&ed), ("baz".to_string(), 0));
+    send_keys(&mut ed, &[ctrl('e')]).await;
+    assert_eq!(prompt_state(&ed), ("baz".to_string(), 3));
+
+    // 4. UTF-8 prompt editing (cursor is char-indexed, no byte-boundary panics)
+    send_keys(&mut ed, &[ctrl('u')]).await;
+    for ch in "привет мир".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    assert_eq!(prompt_state(&ed), ("привет мир".to_string(), 10));
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT), // 10 -> 7
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), // deletes space -> "приветмир", 6
+            key('_'),
+        ],
+    )
+    .await;
+    assert_eq!(prompt_state(&ed), ("привет_мир".to_string(), 7));
+
+    // 5. `<C-k>` and `<A-k>`/`<A-j>` navigate the results list (must NOT kill-to-end)
+    send_keys(&mut ed, &[ctrl('e'), ctrl('u')]).await;
+    assert_eq!(prompt_state(&ed), ("".to_string(), 0));
+    for ch in "rs".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    send_keys(&mut ed, &[ctrl('a')]).await; // cursor at 0 with "rs" in prompt
+    let sel0 = ed.finder.as_ref().unwrap().selected;
+    assert!(ed.finder.as_ref().unwrap().filtered.len() >= 2);
+    send_keys(&mut ed, &[ctrl('k')]).await;
+    assert_eq!(
+        prompt_state(&ed),
+        ("rs".to_string(), 0),
+        "<C-k> in finder must move selection, not delete prompt"
+    );
+    assert_ne!(ed.finder.as_ref().unwrap().selected, sel0);
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT)],
+    )
+    .await;
+    assert_eq!(ed.finder.as_ref().unwrap().selected, sel0);
+}
+
+#[tokio::test]
+async fn e2e_finder_cursor_only_move_does_not_schedule_debounced_search() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("hello_world.rs"), "fn main() {}\n").unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        true,
+    );
+    if let Some(fff) = &ed.fff {
+        assert!(fff.wait_for_initial_scan(std::time::Duration::from_secs(5)));
+    }
+    ed.open_finder_with_query(PickerKind::FindFiles, "hello world");
+    assert!(
+        ed.finder
+            .as_ref()
+            .unwrap()
+            .search_debounce_deadline
+            .is_none()
+    );
+    let gen0 = ed.finder.as_ref().unwrap().search_generation;
+
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+            ctrl('a'),
+            ctrl('e'),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), // at end: no-op
+        ],
+    )
+    .await;
+    let sess = ed.finder.as_ref().unwrap();
+    assert_eq!(sess.search_generation, gen0);
+    assert!(sess.search_debounce_deadline.is_none());
+    assert_eq!(sess.prompt_cursor, 11);
+}

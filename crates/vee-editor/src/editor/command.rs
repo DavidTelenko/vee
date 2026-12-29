@@ -1,6 +1,332 @@
 use super::*;
 
+/// Result of applying a single-line navigation or editing keystroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineEditOutcome {
+    /// Key was not a recognized single-line navigation/editing key.
+    Unhandled,
+    /// Cursor moved (or key was consumed as a no-op) without modifying the text.
+    Moved,
+    /// Text (and possibly cursor) was modified.
+    Edited,
+    /// `<Backspace>` was pressed while the input was already empty.
+    BackspaceOnEmpty,
+}
+
+/// Configurable keybinding toggles for [`LineInputMut::handle_key`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineEditKeyOptions {
+    /// Whether `<C-k>` deletes from cursor to end of line (`true` in cmdline, `false` in finder
+    /// where `<C-k>` moves the selection up).
+    pub allow_ctrl_k_kill: bool,
+    /// Whether `<C-d>` deletes the word after cursor (`true` in cmdline and most pickers,
+    /// `false` in TreeSitter/Spell pickers where `<C-d>` uninstalls the selected item).
+    pub allow_ctrl_d_delete_word: bool,
+}
+
+/// Reusable single-line text + char-cursor editor shared by command entry and the fuzzy finder.
+pub(crate) struct LineInputMut<'a> {
+    pub text: &'a mut String,
+    pub cursor: &'a mut usize,
+}
+
+impl LineInputMut<'_> {
+    pub(crate) fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub(crate) fn byte_pos(&self) -> usize {
+        let clamped = (*self.cursor).min(self.char_len());
+        self.text
+            .char_indices()
+            .nth(clamped)
+            .map(|(b, _)| b)
+            .unwrap_or(self.text.len())
+    }
+
+    pub(crate) fn insert_char(&mut self, ch: char) {
+        let len = self.char_len();
+        *self.cursor = (*self.cursor).min(len);
+        let byte_idx = self.byte_pos();
+        self.text.insert(byte_idx, ch);
+        *self.cursor += 1;
+    }
+
+    pub(crate) fn insert_str(&mut self, s: &str) {
+        let len = self.char_len();
+        *self.cursor = (*self.cursor).min(len);
+        let byte_idx = self.byte_pos();
+        self.text.insert_str(byte_idx, s);
+        *self.cursor += s.chars().count();
+    }
+
+    pub(crate) fn backspace(&mut self) -> LineEditOutcome {
+        if self.text.is_empty() {
+            return LineEditOutcome::BackspaceOnEmpty;
+        }
+        let len = self.char_len();
+        *self.cursor = (*self.cursor).min(len);
+        if *self.cursor == 0 {
+            return LineEditOutcome::Moved;
+        }
+        let end_b = self.byte_pos();
+        *self.cursor -= 1;
+        let start_b = self.byte_pos();
+        self.text.drain(start_b..end_b);
+        LineEditOutcome::Edited
+    }
+
+    pub(crate) fn delete_char(&mut self) -> bool {
+        let len = self.char_len();
+        if *self.cursor >= len {
+            return false;
+        }
+        let start_b = self.byte_pos();
+        let next_b = self.text[start_b..]
+            .chars()
+            .next()
+            .map(|c| start_b + c.len_utf8())
+            .unwrap_or(self.text.len());
+        self.text.drain(start_b..next_b);
+        true
+    }
+
+    pub(crate) fn move_left(&mut self) {
+        *self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub(crate) fn move_right(&mut self) {
+        *self.cursor = (*self.cursor + 1).min(self.char_len());
+    }
+
+    pub(crate) fn move_home(&mut self) {
+        *self.cursor = 0;
+    }
+
+    pub(crate) fn move_end(&mut self) {
+        *self.cursor = self.char_len();
+    }
+
+    pub(crate) fn move_word_back(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut idx = (*self.cursor).min(chars.len());
+        while idx > 0 && (chars[idx - 1].is_whitespace() || chars[idx - 1] == '/') {
+            idx -= 1;
+        }
+        while idx > 0 && !chars[idx - 1].is_whitespace() && chars[idx - 1] != '/' {
+            idx -= 1;
+        }
+        *self.cursor = idx;
+    }
+
+    pub(crate) fn move_word_forward(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        let mut idx = (*self.cursor).min(len);
+        while idx < len && !chars[idx].is_whitespace() && chars[idx] != '/' {
+            idx += 1;
+        }
+        while idx < len && (chars[idx].is_whitespace() || chars[idx] == '/') {
+            idx += 1;
+        }
+        *self.cursor = idx;
+    }
+
+    /// Deletes the previous word (or punctuation run) backward from the cursor,
+    /// matching Neovim/readline `<C-w>` / `<C-BS>` / `<C-h>` behavior.
+    pub(crate) fn delete_word_back(&mut self) -> bool {
+        let chars: Vec<char> = self.text.chars().collect();
+        let end_c = (*self.cursor).min(chars.len());
+        let mut idx = end_c;
+        while idx > 0 && chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        if idx > 0 {
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            if is_word(chars[idx - 1]) {
+                while idx > 0 && is_word(chars[idx - 1]) {
+                    idx -= 1;
+                }
+            } else {
+                while idx > 0 && !chars[idx - 1].is_whitespace() && !is_word(chars[idx - 1]) {
+                    idx -= 1;
+                }
+            }
+        }
+        if idx < end_c {
+            *self.cursor = end_c;
+            let end_b = self.byte_pos();
+            *self.cursor = idx;
+            let start_b = self.byte_pos();
+            self.text.drain(start_b..end_b);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn delete_word_forward(&mut self) -> bool {
+        let start_c = (*self.cursor).min(self.char_len());
+        *self.cursor = start_c;
+        let start_b = self.byte_pos();
+        self.move_word_forward();
+        if *self.cursor > start_c {
+            let end_b = self.byte_pos();
+            self.text.drain(start_b..end_b);
+            *self.cursor = start_c;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn delete_to_start(&mut self) -> bool {
+        let b = self.byte_pos();
+        if b > 0 {
+            self.text.drain(..b);
+            *self.cursor = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn delete_to_end(&mut self) -> bool {
+        let b = self.byte_pos();
+        if b < self.text.len() {
+            self.text.truncate(b);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        opts: LineEditKeyOptions,
+    ) -> LineEditOutcome {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match key.code {
+                KeyCode::Char('h' | 'H' | 'w' | 'W') | KeyCode::Backspace => {
+                    if self.delete_word_back() {
+                        LineEditOutcome::Edited
+                    } else {
+                        LineEditOutcome::Moved
+                    }
+                }
+                KeyCode::Char('d' | 'D') if opts.allow_ctrl_d_delete_word => {
+                    if self.delete_word_forward() {
+                        LineEditOutcome::Edited
+                    } else {
+                        LineEditOutcome::Moved
+                    }
+                }
+                KeyCode::Char('a' | 'A') => {
+                    self.move_home();
+                    LineEditOutcome::Moved
+                }
+                KeyCode::Char('e' | 'E') => {
+                    self.move_end();
+                    LineEditOutcome::Moved
+                }
+                KeyCode::Char('u' | 'U') => {
+                    if self.delete_to_start() {
+                        LineEditOutcome::Edited
+                    } else {
+                        LineEditOutcome::Moved
+                    }
+                }
+                KeyCode::Char('k' | 'K') if opts.allow_ctrl_k_kill => {
+                    if self.delete_to_end() {
+                        LineEditOutcome::Edited
+                    } else {
+                        LineEditOutcome::Moved
+                    }
+                }
+                KeyCode::Left => {
+                    self.move_word_back();
+                    LineEditOutcome::Moved
+                }
+                KeyCode::Right => {
+                    self.move_word_forward();
+                    LineEditOutcome::Moved
+                }
+                _ => LineEditOutcome::Unhandled,
+            };
+        }
+
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return match key.code {
+                KeyCode::Char('h' | 'H') => {
+                    self.move_left();
+                    LineEditOutcome::Moved
+                }
+                KeyCode::Char('l' | 'L') => {
+                    self.move_right();
+                    LineEditOutcome::Moved
+                }
+                KeyCode::Char('b' | 'B') | KeyCode::Left => {
+                    self.move_word_back();
+                    LineEditOutcome::Moved
+                }
+                KeyCode::Char('w' | 'W') | KeyCode::Right => {
+                    self.move_word_forward();
+                    LineEditOutcome::Moved
+                }
+                KeyCode::Backspace => {
+                    if self.delete_word_back() {
+                        LineEditOutcome::Edited
+                    } else {
+                        LineEditOutcome::Moved
+                    }
+                }
+                _ => LineEditOutcome::Unhandled,
+            };
+        }
+
+        match key.code {
+            KeyCode::Left => {
+                self.move_left();
+                LineEditOutcome::Moved
+            }
+            KeyCode::Right => {
+                self.move_right();
+                LineEditOutcome::Moved
+            }
+            KeyCode::Home => {
+                self.move_home();
+                LineEditOutcome::Moved
+            }
+            KeyCode::End => {
+                self.move_end();
+                LineEditOutcome::Moved
+            }
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => {
+                if self.delete_char() {
+                    LineEditOutcome::Edited
+                } else {
+                    LineEditOutcome::Moved
+                }
+            }
+            KeyCode::Char(c) => {
+                self.insert_char(c);
+                LineEditOutcome::Edited
+            }
+            _ => LineEditOutcome::Unhandled,
+        }
+    }
+}
+
 impl Editor {
+    pub(crate) fn cmd_line_mut(&mut self) -> LineInputMut<'_> {
+        LineInputMut {
+            text: &mut self.cmd_input,
+            cursor: &mut self.cmd_cursor,
+        }
+    }
+
     pub(crate) fn cmd_set_input(&mut self, s: String) {
         self.cmd_cursor = s.chars().count();
         self.cmd_input = s;
@@ -11,109 +337,6 @@ impl Editor {
         self.cmd_input.clear();
         self.cmd_cursor = 0;
         self.cmd_history_idx = None;
-    }
-
-    pub(crate) fn cmd_char_len(&self) -> usize {
-        self.cmd_input.chars().count()
-    }
-
-    pub(crate) fn cmd_byte_pos(&self) -> usize {
-        let clamped = self.cmd_cursor.min(self.cmd_char_len());
-        self.cmd_input
-            .char_indices()
-            .nth(clamped)
-            .map(|(b, _)| b)
-            .unwrap_or(self.cmd_input.len())
-    }
-
-    pub(crate) fn cmd_insert_char(&mut self, ch: char) {
-        let len = self.cmd_char_len();
-        self.cmd_cursor = self.cmd_cursor.min(len);
-        let byte_idx = self.cmd_byte_pos();
-        self.cmd_input.insert(byte_idx, ch);
-        self.cmd_cursor += 1;
-        self.cmd_history_idx = None;
-    }
-
-    /// Deletes char before cursor. Returns `false` if `cmd_input` was already empty (caller exits cmdline).
-    pub(crate) fn cmd_backspace(&mut self) -> bool {
-        if self.cmd_input.is_empty() {
-            return false;
-        }
-        let len = self.cmd_char_len();
-        self.cmd_cursor = self.cmd_cursor.min(len);
-        if self.cmd_cursor == 0 {
-            return true;
-        }
-        let end_b = self.cmd_byte_pos();
-        self.cmd_cursor -= 1;
-        let start_b = self.cmd_byte_pos();
-        self.cmd_input.drain(start_b..end_b);
-        self.cmd_history_idx = None;
-        true
-    }
-
-    pub(crate) fn cmd_delete(&mut self) {
-        let len = self.cmd_char_len();
-        if self.cmd_cursor >= len {
-            return;
-        }
-        let start_b = self.cmd_byte_pos();
-        let next_b = self.cmd_input[start_b..]
-            .chars()
-            .next()
-            .map(|c| start_b + c.len_utf8())
-            .unwrap_or(self.cmd_input.len());
-        self.cmd_input.drain(start_b..next_b);
-        self.cmd_history_idx = None;
-    }
-
-    pub(crate) fn cmd_move_word_back(&mut self) {
-        let chars: Vec<char> = self.cmd_input.chars().collect();
-        let mut idx = self.cmd_cursor.min(chars.len());
-        while idx > 0 && (chars[idx - 1].is_whitespace() || chars[idx - 1] == '/') {
-            idx -= 1;
-        }
-        while idx > 0 && !chars[idx - 1].is_whitespace() && chars[idx - 1] != '/' {
-            idx -= 1;
-        }
-        self.cmd_cursor = idx;
-    }
-
-    pub(crate) fn cmd_move_word_forward(&mut self) {
-        let chars: Vec<char> = self.cmd_input.chars().collect();
-        let len = chars.len();
-        let mut idx = self.cmd_cursor.min(len);
-        while idx < len && !chars[idx].is_whitespace() && chars[idx] != '/' {
-            idx += 1;
-        }
-        while idx < len && (chars[idx].is_whitespace() || chars[idx] == '/') {
-            idx += 1;
-        }
-        self.cmd_cursor = idx;
-    }
-
-    pub(crate) fn cmd_delete_word_back(&mut self) {
-        let end_c = self.cmd_cursor.min(self.cmd_char_len());
-        let end_b = self.cmd_byte_pos();
-        self.cmd_move_word_back();
-        if self.cmd_cursor < end_c {
-            let start_b = self.cmd_byte_pos();
-            self.cmd_input.drain(start_b..end_b);
-            self.cmd_history_idx = None;
-        }
-    }
-
-    pub(crate) fn cmd_delete_word_forward(&mut self) {
-        let start_c = self.cmd_cursor.min(self.cmd_char_len());
-        let start_b = self.cmd_byte_pos();
-        self.cmd_move_word_forward();
-        if self.cmd_cursor > start_c {
-            let end_b = self.cmd_byte_pos();
-            self.cmd_input.drain(start_b..end_b);
-            self.cmd_cursor = start_c;
-            self.cmd_history_idx = None;
-        }
     }
 
     pub(crate) fn cmd_history_step(&mut self, older: bool) -> bool {
@@ -197,113 +420,44 @@ impl Editor {
             }
         }
 
-        // Control-key navigation & editing in cmdline
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                // `<C-h>` / `<C-BS>` / `<C-w>` delete word backward
-                KeyCode::Char('h')
-                | KeyCode::Char('H')
-                | KeyCode::Backspace
-                | KeyCode::Char('w') => {
-                    self.cmd_delete_word_back();
-                    self.notify_cmd_input_changed(kind);
-                    return;
-                }
-                // `<C-d>` delete word forward (matching insert mode)
-                KeyCode::Char('d') | KeyCode::Char('D') => {
-                    self.cmd_delete_word_forward();
-                    self.notify_cmd_input_changed(kind);
-                    return;
-                }
-                // `<C-a>` Home / `<C-e>` End
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    self.cmd_cursor = 0;
-                    return;
-                }
-                KeyCode::Char('e') | KeyCode::Char('E') => {
-                    self.cmd_cursor = self.cmd_char_len();
-                    return;
-                }
-                // `<C-u>` delete to start of line / `<C-k>` delete to end of line
-                KeyCode::Char('u') | KeyCode::Char('U') => {
-                    let b = self.cmd_byte_pos();
-                    if b > 0 {
-                        self.cmd_input.drain(..b);
-                        self.cmd_cursor = 0;
-                        self.cmd_history_idx = None;
-                        self.notify_cmd_input_changed(kind);
-                    }
-                    return;
-                }
-                KeyCode::Char('k') | KeyCode::Char('K') => {
-                    let b = self.cmd_byte_pos();
-                    if b < self.cmd_input.len() {
-                        self.cmd_input.truncate(b);
-                        self.cmd_history_idx = None;
-                        self.notify_cmd_input_changed(kind);
-                    }
-                    return;
-                }
-                // `<C-f>` in Ex command mode opens extended command window with current input
-                KeyCode::Char('f') | KeyCode::Char('F') if kind == CmdKind::Ex => {
-                    let text = std::mem::take(&mut self.cmd_input);
-                    self.cmd_cursor = 0;
-                    self.cmd_history_idx = None;
-                    self.clear_cmdline_suggestions();
-                    self.clear_search_preview();
-                    self.mode = Mode::Normal;
-                    self.open_command_window(Some(&text));
-                    return;
-                }
-                KeyCode::Left => {
-                    self.cmd_move_word_back();
-                    return;
-                }
-                KeyCode::Right => {
-                    self.cmd_move_word_forward();
-                    return;
-                }
-                _ => {}
-            }
+        // `<C-f>` in Ex command mode opens extended command window with current input
+        if kind == CmdKind::Ex
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('f' | 'F'))
+        {
+            let text = std::mem::take(&mut self.cmd_input);
+            self.cmd_cursor = 0;
+            self.cmd_history_idx = None;
+            self.clear_cmdline_suggestions();
+            self.clear_search_preview();
+            self.mode = Mode::Normal;
+            self.open_command_window(Some(&text));
+            return;
         }
 
-        // Alt-key navigation in cmdline (matching insert-mode `<A-h/l/b/w/k/j>` & `<A-BS>`)
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            match key.code {
-                KeyCode::Char('h') => {
-                    self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
-                    return;
-                }
-                KeyCode::Char('l') => {
-                    self.cmd_cursor = (self.cmd_cursor + 1).min(self.cmd_char_len());
-                    return;
-                }
-                KeyCode::Char('b') => {
-                    self.cmd_move_word_back();
-                    return;
-                }
-                KeyCode::Char('w') => {
-                    self.cmd_move_word_forward();
-                    return;
-                }
-                KeyCode::Char('k') if kind == CmdKind::Ex => {
-                    self.clear_cmdline_suggestions();
-                    self.cmd_history_step(true);
-                    self.update_substitute_preview();
-                    return;
-                }
-                KeyCode::Char('j') if kind == CmdKind::Ex => {
-                    self.clear_cmdline_suggestions();
-                    self.cmd_history_step(false);
-                    self.update_substitute_preview();
-                    return;
-                }
-                KeyCode::Backspace => {
-                    self.cmd_delete_word_back();
-                    self.notify_cmd_input_changed(kind);
-                    return;
-                }
-                _ => {}
+        // Ex history navigation (`<Up>`/`<Down>`/`<A-k>`/`<A-j>`)
+        if kind == CmdKind::Ex {
+            if (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('k'))
+                || (!key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && key.code == KeyCode::Up)
+            {
+                self.clear_cmdline_suggestions();
+                self.cmd_history_step(true);
+                self.update_substitute_preview();
+                return;
+            }
+            if (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('j'))
+                || (!key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && key.code == KeyCode::Down)
+            {
+                self.clear_cmdline_suggestions();
+                self.cmd_history_step(false);
+                self.update_substitute_preview();
+                return;
             }
         }
 
@@ -319,47 +473,7 @@ impl Editor {
                     }
                     _ => Mode::Normal,
                 };
-            }
-            KeyCode::Left => {
-                self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
-            }
-            KeyCode::Right => {
-                self.cmd_cursor = (self.cmd_cursor + 1).min(self.cmd_char_len());
-            }
-            KeyCode::Home => {
-                self.cmd_cursor = 0;
-            }
-            KeyCode::End => {
-                self.cmd_cursor = self.cmd_char_len();
-            }
-            KeyCode::Up if kind == CmdKind::Ex => {
-                self.clear_cmdline_suggestions();
-                self.cmd_history_step(true);
-                self.update_substitute_preview();
-            }
-            KeyCode::Down if kind == CmdKind::Ex => {
-                self.clear_cmdline_suggestions();
-                self.cmd_history_step(false);
-                self.update_substitute_preview();
-            }
-            KeyCode::Backspace => {
-                if !self.cmd_backspace() {
-                    self.clear_cmdline_suggestions();
-                    let visual_return = self.cancel_incsearch();
-                    self.mode = match kind {
-                        CmdKind::MulticursorMatch { visual_kind } => visual_kind.to_mode(),
-                        CmdKind::SearchForward | CmdKind::SearchBackward => {
-                            visual_return.map_or(Mode::Normal, VisualKind::to_mode)
-                        }
-                        _ => Mode::Normal,
-                    };
-                } else {
-                    self.notify_cmd_input_changed(kind);
-                }
-            }
-            KeyCode::Delete => {
-                self.cmd_delete();
-                self.notify_cmd_input_changed(kind);
+                return;
             }
             KeyCode::Enter => {
                 let input = std::mem::take(&mut self.cmd_input);
@@ -388,12 +502,35 @@ impl Editor {
                         self.execute_multicursor_match(&input, visual_kind);
                     }
                 }
-            }
-            KeyCode::Char(c) => {
-                self.cmd_insert_char(c);
-                self.notify_cmd_input_changed(kind);
+                return;
             }
             _ => {}
+        }
+
+        let outcome = self.cmd_line_mut().handle_key(
+            key,
+            LineEditKeyOptions {
+                allow_ctrl_k_kill: true,
+                allow_ctrl_d_delete_word: true,
+            },
+        );
+        match outcome {
+            LineEditOutcome::Edited => {
+                self.cmd_history_idx = None;
+                self.notify_cmd_input_changed(kind);
+            }
+            LineEditOutcome::BackspaceOnEmpty => {
+                self.clear_cmdline_suggestions();
+                let visual_return = self.cancel_incsearch();
+                self.mode = match kind {
+                    CmdKind::MulticursorMatch { visual_kind } => visual_kind.to_mode(),
+                    CmdKind::SearchForward | CmdKind::SearchBackward => {
+                        visual_return.map_or(Mode::Normal, VisualKind::to_mode)
+                    }
+                    _ => Mode::Normal,
+                };
+            }
+            LineEditOutcome::Moved | LineEditOutcome::Unhandled => {}
         }
     }
 
@@ -1671,31 +1808,6 @@ impl Editor {
             for _ in 0..count.max(1) {
                 self.search_next(forward);
             }
-        }
-    }
-}
-
-/// Deletes the previous word (or punctuation run) backward from `s`,
-/// matching Neovim/readline `<C-w>` / `<C-BS>` behavior.
-pub(crate) fn delete_last_word_in_string(s: &mut String) {
-    while s.chars().last().is_some_and(|c| c.is_whitespace()) {
-        s.pop();
-    }
-    let Some(last) = s.chars().last() else {
-        return;
-    };
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    if is_word(last) {
-        while s.chars().last().is_some_and(is_word) {
-            s.pop();
-        }
-    } else {
-        while s
-            .chars()
-            .last()
-            .is_some_and(|c| !c.is_whitespace() && !is_word(c))
-        {
-            s.pop();
         }
     }
 }

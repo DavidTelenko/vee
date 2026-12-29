@@ -566,8 +566,7 @@ impl Editor {
                     });
                 }
             }
-            render_overlay(surface, overlay, &self.theme);
-            return None;
+            return render_overlay(surface, overlay, &self.theme);
         }
 
         if self.mode == Mode::Insert
@@ -590,7 +589,7 @@ impl Editor {
                 anchor_x: pinned_x,
                 anchor_y: ay,
             };
-            render_overlay(surface, &cmp_overlay, &self.theme);
+            let _ = render_overlay(surface, &cmp_overlay, &self.theme);
         }
 
         if let Some(popup) = self.cursor_popup.clone() {

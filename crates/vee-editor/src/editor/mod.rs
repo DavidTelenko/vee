@@ -74,7 +74,9 @@ mod visual;
 use crate::features::lsp::lsp_language_id;
 pub use crate::features::popups::highlight_lsp_hover;
 pub use buffers::resolve_restart_exe;
-pub(crate) use command::{delete_last_word_in_string, normalize_filetype, split_ex_range};
+pub(crate) use command::{
+    LineEditKeyOptions, LineEditOutcome, LineInputMut, normalize_filetype, split_ex_range,
+};
 #[cfg(test)]
 use navigation::{extract_gf_candidates, os_open_command, split_path_and_location};
 pub(crate) use navigation::{normalize_lexical_path, paths_match};
@@ -286,6 +288,8 @@ pub struct FinderSearchResult {
 pub struct FinderSession {
     pub kind: PickerKind,
     pub prompt_buf: BufferId,
+    /// Char index of the cursor within `prompt_buf`.
+    pub prompt_cursor: usize,
     pub results_buf: BufferId,
     pub preview_buf: BufferId,
     pub all_items: Vec<PickerItem>,
