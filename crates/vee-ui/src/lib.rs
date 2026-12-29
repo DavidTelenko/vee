@@ -6,7 +6,9 @@ pub mod viewport;
 
 pub use icons::{DEFAULT_FILE_ICON, DIR_COLOR, DIRECTORY_ICON, DevIcon, GIT_ICON, SYMLINK_ICON};
 pub use lualine::LualineOptions;
-pub use surface::{BorderStyle, Cell, Surface};
+pub use surface::{
+    BorderStyle, Cell, ImagePlaceholderCell, KITTY_DIACRITICS, KITTY_PLACEHOLDER_CHAR, Surface,
+};
 pub use theme::{Style, Theme};
 pub use viewport::{
     CmdSuggestion, CompletionKind, CompletionOverlayItem, FinderLayout, FinderResultItem,

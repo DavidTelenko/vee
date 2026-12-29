@@ -18,9 +18,72 @@ use vee_editor::editor::{Editor, resolve_restart_exe};
 use vee_image::{
     ImageManager, ProbeOutcome, TerminalCapabilities, TmuxInfo, detect_from_env,
     detect_tmux_capabilities, kitty_graphics_query_bytes, parse_kitty_graphics_probe,
-    query_terminal_cell_size_with_tmux, query_tmux_info, resolve_capabilities, write_delete_all,
+    query_terminal_cell_size_with_tmux, query_tmux_info, resolve_capabilities,
 };
 use vee_ui::Surface;
+
+/// RAII wrapper around [`ImageManager`] that deletes ONLY this process's transmitted
+/// Kitty image IDs (`a=d,d=I,i=<id>`) on drop (including early returns or panics),
+/// never emitting global `d=a` that would disturb other tmux panes or apps.
+struct ImageSession(ImageManager);
+
+impl ImageSession {
+    fn on_resize(&mut self, in_tmux: bool, tmux_info: &mut Option<TmuxInfo>) {
+        if in_tmux {
+            *tmux_info = query_tmux_info();
+            if let Some(info) = tmux_info.as_ref() {
+                self.0
+                    .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
+            }
+        }
+        self.0
+            .set_cell_size(query_terminal_cell_size_with_tmux(tmux_info.as_ref()));
+    }
+
+    fn on_focus_gained(&mut self, in_tmux: bool, tmux_info: &mut Option<TmuxInfo>) -> bool {
+        let mut dirty = false;
+        if self.0.is_hidden() {
+            self.0.set_hidden(false);
+            dirty = true;
+        }
+        if in_tmux {
+            *tmux_info = query_tmux_info();
+            if let Some(info) = tmux_info.as_ref() {
+                self.0
+                    .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
+            }
+            if !self.0.uses_unicode_placeholders() {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    fn on_focus_lost(&mut self, out: &mut std::io::Stdout) {
+        if !self.0.uses_unicode_placeholders() && self.0.supports_images() {
+            self.0.set_hidden(true);
+            let mut hide_buf = Vec::new();
+            if self
+                .0
+                .sync_frame(&mut hide_buf, &[], false)
+                .unwrap_or(false)
+                && !hide_buf.is_empty()
+            {
+                let _ = out.write_all(&hide_buf);
+                let _ = out.flush();
+            }
+        }
+    }
+}
+
+impl Drop for ImageSession {
+    fn drop(&mut self) {
+        let mut out = stdout();
+        if self.0.clear_all(&mut out).unwrap_or(false) {
+            let _ = out.flush();
+        }
+    }
+}
 
 struct TerminalGuard {
     kitty_keyboard: bool,
@@ -178,9 +241,6 @@ fn probe_terminal_capabilities(
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = stdout();
-        if self.image_caps.supports_images() {
-            let _ = write_delete_all(&mut out, self.image_caps.in_tmux);
-        }
         if self.kitty_keyboard {
             let _ = out.write_all(b"\x1b[<u");
         }
@@ -396,12 +456,14 @@ async fn main() -> Result<()> {
         let _guard = &guard;
         let mut editor = Editor::new(workspace_root.clone(), cfg, langs, true);
         editor.set_image_capabilities(guard.image_caps.clone());
-        let mut image_manager = ImageManager::new(
+        let mut image_session = ImageSession(ImageManager::new(
             guard.image_caps.clone(),
             query_terminal_cell_size_with_tmux(guard.tmux_info.as_ref()),
-        );
+        ));
         if let Some(ref info) = guard.tmux_info {
-            image_manager.set_pane_offset((info.pane_offset_x, info.pane_offset_y));
+            image_session
+                .0
+                .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
         }
         let mut tmux_info = guard.tmux_info.clone();
         let sync_graphics = !guard.image_caps.in_tmux;
@@ -410,6 +472,7 @@ async fn main() -> Result<()> {
             target: "vee",
             kitty_keyboard = guard.kitty_keyboard,
             image_protocol = ?guard.image_caps.protocol,
+            unicode_placeholders = guard.image_caps.unicode_placeholders,
             in_tmux = guard.image_caps.in_tmux,
             terminal = ?guard.image_caps.terminal_name,
             "detected terminal capabilities"
@@ -465,7 +528,7 @@ async fn main() -> Result<()> {
         loop {
             editor.poll_lsp_events();
             for stale_img in editor.take_image_invalidations() {
-                image_manager.invalidate_path(&stale_img);
+                image_session.0.invalidate_path(&stale_img);
                 images_dirty = true;
             }
             let cursor_pos = editor.render(&mut surface);
@@ -474,22 +537,48 @@ async fn main() -> Result<()> {
                 (last_cursor_shape != Some(desired_shape)).then(|| desired_shape.to_crossterm());
             let pos_changed = last_cursor_pos != Some(cursor_pos);
             let placements = editor.image_placements();
-            surface.flush_with_cursor_and_graphics(
-                &mut out,
-                cursor_pos,
-                shape_update,
-                pos_changed,
-                sync_graphics,
-                |gfx_buf, cells_changed| {
-                    let wrote = image_manager.sync_frame(
-                        gfx_buf,
-                        placements,
-                        cells_changed || images_dirty,
-                    )?;
-                    images_dirty = false;
-                    Ok(wrote)
-                },
-            )?;
+            if image_session.0.uses_unicode_placeholders() {
+                let mut pre_gfx = Vec::new();
+                let _ = image_session
+                    .0
+                    .sync_frame(&mut pre_gfx, placements, images_dirty)?;
+                images_dirty = false;
+                for ph in image_session.0.active_placeholders() {
+                    surface.set_image_placeholder_rect(
+                        ph.rect.x,
+                        ph.rect.y,
+                        ph.rect.width,
+                        ph.rect.height,
+                        ph.kitty_id,
+                        ph.placement_id,
+                    );
+                }
+                surface.flush_with_cursor_and_pre_graphics(
+                    &mut out,
+                    cursor_pos,
+                    shape_update,
+                    pos_changed,
+                    sync_graphics,
+                    &pre_gfx,
+                )?;
+            } else {
+                surface.flush_with_cursor_and_graphics(
+                    &mut out,
+                    cursor_pos,
+                    shape_update,
+                    pos_changed,
+                    sync_graphics,
+                    |gfx_buf, cells_changed| {
+                        let wrote = image_session.0.sync_frame(
+                            gfx_buf,
+                            placements,
+                            cells_changed || images_dirty,
+                        )?;
+                        images_dirty = false;
+                        Ok(wrote)
+                    },
+                )?;
+            }
             last_cursor_shape = Some(desired_shape);
             last_cursor_pos = Some(cursor_pos);
 
@@ -508,14 +597,7 @@ async fn main() -> Result<()> {
                     && (nw != surface.width || nh != surface.height)
                 {
                     surface.resize(nw, nh);
-                    if guard.image_caps.in_tmux {
-                        tmux_info = query_tmux_info();
-                        if let Some(ref info) = tmux_info {
-                            image_manager.set_pane_offset((info.pane_offset_x, info.pane_offset_y));
-                        }
-                    }
-                    image_manager
-                        .set_cell_size(query_terminal_cell_size_with_tmux(tmux_info.as_ref()));
+                    image_session.on_resize(guard.image_caps.in_tmux, &mut tmux_info);
                     images_dirty = true;
                 }
                 if stdin_buf.is_empty() {
@@ -534,17 +616,15 @@ async fn main() -> Result<()> {
                         }
                         Ok(Some(TerminalEvent::FocusGained)) => {
                             editor.set_terminal_focused(true);
-                            if guard.image_caps.in_tmux {
-                                tmux_info = query_tmux_info();
-                                if let Some(ref info) = tmux_info {
-                                    image_manager
-                                        .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
-                                }
+                            if image_session
+                                .on_focus_gained(guard.image_caps.in_tmux, &mut tmux_info)
+                            {
                                 images_dirty = true;
                             }
                         }
                         Ok(Some(TerminalEvent::FocusLost)) => {
                             editor.set_terminal_focused(false);
+                            image_session.on_focus_lost(&mut out);
                         }
                         Ok(None) => {}
                         Err(_) => {
@@ -583,30 +663,18 @@ async fn main() -> Result<()> {
                     }
                     Event::Resize(nw, nh) => {
                         surface.resize(nw, nh);
-                        if guard.image_caps.in_tmux {
-                            tmux_info = query_tmux_info();
-                            if let Some(ref info) = tmux_info {
-                                image_manager
-                                    .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
-                            }
-                        }
-                        image_manager
-                            .set_cell_size(query_terminal_cell_size_with_tmux(tmux_info.as_ref()));
+                        image_session.on_resize(guard.image_caps.in_tmux, &mut tmux_info);
                         images_dirty = true;
                     }
                     Event::FocusGained => {
                         editor.set_terminal_focused(true);
-                        if guard.image_caps.in_tmux {
-                            tmux_info = query_tmux_info();
-                            if let Some(ref info) = tmux_info {
-                                image_manager
-                                    .set_pane_offset((info.pane_offset_x, info.pane_offset_y));
-                            }
+                        if image_session.on_focus_gained(guard.image_caps.in_tmux, &mut tmux_info) {
                             images_dirty = true;
                         }
                     }
                     Event::FocusLost => {
                         editor.set_terminal_focused(false);
+                        image_session.on_focus_lost(&mut out);
                     }
                     _ => {}
                 }

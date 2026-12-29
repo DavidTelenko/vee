@@ -3,11 +3,69 @@ use std::io::Write;
 use anyhow::Result;
 use crossterm::{
     cursor, queue,
-    style::{Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor, SetUnderlineColor},
+    style::{
+        Attribute, Color, SetAttribute, SetBackgroundColor, SetForegroundColor, SetUnderlineColor,
+    },
 };
 use unicode_width::UnicodeWidthChar;
 
 use crate::theme::Style;
+
+/// Kitty Graphics Protocol Unicode Placeholder character (`U+10EEEE`).
+pub const KITTY_PLACEHOLDER_CHAR: char = '\u{10EEEE}';
+
+/// Official Kitty Graphics Protocol combining diacritics encoding 0-based row and column
+/// indices (0..297) for Unicode placeholder cells (`U+10EEEE`).
+#[rustfmt::skip]
+pub const KITTY_DIACRITICS: [char; 297] = [
+    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}',
+    '\u{0346}', '\u{034A}', '\u{034B}', '\u{034C}', '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}',
+    '\u{035B}', '\u{0363}', '\u{0364}', '\u{0365}', '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}',
+    '\u{036A}', '\u{036B}', '\u{036C}', '\u{036D}', '\u{036E}', '\u{036F}', '\u{0483}', '\u{0484}',
+    '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}', '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}',
+    '\u{0598}', '\u{0599}', '\u{059C}', '\u{059D}', '\u{059E}', '\u{059F}', '\u{05A0}', '\u{05A1}',
+    '\u{05A8}', '\u{05A9}', '\u{05AB}', '\u{05AC}', '\u{05AF}', '\u{05C4}', '\u{0610}', '\u{0611}',
+    '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}', '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}',
+    '\u{0659}', '\u{065A}', '\u{065B}', '\u{065D}', '\u{065E}', '\u{06D6}', '\u{06D7}', '\u{06D8}',
+    '\u{06D9}', '\u{06DA}', '\u{06DB}', '\u{06DC}', '\u{06DF}', '\u{06E0}', '\u{06E1}', '\u{06E2}',
+    '\u{06E4}', '\u{06E7}', '\u{06E8}', '\u{06EB}', '\u{06EC}', '\u{0730}', '\u{0732}', '\u{0733}',
+    '\u{0735}', '\u{0736}', '\u{073A}', '\u{073D}', '\u{073F}', '\u{0740}', '\u{0741}', '\u{0743}',
+    '\u{0745}', '\u{0747}', '\u{0749}', '\u{074A}', '\u{07EB}', '\u{07EC}', '\u{07ED}', '\u{07EE}',
+    '\u{07EF}', '\u{07F0}', '\u{07F1}', '\u{07F3}', '\u{0816}', '\u{0817}', '\u{0818}', '\u{0819}',
+    '\u{081B}', '\u{081C}', '\u{081D}', '\u{081E}', '\u{081F}', '\u{0820}', '\u{0821}', '\u{0822}',
+    '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082A}', '\u{082B}', '\u{082C}',
+    '\u{082D}', '\u{0951}', '\u{0953}', '\u{0954}', '\u{0F82}', '\u{0F83}', '\u{0F86}', '\u{0F87}',
+    '\u{135D}', '\u{135E}', '\u{135F}', '\u{17DD}', '\u{193A}', '\u{1A17}', '\u{1A75}', '\u{1A76}',
+    '\u{1A77}', '\u{1A78}', '\u{1A79}', '\u{1A7A}', '\u{1A7B}', '\u{1A7C}', '\u{1B6B}', '\u{1B6D}',
+    '\u{1B6E}', '\u{1B6F}', '\u{1B70}', '\u{1B71}', '\u{1B72}', '\u{1B73}', '\u{1CD0}', '\u{1CD1}',
+    '\u{1CD2}', '\u{1CDA}', '\u{1CDB}', '\u{1CE0}', '\u{1DC0}', '\u{1DC1}', '\u{1DC3}', '\u{1DC4}',
+    '\u{1DC5}', '\u{1DC6}', '\u{1DC7}', '\u{1DC8}', '\u{1DC9}', '\u{1DCB}', '\u{1DCC}', '\u{1DD1}',
+    '\u{1DD2}', '\u{1DD3}', '\u{1DD4}', '\u{1DD5}', '\u{1DD6}', '\u{1DD7}', '\u{1DD8}', '\u{1DD9}',
+    '\u{1DDA}', '\u{1DDB}', '\u{1DDC}', '\u{1DDD}', '\u{1DDE}', '\u{1DDF}', '\u{1DE0}', '\u{1DE1}',
+    '\u{1DE2}', '\u{1DE3}', '\u{1DE4}', '\u{1DE5}', '\u{1DE6}', '\u{1DFE}', '\u{20D0}', '\u{20D1}',
+    '\u{20D4}', '\u{20D5}', '\u{20D6}', '\u{20D7}', '\u{20DB}', '\u{20DC}', '\u{20E1}', '\u{20E7}',
+    '\u{20E9}', '\u{20F0}', '\u{2CEF}', '\u{2CF0}', '\u{2CF1}', '\u{2DE0}', '\u{2DE1}', '\u{2DE2}',
+    '\u{2DE3}', '\u{2DE4}', '\u{2DE5}', '\u{2DE6}', '\u{2DE7}', '\u{2DE8}', '\u{2DE9}', '\u{2DEA}',
+    '\u{2DEB}', '\u{2DEC}', '\u{2DED}', '\u{2DEE}', '\u{2DEF}', '\u{2DF0}', '\u{2DF1}', '\u{2DF2}',
+    '\u{2DF3}', '\u{2DF4}', '\u{2DF5}', '\u{2DF6}', '\u{2DF7}', '\u{2DF8}', '\u{2DF9}', '\u{2DFA}',
+    '\u{2DFB}', '\u{2DFC}', '\u{2DFD}', '\u{2DFE}', '\u{2DFF}', '\u{A66F}', '\u{A67C}', '\u{A67D}',
+    '\u{A6F0}', '\u{A6F1}', '\u{A8E0}', '\u{A8E1}', '\u{A8E2}', '\u{A8E3}', '\u{A8E4}', '\u{A8E5}',
+    '\u{A8E6}', '\u{A8E7}', '\u{A8E8}', '\u{A8E9}', '\u{A8EA}', '\u{A8EB}', '\u{A8EC}', '\u{A8ED}',
+    '\u{A8EE}', '\u{A8EF}', '\u{A8F0}', '\u{A8F1}', '\u{AAB0}', '\u{AAB2}', '\u{AAB3}', '\u{AAB7}',
+    '\u{AAB8}', '\u{AABE}', '\u{AABF}', '\u{AAC1}', '\u{FE20}', '\u{FE21}', '\u{FE22}', '\u{FE23}',
+    '\u{FE24}', '\u{FE25}', '\u{FE26}', '\u{10A0F}', '\u{10A38}', '\u{1D185}', '\u{1D186}', '\u{1D187}',
+    '\u{1D188}', '\u{1D189}', '\u{1D1AA}', '\u{1D1AB}', '\u{1D1AC}', '\u{1D1AD}', '\u{1D242}', '\u{1D243}',
+    '\u{1D244}',
+];
+
+/// Metadata for a single Kitty Unicode placeholder cell (`U+10EEEE` + row/col diacritics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePlaceholderCell {
+    pub kitty_id: u32,
+    pub placement_id: u32,
+    pub row: u16,
+    pub col: u16,
+}
 
 /// Box border character set for floating overlays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,6 +110,10 @@ pub struct Surface {
     pub height: u16,
     current: Vec<Cell>,
     previous: Vec<Cell>,
+    /// Lazily allocated parallel grids for Kitty Unicode image placeholders (`None` during
+    /// text-only rendering so normal editing has zero memory or branch overhead).
+    current_placeholders: Option<Vec<Option<ImagePlaceholderCell>>>,
+    previous_placeholders: Option<Vec<Option<ImagePlaceholderCell>>>,
 }
 
 impl Surface {
@@ -68,6 +130,8 @@ impl Surface {
                 };
                 len
             ],
+            current_placeholders: None,
+            previous_placeholders: None,
         }
     }
 
@@ -81,6 +145,67 @@ impl Surface {
     pub fn clear(&mut self, style: Style) {
         let blank = Cell { ch: ' ', style };
         self.current.fill(blank);
+        if let Some(ref mut cp) = self.current_placeholders {
+            cp.fill(None);
+        }
+    }
+
+    /// Clears all current-frame Unicode image placeholders without modifying text cells.
+    pub fn clear_image_placeholders(&mut self) {
+        if let Some(ref mut cp) = self.current_placeholders {
+            cp.fill(None);
+        }
+    }
+
+    /// Stamps a Kitty Unicode placeholder rectangle (`U+10EEEE` + row/col diacritics)
+    /// into the current frame's cell grid.
+    pub fn set_image_placeholder_rect(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        kitty_id: u32,
+        placement_id: u32,
+    ) {
+        if x >= self.width || y >= self.height || width == 0 || height == 0 {
+            return;
+        }
+        let max_dim = KITTY_DIACRITICS.len() as u16;
+        let clamped_w = width.min(max_dim).min(self.width - x);
+        let clamped_h = height.min(max_dim).min(self.height - y);
+        if clamped_w == 0 || clamped_h == 0 {
+            return;
+        }
+        let len = (self.width as usize) * (self.height as usize);
+        let cp = self
+            .current_placeholders
+            .get_or_insert_with(|| vec![None; len]);
+        self.previous_placeholders
+            .get_or_insert_with(|| vec![None; len]);
+        let stride = self.width as usize;
+        for dy in 0..clamped_h {
+            let row_off = ((y + dy) as usize) * stride;
+            for dx in 0..clamped_w {
+                let idx = row_off + ((x + dx) as usize);
+                cp[idx] = Some(ImagePlaceholderCell {
+                    kitty_id,
+                    placement_id,
+                    row: dy,
+                    col: dx,
+                });
+            }
+        }
+    }
+
+    pub fn placeholder_at(&self, x: u16, y: u16) -> Option<ImagePlaceholderCell> {
+        if x < self.width && y < self.height {
+            self.current_placeholders
+                .as_ref()
+                .and_then(|cp| cp[(y as usize) * (self.width as usize) + (x as usize)])
+        } else {
+            None
+        }
     }
 
     pub fn set(&mut self, x: u16, y: u16, ch: char, style: Style) {
@@ -213,9 +338,48 @@ impl Surface {
     }
 
     /// Writes changed cells to `out`, opening a DEC 2026 synchronized update (`?2026h`)
-    /// and hiding the hardware cursor on the first diff. Caller is responsible for closing
-    /// `?2026l` and calling `out.flush()` when `true` is returned.
-    fn write_diff_cells<W: Write>(&mut self, out: &mut W) -> Result<bool> {
+    /// (unless `sync_already_open` is `true`) and hiding the hardware cursor on the first diff.
+    /// Caller is responsible for closing `?2026l` and calling `out.flush()` when `true` is returned.
+    fn write_diff_cells<W: Write>(&mut self, out: &mut W, sync_already_open: bool) -> Result<bool> {
+        if self.current_placeholders.is_none() && self.previous_placeholders.is_none() {
+            return self.write_diff_cells_fast(out, sync_already_open);
+        }
+        self.write_diff_cells_with_placeholders(out, sync_already_open)
+    }
+
+    fn write_cell_style<W: Write>(out: &mut W, style: Style) -> Result<()> {
+        queue!(
+            out,
+            SetAttribute(Attribute::Reset),
+            SetForegroundColor(style.fg),
+            SetBackgroundColor(style.bg)
+        )?;
+        if style.bold {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        if style.italic {
+            queue!(out, SetAttribute(Attribute::Italic))?;
+        }
+        if let Some(uc) = style.undercurl_color {
+            queue!(
+                out,
+                SetAttribute(Attribute::Undercurled),
+                SetUnderlineColor(uc)
+            )?;
+        } else if style.underline {
+            queue!(out, SetAttribute(Attribute::Underlined))?;
+        }
+        if style.reverse {
+            queue!(out, SetAttribute(Attribute::Reverse))?;
+        }
+        Ok(())
+    }
+
+    fn write_diff_cells_fast<W: Write>(
+        &mut self,
+        out: &mut W,
+        sync_already_open: bool,
+    ) -> Result<bool> {
         let mut last_style: Option<Style> = None;
         let mut last_pos: Option<(u16, u16)> = None;
         let mut any_changed = false;
@@ -231,9 +395,11 @@ impl Surface {
                     continue;
                 }
                 if !any_changed {
-                    // Begin Synchronized Update (DEC 2026) + hide cursor during diff flush
-                    out.write_all(b"\x1b[?2026h")?;
-                    queue!(out, cursor::Hide)?;
+                    if !sync_already_open {
+                        // Begin Synchronized Update (DEC 2026) + hide cursor during diff flush
+                        out.write_all(b"\x1b[?2026h")?;
+                        queue!(out, cursor::Hide)?;
+                    }
                     any_changed = true;
                 }
                 // If a previously non-ASCII glyph (e.g. Nerd Font icon or wide Unicode char)
@@ -260,30 +426,7 @@ impl Surface {
                     queue!(out, cursor::MoveTo(x, y))?;
                 }
                 if last_style != Some(cell.style) {
-                    queue!(
-                        out,
-                        SetAttribute(Attribute::Reset),
-                        SetForegroundColor(cell.style.fg),
-                        SetBackgroundColor(cell.style.bg)
-                    )?;
-                    if cell.style.bold {
-                        queue!(out, SetAttribute(Attribute::Bold))?;
-                    }
-                    if cell.style.italic {
-                        queue!(out, SetAttribute(Attribute::Italic))?;
-                    }
-                    if let Some(uc) = cell.style.undercurl_color {
-                        queue!(
-                            out,
-                            SetAttribute(Attribute::Undercurled),
-                            SetUnderlineColor(uc)
-                        )?;
-                    } else if cell.style.underline {
-                        queue!(out, SetAttribute(Attribute::Underlined))?;
-                    }
-                    if cell.style.reverse {
-                        queue!(out, SetAttribute(Attribute::Reverse))?;
-                    }
+                    Self::write_cell_style(out, cell.style)?;
                     last_style = Some(cell.style);
                 }
                 write!(out, "{}", cell.ch)?;
@@ -301,17 +444,230 @@ impl Surface {
         Ok(any_changed)
     }
 
+    fn write_diff_cells_with_placeholders<W: Write>(
+        &mut self,
+        out: &mut W,
+        sync_already_open: bool,
+    ) -> Result<bool> {
+        let len = (self.width as usize) * (self.height as usize);
+        let cp = self
+            .current_placeholders
+            .get_or_insert_with(|| vec![None; len]);
+        let pp = self
+            .previous_placeholders
+            .get_or_insert_with(|| vec![None; len]);
+
+        let mut last_style: Option<Style> = None;
+        let mut last_ph_style: Option<(u32, u32, Color)> = None;
+        let mut last_pos: Option<(u16, u16)> = None;
+        let mut any_changed = false;
+        let mut any_ph_remaining = false;
+        let w = self.width as usize;
+
+        for y in 0..self.height {
+            let row_off = (y as usize) * w;
+            for x in 0..self.width {
+                let idx = row_off + (x as usize);
+                let cell = self.current[idx];
+                let prev = self.previous[idx];
+                let cur_ph = cp[idx];
+                let prev_ph = pp[idx];
+                if cur_ph.is_some() {
+                    any_ph_remaining = true;
+                }
+                if cell == prev && cur_ph == prev_ph {
+                    continue;
+                }
+                if !any_changed {
+                    if !sync_already_open {
+                        out.write_all(b"\x1b[?2026h")?;
+                        queue!(out, cursor::Hide)?;
+                    }
+                    any_changed = true;
+                }
+                if let Some(ph) = cur_ph {
+                    let need_move = match last_pos {
+                        Some((lx, ly)) => ly != y || lx + 1 != x,
+                        None => true,
+                    };
+                    if need_move {
+                        queue!(out, cursor::MoveTo(x, y))?;
+                    }
+                    let ph_style = (ph.kitty_id, ph.placement_id, cell.style.bg);
+                    if last_ph_style != Some(ph_style) {
+                        queue!(
+                            out,
+                            SetAttribute(Attribute::Reset),
+                            SetBackgroundColor(cell.style.bg)
+                        )?;
+                        let fr = ((ph.kitty_id >> 16) & 0xFF) as u8;
+                        let fg = ((ph.kitty_id >> 8) & 0xFF) as u8;
+                        let fb = (ph.kitty_id & 0xFF) as u8;
+                        let pr = ((ph.placement_id >> 16) & 0xFF) as u8;
+                        let pg = ((ph.placement_id >> 8) & 0xFF) as u8;
+                        let pb = (ph.placement_id & 0xFF) as u8;
+                        write!(out, "\x1b[38;2;{fr};{fg};{fb}m\x1b[58:2::{pr}:{pg}:{pb}m")?;
+                        last_style = None;
+                        last_ph_style = Some(ph_style);
+                    }
+                    let row_d = KITTY_DIACRITICS[ph.row as usize];
+                    let col_d = KITTY_DIACRITICS[ph.col as usize];
+                    write!(out, "{KITTY_PLACEHOLDER_CHAR}{row_d}{col_d}")?;
+                    self.previous[idx] = cell;
+                    pp[idx] = cur_ph;
+                    last_pos = if x + 1 < self.width {
+                        Some((x, y))
+                    } else {
+                        None
+                    };
+                    continue;
+                }
+
+                // Normal cell (possibly clearing a previously rendered placeholder).
+                if !prev.ch.is_ascii() && prev.ch != '\0' && (x as usize) + 1 < w {
+                    let next_idx = idx + 1;
+                    if self.current[next_idx] == self.previous[next_idx]
+                        && cp[next_idx] == pp[next_idx]
+                    {
+                        self.previous[next_idx].ch = '\0';
+                    }
+                }
+                if cell.ch == '\0' {
+                    self.previous[idx] = cell;
+                    pp[idx] = None;
+                    last_pos = None;
+                    continue;
+                }
+                let need_move = match last_pos {
+                    Some((lx, ly)) => ly != y || lx + 1 != x,
+                    None => true,
+                };
+                if need_move {
+                    queue!(out, cursor::MoveTo(x, y))?;
+                }
+                if last_ph_style.is_some() {
+                    out.write_all(b"\x1b[59m")?;
+                    last_ph_style = None;
+                    last_style = None;
+                }
+                if last_style != Some(cell.style) {
+                    Self::write_cell_style(out, cell.style)?;
+                    last_style = Some(cell.style);
+                }
+                write!(out, "{}", cell.ch)?;
+                self.previous[idx] = cell;
+                pp[idx] = None;
+                if cell.ch.is_ascii() && !cell.ch.is_ascii_control() && x + 1 < self.width {
+                    last_pos = Some((x, y));
+                } else {
+                    last_pos = None;
+                }
+            }
+        }
+        if last_ph_style.is_some() {
+            out.write_all(b"\x1b[0;59m")?;
+        }
+        if !any_ph_remaining {
+            self.current_placeholders = None;
+            self.previous_placeholders = None;
+        }
+        Ok(any_changed)
+    }
+
     /// Flushes only changed cells to `out` and swaps buffers.
     /// Elides redundant `MoveTo` escapes for contiguous runs on the same row,
     /// wraps non-empty updates in DEC synchronized output (`?2026h`/`?2026l`),
     /// and returns `true` if any cell changed.
     pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<bool> {
-        let any_changed = self.write_diff_cells(out)?;
+        let any_changed = self.write_diff_cells(out, false)?;
         if any_changed {
             out.write_all(b"\x1b[?2026l")?;
             out.flush()?;
         }
         Ok(any_changed)
+    }
+
+    /// Flushes pre-cell graphics protocol sequences (e.g. Kitty image transmission and
+    /// `U=1` virtual placement registration), followed by changed terminal cells (including
+    /// `U+10EEEE` Unicode placeholders) and hardware cursor restoration.
+    ///
+    /// When `sync_graphics` is `true` (direct terminals like Ghostty/Kitty), `pre_gfx`,
+    /// cell diffs, and cursor restoration share a single DEC 2026 synchronized frame.
+    /// When `sync_graphics` is `false` (inside `tmux`), `pre_gfx` DCS passthrough is written
+    /// BEFORE opening `?2026h` so the outer terminal registers the image and virtual placement
+    /// before `tmux` renders the `U+10EEEE` cells.
+    pub fn flush_with_cursor_and_pre_graphics<W: Write>(
+        &mut self,
+        out: &mut W,
+        cursor_pos: Option<(u16, u16)>,
+        cursor_shape: Option<cursor::SetCursorStyle>,
+        update_cursor_pos: bool,
+        sync_graphics: bool,
+        pre_gfx: &[u8],
+    ) -> Result<bool> {
+        let has_pre_gfx = !pre_gfx.is_empty();
+        if sync_graphics {
+            if has_pre_gfx {
+                out.write_all(b"\x1b[?2026h")?;
+                queue!(out, cursor::Hide)?;
+                out.write_all(pre_gfx)?;
+                let _ = self.write_diff_cells(out, true)?;
+                if let Some(shape) = cursor_shape {
+                    queue!(out, shape)?;
+                }
+                if let Some((cx, cy)) = cursor_pos {
+                    queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+                }
+                out.write_all(b"\x1b[?2026l")?;
+                out.flush()?;
+                return Ok(true);
+            }
+            let any_changed = self.write_diff_cells(out, false)?;
+            if !any_changed && cursor_shape.is_none() && !update_cursor_pos {
+                return Ok(false);
+            }
+            if !any_changed {
+                out.write_all(b"\x1b[?2026h")?;
+            }
+            if let Some(shape) = cursor_shape {
+                queue!(out, shape)?;
+            }
+            if any_changed || update_cursor_pos {
+                if let Some((cx, cy)) = cursor_pos {
+                    queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+                } else if !any_changed {
+                    queue!(out, cursor::Hide)?;
+                }
+            }
+            out.write_all(b"\x1b[?2026l")?;
+            out.flush()?;
+            return Ok(true);
+        }
+
+        // Unsynced mode (tmux): write DCS passthrough graphics BEFORE cell diffs so the
+        // outer terminal has registered the virtual placement when U+10EEEE cells arrive.
+        if has_pre_gfx {
+            out.write_all(pre_gfx)?;
+        }
+        let any_changed = self.write_diff_cells(out, false)?;
+        if !has_pre_gfx && !any_changed && cursor_shape.is_none() && !update_cursor_pos {
+            return Ok(false);
+        }
+        if let Some(shape) = cursor_shape {
+            queue!(out, shape)?;
+        }
+        if any_changed || update_cursor_pos {
+            if let Some((cx, cy)) = cursor_pos {
+                queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+            } else if !any_changed {
+                queue!(out, cursor::Hide)?;
+            }
+        }
+        if any_changed {
+            out.write_all(b"\x1b[?2026l")?;
+        }
+        out.flush()?;
+        Ok(true)
     }
 
     /// Flushes changed cells together with hardware cursor shape, position, and visibility
@@ -356,7 +712,7 @@ impl Surface {
         W: Write,
         F: FnOnce(&mut Vec<u8>, bool) -> Result<bool>,
     {
-        let any_changed = self.write_diff_cells(out)?;
+        let any_changed = self.write_diff_cells(out, false)?;
         let mut gfx_buf = Vec::new();
         let gfx_changed = render_graphics(&mut gfx_buf, any_changed)?;
         if !any_changed && !gfx_changed && cursor_shape.is_none() && !update_cursor_pos {
@@ -632,5 +988,81 @@ mod tests {
             sync_end < tmux_gfx && tmux_gfx < cur3,
             "expected ?2026l before tmux passthrough and cursor restore last: {ansi3:?}"
         );
+    }
+
+    #[test]
+    fn unicode_placeholders_render_diff_and_clear_cleanly() {
+        let mut s = Surface::new(10, 4);
+        let st = Style::default();
+        s.clear(st);
+        let mut out0 = Vec::new();
+        assert!(s.flush(&mut out0).unwrap());
+
+        // Stamp a 2x2 placeholder rect at (2, 1) with kitty_id = 0x010203, placement_id = 7.
+        s.clear(st);
+        s.set_image_placeholder_rect(2, 1, 2, 2, 0x010203, 7);
+        let mut out1 = Vec::new();
+        let pre_gfx = b"\x1bPtmux;\x1b\x1b_Ga=p,U=1,i=66051,p=7,c=2,r=2,C=1,q=2\x1b\x1b\\\x1b\\";
+        assert!(
+            s.flush_with_cursor_and_pre_graphics(&mut out1, None, None, false, false, pre_gfx)
+                .unwrap()
+        );
+        let ansi1 = String::from_utf8(out1).unwrap();
+        let pre_idx = ansi1.find("\x1bPtmux;").expect("pre_gfx passthrough");
+        let sync_idx = ansi1.find("\x1b[?2026h").expect("cell sync start");
+        assert!(
+            pre_idx < sync_idx,
+            "tmux virtual placement must precede U+10EEEE cells: {ansi1:?}"
+        );
+        assert!(ansi1.contains("\x1b[38;2;1;2;3m"), "fg kitty_id: {ansi1:?}");
+        assert!(
+            ansi1.contains("\x1b[58:2::0:0:7m"),
+            "ulc placement_id: {ansi1:?}"
+        );
+        let cell_0_0 = format!(
+            "{}{}{}",
+            KITTY_PLACEHOLDER_CHAR, KITTY_DIACRITICS[0], KITTY_DIACRITICS[0]
+        );
+        let cell_0_1 = format!(
+            "{}{}{}",
+            KITTY_PLACEHOLDER_CHAR, KITTY_DIACRITICS[0], KITTY_DIACRITICS[1]
+        );
+        let cell_1_1 = format!(
+            "{}{}{}",
+            KITTY_PLACEHOLDER_CHAR, KITTY_DIACRITICS[1], KITTY_DIACRITICS[1]
+        );
+        assert!(ansi1.contains(&format!("{cell_0_0}{cell_0_1}")));
+        assert!(ansi1.contains(&cell_1_1));
+        assert!(
+            ansi1.contains("\x1b[0;59m"),
+            "must reset underline color after placeholder cells: {ansi1:?}"
+        );
+
+        // Identical frame with same placeholders emits 0 bytes.
+        s.clear(st);
+        s.set_image_placeholder_rect(2, 1, 2, 2, 0x010203, 7);
+        let mut out2 = Vec::new();
+        assert!(
+            !s.flush_with_cursor_and_pre_graphics(&mut out2, None, None, false, false, b"")
+                .unwrap()
+        );
+        assert!(out2.is_empty());
+
+        // Removing placeholders redraws the cleared space cells even though cell.ch is still ' ',
+        // and drops placeholder buffers back to the zero-overhead fast path.
+        s.clear(st);
+        let mut out3 = Vec::new();
+        assert!(
+            s.flush_with_cursor_and_pre_graphics(&mut out3, None, None, false, false, b"")
+                .unwrap()
+        );
+        let ansi3 = String::from_utf8(out3).unwrap();
+        assert!(!ansi3.contains(KITTY_PLACEHOLDER_CHAR));
+        assert!(
+            ansi3.contains("  "),
+            "expected cleared spaces replacing placeholders: {ansi3:?}"
+        );
+        assert!(s.current_placeholders.is_none());
+        assert!(s.previous_placeholders.is_none());
     }
 }

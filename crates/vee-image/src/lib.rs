@@ -15,11 +15,12 @@ pub use formats::{
     SUPPORTED_IMAGE_EXTENSIONS, format_file_size, is_image_path, prepare_image, probe_image_info,
 };
 pub use kitty::{
-    KITTY_CHUNK_SIZE, write_delete_all, write_delete_image, write_delete_placement,
-    write_place_image, write_place_image_with_offset, write_transmit_png,
+    KITTY_CHUNK_SIZE, MAX_PLACEHOLDER_DIM, write_delete_all, write_delete_image,
+    write_delete_placement, write_place_image, write_place_image_with_offset, write_transmit_png,
+    write_virtual_placement,
 };
 pub use layout::{CellRect, MAX_ZOOM, MIN_ZOOM, clamp_zoom, fit_image_rect};
-pub use manager::{ImageManager, ImagePlacementRequest};
+pub use manager::{ImageManager, ImagePlacementRequest, PlaceholderPlacement};
 pub use terminal::{
     GraphicsProtocol, KITTY_QUERY_IMAGE_ID, ProbeOutcome, TerminalCapabilities, TerminalCellSize,
     TmuxInfo, detect_from_env, detect_tmux_capabilities, kitty_graphics_query_bytes,

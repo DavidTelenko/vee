@@ -9,6 +9,9 @@ use crate::terminal::wrap_tmux_passthrough;
 /// Maximum base64 payload bytes per Kitty Graphics Protocol APC chunk.
 pub const KITTY_CHUNK_SIZE: usize = 4096;
 
+/// Maximum row/column dimension representable by Kitty's 297 Unicode placeholder diacritics.
+pub const MAX_PLACEHOLDER_DIM: u16 = 297;
+
 fn write_apc<W: Write>(out: &mut W, payload: &[u8], in_tmux: bool) -> Result<()> {
     if in_tmux {
         let wrapped = wrap_tmux_passthrough(payload);
@@ -103,6 +106,26 @@ pub fn write_place_image_with_offset<W: Write>(
     write_apc(out, apc.as_bytes(), false)
 }
 
+/// Creates a Kitty Graphics Protocol virtual placement (`U=1`) of `(cols, rows)` cells
+/// for `kitty_id` / `placement_id`. Virtual placements never paint directly onto the terminal
+/// screen; instead they are rendered solely where matching `U+10EEEE` Unicode placeholder cells
+/// appear in the terminal's normal text grid.
+pub fn write_virtual_placement<W: Write>(
+    out: &mut W,
+    kitty_id: u32,
+    placement_id: u32,
+    cols: u16,
+    rows: u16,
+    in_tmux: bool,
+) -> Result<()> {
+    if cols == 0 || rows == 0 {
+        return Ok(());
+    }
+    let apc =
+        format!("\x1b_Ga=p,U=1,i={kitty_id},p={placement_id},c={cols},r={rows},C=1,q=2\x1b\\");
+    write_apc(out, apc.as_bytes(), in_tmux)
+}
+
 /// Deletes a single placement (`placement_id`) of `kitty_id` without freeing the image data.
 pub fn write_delete_placement<W: Write>(
     out: &mut W,
@@ -114,9 +137,9 @@ pub fn write_delete_placement<W: Write>(
     write_apc(out, apc.as_bytes(), in_tmux)
 }
 
-/// Deletes an image (`kitty_id`) and all of its placements from terminal memory.
+/// Deletes an image (`kitty_id`) and all of its placements, freeing terminal memory (`d=I`).
 pub fn write_delete_image<W: Write>(out: &mut W, kitty_id: u32, in_tmux: bool) -> Result<()> {
-    let apc = format!("\x1b_Ga=d,d=i,i={kitty_id},q=2\x1b\\");
+    let apc = format!("\x1b_Ga=d,d=I,i={kitty_id},q=2\x1b\\");
     write_apc(out, apc.as_bytes(), in_tmux)
 }
 
@@ -175,6 +198,20 @@ mod tests {
         assert_eq!(
             String::from_utf8(tmux_place).unwrap(),
             "\x1bPtmux;\x1b\x1b7\x1b\x1b[4;15H\x1b\x1b_Ga=p,i=101,p=7,c=20,r=10,C=1,q=2\x1b\x1b\\\x1b\x1b8\x1b\\"
+        );
+
+        let mut virt = Vec::new();
+        write_virtual_placement(&mut virt, 0x040001, 7, 20, 10, true).unwrap();
+        assert_eq!(
+            String::from_utf8(virt).unwrap(),
+            "\x1bPtmux;\x1b\x1b_Ga=p,U=1,i=262145,p=7,c=20,r=10,C=1,q=2\x1b\x1b\\\x1b\\"
+        );
+
+        let mut del_img = Vec::new();
+        write_delete_image(&mut del_img, 101, false).unwrap();
+        assert_eq!(
+            String::from_utf8(del_img).unwrap(),
+            "\x1b_Ga=d,d=I,i=101,q=2\x1b\\"
         );
     }
 }

@@ -14,7 +14,18 @@ pub enum GraphicsProtocol {
 pub struct TerminalCapabilities {
     pub protocol: GraphicsProtocol,
     pub in_tmux: bool,
+    /// Whether the terminal supports Kitty Graphics Protocol Unicode Placeholders (`U=1` / `U+10EEEE`).
+    /// When enabled, images live inside the terminal's normal cell grid and never bleed across
+    /// tmux windows/panes or terminal tabs.
+    pub unicode_placeholders: bool,
     pub terminal_name: Option<String>,
+}
+
+fn supports_unicode_placeholders(terminal_name: Option<&str>) -> bool {
+    matches!(
+        terminal_name,
+        Some("kitty" | "ghostty" | "override" | "kitty-placeholders")
+    )
 }
 
 impl TerminalCapabilities {
@@ -23,9 +34,20 @@ impl TerminalCapabilities {
     }
 
     pub fn kitty(in_tmux: bool, terminal_name: Option<String>) -> Self {
+        let unicode_placeholders = supports_unicode_placeholders(terminal_name.as_deref());
         Self {
             protocol: GraphicsProtocol::Kitty,
             in_tmux,
+            unicode_placeholders,
+            terminal_name,
+        }
+    }
+
+    pub fn kitty_classic(in_tmux: bool, terminal_name: Option<String>) -> Self {
+        Self {
+            protocol: GraphicsProtocol::Kitty,
+            in_tmux,
+            unicode_placeholders: false,
             terminal_name,
         }
     }
@@ -142,12 +164,16 @@ where
     if let Some(override_val) = get("VEE_IMAGE_PROTOCOL") {
         let lower = override_val.trim().to_ascii_lowercase();
         return match lower.as_str() {
-            "kitty" | "1" | "true" | "on" => {
+            "kitty" | "kitty-placeholders" | "1" | "true" | "on" => {
                 TerminalCapabilities::kitty(in_tmux, Some("override".into()))
+            }
+            "kitty-classic" | "classic" => {
+                TerminalCapabilities::kitty_classic(in_tmux, Some("override-classic".into()))
             }
             _ => TerminalCapabilities {
                 protocol: GraphicsProtocol::None,
                 in_tmux,
+                unicode_placeholders: false,
                 terminal_name: Some("disabled".into()),
             },
         };
@@ -158,6 +184,7 @@ where
         return TerminalCapabilities {
             protocol: GraphicsProtocol::None,
             in_tmux: false,
+            unicode_placeholders: false,
             terminal_name: Some("zellij".into()),
         };
     }
@@ -167,6 +194,7 @@ where
         return TerminalCapabilities {
             protocol: GraphicsProtocol::None,
             in_tmux,
+            unicode_placeholders: false,
             terminal_name: Some("dumb".into()),
         };
     }
@@ -203,6 +231,7 @@ where
     TerminalCapabilities {
         protocol: GraphicsProtocol::None,
         in_tmux,
+        unicode_placeholders: false,
         terminal_name: fallback_name,
     }
 }
@@ -215,22 +244,22 @@ pub fn resolve_capabilities(
     // Respect explicit overrides and Zellij/dumb disables unconditionally.
     if matches!(
         env_caps.terminal_name.as_deref(),
-        Some("override" | "disabled" | "zellij" | "dumb")
+        Some("override" | "override-classic" | "disabled" | "zellij" | "dumb")
     ) {
         return env_caps;
     }
 
     match probe {
-        ProbeOutcome::Supported => TerminalCapabilities {
-            protocol: GraphicsProtocol::Kitty,
-            in_tmux: env_caps.in_tmux,
-            terminal_name: env_caps
+        ProbeOutcome::Supported => {
+            let terminal_name = env_caps
                 .terminal_name
-                .or_else(|| Some("kitty-compatible".into())),
-        },
+                .or_else(|| Some("kitty-compatible".into()));
+            TerminalCapabilities::kitty(env_caps.in_tmux, terminal_name)
+        }
         ProbeOutcome::Unsupported => TerminalCapabilities {
             protocol: GraphicsProtocol::None,
             in_tmux: env_caps.in_tmux,
+            unicode_placeholders: false,
             terminal_name: env_caps.terminal_name,
         },
         ProbeOutcome::Inconclusive => {
@@ -240,6 +269,7 @@ pub fn resolve_capabilities(
                 TerminalCapabilities {
                     protocol: GraphicsProtocol::None,
                     in_tmux: true,
+                    unicode_placeholders: false,
                     terminal_name: env_caps.terminal_name,
                 }
             } else {
@@ -387,7 +417,7 @@ pub fn detect_tmux_capabilities(
 ) -> TerminalCapabilities {
     if matches!(
         env_caps.terminal_name.as_deref(),
-        Some("override" | "disabled" | "zellij" | "dumb")
+        Some("override" | "override-classic" | "disabled" | "zellij" | "dumb")
     ) {
         return env_caps;
     }
@@ -413,6 +443,7 @@ pub fn detect_tmux_capabilities(
         TerminalCapabilities {
             protocol: GraphicsProtocol::None,
             in_tmux: true,
+            unicode_placeholders: false,
             terminal_name,
         }
     }
@@ -481,15 +512,23 @@ mod tests {
             ("GHOSTTY_RESOURCES_DIR", "/usr/share/ghostty"),
         ]));
         assert!(ghostty.supports_images());
+        assert!(ghostty.unicode_placeholders);
         assert!(!ghostty.in_tmux);
         assert_eq!(ghostty.terminal_name.as_deref(), Some("ghostty"));
 
         let kitty = detect_from_env(env_map(&[("KITTY_WINDOW_ID", "1")]));
         assert!(kitty.supports_images());
+        assert!(kitty.unicode_placeholders);
         assert_eq!(kitty.terminal_name.as_deref(), Some("kitty"));
+
+        let wezterm = detect_from_env(env_map(&[("TERM_PROGRAM", "WezTerm")]));
+        assert!(wezterm.supports_images());
+        assert!(!wezterm.unicode_placeholders);
+        assert_eq!(wezterm.terminal_name.as_deref(), Some("wezterm"));
 
         let foot = detect_from_env(env_map(&[("TERM", "foot")]));
         assert!(!foot.supports_images());
+        assert!(!foot.unicode_placeholders);
 
         let alacritty = detect_from_env(env_map(&[("TERM", "alacritty")]));
         assert!(!alacritty.supports_images());
@@ -508,6 +547,14 @@ mod tests {
             ("TERM", "dumb"),
         ]));
         assert!(forced_on.supports_images());
+        assert!(forced_on.unicode_placeholders);
+
+        let forced_classic = detect_from_env(env_map(&[
+            ("VEE_IMAGE_PROTOCOL", "kitty-classic"),
+            ("TERM", "xterm-ghostty"),
+        ]));
+        assert!(forced_classic.supports_images());
+        assert!(!forced_classic.unicode_placeholders);
     }
 
     #[test]
@@ -580,6 +627,7 @@ mod tests {
         let caps = detect_tmux_capabilities(env_caps.clone(), &info);
         assert!(caps.supports_images());
         assert!(caps.in_tmux);
+        assert!(caps.unicode_placeholders);
         assert_eq!(caps.terminal_name.as_deref(), Some("ghostty"));
 
         // When allow-passthrough is off, tmux images are disabled cleanly
