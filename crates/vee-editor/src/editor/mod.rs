@@ -1058,7 +1058,6 @@ impl Editor {
 
     /// Returns the currently active numeric count (if any) across pre-count, operator count,
     /// and mid-prefix count (`<C-w>3+`).
-    #[allow(dead_code)]
     pub(crate) fn active_count(&self) -> Option<usize> {
         let op_count = match self.pending {
             Pending::Operator { op_count, .. } => op_count,

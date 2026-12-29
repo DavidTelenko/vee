@@ -420,6 +420,7 @@ impl Editor {
             } else {
                 Vec::new()
             },
+            active_count: self.active_count(),
             relative_path,
             lsp_clients,
             hide_cmdline: self.config.hide_cmdline,

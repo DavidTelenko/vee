@@ -62,7 +62,7 @@ impl Default for LualineOptions {
             section_a: vec!["mode".to_string()],
             section_b: vec!["diagnostics".to_string()],
             section_c: vec!["filename".to_string()],
-            section_x: vec!["lsp_status".to_string()],
+            section_x: vec!["lsp_status".to_string(), "count".to_string()],
             section_y: vec!["diff".to_string()],
             section_z: vec!["location".to_string()],
         }
@@ -541,6 +541,38 @@ fn build_component(
             vec![Span {
                 text: format!(" [{} cursors] ", buf.cursors.len()),
                 style: base,
+            }]
+        }
+        "count" => {
+            let Some(n) = opts.active_count else {
+                return Vec::new();
+            };
+            let is_dark_bg = matches!(
+                base.bg,
+                Color::Reset
+                    | Color::Black
+                    | Color::Rgb {
+                        r: 0..=64,
+                        g: 0..=64,
+                        b: 0..=64
+                    }
+            );
+            let fg = if is_dark_bg {
+                theme.line_nr_active.fg
+            } else {
+                base.fg
+            };
+            vec![Span {
+                text: format!(" {n}× "),
+                style: Style {
+                    fg,
+                    bg: base.bg,
+                    bold: true,
+                    italic: false,
+                    underline: false,
+                    reverse: false,
+                    undercurl_color: None,
+                },
             }]
         }
         _ => Vec::new(),
@@ -1035,5 +1067,38 @@ mod tests {
         assert!(render_row(1, 4).contains(" 2:1:5 "));
         assert!(render_row(4, 0).contains(" 5:0:1 "));
         assert!(render_row(5, 2).contains(" 6:1:3 "));
+    }
+
+    #[test]
+    fn lualine_renders_active_count_indicator_only_when_set() {
+        let buf = Buffer::new(BufferId(5), BufferKind::File("main.rs".into()), "hello\n");
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.nerd_font = false;
+        opts.relative_path = Some("main.rs".into());
+
+        // Hidden when active_count is None
+        let mut s_none = Surface::new(80, 3);
+        render_lualine(&mut s_none, &buf, &theme, &opts, 0, 0, 1);
+        let row_none: String = (0..80)
+            .filter_map(|x| s_none.cell_at(x, 1).map(|c| c.ch))
+            .collect();
+        assert!(!row_none.contains('×'), "unexpected count in {row_none:?}");
+
+        // Visible and highlighted in bold accent color when active_count is Some(12)
+        opts.active_count = Some(12);
+        let mut s_some = Surface::new(80, 3);
+        render_lualine(&mut s_some, &buf, &theme, &opts, 0, 0, 1);
+        let row_some: String = (0..80)
+            .filter_map(|x| s_some.cell_at(x, 1).map(|c| c.ch))
+            .collect();
+        assert!(
+            row_some.contains(" 12× "),
+            "expected ' 12× ' count badge in {row_some:?}"
+        );
+        let idx = row_some.find("12×").unwrap() as u16;
+        let cell = s_some.cell_at(idx, 1).unwrap();
+        assert!(cell.style.bold);
+        assert_eq!(cell.style.fg, theme.line_nr_active.fg);
     }
 }

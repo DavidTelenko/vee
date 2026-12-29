@@ -107,6 +107,7 @@
 - [x] feat(editor): render live inline `:s` replacement previews directly inside highlighted buffer words (like Neovim `inccommand=nosplit`) with regex capture group backreference expansion (`\1`/`$1`), deletion preview (`:%s/pat//`), zero-width anchor preview, wrapping/scrolling support, and clean restoration on `<Esc>`.
 - [x] feat(editor): render Neovim-matching Nerd Font diagnostic devicons (`󰅚`, `󰀪`, `󰋽`, `󰌶`, with ASCII fallback when `nerd_font = false`) in the sign column via shared `vee_ui::diagnostic_sign_icon`.
 - [x] feat(editor): implement platform-level `<count><motion>` architecture via compiler-enforced `CountPolicy` (`Native`, `Repeat`, `PreserveForPending`, `Discard`) on every `KeyAction` and `FugitiveAction`, centralized count lifecycle & no-leak invariants in `run_key_action`, Vim post-prefix counts (`<C-w>3+`, `2<C-w>3+`) alongside pre-prefix counts (`3<C-w>+`, `3<A-o>`, `3<C-o>`, `3]d`, `3u`, `3<C-r>`, `3*`, `2<A-d>`, `3$`, `3"ap`, macro `Sequence`), and comprehensive E2E coverage.
+- [x] feat(editor): add live `<count>` visual indicator (`"count"` lualine component displaying bold `{n}×` across pre-count, operator count, and `<C-w>` post-prefix count, plus fallback statusline support) and enable it in `section_x` in bundled defaults and local config.
 
 ## LSP
 

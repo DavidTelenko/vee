@@ -1976,3 +1976,65 @@ async fn e2e_universal_count_motion_compound_window_jump_buffer_and_no_leak() {
         "5 + unbound key must clear count"
     );
 }
+
+#[tokio::test]
+async fn e2e_lualine_displays_pressed_count_indicator_live() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("count_ui.txt");
+    std::fs::write(&file, "one two three four five six seven\nline 2\nline 3\n").unwrap();
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.hide_cmdline = true;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    let status_row = |ed: &mut Editor| -> String {
+        let mut s = Surface::new(80, 8);
+        ed.render(&mut s);
+        let y = s.height - 1;
+        (0..s.width)
+            .map(|x| s.cell_at(x, y).map_or(' ', |c| c.ch))
+            .collect()
+    };
+
+    // Initially no count badge
+    assert!(!status_row(&mut ed).contains('×'));
+
+    // Typing `1`, `2` displays `12×` in lualine
+    send_keys(&mut ed, &[key('1'), key('2')]).await;
+    assert!(
+        status_row(&mut ed).contains(" 12× "),
+        "expected ' 12× ' in lualine, got {:?}",
+        status_row(&mut ed)
+    );
+
+    // Completing motion `j` clears indicator
+    send_keys(&mut ed, &[key('j')]).await;
+    assert!(!status_row(&mut ed).contains('×'));
+
+    // Operator + post-count: `2d` shows `2×`, then `3` shows `6×`, then `w` clears it
+    send_keys(&mut ed, &[key('g'), key('g'), key('2'), key('d')]).await;
+    assert!(status_row(&mut ed).contains(" 2× "));
+    send_keys(&mut ed, &[key('3')]).await;
+    assert!(status_row(&mut ed).contains(" 6× "));
+    send_keys(&mut ed, &[key('w')]).await;
+    assert!(!status_row(&mut ed).contains('×'));
+
+    // Mid-prefix `<C-w>5` displays `5×` and `<Esc>` clears it
+    send_keys(
+        &mut ed,
+        &[
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            key('5'),
+        ],
+    )
+    .await;
+    assert!(status_row(&mut ed).contains(" 5× "));
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    assert!(!status_row(&mut ed).contains('×'));
+}
