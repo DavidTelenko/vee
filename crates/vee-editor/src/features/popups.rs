@@ -496,19 +496,12 @@ impl Editor {
             if idx > 0 {
                 out.push('\n');
             }
-            let (icon, label, scope) = match d.severity {
-                DiagnosticSeverity::Error => {
-                    (if nerd { "󰅚" } else { "E" }, "ERROR", "diagnostic.error")
-                }
-                DiagnosticSeverity::Warning => {
-                    (if nerd { "󰀪" } else { "W" }, "WARN", "diagnostic.warning")
-                }
-                DiagnosticSeverity::Info => {
-                    (if nerd { "󰋽" } else { "I" }, "INFO", "diagnostic.info")
-                }
-                DiagnosticSeverity::Hint => {
-                    (if nerd { "󰌶" } else { "H" }, "HINT", "diagnostic.hint")
-                }
+            let icon = vee_ui::diagnostic_sign_icon(d.severity, nerd);
+            let (label, scope) = match d.severity {
+                DiagnosticSeverity::Error => ("ERROR", "diagnostic.error"),
+                DiagnosticSeverity::Warning => ("WARN", "diagnostic.warning"),
+                DiagnosticSeverity::Info => ("INFO", "diagnostic.info"),
+                DiagnosticSeverity::Hint => ("HINT", "diagnostic.hint"),
             };
 
             let hdr_start = out.len();

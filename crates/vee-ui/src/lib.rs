@@ -4,7 +4,10 @@ pub mod surface;
 pub mod theme;
 pub mod viewport;
 
-pub use icons::{DEFAULT_FILE_ICON, DIR_COLOR, DIRECTORY_ICON, DevIcon, GIT_ICON, SYMLINK_ICON};
+pub use icons::{
+    DEFAULT_FILE_ICON, DIR_COLOR, DIRECTORY_ICON, DevIcon, GIT_ICON, SYMLINK_ICON,
+    diagnostic_sign_icon,
+};
 pub use lualine::LualineOptions;
 pub use surface::{
     BorderStyle, Cell, ImagePlaceholderCell, KITTY_DIACRITICS, KITTY_PLACEHOLDER_CHAR, Surface,

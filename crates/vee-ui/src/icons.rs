@@ -1,4 +1,5 @@
 use crossterm::style::Color;
+use vee_core::DiagnosticSeverity;
 
 #[path = "icons_data.rs"]
 mod data;
@@ -38,6 +39,24 @@ pub const SYMLINK_ICON: DevIcon = icon('\u{f481}', 0x8e, 0xc0, 0x7c); // 
 
 /// Git icon used for Fugitive buffers and git config files (`nf-dev-git`, U+E702).
 pub const GIT_ICON: DevIcon = icon('\u{e702}', 0xf5, 0x4d, 0x27); // 
+
+/// Diagnostic sign-column & popup icon matching Neovim's `vim.diagnostic.config` signs:
+/// - Error: `󰅚` (`U+F015A`) / `E`
+/// - Warning: `󰀪` (`U+F002A`) / `W`
+/// - Info: `󰋽` (`U+F02FD`) / `I`
+/// - Hint: `󰌶` (`U+F0336`) / `H`
+pub const fn diagnostic_sign_icon(severity: DiagnosticSeverity, nerd_font: bool) -> char {
+    match (severity, nerd_font) {
+        (DiagnosticSeverity::Error, true) => '\u{f015a}', // 󰅚
+        (DiagnosticSeverity::Warning, true) => '\u{f002a}', // 󰀪
+        (DiagnosticSeverity::Info, true) => '\u{f02fd}',  // 󰋽
+        (DiagnosticSeverity::Hint, true) => '\u{f0336}',  // 󰌶
+        (DiagnosticSeverity::Error, false) => 'E',
+        (DiagnosticSeverity::Warning, false) => 'W',
+        (DiagnosticSeverity::Info, false) => 'I',
+        (DiagnosticSeverity::Hint, false) => 'H',
+    }
+}
 
 #[inline]
 fn lookup_icon(table: &[(&str, DevIcon)], key: &str) -> Option<DevIcon> {

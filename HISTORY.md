@@ -105,6 +105,7 @@
 - [x] feat(editor): preserve visual selection highlighting while in Ex command mode whenever the command line uses visual-mark ranges (`'<,'>`, `'<+1,'>-1`, `'<`, etc.), keeping exact charwise/linewise/block/multicursor selection highlights alongside live substitute match previews, clearing cleanly when the range is removed or Ex mode exits, and supporting history recall after buffer edits via linewise fallback.
 - [x] feat(editor): support Vim visual search motions (`/`, `?`, `n`, `N`) in Visual (`v`), Visual-Line (`V`), and Visual-Block (`<C-v>`) modes, preserving live visual selection highlighting while typing, extending/adjusting the selection head on `<Enter>`/`n`/`N` while staying in the active visual mode (with counts and fold auto-unfolding), and restoring the original visual selection and folds on `<Esc>` or empty `<BS>`.
 - [x] feat(editor): render live inline `:s` replacement previews directly inside highlighted buffer words (like Neovim `inccommand=nosplit`) with regex capture group backreference expansion (`\1`/`$1`), deletion preview (`:%s/pat//`), zero-width anchor preview, wrapping/scrolling support, and clean restoration on `<Esc>`.
+- [x] feat(editor): render Neovim-matching Nerd Font diagnostic devicons (`󰅚`, `󰀪`, `󰋽`, `󰌶`, with ASCII fallback when `nerd_font = false`) in the sign column via shared `vee_ui::diagnostic_sign_icon`.
 
 ## LSP
 

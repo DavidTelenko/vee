@@ -1123,11 +1123,12 @@ pub fn render_buffer_in_rect(
                 None
             };
             if let Some(diag) = diag {
-                let (ch, st) = match diag.severity {
-                    DiagnosticSeverity::Error => ('E', theme.diag_error),
-                    DiagnosticSeverity::Warning => ('W', theme.diag_warn),
-                    DiagnosticSeverity::Info => ('I', theme.diag_info),
-                    DiagnosticSeverity::Hint => ('H', theme.diag_hint),
+                let ch = icons::diagnostic_sign_icon(diag.severity, opts.nerd_font);
+                let st = match diag.severity {
+                    DiagnosticSeverity::Error => theme.diag_error,
+                    DiagnosticSeverity::Warning => theme.diag_warn,
+                    DiagnosticSeverity::Info => theme.diag_info,
+                    DiagnosticSeverity::Hint => theme.diag_hint,
                 };
                 surface.set(ox, y, ch, st);
             } else if let Some(info) = &oil_info
@@ -4881,8 +4882,8 @@ mod tests {
 
         render_buffer(&mut surface, &buf, &theme, &opts);
 
-        // Line 0: 'E' at col 0, empty padding at col 1, code 'l' at col 2
-        assert_eq!(surface.cell_at(0, 0).unwrap().ch, 'E');
+        // Line 0: Nerd Font error icon at col 0, empty padding at col 1, code 'l' at col 2
+        assert_eq!(surface.cell_at(0, 0).unwrap().ch, '\u{f015a}');
         assert_eq!(surface.cell_at(0, 0).unwrap().style.fg, theme.diag_error.fg);
         assert_eq!(surface.cell_at(1, 0).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(2, 0).unwrap().ch, 'l');
@@ -4897,6 +4898,62 @@ mod tests {
         assert_eq!(surface.cell_at(0, 2).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(1, 2).unwrap().ch, ' ');
         assert_eq!(surface.cell_at(2, 2).unwrap().ch, 'l');
+    }
+
+    #[test]
+    fn signcolumn_renders_diagnostic_devicons_and_ascii_fallback() {
+        use vee_core::{Buffer, BufferId, BufferKind, Diagnostic, DiagnosticSeverity};
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::File("diag.rs".into()),
+            "l0\nl1\nl2\nl3\n",
+        );
+        for (line, severity) in [
+            (0, DiagnosticSeverity::Error),
+            (1, DiagnosticSeverity::Warning),
+            (2, DiagnosticSeverity::Info),
+            (3, DiagnosticSeverity::Hint),
+        ] {
+            buf.diagnostics.push(Diagnostic {
+                line,
+                col: 0,
+                end_line: line,
+                end_col: 2,
+                severity,
+                message: "msg".into(),
+                source: None,
+                code: None,
+            });
+        }
+
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.show_line_numbers = false;
+        opts.show_signcolumn = true;
+        opts.nerd_font = true;
+
+        let mut surface = Surface::new(24, 8);
+        render_buffer(&mut surface, &buf, &theme, &opts);
+        assert_eq!(surface.cell_at(0, 0).unwrap().ch, '\u{f015a}'); // Error 󰅚
+        assert_eq!(surface.cell_at(0, 0).unwrap().style.fg, theme.diag_error.fg);
+        assert_eq!(surface.cell_at(0, 1).unwrap().ch, '\u{f002a}'); // Warning 󰀪
+        assert_eq!(surface.cell_at(0, 1).unwrap().style.fg, theme.diag_warn.fg);
+        assert_eq!(surface.cell_at(0, 2).unwrap().ch, '\u{f02fd}'); // Info 󰋽
+        assert_eq!(surface.cell_at(0, 2).unwrap().style.fg, theme.diag_info.fg);
+        assert_eq!(surface.cell_at(0, 3).unwrap().ch, '\u{f0336}'); // Hint 󰌶
+        assert_eq!(surface.cell_at(0, 3).unwrap().style.fg, theme.diag_hint.fg);
+        for row in 0..4 {
+            assert_eq!(surface.cell_at(1, row).unwrap().ch, ' ');
+        }
+
+        // ASCII fallback when nerd_font = false
+        opts.nerd_font = false;
+        let mut ascii_surface = Surface::new(24, 8);
+        render_buffer(&mut ascii_surface, &buf, &theme, &opts);
+        assert_eq!(ascii_surface.cell_at(0, 0).unwrap().ch, 'E');
+        assert_eq!(ascii_surface.cell_at(0, 1).unwrap().ch, 'W');
+        assert_eq!(ascii_surface.cell_at(0, 2).unwrap().ch, 'I');
+        assert_eq!(ascii_surface.cell_at(0, 3).unwrap().ch, 'H');
     }
 
     #[test]

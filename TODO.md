@@ -36,7 +36,6 @@
 
 ### Editor
 
-- [!] feat(editor): for the sign column use prettier devicons for errors, warnings, infos and so on (please check out the nvim config).
 - [ ] feat(editor): markdown code blocks should be treated properly on the system level each code block is it's own context with folds, motions, lsp, formatter. This feature should be implemented with caution and not focus only on markdown there's a lot of situations where we can write language in language, so the recursion limit should be set to reasonable amount (for now 2 levels of nesting is definitely enough). Ensure something like `=` action or `vaf` works correctly within code blocks. Ensure folding `za` works in codeblocks as well.
 - [!] feat(editor): ensure the `<count><motion>` works for every motion (currently does not work with compound motions `^w+`/`alt+o`). This should not just be "go through every motion and fix it" it should be deliberate architectural review and platform level feature + test, this is how vim works in it's core.
 - [!] feat(editor): Add a visual indicator to pressed `<count>` in lualine.
