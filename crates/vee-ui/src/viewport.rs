@@ -1066,22 +1066,25 @@ pub fn render_buffer_in_rect(
             };
 
         let text_w = w.saturating_sub(gutter_w) as usize;
-        let wrap_breaks = if wrap && text_w > 0 {
+        let wrap_layout = if wrap && text_w > 0 {
             if line_previews.is_empty() {
-                vee_core::motion::wrap_line_row_starts(line_slice, text_w)
+                vee_core::motion::LineWrapLayout::for_line(line_slice, text_w)
             } else {
                 let previewed =
                     build_previewed_line_text(line_slice, line_start_char, line_previews);
-                vee_core::motion::wrap_line_row_starts(
+                vee_core::motion::LineWrapLayout::for_line(
                     vee_core::RopeSlice::from(previewed.as_str()),
                     text_w,
                 )
             }
         } else {
-            Vec::new()
+            vee_core::motion::LineWrapLayout::WordBreaks {
+                vis_len: line_visible_len,
+                breaks: Vec::new(),
+            }
         };
         let skip_rows = if wrap && line_idx == buf.scroll_line && buf.scroll_sub_row > 0 {
-            buf.scroll_sub_row.min(wrap_breaks.len() + 1)
+            buf.scroll_sub_row.min(wrap_layout.row_count())
         } else {
             0
         };
@@ -1255,29 +1258,41 @@ pub fn render_buffer_in_rect(
             }
         }
 
-        let skip_visible_col = if skip_rows == 0 {
-            0
-        } else if skip_rows <= wrap_breaks.len() {
-            wrap_breaks[skip_rows - 1]
-        } else {
-            usize::MAX
-        };
-        let start_char_in_line = if !line_previews.is_empty() || skip_rows == 0 {
-            0
-        } else if skip_rows <= wrap_breaks.len() {
-            wrap_breaks[skip_rows - 1]
-        } else {
-            line_visible_len
-        };
-        let mut x = gutter_w;
-        let mut byte_offset = line_start_byte + line_slice.char_to_byte(start_char_in_line);
-        let mut char_offset = start_char_in_line;
-        let mut visible_col = start_char_in_line;
         let conceal_chars = oil_info
             .as_ref()
             .map(|info| info.id_prefix_bytes)
             .or_else(|| qf_line_prefix.map(|(_, bytes)| bytes))
             .unwrap_or(0);
+        let skip_visible_col = if skip_rows == 0 {
+            0
+        } else if skip_rows <= wrap_layout.continuation_count() {
+            wrap_layout.row_start(skip_rows)
+        } else {
+            usize::MAX
+        };
+        let start_char_in_line = if !line_previews.is_empty() {
+            0
+        } else if wrap {
+            if skip_rows == 0 {
+                0
+            } else if skip_rows <= wrap_layout.continuation_count() {
+                wrap_layout.row_start(skip_rows)
+            } else {
+                line_visible_len
+            }
+        } else if conceal_chars == 0 && buf.scroll_col > 0 {
+            buf.scroll_col.min(line_visible_len)
+        } else {
+            0
+        };
+        let mut x = gutter_w;
+        let mut byte_offset = line_start_byte + line_slice.char_to_byte(start_char_in_line);
+        let mut char_offset = start_char_in_line;
+        let mut visible_col = start_char_in_line;
+        // Jump highlight sweep pointer in O(log H) to the first span overlapping `byte_offset`.
+        if span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
+            span_idx += highlights[span_idx..].partition_point(|s| s.end_byte <= byte_offset);
+        }
         // Defensive fallback: if a cursor sits inside a concealed oil ID prefix,
         // snap its visual indicator onto the first visible cell of the line.
         let mut concealed_cursor_is_primary: Option<bool> = None;
@@ -1292,29 +1307,30 @@ pub fn render_buffer_in_rect(
 
         let mut line_clipped_bottom = false;
         let show_invis = opts.list_chars.enabled && !is_oil && !is_qf;
-        let (line_raw_indent, line_is_blank, line_effective_indent) = if show_indent_guides {
-            let (raw, is_blank) = line_leading_indent(buf, line_idx);
-            let bridged = if is_blank {
-                let prev_i = prev_nonblank_indent(buf, line_idx, 64).map_or(0, |(_, i)| i);
-                let next_i =
-                    next_nonblank_indent(buf, line_idx, render_lines, 64).map_or(0, |(_, i)| i);
-                let mut ind = prev_i.min(next_i);
-                if prev_i != next_i && ind > 0 {
-                    ind += indent_sw;
+        let (line_raw_indent, line_is_blank, line_effective_indent) =
+            if show_indent_guides && start_char_in_line == 0 {
+                let (raw, is_blank) = line_leading_indent(buf, line_idx);
+                let bridged = if is_blank {
+                    let prev_i = prev_nonblank_indent(buf, line_idx, 64).map_or(0, |(_, i)| i);
+                    let next_i =
+                        next_nonblank_indent(buf, line_idx, render_lines, 64).map_or(0, |(_, i)| i);
+                    let mut ind = prev_i.min(next_i);
+                    if prev_i != next_i && ind > 0 {
+                        ind += indent_sw;
+                    }
+                    ind
+                } else {
+                    raw
+                };
+                if Some(bridged) != ig_current_indent {
+                    ig_parent_indent = ig_current_indent.unwrap_or(bridged);
+                    ig_current_indent = Some(bridged);
                 }
-                ind
+                let eff = bridged.min(ig_parent_indent + indent_sw);
+                (raw, is_blank, eff)
             } else {
-                raw
+                (0, false, 0)
             };
-            if Some(bridged) != ig_current_indent {
-                ig_parent_indent = ig_current_indent.unwrap_or(bridged);
-                ig_current_indent = Some(bridged);
-            }
-            let eff = bridged.min(ig_parent_indent + indent_sw);
-            (raw, is_blank, eff)
-        } else {
-            (0, false, 0)
-        };
         let line_scope_col: Option<usize> = active_scope.and_then(|sc| {
             if line_idx >= sc.from
                 && line_idx <= sc.to
@@ -1326,7 +1342,14 @@ pub fn render_buffer_in_rect(
             }
         });
         let hop_dimmed = is_focused && !opts.hop_hints.is_empty() && opts.hop_dim_unmatched;
-        let trail_start_char = if show_invis {
+        let max_visible_end_char = if wrap {
+            start_char_in_line.saturating_add(text_w.saturating_mul(text_height))
+        } else {
+            start_char_in_line.saturating_add(text_w)
+        };
+        let trail_start_char = if show_invis
+            && (!wrap_layout.is_virtual() || max_visible_end_char >= line_visible_len)
+        {
             let mut end = line_slice.len_chars();
             while end > 0 && matches!(line_slice.char(end - 1), '\n' | '\r') {
                 end -= 1;
@@ -1359,9 +1382,8 @@ pub fn render_buffer_in_rect(
                     *visible_col += 1;
                     continue;
                 }
-                let at_word_break = wrap
-                    && *next_wrap_idx < wrap_breaks.len()
-                    && *visible_col == wrap_breaks[*next_wrap_idx];
+                let at_word_break =
+                    wrap && wrap_layout.break_at(*next_wrap_idx) == Some(*visible_col);
                 if at_word_break {
                     *next_wrap_idx += 1;
                     *screen_row += 1;
@@ -1478,9 +1500,7 @@ pub fn render_buffer_in_rect(
                 visible_col += 1;
                 continue;
             }
-            let at_word_break = wrap
-                && next_wrap_idx < wrap_breaks.len()
-                && visible_col == wrap_breaks[next_wrap_idx];
+            let at_word_break = wrap && wrap_layout.break_at(next_wrap_idx) == Some(visible_col);
             if at_word_break {
                 next_wrap_idx += 1;
                 screen_row += 1;
@@ -1490,6 +1510,9 @@ pub fn render_buffer_in_rect(
                 }
                 y = oy + screen_row as u16;
                 x = gutter_w;
+            }
+            if !wrap && x >= w {
+                break;
             }
             let in_view = if wrap {
                 x < w
@@ -5937,5 +5960,49 @@ mod tests {
             .map(|x| s_unfocused.cell_at(x, 0).map_or(' ', |c| c.ch))
             .collect();
         assert_eq!(row_unf, "let foo = foo + 1;");
+    }
+
+    #[test]
+    fn giant_single_line_renders_virtual_wrapped_and_unwrapped_windows() {
+        let theme = Theme::gruvbox();
+        let mut text = String::with_capacity(20_000);
+        for i in 0..2_000 {
+            text.push_str(&format!("{i:09} "));
+        }
+        let mut buf = Buffer::new(
+            vee_core::BufferId(1),
+            BufferKind::Scratch("huge.json".into()),
+            &text,
+        );
+        // 1. Virtual wrapped window starting at virtual row 100 (char offset 100 * 40 = 4000)
+        buf.scroll_line = 0;
+        buf.scroll_sub_row = 100;
+        let mut opts = ViewportOptions::default();
+        opts.show_signcolumn = false;
+        opts.show_line_numbers = false;
+        opts.list_chars.enabled = false;
+        opts.wrap = true;
+
+        let mut s_wrap = Surface::new(40, 6);
+        render_buffer(&mut s_wrap, &buf, &theme, &opts);
+        let row0: String = (0..40)
+            .map(|x| s_wrap.cell_at(x, 0).map_or(' ', |c| c.ch))
+            .collect();
+        assert_eq!(row0, &text[4000..4040]);
+        let row1: String = (0..40)
+            .map(|x| s_wrap.cell_at(x, 1).map_or(' ', |c| c.ch))
+            .collect();
+        assert_eq!(row1, &text[4040..4080]);
+
+        // 2. Unwrapped horizontal scroll window starting at col 5000
+        opts.wrap = false;
+        buf.scroll_sub_row = 0;
+        buf.scroll_col = 5000;
+        let mut s_nowrap = Surface::new(40, 6);
+        render_buffer(&mut s_nowrap, &buf, &theme, &opts);
+        let row_nw: String = (0..40)
+            .map(|x| s_nowrap.cell_at(x, 0).map_or(' ', |c| c.ch))
+            .collect();
+        assert_eq!(row_nw, &text[5000..5040]);
     }
 }

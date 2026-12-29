@@ -88,8 +88,8 @@ impl Editor {
         };
         if let Some(w) = wrap_w {
             let line_slice = buf.rope.line(line);
-            let breaks = motion::wrap_line_row_starts(line_slice, w);
-            let sub = motion::wrapped_cursor_row(line_slice, col, &breaks, w);
+            let layout = motion::LineWrapLayout::for_line(line_slice, w);
+            let sub = layout.row_for_col(line_slice, col, w, true);
             let (sl, ssub) =
                 motion::step_visual_back_folded(&buf.rope, line, sub, back, w, &buf.folded_ranges);
             buf.scroll_line = sl;

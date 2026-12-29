@@ -77,6 +77,51 @@ fn bench_viewport_render(c: &mut Criterion) {
         });
     });
 
+    // 1 MiB single-line minified file: virtual wrapped & unwrapped viewport renders mid-line
+    let giant_line = "pub fn compute(x:usize)->usize{x+1};".repeat(30_000);
+    let mut giant_buf = Buffer::new(
+        BufferId(2),
+        BufferKind::Scratch("minified.rs".into()),
+        &giant_line,
+    );
+    giant_buf.scroll_line = 0;
+    giant_buf.scroll_sub_row = 4_000;
+    let wrap_opts = ViewportOptions {
+        wrap: true,
+        ..Default::default()
+    };
+
+    group.bench_function("render_120x40_wrapped_mid_1mb_oneliner", |b| {
+        let mut surface = Surface::new(120, 40);
+        let mut out = Vec::with_capacity(64 * 1024);
+        b.iter(|| {
+            surface.clear(theme.normal);
+            let pos = render_buffer(&mut surface, &giant_buf, &theme, &wrap_opts);
+            out.clear();
+            surface.flush(&mut out).unwrap();
+            black_box((pos, out.len()))
+        });
+    });
+
+    giant_buf.scroll_sub_row = 0;
+    giant_buf.scroll_col = 500_000;
+    let nowrap_opts = ViewportOptions {
+        wrap: false,
+        ..Default::default()
+    };
+
+    group.bench_function("render_120x40_nowrap_mid_1mb_oneliner", |b| {
+        let mut surface = Surface::new(120, 40);
+        let mut out = Vec::with_capacity(64 * 1024);
+        b.iter(|| {
+            surface.clear(theme.normal);
+            let pos = render_buffer(&mut surface, &giant_buf, &theme, &nowrap_opts);
+            out.clear();
+            surface.flush(&mut out).unwrap();
+            black_box((pos, out.len()))
+        });
+    });
+
     group.finish();
 }
 

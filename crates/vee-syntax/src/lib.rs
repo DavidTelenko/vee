@@ -728,15 +728,24 @@ fn eval_general_predicates(query: &Query, mat: &QueryMatch<'_, '_>, rope: &Rope)
             "any-of?" | "not-any-of?" => {
                 let s = node.start_byte().min(rope.len_bytes());
                 let e = node.end_byte().min(rope.len_bytes());
-                let slice = rope.byte_slice(s..e);
-                let text: Cow<'_, str> = match slice.as_str() {
-                    Some(st) => Cow::Borrowed(st),
-                    None => Cow::Owned(slice.to_string()),
-                };
-                let found = args[1..].iter().any(|a| match a {
-                    QueryPredicateArg::String(val) => val.as_ref() == text.as_ref(),
+                let node_len = e.saturating_sub(s);
+                let any_len_matches = args[1..].iter().any(|a| match a {
+                    QueryPredicateArg::String(val) => val.len() == node_len,
                     _ => false,
                 });
+                let found = if !any_len_matches {
+                    false
+                } else {
+                    let slice = rope.byte_slice(s..e);
+                    let text: Cow<'_, str> = match slice.as_str() {
+                        Some(st) => Cow::Borrowed(st),
+                        None => Cow::Owned(slice.to_string()),
+                    };
+                    args[1..].iter().any(|a| match a {
+                        QueryPredicateArg::String(val) => val.as_ref() == text.as_ref(),
+                        _ => false,
+                    })
+                };
                 if (op == "any-of?" && !found) || (op == "not-any-of?" && found) {
                     return false;
                 }
@@ -1348,11 +1357,123 @@ fn query_offset_for_capture(
     None
 }
 
+/// Single-line byte threshold above which Tree-sitter switches to windowed virtual-buffer
+/// parsing/highlighting (parsing only the visible byte window instead of maintaining a
+/// multi-megabyte single-line AST that stalls full/incremental parses and error recovery).
+pub const GIANT_LINE_SYNTAX_THRESHOLD: usize = 64 * 1024;
+const MAX_WINDOWED_PARSE_BYTES: usize = 16 * 1024;
+const WINDOWED_PARSE_PAD_BYTES: usize = 1024;
+
+/// Fast O(1) heuristic detecting buffers with a giant single line (> 64 KiB).
+pub fn rope_has_giant_line(rope: &Rope) -> bool {
+    let total_bytes = rope.len_bytes();
+    if total_bytes <= GIANT_LINE_SYNTAX_THRESHOLD {
+        return false;
+    }
+    let lines = rope.len_lines();
+    if lines == 0 {
+        return false;
+    }
+    if lines <= 16 {
+        return (0..lines).any(|l| rope.line(l).len_bytes() > GIANT_LINE_SYNTAX_THRESHOLD);
+    }
+    if total_bytes / lines > 4_096 {
+        return true;
+    }
+    rope.line(0).len_bytes() > GIANT_LINE_SYNTAX_THRESHOLD
+        || rope.line(lines - 1).len_bytes() > GIANT_LINE_SYNTAX_THRESHOLD
+}
+
+/// Finds a clean JSON value/member boundary inside left-padding bytes `pad` so windowed
+/// parsing starts cleanly at `{`, `[`, or immediately after `,`.
+fn find_json_window_start(pad: &[u8]) -> Option<usize> {
+    // Prefer `,{` or `,[` (start of an object/array element inside a list), skipping whitespace.
+    for i in 0..pad.len() {
+        if pad[i] == b',' {
+            let mut j = i + 1;
+            while j < pad.len() && pad[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < pad.len() && matches!(pad[j], b'{' | b'[') {
+                return Some(j);
+            }
+        }
+    }
+    // Otherwise start immediately after the first `,` (e.g. `"key":val` inside a giant object).
+    for i in 0..pad.len() {
+        if pad[i] == b',' && i + 1 < pad.len() {
+            let mut j = i + 1;
+            while j < pad.len() && pad[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < pad.len() {
+                return Some(j);
+            }
+        }
+    }
+    pad.iter().position(|&b| b == b'{' || b == b'[')
+}
+
+/// Finds a clean JSON value/member end inside right-padding bytes `pad` so windowed
+/// parsing ends cleanly at `}`, `]`, or before `,` (avoiding unclosed trailing strings/objects).
+fn find_json_window_end(pad: &[u8]) -> Option<usize> {
+    for i in (0..pad.len()).rev() {
+        if matches!(pad[i], b'}' | b']') {
+            return Some(i + 1);
+        }
+    }
+    pad.iter().rposition(|&b| b == b',')
+}
+
+/// Chooses synthetic `[`...`]` vs `{`...`}` wrapper for a mid-file JSON window slice.
+fn json_synthetic_wrapper(slice: &str) -> (char, char) {
+    let trimmed = slice.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let after = rest[i + 1..].trim_start();
+                if after.starts_with(':') {
+                    return ('{', '}');
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    ('[', ']')
+}
+
+/// Finds a clean statement/tag/block boundary inside left-padding bytes `pad` for general
+/// minified code (JS, TS, Rust, CSS, HTML, etc.).
+fn find_code_window_start(pad: &[u8]) -> Option<usize> {
+    for i in 0..pad.len() {
+        if matches!(pad[i], b';' | b'\n') && i + 1 < pad.len() {
+            return Some(i + 1);
+        }
+    }
+    if let Some(i) = pad.iter().position(|&b| b == b'<') {
+        return Some(i);
+    }
+    for i in 0..pad.len() {
+        if pad[i] == b'}' && i + 1 < pad.len() {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
 /// Per-buffer incremental Tree-sitter syntax state.
 pub struct SyntaxState {
     pub lang: String,
     parser: Parser,
     tree: Option<Tree>,
+    windowed_mode: bool,
     query_cursor: QueryCursor,
     inj_parser: Parser,
     inj_cursor: QueryCursor,
@@ -1369,19 +1490,32 @@ impl SyntaxState {
             lang: lang.to_string(),
             parser,
             tree: None,
+            windowed_mode: false,
             query_cursor: QueryCursor::new(),
             inj_parser: Parser::new(),
             inj_cursor: QueryCursor::new(),
         })
     }
 
-    /// Zero-copy full parse (initial load).
+    /// Zero-copy full parse (initial load). Giant single-line buffers switch to O(viewport)
+    /// windowed highlighting instead of building a multi-megabyte single-line AST.
     pub fn parse_full(&mut self, rope: &Rope) {
+        if rope_has_giant_line(rope) {
+            self.windowed_mode = true;
+            self.tree = None;
+            return;
+        }
+        self.windowed_mode = false;
         self.tree = parse_rope(&mut self.parser, rope, None);
     }
 
     /// Zero-copy incremental re-parse driven by `vee_core::ByteEdit`s from a `Transaction`.
     pub fn apply_edits(&mut self, rope: &Rope, edits: &[ByteEdit]) {
+        if self.windowed_mode || rope_has_giant_line(rope) {
+            self.windowed_mode = true;
+            self.tree = None;
+            return;
+        }
         if let Some(tree) = &mut self.tree {
             for e in edits {
                 let input_edit = InputEdit {
@@ -1401,6 +1535,11 @@ impl SyntaxState {
     /// Returns `true` if a Tree-sitter syntax tree is currently parsed.
     pub fn has_tree(&self) -> bool {
         self.tree.is_some()
+    }
+
+    /// Returns `true` if this buffer uses windowed virtual-buffer highlighting for giant lines.
+    pub fn is_windowed(&self) -> bool {
+        self.windowed_mode
     }
 
     /// Returns `true` if `byte_pos` sits inside a Tree-sitter string or comment node.
@@ -1673,6 +1812,9 @@ impl SyntaxState {
         registry: &SyntaxRegistry,
         byte_range: Range<usize>,
     ) -> Vec<HighlightSpan> {
+        if self.windowed_mode && self.tree.is_none() {
+            return self.highlights_in_window(rope, registry, byte_range);
+        }
         let Some(tree) = &self.tree else {
             return Vec::new();
         };
@@ -1698,8 +1840,8 @@ impl SyntaxState {
                 continue;
             }
             let node = cap.node;
-            let s = node.start_byte();
-            let e = node.end_byte();
+            let s = node.start_byte().max(byte_range.start);
+            let e = node.end_byte().min(byte_range.end);
             if s < e {
                 raw.push((s, e, order, name));
                 order += 1;
@@ -1811,6 +1953,127 @@ impl SyntaxState {
             }
         }
 
+        resolve_overlapping_spans(raw)
+    }
+
+    /// Parses and highlights only a small padded byte slice around `byte_range` (at most 16 KiB),
+    /// treating a giant single line's visible viewport as an independent virtual mini-buffer.
+    fn highlights_in_window(
+        &mut self,
+        rope: &Rope,
+        registry: &SyntaxRegistry,
+        byte_range: Range<usize>,
+    ) -> Vec<HighlightSpan> {
+        let total_bytes = rope.len_bytes();
+        let req_start = byte_range.start.min(total_bytes);
+        let req_end = byte_range.end.min(total_bytes);
+        if req_start >= req_end {
+            return Vec::new();
+        }
+        let Some(grammar) = registry.get(&self.lang) else {
+            return Vec::new();
+        };
+
+        let raw_win_start = req_start.saturating_sub(WINDOWED_PARSE_PAD_BYTES);
+        let raw_win_end = req_end
+            .saturating_add(WINDOWED_PARSE_PAD_BYTES)
+            .min(total_bytes)
+            .min(raw_win_start.saturating_add(MAX_WINDOWED_PARSE_BYTES));
+        let mut win_start = rope.char_to_byte(rope.byte_to_char(raw_win_start));
+        let win_end = rope.char_to_byte(rope.byte_to_char(raw_win_end));
+        if win_start >= win_end {
+            return Vec::new();
+        }
+
+        let mut window_text = rope.byte_slice(win_start..win_end).to_string();
+        let pad_len = req_start.saturating_sub(win_start).min(window_text.len());
+        let is_json = matches!(self.lang.as_str(), "json" | "jsonc");
+
+        // Snap `win_start` forward within the left padding zone to a clean token/statement
+        // boundary so Tree-sitter does not start mid-string or mid-identifier.
+        if win_start > 0 && pad_len > 0 {
+            let pad = &window_text.as_bytes()[..pad_len];
+            let snap_offset = if is_json {
+                find_json_window_start(pad)
+            } else {
+                find_code_window_start(pad)
+            };
+            if let Some(off) = snap_offset
+                && off > 0
+                && off < window_text.len()
+                && window_text.is_char_boundary(off)
+            {
+                window_text.drain(..off);
+                win_start += off;
+            }
+        }
+
+        // Also snap `win_end` backward inside the right padding zone for JSON so the synthetic
+        // closing delimiter doesn't land inside a truncated trailing string or object.
+        if is_json && win_end < total_bytes {
+            let right_pad_start = req_end.saturating_sub(win_start).min(window_text.len());
+            if right_pad_start < window_text.len() {
+                let rpad = &window_text.as_bytes()[right_pad_start..];
+                if let Some(rel_end_off) = find_json_window_end(rpad) {
+                    let new_len = right_pad_start + rel_end_off;
+                    if new_len <= window_text.len() && window_text.is_char_boundary(new_len) {
+                        window_text.truncate(new_len);
+                    }
+                }
+            }
+        }
+
+        let slice_len = window_text.len();
+        let (parse_buf, prefix_len): (Cow<'_, str>, usize) = if is_json && win_start > 0 {
+            let (open, close) = json_synthetic_wrapper(&window_text);
+            let mut wrapped = String::with_capacity(slice_len + 2);
+            wrapped.push(open);
+            wrapped.push_str(&window_text);
+            wrapped.push(close);
+            (Cow::Owned(wrapped), 1)
+        } else {
+            (Cow::Borrowed(window_text.as_str()), 0)
+        };
+
+        let bytes = parse_buf.as_bytes();
+        let Some(win_tree) = self.parser.parse(bytes, None) else {
+            return Vec::new();
+        };
+
+        let rel_start = prefix_len + req_start.saturating_sub(win_start).min(slice_len);
+        let rel_end = prefix_len + req_end.saturating_sub(win_start).min(slice_len);
+        if rel_start >= rel_end {
+            return Vec::new();
+        }
+
+        self.query_cursor.set_byte_range(rel_start..rel_end);
+        let mut raw: Vec<(usize, usize, usize, &'static str)> = Vec::new();
+        let mut order = 0usize;
+        let mut captures =
+            self.query_cursor
+                .captures(&grammar.highlights_query, win_tree.root_node(), bytes);
+        while let Some((mat, cap_idx)) = captures.next() {
+            if !eval_general_predicates_bytes(&grammar.highlights_query, mat, bytes) {
+                continue;
+            }
+            let cap = mat.captures[*cap_idx];
+            let name = grammar.capture_names_static[cap.index as usize];
+            if name.is_empty() {
+                continue;
+            }
+            let node = cap.node;
+            let ns = node.start_byte();
+            let ne = node.end_byte();
+            if ne <= prefix_len || ns >= prefix_len + slice_len {
+                continue;
+            }
+            let s = (win_start + ns.saturating_sub(prefix_len)).max(req_start);
+            let e = (win_start + ne.saturating_sub(prefix_len).min(slice_len)).min(req_end);
+            if s < e {
+                raw.push((s, e, order, name));
+                order += 1;
+            }
+        }
         resolve_overlapping_spans(raw)
     }
 
@@ -3161,6 +3424,73 @@ mod tests {
                 .tag_text_object_at(&rope, rect_pos, false, Some(rect_outer))
                 .unwrap();
             assert_eq!(&src[g_outer.0..g_outer.1], "<g><rect width=\"10\"/></g>");
+        }
+    }
+
+    #[test]
+    fn giant_single_line_uses_windowed_syntax_highlighting() {
+        let mut json = String::with_capacity(120_000);
+        json.push('[');
+        for i in 0..3_000 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("{{\"id\":{i},\"name\":\"item_{i}\",\"ok\":true}}"));
+        }
+        json.push(']');
+        let rope = Rope::from_str(&json);
+        assert!(rope_has_giant_line(&rope));
+
+        let small = Rope::from_str("fn main() {\n    println!(\"hi\");\n}\n");
+        assert!(!rope_has_giant_line(&small));
+
+        let mut cfg = SyntaxConfig::default();
+        if let Some(home) = std::env::var_os("HOME") {
+            let nvim_parsers = PathBuf::from(&home).join(".local/share/nvim/site/parser");
+            if nvim_parsers.is_dir() {
+                cfg.parser_dirs.push(nvim_parsers);
+            }
+            let nvim_queries =
+                PathBuf::from(&home).join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries");
+            if nvim_queries.is_dir() {
+                cfg.query_dirs.push(nvim_queries);
+            }
+        }
+        let reg = SyntaxRegistry::with_config(cfg);
+        if let Ok(mut st) = SyntaxState::new("json", &reg) {
+            st.parse_full(&rope);
+            assert!(st.is_windowed());
+            assert!(!st.has_tree());
+            let mid = rope.len_bytes() / 2;
+            let spans = st.highlights_in_range(&rope, &reg, mid..(mid + 4_096));
+            assert!(
+                !spans.is_empty(),
+                "windowed highlighting must produce syntax spans inside giant one-liner"
+            );
+            assert!(
+                spans
+                    .iter()
+                    .all(|sp| sp.start_byte >= mid && sp.end_byte <= mid + 4_096),
+                "windowed highlight spans must stay clamped to requested viewport range"
+            );
+            // Also verify giant minified JSON object (`{"k0":0,"k1":1,...}`) highlights cleanly
+            let mut obj = String::with_capacity(120_000);
+            obj.push('{');
+            for i in 0..5_000 {
+                if i > 0 {
+                    obj.push(',');
+                }
+                obj.push_str(&format!("\"key_{i}\":{i}"));
+            }
+            obj.push('}');
+            let obj_rope = Rope::from_str(&obj);
+            st.parse_full(&obj_rope);
+            let omid = obj_rope.len_bytes() / 2;
+            let ospans = st.highlights_in_range(&obj_rope, &reg, omid..(omid + 4_096));
+            assert!(
+                !ospans.is_empty(),
+                "windowed highlighting must produce syntax spans inside giant JSON object"
+            );
         }
     }
 }

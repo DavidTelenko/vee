@@ -27,6 +27,15 @@ def make_rust_file(path, lines):
         for i in range(lines):
             f.write(f"pub fn compute_{i}(x: usize, y: usize) -> usize {{ let z = x + y + {i}; z * 2 }}\n")
 
+def make_oneliner_json(path, items):
+    with open(path, "w") as f:
+        f.write("[")
+        for i in range(items):
+            if i > 0:
+                f.write(",")
+            f.write(f'{{"id":{i},"name":"item_{i}","ok":true}}')
+        f.write("]")
+
 def measure_editor(cmd, runs=5):
     times_ms = []
     for _ in range(runs):
@@ -73,4 +82,18 @@ with tempfile.TemporaryDirectory() as tmp:
             )
         else:
             print(f"{line_count:>6} lines | vee: {vee_med:6.1f} ms (min {vee_min:5.1f})", flush=True)
+
+    oneliner = os.path.join(tmp, "minified_1mb.json")
+    make_oneliner_json(oneliner, 25000)
+    vee_med, vee_min, vee_max = measure_editor([vee_bin, oneliner])
+    if hx_bin:
+        hx_med, hx_min, hx_max = measure_editor([hx_bin, oneliner])
+        ratio = vee_med / hx_med if hx_med > 0 else 0
+        print(
+            f"1MB 1-liner  | vee: {vee_med:6.1f} ms (min {vee_min:5.1f}) "
+            f"| hx: {hx_med:6.1f} ms (min {hx_min:5.1f}) | ratio: {ratio:.2f}x",
+            flush=True,
+        )
+    else:
+        print(f"1MB 1-liner  | vee: {vee_med:6.1f} ms (min {vee_min:5.1f})", flush=True)
 PYEOF

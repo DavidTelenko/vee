@@ -118,5 +118,58 @@ fn bench_match_bracket(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_treesitter_parse, bench_match_bracket);
+fn bench_giant_oneliner_syntax(c: &mut Criterion) {
+    let reg = bench_registry();
+    let Ok(mut st) = SyntaxState::new("json", &reg) else {
+        return;
+    };
+    let mut json = String::with_capacity(1_100_000);
+    json.push('[');
+    for i in 0..25_000 {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!("{{\"id\":{i},\"name\":\"item_{i}\",\"ok\":true}}"));
+    }
+    json.push(']');
+    let rope = Rope::from_str(&json);
+    st.parse_full(&rope);
+
+    let mut group = c.benchmark_group("vee_syntax/giant_1mb_oneliner_json");
+    group.sample_size(20);
+
+    let mid = rope.len_bytes() / 2;
+    group.bench_function("highlights_window_5kb", |b| {
+        b.iter(|| {
+            let spans = st.highlights_in_range(&rope, &reg, mid..(mid + 5_120));
+            black_box(spans.len())
+        });
+    });
+
+    let mid_char = rope.byte_to_char(mid);
+    group.bench_function("incremental_single_edit", |b| {
+        let mut cur_rope = rope.clone();
+        let mut toggle = false;
+        b.iter(|| {
+            let tx = if !toggle {
+                Transaction::from_changes(vec![Change::insert(mid_char, " ")])
+            } else {
+                Transaction::from_changes(vec![Change::delete(mid_char, mid_char + 1)])
+            };
+            toggle = !toggle;
+            let (_, edits) = tx.apply(&mut cur_rope);
+            st.apply_edits(&cur_rope, &edits);
+            black_box(cur_rope.len_bytes())
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_treesitter_parse,
+    bench_match_bracket,
+    bench_giant_oneliner_syntax
+);
 criterion_main!(benches);

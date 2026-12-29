@@ -166,6 +166,24 @@ fn bench_search_and_motions(c: &mut Criterion) {
             black_box(count)
         });
     });
+
+    // 1 MiB single-line minified file virtual wrapping & navigation
+    let giant_line = "pub fn compute(x:usize)->usize{x+1};".repeat(30_000); // ~1.08 MiB on 1 line
+    let giant_rope = Rope::from_str(&giant_line);
+    group.bench_function("giant_1mb_oneliner_virtual_wrap_down_up", |b| {
+        let mut pos = 500_000usize;
+        let mut sticky = None;
+        let mut down = true;
+        b.iter(|| {
+            pos = if down {
+                motion::move_down_wrapped(&giant_rope, pos, 5, &mut sticky, 120, false)
+            } else {
+                motion::move_up_wrapped(&giant_rope, pos, 5, &mut sticky, 120, false)
+            };
+            down = !down;
+            black_box(pos)
+        });
+    });
     group.finish();
 }
 

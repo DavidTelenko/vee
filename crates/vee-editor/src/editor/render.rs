@@ -30,7 +30,7 @@ impl Editor {
         let wrap = self.config.wrap;
         let cfg_scrolloff = self.config.scrolloff;
 
-        let mut visible_ranges: HashMap<BufferId, (usize, usize)> = HashMap::new();
+        let mut visible_ranges: HashMap<BufferId, (usize, usize, usize, usize)> = HashMap::new();
 
         for &(win_id, rect) in &win_rects {
             let text_h = rect.height as usize;
@@ -85,13 +85,13 @@ impl Editor {
                     let max_line_idx = buf.rope.len_lines().saturating_sub(1);
                     buf.scroll_line = buf.scroll_line.min(max_line_idx);
                     let cur_line_slice = buf.rope.line(line);
-                    let cur_breaks = motion::wrap_line_row_starts(cur_line_slice, text_w);
-                    let cursor_sub =
-                        motion::wrapped_cursor_row(cur_line_slice, col, &cur_breaks, text_w);
+                    let cur_layout = motion::LineWrapLayout::for_line(cur_line_slice, text_w);
+                    let cursor_sub = cur_layout.row_for_col(cur_line_slice, col, text_w, true);
                     let max_top_sub = if buf.scroll_line == line {
-                        cur_breaks.len().max(cursor_sub)
+                        cur_layout.continuation_count().max(cursor_sub)
                     } else {
-                        motion::wrap_line_row_starts(buf.rope.line(buf.scroll_line), text_w).len()
+                        motion::LineWrapLayout::for_line(buf.rope.line(buf.scroll_line), text_w)
+                            .continuation_count()
                     };
                     buf.scroll_sub_row = buf.scroll_sub_row.min(max_top_sub);
 
@@ -185,7 +185,9 @@ impl Editor {
             }
         }
 
-        // Compute union visible line range per buffer AFTER scroll adjustment.
+        // Compute union visible line & byte range per buffer AFTER scroll adjustment.
+        // Giant lines (> VIRTUAL_WRAP_LINE_THRESHOLD) slice strictly to the visible virtual
+        // rows / columns so Tree-sitter never highlights megabytes of off-screen single-line text.
         for &(win_id, rect) in &win_rects {
             let text_h = rect.height as usize;
             if text_h == 0 {
@@ -202,29 +204,49 @@ impl Editor {
                 text_h,
                 buf.rope.len_lines(),
             );
+            let is_oil = matches!(buf.kind, BufferKind::Oil(_));
+            let is_qf = matches!(buf.kind, BufferKind::Quickfix);
+            let is_linked = matches!(buf.kind, BufferKind::Linked);
+            let sign_w: usize = if show_signcolumn && !is_qf { 2 } else { 0 };
+            let render_lines = buf.line_count().min(buf.rope.len_lines());
+            let num_digits = if is_qf {
+                render_lines.to_string().len().max(2)
+            } else {
+                render_lines.to_string().len().max(3)
+            };
+            let show_ln = if is_qf {
+                true
+            } else if is_linked {
+                show_line_numbers || linked_line_numbers || linked_relative_line_numbers
+            } else {
+                show_line_numbers
+            };
+            let linenr_w: usize = if show_ln { num_digits + 1 } else { 0 };
+            let icon_w: usize = if is_oil && nerd_font { 3 } else { 0 };
+            let gutter_w = sign_w + linenr_w + icon_w;
+            let text_w = (rect.width as usize).saturating_sub(gutter_w).max(1);
+            let buf_wraps = wrap && !is_oil && !is_qf && gutter_w < rect.width as usize;
+            let (start_byte, end_byte) =
+                visible_viewport_byte_range(buf, start_line, end_line, text_w, text_h, buf_wraps);
             visible_ranges
                 .entry(buf_id)
-                .and_modify(|(s, e)| {
-                    *s = (*s).min(start_line);
-                    *e = (*e).max(end_line);
+                .and_modify(|(sl, el, sb, eb)| {
+                    *sl = (*sl).min(start_line);
+                    *el = (*el).max(end_line);
+                    *sb = (*sb).min(start_byte);
+                    *eb = (*eb).max(end_byte);
                 })
-                .or_insert((start_line, end_line));
+                .or_insert((start_line, end_line, start_byte, end_byte));
         }
 
         // Lazily highlight the union visible viewport byte range per buffer when version/range changed.
-        for (buf_id, (start_line, end_line)) in visible_ranges {
+        for (buf_id, (start_line, end_line, start_byte, end_byte)) in visible_ranges {
             let Some(buf) = self.buffers.get_mut(&buf_id) else {
                 continue;
             };
-            let key = (buf.version, start_line, end_line);
+            let key = (buf.version, start_byte, end_byte);
             if self.highlight_cache.get(&buf_id) != Some(&key) {
                 if let Some(state) = self.syntax_states.get_mut(&buf_id) {
-                    let start_byte = buf.rope.line_to_byte(start_line);
-                    let end_byte = if end_line < buf.rope.len_lines() {
-                        buf.rope.line_to_byte(end_line)
-                    } else {
-                        buf.rope.len_bytes()
-                    };
                     buf.highlights = state.highlights_in_range(
                         &buf.rope,
                         &self.syntax_registry,
@@ -688,4 +710,117 @@ impl Editor {
     // ========================================================================
     // Notifications & Standalone Tree-sitter Manager (`:treesitter`)
     // ========================================================================
+}
+
+/// Computes the byte range `(start_byte, end_byte)` visible in a window displaying `buf`
+/// with text area `text_w x text_h` (wrapped or unwrapped).
+///
+/// For giant lines (`> motion::VIRTUAL_WRAP_LINE_THRESHOLD`), slices strictly to the visible
+/// virtual wrapped rows or visible horizontal columns (+ 512B context pad) so Tree-sitter
+/// highlights only the visible screen window instead of megabytes of a single line.
+pub(crate) fn visible_viewport_byte_range(
+    buf: &Buffer,
+    start_line: usize,
+    end_line: usize,
+    text_w: usize,
+    text_h: usize,
+    buf_wraps: bool,
+) -> (usize, usize) {
+    let total_lines = buf.rope.len_lines();
+    let total_bytes = buf.rope.len_bytes();
+    if total_lines == 0 || total_bytes == 0 || start_line >= total_lines {
+        return (0, 0);
+    }
+    const CONTEXT_PAD_BYTES: usize = 512;
+
+    let first_slice = buf.rope.line(start_line);
+    let first_vis_len = motion::line_slice_visible_len(first_slice);
+    let first_is_giant = first_vis_len > motion::VIRTUAL_WRAP_LINE_THRESHOLD;
+
+    if first_is_giant {
+        let line_start_char = buf.rope.line_to_char(start_line);
+        if buf_wraps && text_w > 0 {
+            let layout = motion::LineWrapLayout::for_line(first_slice, text_w);
+            let vis_start_in_line = layout.row_start(buf.scroll_sub_row);
+            let rows_left_in_first = layout.row_count().saturating_sub(buf.scroll_sub_row);
+            let start_char = line_start_char + vis_start_in_line;
+            let start_byte = buf
+                .rope
+                .char_to_byte(start_char)
+                .saturating_sub(CONTEXT_PAD_BYTES);
+
+            let end_byte = if rows_left_in_first >= text_h {
+                let vis_end_in_line = layout.row_start(buf.scroll_sub_row.saturating_add(text_h));
+                let end_char = line_start_char + vis_end_in_line;
+                buf.rope
+                    .char_to_byte(end_char)
+                    .saturating_add(CONTEXT_PAD_BYTES)
+                    .min(total_bytes)
+            } else {
+                let rem_rows = text_h - rows_left_in_first;
+                let tail_end_line = motion::end_line_for_visible_rows(
+                    &buf.folded_ranges,
+                    (start_line + 1).min(total_lines),
+                    rem_rows,
+                    total_lines,
+                );
+                if tail_end_line < total_lines {
+                    buf.rope.line_to_byte(tail_end_line)
+                } else {
+                    total_bytes
+                }
+            };
+            return (start_byte, end_byte);
+        } else if !buf_wraps {
+            let start_char = line_start_char + buf.scroll_col.min(first_vis_len);
+            let end_char = line_start_char
+                + buf
+                    .scroll_col
+                    .saturating_add(text_w)
+                    .saturating_add(1)
+                    .min(first_vis_len);
+            let start_byte = buf
+                .rope
+                .char_to_byte(start_char)
+                .saturating_sub(CONTEXT_PAD_BYTES);
+            let end_byte = if end_line <= start_line + 1 {
+                buf.rope
+                    .char_to_byte(end_char)
+                    .saturating_add(CONTEXT_PAD_BYTES)
+                    .min(total_bytes)
+            } else if end_line < total_lines {
+                buf.rope.line_to_byte(end_line)
+            } else {
+                total_bytes
+            };
+            return (start_byte, end_byte);
+        }
+    }
+
+    let start_byte = buf.rope.line_to_byte(start_line);
+    let mut end_byte = if end_line < total_lines {
+        buf.rope.line_to_byte(end_line)
+    } else {
+        total_bytes
+    };
+    if end_line > start_line {
+        let last_vis_line = (end_line - 1).min(total_lines - 1);
+        let last_slice = buf.rope.line(last_vis_line);
+        let last_vis_len = motion::line_slice_visible_len(last_slice);
+        if last_vis_len > motion::VIRTUAL_WRAP_LINE_THRESHOLD {
+            let line_start_char = buf.rope.line_to_char(last_vis_line);
+            let max_chars = if buf_wraps {
+                text_w.saturating_mul(text_h).max(text_w)
+            } else {
+                buf.scroll_col.saturating_add(text_w).saturating_add(1)
+            };
+            let capped_char = line_start_char + max_chars.min(last_vis_len);
+            end_byte = buf
+                .rope
+                .char_to_byte(capped_char)
+                .saturating_add(CONTEXT_PAD_BYTES)
+                .min(end_byte);
+        }
+    }
+    (start_byte, end_byte)
 }

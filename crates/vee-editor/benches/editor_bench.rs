@@ -64,6 +64,100 @@ fn bench_e2e_keystroke_to_frame(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_giant_oneliner(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("minified.json");
+    let mut json = String::with_capacity(1_100_000);
+    json.push('[');
+    for i in 0..25_000 {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!("{{\"id\":{i},\"name\":\"item_{i}\",\"ok\":true}}"));
+    }
+    json.push(']');
+    std::fs::write(&file, &json).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.wrap = true;
+    if let Some(home) = std::env::var_os("HOME") {
+        let nvim_parsers = std::path::PathBuf::from(&home).join(".local/share/nvim/site/parser");
+        if nvim_parsers.is_dir() {
+            cfg.treesitter.parser_dirs.push(nvim_parsers);
+        }
+        let nvim_queries = std::path::PathBuf::from(&home)
+            .join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries");
+        if nvim_queries.is_dir() {
+            cfg.treesitter.query_dirs.push(nvim_queries);
+        }
+    }
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    rt.block_on(ed.open_path(&file)).unwrap();
+    // Wait for async background Tree-sitter parse so the benchmark measures real highlighted rendering
+    for _ in 0..200 {
+        ed.poll_lsp_events();
+        if ed
+            .syntax_states
+            .get(&ed.active_buffer)
+            .is_some_and(|s| s.has_tree() || s.is_windowed())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut surface = Surface::new(120, 40);
+    let _ = ed.render(&mut surface);
+
+    let mut group = c.benchmark_group("vee_editor/giant_1mb_oneliner");
+    group.sample_size(20);
+
+    // Move cursor to middle of the 1 MiB single line and measure j/k + windowed highlight + render
+    let mid = ed.active().rope.len_chars() / 2;
+    ed.active_mut().cursors = vee_core::CursorSet::single(vee_core::Cursor::point(mid));
+    let _ = ed.render(&mut surface);
+
+    group.bench_function("1mb_json_oneliner_virtual_wrap_jk_and_render", |b| {
+        let mut down = true;
+        b.iter(|| {
+            let k = if down {
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)
+            } else {
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)
+            };
+            down = !down;
+            rt.block_on(ed.handle_key(k));
+            let pos = ed.render(&mut surface);
+            black_box(pos)
+        });
+    });
+
+    group.bench_function("1mb_json_oneliner_insert_and_render", |b| {
+        rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)));
+        let mut toggle = false;
+        b.iter(|| {
+            let k = if !toggle {
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)
+            } else {
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+            };
+            toggle = !toggle;
+            rt.block_on(ed.handle_key(k));
+            let pos = ed.render(&mut surface);
+            black_box(pos)
+        });
+        rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    });
+
+    group.finish();
+}
+
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -329,6 +423,7 @@ fn bench_format_diff(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_e2e_keystroke_to_frame,
+    bench_giant_oneliner,
     bench_finder_cursor_move,
     bench_lsp_hover,
     bench_format_diff

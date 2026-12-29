@@ -974,12 +974,12 @@ impl Editor {
             let buf = self.buffers.get(&id).unwrap();
             state.apply_edits(&buf.rope, &edits);
         }
-        // Update git signs purely in memory (only for buffers <= 2k lines per keystroke; larger buffers refresh on save)
-        if self
-            .buffers
-            .get(&id)
-            .is_some_and(|b| !matches!(b.kind, BufferKind::Linked) && b.line_count() <= 2_000)
-        {
+        // Update git signs purely in memory (only for buffers <= 2k lines & <= 256 KiB per keystroke; larger buffers refresh on save)
+        if self.buffers.get(&id).is_some_and(|b| {
+            !matches!(b.kind, BufferKind::Linked)
+                && b.line_count() <= 2_000
+                && b.rope.len_bytes() <= 256 * 1024
+        }) {
             self.refresh_git_signs(id);
         }
         // Notify all attached LSP clients for this buffer

@@ -2038,3 +2038,65 @@ async fn e2e_lualine_displays_pressed_count_indicator_live() {
     send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
     assert!(!status_row(&mut ed).contains('×'));
 }
+
+#[tokio::test]
+async fn e2e_giant_oneliner_virtual_wrap_navigation_and_windowed_highlighting() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("minified.json");
+    let mut json = String::with_capacity(200_000);
+    json.push('[');
+    for i in 0..4_000 {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!("{{\"id\":{i},\"name\":\"item_{i}\",\"ok\":true}}"));
+    }
+    json.push(']');
+    std::fs::write(&file, &json).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.zen.start_enabled = false;
+    cfg.show_line_numbers = false;
+    cfg.show_signcolumn = false;
+    cfg.wrap = true;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    let mut surface = Surface::new(80, 22); // text_w = 80, text_h = 20
+    let _ = ed.render(&mut surface);
+
+    // Windowed byte range must cover only the visible ~20*80=1600 bytes + context pad, NOT the whole ~150KB file!
+    let (sb, eb) =
+        crate::editor::render::visible_viewport_byte_range(ed.active(), 0, 1, 80, 20, true);
+    assert_eq!(sb, 0);
+    assert!(
+        eb < 4_096,
+        "wrapped giant one-liner highlight window must stay small (got {sb}..{eb} out of {})",
+        json.len()
+    );
+
+    // `100j` jumps 100 virtual wrapped rows (8,000 chars) in O(1) and shifts the highlight window
+    send_keys(&mut ed, &[key('1'), key('0'), key('0'), key('j')]).await;
+    assert_eq!(ed.active().cursors.primary().head, 8_000);
+    let _ = ed.render(&mut surface);
+    assert!(ed.active().scroll_sub_row > 50);
+
+    let (sb2, eb2) =
+        crate::editor::render::visible_viewport_byte_range(ed.active(), 0, 1, 80, 20, true);
+    assert!(sb2 > 4_000);
+    assert!(
+        eb2 - sb2 < 4_096,
+        "scrolled giant one-liner highlight window must stay bounded (got {} bytes)",
+        eb2 - sb2
+    );
+
+    // `25k` moves back up 25 virtual rows (2,000 chars)
+    send_keys(&mut ed, &[key('2'), key('5'), key('k')]).await;
+    assert_eq!(ed.active().cursors.primary().head, 6_000);
+}
