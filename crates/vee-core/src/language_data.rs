@@ -358,6 +358,7 @@ pub(crate) const FILENAME_TO_LANGUAGE: &[(&str, &str)] = &[
     (".dockerignore", "gitignore"),
     (".editorconfig", "editorconfig"),
     (".emacs", "commonlisp"),
+    (".env", "bash"),
     (".eslintrc", "json"),
     (".exrc", "vim"),
     (".fdignore", "gitignore"),
