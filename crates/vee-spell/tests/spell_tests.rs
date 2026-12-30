@@ -1557,3 +1557,550 @@ fn camelcase_with_all_short_subwords_does_not_false_positive() {
     assert_eq!(flagged[0].word, "toDo");
     assert!(flagged[0].is_forbidden);
 }
+
+#[test]
+fn cspell_import_inherits_words_ignores_paths_regexes_and_handles_cycles() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\nconst\n").unwrap();
+
+    // Monorepo root `.cspell.json`.
+    std::fs::write(
+        ws.path().join(".cspell.json"),
+        r#"{
+            "version": "0.2",
+            "minWordLength": 4,
+            "words": ["testrail", "testids", "rootword"],
+            "userWords": ["userword"],
+            "ignoreWords": ["rootignored"],
+            "flagWords": ["badterm"],
+            "ignorePaths": ["dist/**", "!dist/kept.ts"],
+            "ignoreRegExpList": ["/TOK_[0-9]+/"]
+        }"#,
+    )
+    .unwrap();
+
+    // Nested package directory importing both root `.cspell.json` and a sibling YAML config.
+    let pkg_dir = ws.path().join("libs/automation");
+    std::fs::create_dir_all(pkg_dir.join("src/generated")).unwrap();
+    std::fs::create_dir_all(ws.path().join("dist")).unwrap();
+
+    std::fs::write(
+        pkg_dir.join("shared.yaml"),
+        "version: \"0.2\"\nwords:\n  - sharedword\nignoreWords:\n  - badterm\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join(".cspell.json"),
+        r#"{
+            "version": "0.2",
+            "import": ["../../.cspell.json", "./shared.yaml"],
+            "minWordLength": 5,
+            "ignorePaths": ["src/generated"],
+            "words": ["localword"]
+        }"#,
+    )
+    .unwrap();
+
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(pkg_dir.clone()),
+    );
+
+    // Primary path stays the local config (for `addToProjectDictionary`), while source_paths tracks all 3.
+    assert_eq!(
+        engine.project_config.path.as_deref(),
+        Some(pkg_dir.join(".cspell.json").as_path())
+    );
+    assert_eq!(engine.project_config.source_paths.len(), 3);
+
+    // Words from root, userWords, shared.yaml, local, ignoreWords, and regex are all accepted.
+    // `badterm` is in root `flagWords` AND `shared.yaml` `ignoreWords`: `ignoreWords` wins!
+    let issues = engine.check_document(
+        "const testrail testids rootword userword sharedword localword rootignored badterm TOK_999",
+        Some("typescript"),
+        Some(&pkg_dir.join("src/annotations.ts")),
+    );
+    assert!(
+        issues.is_empty(),
+        "expected inherited + ignored words to pass, got: {issues:?}"
+    );
+
+    // `ignoreWords` must NOT appear in completion suggestions, while `words` DO appear.
+    let comp_ignored = engine.complete("rootign", Some("typescript"), 5);
+    assert!(
+        !comp_ignored.iter().any(|w| w == "rootignored"),
+        "ignoreWords must not be suggested in completions: {comp_ignored:?}"
+    );
+    let comp_word = engine.complete("testra", Some("typescript"), 5);
+    assert!(
+        comp_word.iter().any(|w| w == "testrail"),
+        "inherited words must appear in completions: {comp_word:?}"
+    );
+
+    // Child scalar override `minWordLength: 5` overrides root's `4`.
+    let len_issues = engine.check_document(
+        "xyzw xyzwa",
+        Some("typescript"),
+        Some(&pkg_dir.join("src/annotations.ts")),
+    );
+    assert_eq!(len_issues.len(), 1);
+    assert_eq!(len_issues[0].word, "xyzwa");
+
+    // Anchored `ignorePaths`: package-local `src/generated` and root `dist/**` with `!dist/kept.ts`.
+    assert!(
+        engine
+            .check_document(
+                "unknownword",
+                Some("typescript"),
+                Some(&pkg_dir.join("src/generated/client.ts")),
+            )
+            .is_empty()
+    );
+    assert!(
+        engine
+            .check_document(
+                "unknownword",
+                Some("typescript"),
+                Some(&ws.path().join("dist/bundle.ts")),
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        engine
+            .check_document(
+                "unknownword",
+                Some("typescript"),
+                Some(&ws.path().join("dist/kept.ts")),
+            )
+            .len(),
+        1,
+        "negated `!dist/kept.ts` must re-include the file"
+    );
+
+    // Circular imports must terminate cleanly without infinite recursion.
+    let cyc = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cyc.path().join("a.json"),
+        r#"{ "import": "./b.json", "words": ["alphacyc"] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cyc.path().join("b.json"),
+        r#"{ "import": "./a.json", "words": ["betacyc"] }"#,
+    )
+    .unwrap();
+    let cyc_cfg = CspellProjectConfig::load_from_file(&cyc.path().join("a.json")).unwrap();
+    assert!(cyc_cfg.words.contains("alphacyc"));
+    assert!(cyc_cfg.words.contains("betacyc"));
+}
+
+#[test]
+fn compound_non_alphabetic_words_and_inline_directives() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(
+        en_dir.join("en.txt"),
+        "hello\nworld\nconst\nobj\ncfg\ngenerate\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.path().join(".cspell.json"),
+        r#"{
+            "version": "0.2",
+            "words": [
+                "bellsouth.net",
+                "uuidv4",
+                "b25lyw1ledpmbg93zxix",
+                "amex-au",
+                "dd't'kk"
+            ],
+            "flagWords": ["foo-bar"]
+        }"#,
+    )
+    .unwrap();
+
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(ws.path().to_path_buf()),
+    );
+
+    let doc = "\
+// cspell:ignore-words custom.host token99x
+// cspell:words extraident
+const a = \"bellsouth.net\";
+const b = obj.uuidv4 + generate_uuidv4();
+const c = \"b25lyw1ledpmbg93zxix\";
+const d = cfg.amex-au;
+const e = \"dd't'kk\";
+const f = \"custom.host token99x extraident\";
+const g = \"foo-bar\";
+const h = obj.badword;
+";
+    let issues = engine.check_document(doc, Some("typescript"), Some(&ws.path().join("index.ts")));
+    assert_eq!(
+        issues.len(),
+        2,
+        "expected only foo-bar and badword: {issues:?}"
+    );
+    assert_eq!(issues[0].word, "foo-bar");
+    assert!(issues[0].is_forbidden);
+    assert_eq!(issues[1].word, "badword");
+    assert!(!issues[1].is_forbidden);
+}
+
+#[test]
+fn cspell_config_files_and_custom_dicts_are_not_flagged_even_with_unsaved_words() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(
+        en_dir.join("en.txt"),
+        "hello\nworld\nname\ndemo\ndescription\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(ws.path().join(".cspell")).unwrap();
+    let custom_dict = ws.path().join(".cspell/project-words.txt");
+    std::fs::write(&custom_dict, "knownterm\n").unwrap();
+
+    let shared_cfg = ws.path().join("shared-spell.json");
+    std::fs::write(&shared_cfg, r#"{ "words": ["sharedterm"] }"#).unwrap();
+
+    let root_cfg = ws.path().join(".cspell.json");
+    std::fs::write(
+        &root_cfg,
+        r#"{
+            "import": "./shared-spell.json",
+            "dictionaryDefinitions": [
+                { "name": "proj", "path": "./.cspell/project-words.txt", "addWords": true }
+            ],
+            "dictionaries": ["proj"],
+            "words": ["bellsouth.net", "uuidv4", "b25lyw1ledpmbg93zxix"]
+        }"#,
+    )
+    .unwrap();
+
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(ws.path().to_path_buf()),
+    );
+
+    let unsaved_cspell = r#"{
+        "ignorePaths": ["src/unrecognizedgen"],
+        "words": ["brandnewunsavedword", "zxyq\u00f3w", "bellsouth.net", "uuidv4"]
+    }"#;
+
+    for rel in [
+        ".cspell.json",
+        "cspell.json",
+        ".cspell.yaml",
+        "cspell.config.toml",
+        ".vscode/cspell.json",
+        ".config/cspell.yml",
+        "libs/automation/.cspell.json",
+        "shared-spell.json",
+        ".cspell/project-words.txt",
+    ] {
+        let issues =
+            engine.check_document(unsaved_cspell, Some("json"), Some(&ws.path().join(rel)));
+        assert!(
+            issues.is_empty(),
+            "CSpell config/dict file {rel} must not be flagged, got: {issues:?}"
+        );
+    }
+
+    // Generic `package.json` is NOT skipped as a whole file.
+    let pkg_issues = engine.check_document(
+        r#"{ "name": "demo", "description": "hello speling" }"#,
+        Some("json"),
+        Some(&ws.path().join("package.json")),
+    );
+    assert_eq!(pkg_issues.len(), 1);
+    assert_eq!(pkg_issues[0].word, "speling");
+}
+
+#[test]
+fn cspell_overrides_and_enabled_filetypes() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\n").unwrap();
+
+    std::fs::write(
+        ws.path().join(".cspell.json"),
+        r#"{
+            "version": "0.2",
+            "enableFiletypes": ["!yaml"],
+            "overrides": [
+                {
+                    "filename": "docs/**/*.md",
+                    "words": ["docsonly"],
+                    "minWordLength": 6
+                },
+                {
+                    "filename": "**/disabled_override.ts",
+                    "enabled": false
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(ws.path().to_path_buf()),
+    );
+
+    // `docs/guide.md` gets override: `docsonly` valid, 5-char unknown skipped, 6-char unknown flagged.
+    let doc_issues = engine.check_document(
+        "hello docsonly abcde abcdef",
+        Some("markdown"),
+        Some(&ws.path().join("docs/guide.md")),
+    );
+    assert_eq!(doc_issues.len(), 1);
+    assert_eq!(doc_issues[0].word, "abcdef");
+
+    // `src/main.ts` does NOT get docs override: `docsonly` and `abcde` both flagged.
+    let src_issues = engine.check_document(
+        "hello docsonly abcde",
+        Some("typescript"),
+        Some(&ws.path().join("src/main.ts")),
+    );
+    assert_eq!(src_issues.len(), 2);
+
+    // `disabled_override.ts` disabled by override.
+    assert!(
+        engine
+            .check_document(
+                "speling typooo",
+                Some("typescript"),
+                Some(&ws.path().join("src/disabled_override.ts")),
+            )
+            .is_empty()
+    );
+
+    // `!yaml` disables yaml filetype.
+    assert!(
+        engine
+            .check_document(
+                "speling typooo",
+                Some("yaml"),
+                Some(&ws.path().join("a.yml"))
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn lsp_hot_reloads_on_cspell_save_and_imported_watched_file_change() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\n").unwrap();
+
+    let root_cfg = ws.path().join(".cspell.json");
+    let pkg_dir = ws.path().join("libs/pkg");
+    std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
+    let pkg_cfg = pkg_dir.join(".cspell.json");
+
+    std::fs::write(
+        &root_cfg,
+        r#"{ "version": "0.2", "words": ["initialroot"] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &pkg_cfg,
+        r#"{ "version": "0.2", "import": "../../.cspell.json", "words": ["initiallocal"] }"#,
+    )
+    .unwrap();
+
+    let root_uri = url::Url::from_directory_path(&pkg_dir).unwrap().to_string();
+    let app_uri = url::Url::from_file_path(pkg_dir.join("src/app.ts"))
+        .unwrap()
+        .to_string();
+    let root_cfg_uri = url::Url::from_file_path(&root_cfg).unwrap().to_string();
+    let pkg_cfg_uri = url::Url::from_file_path(&pkg_cfg).unwrap().to_string();
+
+    // Verify 1: Initial load flags `newrootword`, then updating imported `../../.cspell.json`
+    // and sending `workspace/didChangeWatchedFiles` immediately reloads & clears it.
+    let (srv_read, mut client_to_srv) = std::io::pipe().unwrap();
+    let (mut srv_to_client, srv_write) = std::io::pipe().unwrap();
+    let opts = SpellOptions {
+        dict_dirs: vec![dict_dir.path().to_path_buf()],
+        ensure_installed: Vec::new(),
+        min_word_length: 4,
+        severity: SpellSeverity::Hint,
+        user_dict_path: None,
+    };
+    let srv_thread = std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(srv_read);
+        let writer = std::io::BufWriter::new(srv_write);
+        run_server_io(reader, writer, opts).unwrap();
+    });
+    let mut reader = std::io::BufReader::new(&mut srv_to_client);
+
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": root_uri }
+        }),
+    )
+    .unwrap();
+    let _init = read_lsp_message(&mut reader).unwrap().unwrap();
+
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": app_uri,
+                    "languageId": "typescript",
+                    "version": 1,
+                    "text": "hello initialroot initiallocal newrootword newlocalword"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let d1 = read_lsp_message(&mut reader).unwrap().unwrap();
+    assert_eq!(
+        d1["params"]["diagnostics"].as_array().unwrap().len(),
+        2,
+        "expected newrootword and newlocalword flagged initially: {d1}"
+    );
+
+    // Opening `.cspell.json` itself must yield 0 diagnostics even with unsaved words.
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": pkg_cfg_uri,
+                    "languageId": "json",
+                    "version": 1,
+                    "text": r#"{ "words": ["unsavedweirdword", "bellsouth.net"] }"#
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let d_cfg = read_lsp_message(&mut reader).unwrap().unwrap();
+    assert!(
+        d_cfg["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        ".cspell.json itself must emit 0 diagnostics: {d_cfg}"
+    );
+
+    // Add `newrootword` to imported parent `../../.cspell.json` and send `didChangeWatchedFiles`.
+    std::fs::write(
+        &root_cfg,
+        r#"{ "version": "0.2", "words": ["initialroot", "newrootword"] }"#,
+    )
+    .unwrap();
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeWatchedFiles",
+            "params": { "changes": [{ "uri": root_cfg_uri, "type": 2 }] }
+        }),
+    )
+    .unwrap();
+    // Server republishes diagnostics for both open docs (app.ts and .cspell.json).
+    let mut app_after_root = None;
+    for _ in 0..2 {
+        let m = read_lsp_message(&mut reader).unwrap().unwrap();
+        if m["params"]["uri"].as_str() == Some(app_uri.as_str()) {
+            app_after_root = Some(m);
+        }
+    }
+    let app_diags_root = app_after_root.unwrap()["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        app_diags_root.len(),
+        1,
+        "after importing updated parent config, only newlocalword should remain: {app_diags_root:?}"
+    );
+    assert!(
+        app_diags_root[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("newlocalword")
+    );
+
+    // Now add `newlocalword` to `libs/pkg/.cspell.json` and send `textDocument/didSave`.
+    let updated_pkg = r#"{ "version": "0.2", "import": "../../.cspell.json", "words": ["initiallocal", "newlocalword"] }"#;
+    std::fs::write(&pkg_cfg, updated_pkg).unwrap();
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {
+                "textDocument": { "uri": pkg_cfg_uri },
+                "text": updated_pkg
+            }
+        }),
+    )
+    .unwrap();
+    let mut app_after_local = None;
+    for _ in 0..2 {
+        let m = read_lsp_message(&mut reader).unwrap().unwrap();
+        if m["params"]["uri"].as_str() == Some(app_uri.as_str()) {
+            app_after_local = Some(m);
+        }
+    }
+    assert!(
+        app_after_local.unwrap()["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "saving local .cspell.json must hot-reload and clear remaining diagnostic"
+    );
+
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown", "params": null }),
+    )
+    .unwrap();
+    let _shut = read_lsp_message(&mut reader).unwrap().unwrap();
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    )
+    .unwrap();
+    drop(client_to_srv);
+    srv_thread.join().unwrap();
+}

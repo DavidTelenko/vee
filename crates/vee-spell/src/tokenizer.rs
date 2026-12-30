@@ -28,6 +28,28 @@ pub struct TokenGroup {
     pub was_split: bool,
 }
 
+/// A `.`/`_`/`+`-delimited segment inside a [`CompoundToken`] that preserves `-` and digits
+/// for whole-segment matching (e.g. `uuidv4` in `obj.uuidv4` or `amex-au` in `cfg.amex-au`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubCompound {
+    /// Whole trimmed sub-segment span when it contains `-` or digits and differs from the
+    /// enclosing [`CompoundToken::whole`].
+    pub whole: Option<WordSpan>,
+    /// Alphabetic + camelCase token groups inside this sub-segment.
+    pub groups: Vec<TokenGroup>,
+}
+
+/// A punctuation/digit-connected token (e.g. `bellsouth.net`, `uuidv4`, `amex-au`,
+/// `b25lyw1ledpmbg93zxix`) broken into hierarchical layers so the engine can match compound
+/// dictionary/config entries before falling back to alphabetic and camelCase sub-words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompoundToken {
+    /// Whole trimmed compound span when it contains `.`, `-`, `_`, `+`, or digits.
+    /// `None` for plain alphabetic tokens (handled directly via `sub_compounds`).
+    pub whole: Option<WordSpan>,
+    pub sub_compounds: Vec<SubCompound>,
+}
+
 /// Options controlling code-aware tokenization and noise filtering.
 #[derive(Debug, Clone, Copy)]
 pub struct TokenizeOptions<'a> {
@@ -72,17 +94,42 @@ pub fn tokenize_document(text: &str, min_word_length: usize) -> Vec<WordSpan> {
 /// Tokenizes a document into whole-word-first [`TokenGroup`]s while respecting CSpell
 /// inline directives, built-in ignore patterns, language-aware ignores, and `cspell.json` regexes.
 pub fn tokenize_document_groups(text: &str, opts: &TokenizeOptions<'_>) -> Vec<TokenGroup> {
-    // Pass 1: collect file-wide `cspell:ignore` / `cspell:words` directives.
+    let mut out = Vec::new();
+    for compound in tokenize_document_compounds(text, opts) {
+        for sub in compound.sub_compounds {
+            out.extend(sub.groups);
+        }
+    }
+    out
+}
+
+/// Tokenizes a document into hierarchical [`CompoundToken`]s so non-alphabetic exception words
+/// (e.g. `bellsouth.net`, `uuidv4`, `amex-au`, `b25lyw1ledpmbg93zxix`) are checked whole
+/// before falling back to sub-segments and camelCase parts.
+pub fn tokenize_document_compounds(text: &str, opts: &TokenizeOptions<'_>) -> Vec<CompoundToken> {
+    // Pass 1: collect file-wide `cspell:ignore` / `cspell:ignore-words` / `cspell:words` directives.
     let mut inline_ignored: HashSet<String> = HashSet::new();
     for raw_line in text.lines() {
         let lower_line = raw_line.to_ascii_lowercase();
-        if let Some(rest) = extract_directive_arg(&lower_line, "ignore")
-            .or_else(|| extract_directive_arg(&lower_line, "words"))
-        {
-            for w in rest.split(|c: char| !c.is_alphabetic() && c != '\'' && c != '-') {
-                let w = w.trim_matches('\'');
-                if !w.is_empty() {
-                    inline_ignored.insert(w.to_lowercase());
+        let directive_arg = ["ignore-words", "ignorewords", "ignore", "words", "word"]
+            .iter()
+            .find_map(|dir| extract_directive_arg(&lower_line, dir));
+        if let Some(rest) = directive_arg {
+            for raw_tok in rest.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '`' | '<' | '>' | '/'
+                    )
+            }) {
+                let tok = raw_tok.trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '.' | '-' | '_' | '+' | '\'' | '’' | ':' | '!' | '?' | '*'
+                    )
+                });
+                if !tok.is_empty() {
+                    inline_ignored.insert(tok.to_lowercase());
                 }
             }
         }
@@ -496,7 +543,7 @@ fn tokenize_line(
     opts: &TokenizeOptions<'_>,
     inline_ignored: &HashSet<String>,
     ignored_ranges: &[(usize, usize)],
-    out: &mut Vec<TokenGroup>,
+    out: &mut Vec<CompoundToken>,
 ) {
     let chars: Vec<(usize, char, usize)> = {
         let mut v = Vec::with_capacity(line.len());
@@ -591,28 +638,29 @@ fn tokenize_line(
             }
         }
 
-        if !is_word_char(ch) {
+        if !is_compound_char(ch) {
             i += 1;
             continue;
         }
 
-        // Collect a contiguous alphabetic/apostrophe identifier segment (stopping at `_`, `-`, digits, punctuation, or ignored ranges).
-        let seg_start = i;
-        while i < n && is_word_char(chars[i].1) {
+        // Collect a contiguous compound run (letters, digits, apostrophes, `.`, `-`, `_`, `+`)
+        // stopping at ignored ranges or other punctuation/whitespace.
+        let run_start = i;
+        while i < n && is_compound_char(chars[i].1) {
             if ig_idx < ignored_ranges.len() && chars[i].0 >= ignored_ranges[ig_idx].0 {
                 break;
             }
             i += 1;
         }
-        let seg_end = i;
+        let run_end = i;
 
-        if let Some(group) = build_token_group(
-            &chars[seg_start..seg_end],
+        if let Some(compound) = build_compound_token(
+            &chars[run_start..run_end],
             line_idx,
             opts.min_word_length,
             inline_ignored,
         ) {
-            out.push(group);
+            out.push(compound);
         }
     }
 }
@@ -620,6 +668,147 @@ fn tokenize_line(
 #[inline]
 fn is_word_char(ch: char) -> bool {
     ch.is_alphabetic() || ch == '\'' || ch == '’'
+}
+
+#[inline]
+fn is_compound_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '\'' | '’' | '.' | '-' | '_' | '+')
+}
+
+#[inline]
+fn is_compound_trim_char(ch: char) -> bool {
+    matches!(ch, '\'' | '’' | '.' | '-' | '_' | '+')
+}
+
+fn trim_compound_slice(slice: &[(usize, char, usize)]) -> &[(usize, char, usize)] {
+    let mut s = 0;
+    let mut e = slice.len();
+    while s < e && is_compound_trim_char(slice[s].1) {
+        s += 1;
+    }
+    while e > s && is_compound_trim_char(slice[e - 1].1) {
+        e -= 1;
+    }
+    &slice[s..e]
+}
+
+fn slice_to_word_span(slice: &[(usize, char, usize)], line_idx: usize) -> Option<WordSpan> {
+    if slice.is_empty() {
+        return None;
+    }
+    let word: String = slice
+        .iter()
+        .map(|&(_, c, _)| if c == '’' { '\'' } else { c })
+        .collect();
+    let start_col = slice[0].2;
+    let last = slice[slice.len() - 1];
+    let end_col = last.2 + last.1.len_utf16();
+    Some(WordSpan {
+        word,
+        line: line_idx,
+        start_col,
+        end_col,
+    })
+}
+
+fn build_compound_token(
+    run: &[(usize, char, usize)],
+    line_idx: usize,
+    min_word_length: usize,
+    inline_ignored: &HashSet<String>,
+) -> Option<CompoundToken> {
+    let trimmed = trim_compound_slice(run);
+    if trimmed.is_empty() || !trimmed.iter().any(|&(_, c, _)| c.is_alphabetic()) {
+        return None;
+    }
+
+    let has_non_word = trimmed.iter().any(|&(_, c, _)| !is_word_char(c));
+    if !has_non_word {
+        // Fast path: plain alphabetic/apostrophe identifier (no `.`, `-`, `_`, `+`, or digits).
+        let group = build_token_group(trimmed, line_idx, min_word_length, inline_ignored)?;
+        return Some(CompoundToken {
+            whole: None,
+            sub_compounds: vec![SubCompound {
+                whole: None,
+                groups: vec![group],
+            }],
+        });
+    }
+
+    let whole_span = slice_to_word_span(trimmed, line_idx)?;
+    if inline_ignored.contains(&whole_span.word.to_lowercase()) {
+        return None;
+    }
+
+    // Split on `.`, `_`, `+` into sub-compounds (keeping `-` and digits intact for
+    // segment-level matches like `uuidv4` in `obj.uuidv4` or `amex-au` in `cfg.amex-au`).
+    let mut sub_compounds = Vec::new();
+    let mut idx = 0;
+    let len = trimmed.len();
+    while idx < len {
+        while idx < len && matches!(trimmed[idx].1, '.' | '_' | '+') {
+            idx += 1;
+        }
+        let sub_start = idx;
+        while idx < len && !matches!(trimmed[idx].1, '.' | '_' | '+') {
+            idx += 1;
+        }
+        let sub_slice = trim_compound_slice(&trimmed[sub_start..idx]);
+        if sub_slice.is_empty() || !sub_slice.iter().any(|&(_, c, _)| c.is_alphabetic()) {
+            continue;
+        }
+
+        let sub_has_non_word = sub_slice.iter().any(|&(_, c, _)| !is_word_char(c));
+        let sub_whole = if sub_has_non_word {
+            let span = slice_to_word_span(sub_slice, line_idx)?;
+            if inline_ignored.contains(&span.word.to_lowercase()) {
+                continue;
+            }
+            // Avoid duplicating `whole_span` when the compound had no `.`/`_`/`+` splits.
+            if span.start_col == whole_span.start_col && span.end_col == whole_span.end_col {
+                None
+            } else {
+                Some(span)
+            }
+        } else {
+            None
+        };
+
+        // Extract alphabetic segments inside this sub-compound (splitting on `-` and digits).
+        let mut groups = Vec::new();
+        let mut j = 0;
+        while j < sub_slice.len() {
+            while j < sub_slice.len() && !is_word_char(sub_slice[j].1) {
+                j += 1;
+            }
+            let seg_start = j;
+            while j < sub_slice.len() && is_word_char(sub_slice[j].1) {
+                j += 1;
+            }
+            if seg_start < j
+                && let Some(group) = build_token_group(
+                    &sub_slice[seg_start..j],
+                    line_idx,
+                    min_word_length,
+                    inline_ignored,
+                )
+            {
+                groups.push(group);
+            }
+        }
+
+        if sub_whole.is_some() || !groups.is_empty() {
+            sub_compounds.push(SubCompound {
+                whole: sub_whole,
+                groups,
+            });
+        }
+    }
+
+    Some(CompoundToken {
+        whole: Some(whole_span),
+        sub_compounds,
+    })
 }
 
 fn build_token_group(

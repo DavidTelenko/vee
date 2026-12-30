@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use crate::config::{CspellDictionaryDefinition, CspellProjectConfig};
+use crate::config::{CspellDictionaryDefinition, CspellProjectConfig, is_cspell_config_file};
 use crate::manager::{InstalledDictionary, discover_installed_dictionaries, normalize_dict_id};
 use crate::tokenizer::{
-    DEFAULT_MIN_RANDOM_LENGTH, TokenizeOptions, WordSpan, tokenize_document_groups,
+    DEFAULT_MIN_RANDOM_LENGTH, TokenizeOptions, WordSpan, tokenize_document_compounds,
     word_at_position, word_at_range,
 };
 use crate::trie::{LookupResult, Trie};
@@ -107,6 +108,7 @@ impl LoadedDictEntry {
 struct LoadedDictionary {
     name: String,
     name_norm: String,
+    is_project: bool,
     entries: Vec<LoadedDictEntry>,
 }
 
@@ -118,6 +120,7 @@ pub struct SpellEngine {
     pub workspace_root: Option<PathBuf>,
     dictionaries: Vec<LoadedDictionary>,
     user_words: HashSet<String>,
+    config_mtimes: HashMap<PathBuf, Option<SystemTime>>,
 }
 
 impl SpellEngine {
@@ -148,12 +151,15 @@ impl SpellEngine {
             }
         }
 
+        let config_mtimes = snapshot_watched_mtimes(&project_config, &options);
+
         Self {
             options,
             project_config,
             workspace_root,
             dictionaries,
             user_words,
+            config_mtimes,
         }
     }
 
@@ -177,10 +183,91 @@ impl SpellEngine {
             dictionaries: vec![LoadedDictionary {
                 name: "memory".into(),
                 name_norm: "memory".into(),
+                is_project: false,
                 entries,
             }],
             user_words: HashSet::new(),
+            config_mtimes: HashMap::new(),
         }
+    }
+
+    /// Reloads the workspace CSpell configuration (including `"import"` chains), project
+    /// `dictionaryDefinitions`, and `user_words` without re-parsing global installed tries.
+    pub fn reload_project_config(&mut self) {
+        self.project_config = self
+            .workspace_root
+            .as_deref()
+            .map(CspellProjectConfig::discover)
+            .unwrap_or_default();
+
+        self.user_words = self
+            .options
+            .user_dict_path
+            .as_deref()
+            .map(load_user_words)
+            .unwrap_or_default();
+
+        self.dictionaries.retain(|d| !d.is_project);
+        for def in &self.project_config.dictionary_definitions {
+            if let Some(loaded) = load_project_dict_def(def) {
+                self.dictionaries.push(loaded);
+            }
+        }
+
+        self.config_mtimes = snapshot_watched_mtimes(&self.project_config, &self.options);
+    }
+
+    /// Reloads project configuration if any watched config file, imported config, custom
+    /// dictionary, or user dictionary changed on disk since the last load.
+    /// Returns `true` if a reload occurred.
+    pub fn reload_if_stale(&mut self) -> bool {
+        let mut stale = false;
+        for (path, prev_mtime) in &self.config_mtimes {
+            let curr = file_mtime(path);
+            if curr != *prev_mtime {
+                stale = true;
+                break;
+            }
+        }
+        if !stale
+            && self.project_config.path.is_none()
+            && let Some(root) = self.workspace_root.as_deref()
+            && CspellProjectConfig::discover(root).path.is_some()
+        {
+            stale = true;
+        }
+        if stale {
+            self.reload_project_config();
+        }
+        stale
+    }
+
+    /// Returns `true` if `path` is a CSpell configuration file, one of this engine's loaded
+    /// config/import/dictionary paths, or the user's personal dictionary file.
+    pub fn is_watched_config_path(&self, path: &Path) -> bool {
+        if is_cspell_config_file(path) {
+            return true;
+        }
+        let canon = fs::canonicalize(path).ok();
+        let matches = |p: &Path| {
+            p == path
+                || canon
+                    .as_deref()
+                    .is_some_and(|c| fs::canonicalize(p).ok().as_deref() == Some(c))
+        };
+        if self.config_mtimes.keys().any(|p| matches(p)) {
+            return true;
+        }
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("package.json"))
+            && crate::config::package_json_has_cspell_config(path)
+    }
+
+    /// Refreshes the cached mtime for `path` after an in-process write (e.g. code action).
+    pub fn refresh_watched_mtime(&mut self, path: &Path) {
+        self.config_mtimes
+            .insert(path.to_path_buf(), file_mtime(path));
     }
 
     pub fn loaded_dictionary_names(&self) -> Vec<String> {
@@ -248,10 +335,13 @@ impl SpellEngine {
         self.project_config.display_name()
     }
 
-    fn dict_overrides(&self, language_id: Option<&str>) -> (HashSet<String>, HashSet<String>) {
+    fn dict_overrides_for_config(
+        cfg: &CspellProjectConfig,
+        language_id: Option<&str>,
+    ) -> (HashSet<String>, HashSet<String>) {
         let mut enabled = HashSet::new();
         let mut disabled = HashSet::new();
-        for raw in self.project_config.effective_dictionaries(language_id) {
+        for raw in cfg.effective_dictionaries(language_id) {
             let trimmed = raw.trim();
             if let Some(neg) = trimmed.strip_prefix('!') {
                 let norm = normalize_dict_id(neg);
@@ -264,6 +354,10 @@ impl SpellEngine {
             }
         }
         (enabled, disabled)
+    }
+
+    fn dict_overrides(&self, language_id: Option<&str>) -> (HashSet<String>, HashSet<String>) {
+        Self::dict_overrides_for_config(&self.project_config, language_id)
     }
 
     fn is_entry_active(
@@ -285,11 +379,18 @@ impl SpellEngine {
     /// Checks a single word against all dictionaries active for `language_id`.
     pub fn check_word(&self, word: &str, language_id: Option<&str>) -> LookupResult {
         let (enabled_overrides, disabled_overrides) = self.dict_overrides(language_id);
-        self.check_word_with_overrides(word, language_id, &enabled_overrides, &disabled_overrides)
+        self.check_word_for_config(
+            &self.project_config,
+            word,
+            language_id,
+            &enabled_overrides,
+            &disabled_overrides,
+        )
     }
 
-    fn check_word_with_overrides(
+    fn check_word_for_config(
         &self,
+        cfg: &CspellProjectConfig,
         word: &str,
         language_id: Option<&str>,
         enabled_overrides: &HashSet<String>,
@@ -297,10 +398,15 @@ impl SpellEngine {
     ) -> LookupResult {
         let lower = word.to_lowercase();
 
-        if self.project_config.flag_words.contains(&lower) {
+        // CSpell precedence: `ignoreWords` always suppresses diagnostics (even `flagWords`
+        // and forbidden dictionary entries).
+        if cfg.ignore_words.contains(&lower) {
+            return LookupResult::Valid;
+        }
+        if cfg.flag_words.contains(&lower) {
             return LookupResult::Forbidden;
         }
-        if self.user_words.contains(&lower) || self.project_config.words.contains(&lower) {
+        if self.user_words.contains(&lower) || cfg.words.contains(&lower) {
             return LookupResult::Valid;
         }
 
@@ -337,8 +443,9 @@ impl SpellEngine {
         self.check_document(text, language_id, None)
     }
 
-    /// Checks a document with full path-aware `ignorePaths`, default lockfile/minified skipping,
-    /// `cspell.json` `languageSettings`, `ignoreRegExpList`, whole-word-first lookup, and problem caps.
+    /// Checks a document with full path-aware `ignorePaths`, CSpell config skipping,
+    /// per-file `overrides`, `languageSettings`, `ignoreRegExpList`, compound + whole-word-first
+    /// lookup, and problem caps.
     pub fn check_document(
         &self,
         text: &str,
@@ -348,44 +455,41 @@ impl SpellEngine {
         if !self.has_dictionaries() {
             return Vec::new();
         }
-        if !self.project_config.is_enabled_for_language(language_id) {
+        let cfg = self
+            .project_config
+            .effective_for_file(file_path, self.workspace_root.as_deref());
+        let effective_lang = cfg.language_id_override.as_deref().or(language_id);
+        if !cfg.is_enabled_for_language(effective_lang) {
             return Vec::new();
         }
         if let Some(path) = file_path
-            && self
-                .project_config
-                .should_ignore_path(path, self.workspace_root.as_deref())
+            && cfg.should_ignore_path(path, self.workspace_root.as_deref())
         {
             return Vec::new();
         }
 
-        let min_word_length = self
-            .project_config
-            .effective_min_word_length(language_id, self.options.min_word_length);
-        let ignore_random_strings = self.project_config.ignore_random_strings.unwrap_or(true);
-        let min_random_length = self
-            .project_config
-            .min_random_length
-            .unwrap_or(DEFAULT_MIN_RANDOM_LENGTH);
-        let max_problems = self
-            .project_config
+        let min_word_length =
+            cfg.effective_min_word_length(effective_lang, self.options.min_word_length);
+        let ignore_random_strings = cfg.ignore_random_strings.unwrap_or(true);
+        let min_random_length = cfg.min_random_length.unwrap_or(DEFAULT_MIN_RANDOM_LENGTH);
+        let max_problems = cfg
             .max_number_of_problems
             .unwrap_or(DEFAULT_MAX_NUMBER_OF_PROBLEMS);
-        let max_duplicates = self
-            .project_config
+        let max_duplicates = cfg
             .max_duplicate_problems
             .unwrap_or(DEFAULT_MAX_DUPLICATE_PROBLEMS);
-        let extra_ignore_regexes = self.project_config.compiled_ignore_regexes(language_id);
+        let extra_ignore_regexes = cfg.compiled_ignore_regexes(effective_lang);
 
         let tok_opts = TokenizeOptions {
             min_word_length,
-            language_id,
+            language_id: effective_lang,
             ignore_random_strings,
             min_random_length,
             extra_ignore_regexes: &extra_ignore_regexes,
         };
-        let groups = tokenize_document_groups(text, &tok_opts);
-        let (enabled_overrides, disabled_overrides) = self.dict_overrides(language_id);
+        let compounds = tokenize_document_compounds(text, &tok_opts);
+        let (enabled_overrides, disabled_overrides) =
+            Self::dict_overrides_for_config(&cfg, effective_lang);
 
         let mut issues = Vec::new();
         let mut dup_counts: HashMap<String, usize> = HashMap::new();
@@ -415,54 +519,109 @@ impl SpellEngine {
             true
         };
 
-        for group in groups {
+        'compound: for compound in compounds {
             if max_problems > 0 && issues.len() >= max_problems {
                 break;
             }
 
-            // Whole-word-first check (e.g. `PostgreSQL`, `macOS`, `cSpell`, `JavaScript`).
-            if let Some(full) = group.full {
-                match self.check_word_with_overrides(
-                    &full.word,
-                    language_id,
+            // 1. Whole compound check (e.g. `bellsouth.net`, `uuidv4`, `amex-au`, `b25lyw1ledpmbg93zxix`).
+            if let Some(whole) = compound.whole {
+                match self.check_word_for_config(
+                    &cfg,
+                    &whole.word,
+                    effective_lang,
                     &enabled_overrides,
                     &disabled_overrides,
                 ) {
-                    LookupResult::Valid => continue,
+                    LookupResult::Valid => continue 'compound,
                     LookupResult::Forbidden => {
-                        if !push_issue(full, true, &mut issues, &mut dup_counts) {
-                            break;
+                        if !push_issue(whole, true, &mut issues, &mut dup_counts) {
+                            break 'compound;
                         }
-                        continue;
+                        continue 'compound;
                     }
-                    LookupResult::Unknown => {
-                        if !group.was_split && group.parts.is_empty() {
-                            if !push_issue(full, false, &mut issues, &mut dup_counts) {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
+                    LookupResult::Unknown => {}
                 }
             }
 
-            // Fall back to camelCase/PascalCase sub-words.
-            for part in group.parts {
-                match self.check_word_with_overrides(
-                    &part.word,
-                    language_id,
-                    &enabled_overrides,
-                    &disabled_overrides,
-                ) {
-                    LookupResult::Valid => {}
-                    LookupResult::Forbidden => {
-                        if !push_issue(part, true, &mut issues, &mut dup_counts) {
-                            break;
+            // 2. `.`/`_`/`+`-delimited sub-compounds (e.g. `uuidv4` in `obj.uuidv4`, `amex-au` in `cfg.amex-au`).
+            for sub in compound.sub_compounds {
+                if max_problems > 0 && issues.len() >= max_problems {
+                    break 'compound;
+                }
+
+                if let Some(sub_whole) = sub.whole {
+                    match self.check_word_for_config(
+                        &cfg,
+                        &sub_whole.word,
+                        effective_lang,
+                        &enabled_overrides,
+                        &disabled_overrides,
+                    ) {
+                        LookupResult::Valid => continue,
+                        LookupResult::Forbidden => {
+                            if !push_issue(sub_whole, true, &mut issues, &mut dup_counts) {
+                                break 'compound;
+                            }
+                            continue;
+                        }
+                        LookupResult::Unknown => {}
+                    }
+                }
+
+                // 3. Alphabetic + camelCase token groups.
+                for group in sub.groups {
+                    if max_problems > 0 && issues.len() >= max_problems {
+                        break 'compound;
+                    }
+
+                    // Whole-word-first check (e.g. `PostgreSQL`, `macOS`, `cSpell`, `JavaScript`).
+                    if let Some(full) = group.full {
+                        match self.check_word_for_config(
+                            &cfg,
+                            &full.word,
+                            effective_lang,
+                            &enabled_overrides,
+                            &disabled_overrides,
+                        ) {
+                            LookupResult::Valid => continue,
+                            LookupResult::Forbidden => {
+                                if !push_issue(full, true, &mut issues, &mut dup_counts) {
+                                    break 'compound;
+                                }
+                                continue;
+                            }
+                            LookupResult::Unknown => {
+                                if !group.was_split && group.parts.is_empty() {
+                                    if !push_issue(full, false, &mut issues, &mut dup_counts) {
+                                        break 'compound;
+                                    }
+                                    continue;
+                                }
+                            }
                         }
                     }
-                    LookupResult::Unknown => {
-                        if !push_issue(part, false, &mut issues, &mut dup_counts) {
-                            break;
+
+                    // Fall back to camelCase/PascalCase sub-words.
+                    for part in group.parts {
+                        match self.check_word_for_config(
+                            &cfg,
+                            &part.word,
+                            effective_lang,
+                            &enabled_overrides,
+                            &disabled_overrides,
+                        ) {
+                            LookupResult::Valid => {}
+                            LookupResult::Forbidden => {
+                                if !push_issue(part, true, &mut issues, &mut dup_counts) {
+                                    break 'compound;
+                                }
+                            }
+                            LookupResult::Unknown => {
+                                if !push_issue(part, false, &mut issues, &mut dup_counts) {
+                                    break 'compound;
+                                }
+                            }
                         }
                     }
                 }
@@ -672,6 +831,7 @@ fn load_installed_dict(inst: &InstalledDictionary) -> Option<LoadedDictionary> {
     Some(LoadedDictionary {
         name_norm: normalize_dict_id(&inst.name),
         name: inst.name.clone(),
+        is_project: false,
         entries,
     })
 }
@@ -717,6 +877,7 @@ fn load_project_dict_def(def: &CspellDictionaryDefinition) -> Option<LoadedDicti
     Some(LoadedDictionary {
         name: def.name.clone(),
         name_norm: norm.clone(),
+        is_project: true,
         entries: vec![LoadedDictEntry {
             name_norm: norm,
             language_ids: vec!["*".into()],
@@ -725,6 +886,29 @@ fn load_project_dict_def(def: &CspellDictionaryDefinition) -> Option<LoadedDicti
             trie,
         }],
     })
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn snapshot_watched_mtimes(
+    cfg: &CspellProjectConfig,
+    options: &SpellOptions,
+) -> HashMap<PathBuf, Option<SystemTime>> {
+    let mut map = HashMap::new();
+    for p in &cfg.source_paths {
+        map.insert(p.clone(), file_mtime(p));
+    }
+    if let Some(p) = options.user_dict_path.as_deref() {
+        map.insert(p.to_path_buf(), file_mtime(p));
+    }
+    for def in &cfg.dictionary_definitions {
+        if let Some(p) = def.path.as_deref() {
+            map.insert(p.to_path_buf(), file_mtime(p));
+        }
+    }
+    map
 }
 
 fn load_user_words(path: &Path) -> HashSet<String> {

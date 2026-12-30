@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -404,13 +405,55 @@ enum RawCustomDictEntry {
     Def(RawDictionaryDef),
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOverrideConfig {
+    filename: StringOrVec,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    language_id: Option<String>,
+    #[serde(default)]
+    words: Vec<String>,
+    #[serde(default)]
+    user_words: Vec<String>,
+    #[serde(default)]
+    ignore_words: Vec<String>,
+    #[serde(default)]
+    flag_words: Vec<String>,
+    #[serde(default)]
+    dictionaries: Vec<String>,
+    #[serde(default)]
+    no_suggest_dictionaries: Vec<String>,
+    #[serde(default)]
+    ignore_reg_exp_list: Vec<String>,
+    #[serde(default)]
+    patterns: Vec<RawPatternDef>,
+    #[serde(default)]
+    min_word_length: Option<usize>,
+    #[serde(default)]
+    ignore_random_strings: Option<bool>,
+    #[serde(default)]
+    min_random_length: Option<usize>,
+    #[serde(default)]
+    max_number_of_problems: Option<usize>,
+    #[serde(default)]
+    max_duplicate_problems: Option<usize>,
+    #[serde(default)]
+    language_settings: Vec<RawLanguageSetting>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawCspellConfig {
     #[serde(default)]
+    import: Option<StringOrVec>,
+    #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
     words: Vec<String>,
+    #[serde(default)]
+    user_words: Vec<String>,
     #[serde(default)]
     ignore_words: Vec<String>,
     #[serde(default)]
@@ -441,6 +484,79 @@ struct RawCspellConfig {
     max_duplicate_problems: Option<usize>,
     #[serde(default)]
     language_settings: Vec<RawLanguageSetting>,
+    #[serde(default)]
+    enable_filetypes: Vec<String>,
+    #[serde(default)]
+    enabled_file_types: HashMap<String, bool>,
+    #[serde(default)]
+    enabled_language_ids: Vec<String>,
+    #[serde(default)]
+    overrides: Vec<RawOverrideConfig>,
+}
+
+/// An `ignorePaths` glob anchored to the directory of the config file that defined it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchoredIgnorePath {
+    pub pattern: String,
+    pub base_dir: PathBuf,
+}
+
+/// A parsed `overrides` entry scoped to matching file globs relative to its config directory.
+#[derive(Debug, Clone, Default)]
+pub struct CspellOverrideConfig {
+    pub filenames: Vec<String>,
+    pub base_dir: PathBuf,
+    pub enabled: Option<bool>,
+    pub language_id: Option<String>,
+    pub words: HashSet<String>,
+    pub ignore_words: HashSet<String>,
+    pub flag_words: HashSet<String>,
+    pub dictionaries: Vec<String>,
+    pub no_suggest_dictionaries: Vec<String>,
+    pub ignore_reg_exp_list: Vec<String>,
+    pub patterns: HashMap<String, Vec<String>>,
+    pub min_word_length: Option<usize>,
+    pub ignore_random_strings: Option<bool>,
+    pub min_random_length: Option<usize>,
+    pub max_number_of_problems: Option<usize>,
+    pub max_duplicate_problems: Option<usize>,
+    pub language_settings: Vec<CspellLanguageSettingConfig>,
+}
+
+impl CspellOverrideConfig {
+    pub fn matches(&self, file_path: &Path, workspace_root: Option<&Path>) -> bool {
+        let base = if self.base_dir.as_os_str().is_empty() {
+            workspace_root
+        } else {
+            Some(self.base_dir.as_path())
+        };
+        let rel = base
+            .and_then(|root| file_path.strip_prefix(root).ok())
+            .or_else(|| workspace_root.and_then(|root| file_path.strip_prefix(root).ok()))
+            .unwrap_or(file_path);
+        let rel_norm = normalize_slashes(rel);
+        let full_norm = normalize_slashes(file_path);
+        let file_name = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+
+        let mut matched = false;
+        for raw in &self.filenames {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (negated, pat) = match trimmed.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, trimmed),
+            };
+            if !pat.is_empty() && glob_matches_path(pat, &rel_norm, &full_norm, file_name) {
+                matched = !negated;
+            }
+        }
+        matched
+    }
 }
 
 /// A parsed custom/project dictionary entry from `dictionaryDefinitions` or `customDictionaries`.
@@ -509,17 +625,24 @@ impl CspellLanguageSettingConfig {
     }
 }
 
-/// Parsed workspace CSpell configuration (supports JSON/JSONC, YAML/YML, TOML, and `package.json`).
+/// Parsed workspace CSpell configuration (supports JSON/JSONC, YAML/YML, TOML, `package.json`,
+/// recursive `"import"` inheritance, and per-file `"overrides"`).
 #[derive(Debug, Clone, Default)]
 pub struct CspellProjectConfig {
     pub path: Option<PathBuf>,
+    /// All config files contributing to this resolved config (primary file + imported files).
+    pub source_paths: Vec<PathBuf>,
     pub enabled: Option<bool>,
+    pub language_id_override: Option<String>,
     pub words: HashSet<String>,
+    /// Ignored words (`ignoreWords`), accumulated across imports. Overrides `flag_words` and
+    /// forbidden dictionary entries, and is excluded from suggestions/completions.
+    pub ignore_words: HashSet<String>,
     pub flag_words: HashSet<String>,
     pub dictionaries: Vec<String>,
     pub no_suggest_dictionaries: Vec<String>,
     pub dictionary_definitions: Vec<CspellDictionaryDefinition>,
-    pub ignore_paths: Vec<String>,
+    pub ignore_paths: Vec<AnchoredIgnorePath>,
     pub ignore_reg_exp_list: Vec<String>,
     pub patterns: HashMap<String, Vec<String>>,
     pub min_word_length: Option<usize>,
@@ -528,6 +651,9 @@ pub struct CspellProjectConfig {
     pub max_number_of_problems: Option<usize>,
     pub max_duplicate_problems: Option<usize>,
     pub language_settings: Vec<CspellLanguageSettingConfig>,
+    pub enabled_filetypes: HashMap<String, bool>,
+    pub enabled_language_ids: Vec<String>,
+    pub overrides: Vec<CspellOverrideConfig>,
 }
 
 impl CspellProjectConfig {
@@ -578,54 +704,238 @@ impl CspellProjectConfig {
         path: &Path,
         workspace_root: Option<&Path>,
     ) -> Result<Option<Self>> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let mut visited = HashSet::new();
+        Self::try_load_from_package_json_recursive(path, workspace_root, &mut visited)
+    }
+
+    fn try_load_from_package_json_recursive(
+        path: &Path,
+        workspace_root: Option<&Path>,
+        visited: &mut HashSet<PathBuf>,
+    ) -> Result<Option<Self>> {
+        let clean_path = clean_lexical_path(path);
+        let canon = canonical_key(&clean_path);
+        if !visited.insert(canon) {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&clean_path)
+            .with_context(|| format!("failed to read {}", clean_path.display()))?;
         let val: Value = serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
+            .with_context(|| format!("failed to parse {}", clean_path.display()))?;
         let Some(cspell_val) = val.get("cspell").filter(|v| v.is_object()) else {
             return Ok(None);
         };
-        let parsed: RawCspellConfig = serde_json::from_value(cspell_val.clone())
-            .with_context(|| format!("failed to parse cspell section in {}", path.display()))?;
-        Ok(Some(Self::from_raw(path, workspace_root, parsed)))
+        let parsed: RawCspellConfig =
+            serde_json::from_value(cspell_val.clone()).with_context(|| {
+                format!("failed to parse cspell section in {}", clean_path.display())
+            })?;
+        Ok(Some(Self::from_raw_with_imports(
+            &clean_path,
+            workspace_root,
+            parsed,
+            visited,
+        )))
     }
 
     fn load_from_file_with_workspace(path: &Path, workspace_root: Option<&Path>) -> Result<Self> {
-        match CspellConfigFormat::from_path(path) {
+        let mut visited = HashSet::new();
+        Self::load_from_file_recursive(path, workspace_root, &mut visited)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    fn load_from_file_recursive(
+        path: &Path,
+        workspace_root: Option<&Path>,
+        visited: &mut HashSet<PathBuf>,
+    ) -> Result<Option<Self>> {
+        let clean_path = clean_lexical_path(path);
+        match CspellConfigFormat::from_path(&clean_path) {
             CspellConfigFormat::PackageJson => {
-                Self::try_load_from_package_json(path, workspace_root)?
-                    .ok_or_else(|| anyhow!("{} does not contain a 'cspell' object", path.display()))
+                Self::try_load_from_package_json_recursive(&clean_path, workspace_root, visited)
             }
             CspellConfigFormat::Json => {
-                let raw = fs::read_to_string(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
+                if !visited.insert(canonical_key(&clean_path)) {
+                    return Ok(None);
+                }
+                let raw = fs::read_to_string(&clean_path)
+                    .with_context(|| format!("failed to read {}", clean_path.display()))?;
                 let cleaned = strip_jsonc_comments(&raw);
                 let parsed: RawCspellConfig = serde_json::from_str(&cleaned)
-                    .with_context(|| format!("failed to parse JSON {}", path.display()))?;
-                Ok(Self::from_raw(path, workspace_root, parsed))
+                    .with_context(|| format!("failed to parse JSON {}", clean_path.display()))?;
+                Ok(Some(Self::from_raw_with_imports(
+                    &clean_path,
+                    workspace_root,
+                    parsed,
+                    visited,
+                )))
             }
             CspellConfigFormat::Yaml => {
-                let raw = fs::read_to_string(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
+                if !visited.insert(canonical_key(&clean_path)) {
+                    return Ok(None);
+                }
+                let raw = fs::read_to_string(&clean_path)
+                    .with_context(|| format!("failed to read {}", clean_path.display()))?;
                 if raw.trim().is_empty() {
-                    return Ok(Self::from_raw(
-                        path,
+                    return Ok(Some(Self::from_raw_with_imports(
+                        &clean_path,
                         workspace_root,
                         RawCspellConfig::default(),
-                    ));
+                        visited,
+                    )));
                 }
                 let parsed: RawCspellConfig = serde_yaml_ng::from_str(&raw)
-                    .with_context(|| format!("failed to parse YAML {}", path.display()))?;
-                Ok(Self::from_raw(path, workspace_root, parsed))
+                    .with_context(|| format!("failed to parse YAML {}", clean_path.display()))?;
+                Ok(Some(Self::from_raw_with_imports(
+                    &clean_path,
+                    workspace_root,
+                    parsed,
+                    visited,
+                )))
             }
             CspellConfigFormat::Toml => {
-                let raw = fs::read_to_string(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
+                if !visited.insert(canonical_key(&clean_path)) {
+                    return Ok(None);
+                }
+                let raw = fs::read_to_string(&clean_path)
+                    .with_context(|| format!("failed to read {}", clean_path.display()))?;
                 let parsed: RawCspellConfig = toml::from_str(&raw)
-                    .with_context(|| format!("failed to parse TOML {}", path.display()))?;
-                Ok(Self::from_raw(path, workspace_root, parsed))
+                    .with_context(|| format!("failed to parse TOML {}", clean_path.display()))?;
+                Ok(Some(Self::from_raw_with_imports(
+                    &clean_path,
+                    workspace_root,
+                    parsed,
+                    visited,
+                )))
             }
         }
+    }
+
+    fn from_raw_with_imports(
+        path: &Path,
+        workspace_root: Option<&Path>,
+        mut parsed: RawCspellConfig,
+        visited: &mut HashSet<PathBuf>,
+    ) -> Self {
+        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let ws_root = workspace_root.unwrap_or(config_dir);
+        let imports = parsed
+            .import
+            .take()
+            .map(StringOrVec::into_vec)
+            .unwrap_or_default();
+
+        let mut acc: Option<Self> = None;
+        for raw_import in imports {
+            let spec = raw_import.trim();
+            if spec.is_empty() {
+                continue;
+            }
+            let Some(resolved) = resolve_import_path(spec, config_dir, ws_root) else {
+                crate::log::log_warn(format!(
+                    "skipping unresolved cspell import '{spec}' referenced from {}",
+                    path.display()
+                ));
+                continue;
+            };
+            if is_script_config_path(&resolved) {
+                crate::log::log_warn(format!(
+                    "skipping unsupported JS/TS cspell import {} referenced from {}",
+                    resolved.display(),
+                    path.display()
+                ));
+                continue;
+            }
+            match Self::load_from_file_recursive(&resolved, workspace_root, visited) {
+                Ok(Some(imported_cfg)) => match &mut acc {
+                    Some(existing) => existing.merge_overlay(imported_cfg),
+                    None => acc = Some(imported_cfg),
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    crate::log::log_warn(format!(
+                        "failed to load imported cspell config {} from {}: {err:#}",
+                        resolved.display(),
+                        path.display()
+                    ));
+                }
+            }
+        }
+
+        let current = Self::from_raw(path, workspace_root, parsed);
+        match acc {
+            Some(mut base) => {
+                base.merge_overlay(current);
+                base
+            }
+            None => current,
+        }
+    }
+
+    fn merge_overlay(&mut self, overlay: Self) {
+        if overlay.path.is_some() {
+            self.path = overlay.path;
+        }
+        for sp in overlay.source_paths {
+            if !self.source_paths.contains(&sp) {
+                self.source_paths.push(sp);
+            }
+        }
+        if overlay.enabled.is_some() {
+            self.enabled = overlay.enabled;
+        }
+        if overlay.language_id_override.is_some() {
+            self.language_id_override = overlay.language_id_override;
+        }
+        self.words.extend(overlay.words);
+        self.ignore_words.extend(overlay.ignore_words);
+        self.flag_words.extend(overlay.flag_words);
+        self.dictionaries.extend(overlay.dictionaries);
+        self.no_suggest_dictionaries
+            .extend(overlay.no_suggest_dictionaries);
+        for def in overlay.dictionary_definitions {
+            let norm = normalize_dict_id(&def.name);
+            if let Some(existing) = self
+                .dictionary_definitions
+                .iter_mut()
+                .find(|d| normalize_dict_id(&d.name) == norm)
+            {
+                *existing = def;
+            } else {
+                self.dictionary_definitions.push(def);
+            }
+        }
+        for ip in overlay.ignore_paths {
+            if !self.ignore_paths.contains(&ip) {
+                self.ignore_paths.push(ip);
+            }
+        }
+        for re in overlay.ignore_reg_exp_list {
+            if !self.ignore_reg_exp_list.contains(&re) {
+                self.ignore_reg_exp_list.push(re);
+            }
+        }
+        self.patterns.extend(overlay.patterns);
+        if overlay.min_word_length.is_some() {
+            self.min_word_length = overlay.min_word_length;
+        }
+        if overlay.ignore_random_strings.is_some() {
+            self.ignore_random_strings = overlay.ignore_random_strings;
+        }
+        if overlay.min_random_length.is_some() {
+            self.min_random_length = overlay.min_random_length;
+        }
+        if overlay.max_number_of_problems.is_some() {
+            self.max_number_of_problems = overlay.max_number_of_problems;
+        }
+        if overlay.max_duplicate_problems.is_some() {
+            self.max_duplicate_problems = overlay.max_duplicate_problems;
+        }
+        self.language_settings.extend(overlay.language_settings);
+        self.enabled_filetypes.extend(overlay.enabled_filetypes);
+        if !overlay.enabled_language_ids.is_empty() {
+            self.enabled_language_ids = overlay.enabled_language_ids;
+        }
+        self.overrides.extend(overlay.overrides);
     }
 
     fn from_raw(path: &Path, workspace_root: Option<&Path>, parsed: RawCspellConfig) -> Self {
@@ -633,10 +943,17 @@ impl CspellProjectConfig {
         let ws_root = workspace_root.unwrap_or(config_dir);
 
         let mut words = HashSet::new();
-        for w in parsed.words.into_iter().chain(parsed.ignore_words) {
+        for w in parsed.words.into_iter().chain(parsed.user_words) {
             let trimmed = w.trim();
             if !trimmed.is_empty() {
                 words.insert(trimmed.to_lowercase());
+            }
+        }
+        let mut ignore_words = HashSet::new();
+        for w in parsed.ignore_words {
+            let trimmed = w.trim();
+            if !trimmed.is_empty() {
+                ignore_words.insert(trimmed.to_lowercase());
             }
         }
         let mut flag_words = HashSet::new();
@@ -696,41 +1013,107 @@ impl CspellProjectConfig {
             }
         }
 
-        let language_settings = parsed
-            .language_settings
+        let language_settings = convert_language_settings(parsed.language_settings);
+
+        let ignore_paths: Vec<AnchoredIgnorePath> = parsed
+            .ignore_paths
             .into_iter()
-            .map(|ls| {
-                let language_ids = ls
-                    .language_id
-                    .map(StringOrVec::into_vec)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .flat_map(|s| {
-                        s.split([',', ';', '|'])
-                            .map(|p| p.trim().to_string())
-                            .filter(|p| !p.is_empty())
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
-                CspellLanguageSettingConfig {
-                    language_ids,
-                    dictionaries: ls.dictionaries,
-                    ignore_reg_exp_list: ls.ignore_reg_exp_list,
-                    enabled: ls.enabled,
-                    min_word_length: ls.min_word_length,
+            .filter(|p| !p.trim().is_empty())
+            .map(|pattern| AnchoredIgnorePath {
+                pattern,
+                base_dir: config_dir.to_path_buf(),
+            })
+            .collect();
+
+        let mut enabled_filetypes = HashMap::new();
+        for ft in parsed.enable_filetypes {
+            let trimmed = ft.trim();
+            if let Some(neg) = trimmed.strip_prefix('!') {
+                let k = neg.trim().to_ascii_lowercase();
+                if !k.is_empty() {
+                    enabled_filetypes.insert(k, false);
+                }
+            } else if !trimmed.is_empty() {
+                enabled_filetypes.insert(trimmed.to_ascii_lowercase(), true);
+            }
+        }
+        for (ft, enabled) in parsed.enabled_file_types {
+            let k = ft.trim().to_ascii_lowercase();
+            if !k.is_empty() {
+                enabled_filetypes.insert(k, enabled);
+            }
+        }
+
+        let enabled_language_ids: Vec<String> = parsed
+            .enabled_language_ids
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let overrides: Vec<CspellOverrideConfig> = parsed
+            .overrides
+            .into_iter()
+            .map(|ov| {
+                let mut ov_words = HashSet::new();
+                for w in ov.words.into_iter().chain(ov.user_words) {
+                    let t = w.trim();
+                    if !t.is_empty() {
+                        ov_words.insert(t.to_lowercase());
+                    }
+                }
+                let mut ov_ignore_words = HashSet::new();
+                for w in ov.ignore_words {
+                    let t = w.trim();
+                    if !t.is_empty() {
+                        ov_ignore_words.insert(t.to_lowercase());
+                    }
+                }
+                let mut ov_flag_words = HashSet::new();
+                for w in ov.flag_words {
+                    let t = w.trim();
+                    if !t.is_empty() {
+                        ov_flag_words.insert(t.to_lowercase());
+                    }
+                }
+                let mut ov_patterns = HashMap::new();
+                for p in ov.patterns {
+                    ov_patterns.insert(p.name.to_ascii_lowercase(), p.pattern.into_vec());
+                }
+                CspellOverrideConfig {
+                    filenames: ov.filename.into_vec(),
+                    base_dir: config_dir.to_path_buf(),
+                    enabled: ov.enabled,
+                    language_id: ov.language_id,
+                    words: ov_words,
+                    ignore_words: ov_ignore_words,
+                    flag_words: ov_flag_words,
+                    dictionaries: ov.dictionaries,
+                    no_suggest_dictionaries: ov.no_suggest_dictionaries,
+                    ignore_reg_exp_list: ov.ignore_reg_exp_list,
+                    patterns: ov_patterns,
+                    min_word_length: ov.min_word_length,
+                    ignore_random_strings: ov.ignore_random_strings,
+                    min_random_length: ov.min_random_length,
+                    max_number_of_problems: ov.max_number_of_problems,
+                    max_duplicate_problems: ov.max_duplicate_problems,
+                    language_settings: convert_language_settings(ov.language_settings),
                 }
             })
             .collect();
 
         Self {
             path: Some(path.to_path_buf()),
+            source_paths: vec![path.to_path_buf()],
             enabled: parsed.enabled,
+            language_id_override: None,
             words,
+            ignore_words,
             flag_words,
             dictionaries,
             no_suggest_dictionaries: parsed.no_suggest_dictionaries,
             dictionary_definitions,
-            ignore_paths: parsed.ignore_paths,
+            ignore_paths,
             ignore_reg_exp_list: parsed.ignore_reg_exp_list,
             patterns,
             min_word_length: parsed.min_word_length,
@@ -739,7 +1122,76 @@ impl CspellProjectConfig {
             max_number_of_problems: parsed.max_number_of_problems,
             max_duplicate_problems: parsed.max_duplicate_problems,
             language_settings,
+            enabled_filetypes,
+            enabled_language_ids,
+            overrides,
         }
+    }
+
+    /// Returns the effective config for `file_path` with matching `overrides` applied.
+    /// Zero-allocation fast path (`Cow::Borrowed`) when no override matches.
+    pub fn effective_for_file(
+        &self,
+        file_path: Option<&Path>,
+        workspace_root: Option<&Path>,
+    ) -> Cow<'_, Self> {
+        let Some(fp) = file_path else {
+            return Cow::Borrowed(self);
+        };
+        if self.overrides.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let matching: Vec<&CspellOverrideConfig> = self
+            .overrides
+            .iter()
+            .filter(|ov| ov.matches(fp, workspace_root))
+            .collect();
+        if matching.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut merged = self.clone();
+        for ov in matching {
+            if ov.enabled.is_some() {
+                merged.enabled = ov.enabled;
+            }
+            if ov.language_id.is_some() {
+                merged.language_id_override = ov.language_id.clone();
+            }
+            merged.words.extend(ov.words.iter().cloned());
+            merged.ignore_words.extend(ov.ignore_words.iter().cloned());
+            merged.flag_words.extend(ov.flag_words.iter().cloned());
+            merged.dictionaries.extend(ov.dictionaries.iter().cloned());
+            merged
+                .no_suggest_dictionaries
+                .extend(ov.no_suggest_dictionaries.iter().cloned());
+            for re in &ov.ignore_reg_exp_list {
+                if !merged.ignore_reg_exp_list.contains(re) {
+                    merged.ignore_reg_exp_list.push(re.clone());
+                }
+            }
+            merged
+                .patterns
+                .extend(ov.patterns.iter().map(|(k, v)| (k.clone(), v.clone())));
+            if ov.min_word_length.is_some() {
+                merged.min_word_length = ov.min_word_length;
+            }
+            if ov.ignore_random_strings.is_some() {
+                merged.ignore_random_strings = ov.ignore_random_strings;
+            }
+            if ov.min_random_length.is_some() {
+                merged.min_random_length = ov.min_random_length;
+            }
+            if ov.max_number_of_problems.is_some() {
+                merged.max_number_of_problems = ov.max_number_of_problems;
+            }
+            if ov.max_duplicate_problems.is_some() {
+                merged.max_duplicate_problems = ov.max_duplicate_problems;
+            }
+            merged
+                .language_settings
+                .extend(ov.language_settings.iter().cloned());
+        }
+        Cow::Owned(merged)
     }
 
     /// Human-readable name for the project config file (e.g. `.cspell.yaml`, `cspell.json`).
@@ -805,15 +1257,25 @@ impl CspellProjectConfig {
         if self.enabled == Some(false) {
             return false;
         }
-        if let Some(lang) = language_id
-            && matches!(
-                lang.to_ascii_lowercase().as_str(),
-                "map" | "image" | "binary"
-            )
-        {
-            return false;
-        }
         let mut enabled = true;
+        if let Some(lang) = language_id {
+            let lower = lang.to_ascii_lowercase();
+            if matches!(lower.as_str(), "map" | "image" | "binary") {
+                return false;
+            }
+            if !self.enabled_language_ids.is_empty()
+                && !self
+                    .enabled_language_ids
+                    .iter()
+                    .any(|l| l == "*" || l == &lower)
+                && self.enabled_filetypes.get(&lower) != Some(&true)
+            {
+                enabled = false;
+            }
+            if let Some(&explicit) = self.enabled_filetypes.get(&lower) {
+                enabled = explicit;
+            }
+        }
         for ls in &self.language_settings {
             if ls.matches(language_id)
                 && let Some(e) = ls.enabled
@@ -894,36 +1356,209 @@ impl CspellProjectConfig {
         compiled
     }
 
-    /// Returns `true` if `file_path` should be skipped due to built-in lockfile/minified defaults
-    /// or `cspell.json`'s `ignorePaths`.
+    /// Returns `true` if `file_path` should be skipped due to built-in lockfile/minified defaults,
+    /// dedicated CSpell configuration / custom dictionary files, or `ignorePaths` globs
+    /// (anchored to their defining config directory and supporting `!pattern` negation).
     pub fn should_ignore_path(&self, file_path: &Path, workspace_root: Option<&Path>) -> bool {
-        if is_default_ignored_file(file_path) {
+        if is_default_ignored_file(file_path) || is_cspell_config_file(file_path) {
+            return true;
+        }
+        let norm_file = normalize_config_path(file_path);
+        // Never spell-check imported/loaded CSpell config files (excluding generic `package.json`)
+        // or project custom dictionary word-list files.
+        let is_pkg_json = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("package.json"));
+        if !is_pkg_json
+            && self
+                .source_paths
+                .iter()
+                .any(|p| p == file_path || p == &norm_file)
+        {
+            return true;
+        }
+        if self.dictionary_definitions.iter().any(|d| {
+            d.path
+                .as_deref()
+                .is_some_and(|p| p == file_path || normalize_config_path(p) == norm_file)
+        }) {
             return true;
         }
         if self.ignore_paths.is_empty() {
             return false;
         }
-        let rel = workspace_root
-            .and_then(|root| file_path.strip_prefix(root).ok())
-            .unwrap_or(file_path);
-        let rel_norm = normalize_slashes(rel);
-        let full_norm = normalize_slashes(file_path);
+
+        let full_norm = normalize_slashes(&norm_file);
         let file_name = file_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
 
-        for pattern in &self.ignore_paths {
-            let pat = pattern.trim();
-            if pat.is_empty() || pat.starts_with('!') {
+        let mut ignored = false;
+        for entry in &self.ignore_paths {
+            let raw = entry.pattern.trim();
+            if raw.is_empty() {
                 continue;
             }
+            let (negated, pat) = match raw.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, raw),
+            };
+            if pat.is_empty() {
+                continue;
+            }
+            let base = if entry.base_dir.as_os_str().is_empty() {
+                workspace_root
+            } else {
+                Some(entry.base_dir.as_path())
+            };
+            let rel = base
+                .and_then(|root| {
+                    norm_file
+                        .strip_prefix(root)
+                        .ok()
+                        .or_else(|| file_path.strip_prefix(root).ok())
+                })
+                .or_else(|| {
+                    workspace_root.and_then(|root| {
+                        norm_file
+                            .strip_prefix(root)
+                            .ok()
+                            .or_else(|| file_path.strip_prefix(root).ok())
+                    })
+                })
+                .unwrap_or(file_path);
+            let rel_norm = normalize_slashes(rel);
             if glob_matches_path(pat, &rel_norm, &full_norm, file_name) {
-                return true;
+                ignored = !negated;
             }
         }
-        false
+        ignored
     }
+}
+
+/// Returns `true` if `path` is a dedicated CSpell configuration file (e.g. `.cspell.json`,
+/// `cspell.yaml`, `cspell.config.toml`, `.vscode/cspell.json`, `.config/cspell.yml`,
+/// `cspell-ext.json`). Returns `false` for generic `package.json`.
+pub fn is_cspell_config_file(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if file_name.eq_ignore_ascii_case("cspell-ext.json") {
+        return true;
+    }
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str());
+    for marker in CSPELL_ROOT_MARKERS {
+        if let Some((dir, fname)) = marker.split_once('/') {
+            if parent_name.is_some_and(|p| p.eq_ignore_ascii_case(dir))
+                && file_name.eq_ignore_ascii_case(fname)
+            {
+                return true;
+            }
+        } else if file_name.eq_ignore_ascii_case(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn convert_language_settings(raw: Vec<RawLanguageSetting>) -> Vec<CspellLanguageSettingConfig> {
+    raw.into_iter()
+        .map(|ls| {
+            let language_ids = ls
+                .language_id
+                .map(StringOrVec::into_vec)
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|s| {
+                    s.split([',', ';', '|'])
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            CspellLanguageSettingConfig {
+                language_ids,
+                dictionaries: ls.dictionaries,
+                ignore_reg_exp_list: ls.ignore_reg_exp_list,
+                enabled: ls.enabled,
+                min_word_length: ls.min_word_length,
+            }
+        })
+        .collect()
+}
+
+fn canonical_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| clean_lexical_path(path))
+}
+
+fn normalize_config_path(path: &Path) -> PathBuf {
+    clean_lexical_path(path)
+}
+
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_script_config_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "js" | "cjs" | "mjs" | "ts" | "cts" | "mts"
+    )
+}
+
+fn resolve_import_path(raw: &str, config_dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    let candidate = resolve_dict_path(raw, config_dir, workspace_root);
+    if candidate.is_file() {
+        return Some(normalize_config_path(&candidate));
+    }
+    if candidate.is_dir() {
+        for name in
+            std::iter::once("cspell-ext.json").chain(CSPELL_CONFIG_SEARCH_PLACES.iter().copied())
+        {
+            let nested = candidate.join(name);
+            if nested.is_file() {
+                return Some(normalize_config_path(&nested));
+            }
+        }
+    }
+    // Package-style import (e.g. `@cspell/dict-foo/cspell-ext.json`): search ancestor `node_modules`.
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('.') && !trimmed.starts_with('/') && !trimmed.starts_with('~') {
+        for anc in config_dir.ancestors() {
+            let nm = anc.join("node_modules").join(trimmed);
+            if nm.is_file() {
+                return Some(normalize_config_path(&nm));
+            }
+            if nm.is_dir() {
+                let ext = nm.join("cspell-ext.json");
+                if ext.is_file() {
+                    return Some(normalize_config_path(&ext));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` for well-known lockfiles and minified/sourcemap assets that should not be

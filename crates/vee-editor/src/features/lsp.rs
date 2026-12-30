@@ -234,8 +234,11 @@ impl Editor {
 
     /// Broadcasts `didSave` and `didChangeWatchedFiles` to all LSP clients attached to `id`,
     /// and pulls diagnostics for servers using LSP 3.17 pull diagnostics.
+    /// When a CSpell configuration or word-list file is saved, also notifies all other active
+    /// `vee-spell` clients so sibling/nested roots importing it hot-reload immediately.
     pub(crate) fn notify_lsp_did_save(&self, id: BufferId, path: &Path, text: &str) {
         let ver = self.buffers.get(&id).map_or(0, |b| b.version as i64);
+        let mut notified_keys = std::collections::HashSet::new();
         for (client_key, client) in self.clients_for_buffer(id) {
             if let Err(e) = client.did_save(path, Some(text)) {
                 tracing::warn!(target: "vee_editor::lsp", server = %client_key.server_id, root = %client_key.root_dir.display(), path = %path.display(), error = %e, "LSP didSave failed");
@@ -243,8 +246,29 @@ impl Editor {
             if let Err(e) = client.did_change_watched_files(path, 2) {
                 tracing::warn!(target: "vee_editor::lsp", server = %client_key.server_id, root = %client_key.root_dir.display(), path = %path.display(), error = %e, "LSP didChangeWatchedFiles failed");
             }
+            notified_keys.insert(client_key);
             self.spawn_pull_diagnostics(client.clone(), path.to_path_buf(), ver);
             self.spawn_document_colors(client, path.to_path_buf(), ver);
+        }
+
+        let is_spell_config_or_dict = vee_spell::is_cspell_config_file(path)
+            || path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("package.json"))
+            || path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+        if is_spell_config_or_dict {
+            for (key, client) in &self.lsp_clients {
+                if key.server_id == "vee-spell"
+                    && !notified_keys.contains(key)
+                    && let Err(e) = client.did_change_watched_files(path, 2)
+                {
+                    tracing::warn!(target: "vee_editor::lsp", server = %key.server_id, root = %key.root_dir.display(), path = %path.display(), error = %e, "LSP didChangeWatchedFiles broadcast failed");
+                }
+            }
         }
     }
 

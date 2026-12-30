@@ -88,6 +88,9 @@ pub fn run_server_io<R: BufRead, W: Write>(
                         td.get("text").and_then(Value::as_str),
                     )
                 {
+                    if engine.reload_if_stale() {
+                        republish_all_diagnostics(&engine, &mut docs, &mut writer)?;
+                    }
                     let lang_id = td
                         .get("languageId")
                         .and_then(Value::as_str)
@@ -159,22 +162,62 @@ pub fn run_server_io<R: BufRead, W: Write>(
                 if let Some(uri) = msg
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str)
-                    && let Some(doc) = docs.get_mut(uri)
                 {
-                    if let Some(text) = msg.pointer("/params/text").and_then(Value::as_str) {
+                    if let Some(doc) = docs.get_mut(uri)
+                        && let Some(text) = msg.pointer("/params/text").and_then(Value::as_str)
+                    {
                         doc.text = text.to_string();
                     }
-                    doc.issues = engine.check_document(
-                        &doc.text,
-                        doc.language_id.as_deref(),
-                        doc.file_path.as_deref(),
-                    );
-                    publish_diagnostics(
-                        &mut writer,
-                        uri,
-                        &doc.issues,
-                        engine.options.severity.lsp_code(),
-                    )?;
+                    let saved_path = docs
+                        .get(uri)
+                        .and_then(|d| d.file_path.clone())
+                        .or_else(|| uri_to_file_path(uri));
+                    let config_saved = saved_path
+                        .as_deref()
+                        .is_some_and(|p| engine.is_watched_config_path(p));
+                    if config_saved {
+                        engine.reload_project_config();
+                        republish_all_diagnostics(&engine, &mut docs, &mut writer)?;
+                    } else if engine.reload_if_stale() {
+                        republish_all_diagnostics(&engine, &mut docs, &mut writer)?;
+                    } else if let Some(doc) = docs.get_mut(uri) {
+                        doc.issues = engine.check_document(
+                            &doc.text,
+                            doc.language_id.as_deref(),
+                            doc.file_path.as_deref(),
+                        );
+                        publish_diagnostics(
+                            &mut writer,
+                            uri,
+                            &doc.issues,
+                            engine.options.severity.lsp_code(),
+                        )?;
+                    }
+                }
+            }
+            Some("workspace/didChangeWatchedFiles") => {
+                let mut should_reload = false;
+                if let Some(changes) = msg.pointer("/params/changes").and_then(Value::as_array) {
+                    for change in changes {
+                        if let Some(uri) = change.get("uri").and_then(Value::as_str)
+                            && let Some(path) = uri_to_file_path(uri)
+                            && engine.is_watched_config_path(&path)
+                        {
+                            // For files not open in this LSP instance (e.g. an imported parent
+                            // `.cspell.json` edited in a sibling root), always reload even if
+                            // filesystem mtime granularity is coarse.
+                            if !docs.contains_key(uri) {
+                                should_reload = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if should_reload {
+                    engine.reload_project_config();
+                    republish_all_diagnostics(&engine, &mut docs, &mut writer)?;
+                } else if engine.reload_if_stale() {
+                    republish_all_diagnostics(&engine, &mut docs, &mut writer)?;
                 }
             }
             Some("textDocument/didClose") => {
@@ -212,13 +255,15 @@ pub fn run_server_io<R: BufRead, W: Write>(
                 if let (Some(cmd_name), Some(word)) = (cmd, first_arg) {
                     let changed = match cmd_name {
                         CMD_ADD_USER_WORD => {
-                            if let Some(user_path) = engine.options.user_dict_path.clone()
-                                && let Err(err) = add_word_to_user_dict(&user_path, &word)
-                            {
-                                crate::log::log_error(format!(
-                                    "failed to add '{word}' to user dictionary {}: {err:#}",
-                                    user_path.display()
-                                ));
+                            if let Some(user_path) = engine.options.user_dict_path.clone() {
+                                if let Err(err) = add_word_to_user_dict(&user_path, &word) {
+                                    crate::log::log_error(format!(
+                                        "failed to add '{word}' to user dictionary {}: {err:#}",
+                                        user_path.display()
+                                    ));
+                                } else {
+                                    engine.refresh_watched_mtime(&user_path);
+                                }
                             }
                             engine.add_user_word_in_memory(&word);
                             true
@@ -231,6 +276,13 @@ pub fn run_server_io<R: BufRead, W: Write>(
                                     &word,
                                 ) {
                                     Ok(cfg_path) => {
+                                        engine.refresh_watched_mtime(&cfg_path);
+                                        if !engine.project_config.source_paths.contains(&cfg_path) {
+                                            engine
+                                                .project_config
+                                                .source_paths
+                                                .push(cfg_path.clone());
+                                        }
                                         engine.project_config.path = Some(cfg_path);
                                     }
                                     Err(err) => {
@@ -256,6 +308,8 @@ pub fn run_server_io<R: BufRead, W: Write>(
                                             dict_name,
                                             dict_path.display()
                                         ));
+                                    } else {
+                                        engine.refresh_watched_mtime(&dict_path);
                                     }
                                     engine.add_dictionary_word_in_memory(&dict_name, &word);
                                     true
@@ -273,15 +327,7 @@ pub fn run_server_io<R: BufRead, W: Write>(
                     };
 
                     if changed {
-                        let sev = engine.options.severity.lsp_code();
-                        for doc in docs.values_mut() {
-                            doc.issues = engine.check_document(
-                                &doc.text,
-                                doc.language_id.as_deref(),
-                                doc.file_path.as_deref(),
-                            );
-                            publish_diagnostics(&mut writer, &doc.uri, &doc.issues, sev)?;
-                        }
+                        republish_all_diagnostics(&engine, &mut docs, &mut writer)?;
                     }
                 }
 
@@ -310,6 +356,27 @@ pub fn run_server_io<R: BufRead, W: Write>(
         }
     }
 
+    Ok(())
+}
+
+fn republish_all_diagnostics<W: Write>(
+    engine: &SpellEngine,
+    docs: &mut HashMap<String, OpenDocument>,
+    writer: &mut W,
+) -> Result<()> {
+    let sev = engine.options.severity.lsp_code();
+    let mut uris: Vec<String> = docs.keys().cloned().collect();
+    uris.sort();
+    for uri in uris {
+        if let Some(doc) = docs.get_mut(&uri) {
+            doc.issues = engine.check_document(
+                &doc.text,
+                doc.language_id.as_deref(),
+                doc.file_path.as_deref(),
+            );
+            publish_diagnostics(writer, &doc.uri, &doc.issues, sev)?;
+        }
+    }
     Ok(())
 }
 

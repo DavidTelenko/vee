@@ -7,9 +7,10 @@ pub mod tokenizer;
 pub mod trie;
 
 pub use config::{
-    CSPELL_CONFIG_SEARCH_PLACES, CSPELL_ROOT_MARKERS, CspellDictionaryDefinition,
-    CspellProjectConfig, add_word_to_custom_dict, add_word_to_project_config,
-    add_word_to_user_dict, package_json_has_cspell_config, strip_jsonc_comments,
+    AnchoredIgnorePath, CSPELL_CONFIG_SEARCH_PLACES, CSPELL_ROOT_MARKERS,
+    CspellDictionaryDefinition, CspellOverrideConfig, CspellProjectConfig, add_word_to_custom_dict,
+    add_word_to_project_config, add_word_to_user_dict, is_cspell_config_file,
+    package_json_has_cspell_config, strip_jsonc_comments,
 };
 pub use engine::{SpellEngine, SpellIssue, SpellOptions, SpellSeverity};
 pub use log::{default_log_path, log_error, log_info, log_warn};
@@ -24,8 +25,9 @@ pub use manager::{
     uninstall_dictionary, vee_data_dir,
 };
 pub use tokenizer::{
-    TokenGroup, TokenizeOptions, WordSpan, is_random_string, tokenize_document,
-    tokenize_document_groups, word_at_position, word_at_range,
+    CompoundToken, SubCompound, TokenGroup, TokenizeOptions, WordSpan, is_random_string,
+    tokenize_document, tokenize_document_compounds, tokenize_document_groups, word_at_position,
+    word_at_range,
 };
 pub use trie::{LookupResult, Trie};
 
