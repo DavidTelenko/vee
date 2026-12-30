@@ -32,7 +32,8 @@ fn lookup_language(name: &str) -> Option<&'static str> {
 /// filenames, filename prefix/compound-extension patterns, parent directory context, and
 /// file extensions (case-sensitive first, then ASCII-lowercase fallback).
 pub fn detect_language_from_path(path: &Path) -> Option<&'static str> {
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+    let file_name = path.file_name().and_then(|n| n.to_str());
+    if let Some(name) = file_name {
         if let Some(lang) = lookup_pair(data::FILENAME_TO_LANGUAGE, name) {
             return Some(lang);
         }
@@ -50,15 +51,22 @@ pub fn detect_language_from_path(path: &Path) -> Option<&'static str> {
         }
     }
 
-    let ext = path.extension()?.to_str()?;
-    if let Some(lang) = lookup_pair(data::EXTENSION_TO_LANGUAGE, ext) {
-        return Some(lang);
-    }
-    if ext.bytes().any(|b| b.is_ascii_uppercase()) {
-        let lower = ext.to_ascii_lowercase();
-        if let Some(lang) = lookup_pair(data::EXTENSION_TO_LANGUAGE, &lower) {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(lang) = lookup_pair(data::EXTENSION_TO_LANGUAGE, ext) {
             return Some(lang);
         }
+        if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = ext.to_ascii_lowercase();
+            if let Some(lang) = lookup_pair(data::EXTENSION_TO_LANGUAGE, &lower) {
+                return Some(lang);
+            }
+        }
+    }
+
+    if let Some(name) = file_name
+        && let Some(lang) = detect_from_filename_fallback(name)
+    {
+        return Some(lang);
     }
     None
 }
@@ -127,6 +135,22 @@ fn detect_from_filename_pattern(name: &str) -> Option<&'static str> {
     }
     if lower.ends_with(".gts") {
         return Some("glimmer_typescript");
+    }
+    None
+}
+
+fn detect_from_filename_fallback(name: &str) -> Option<&'static str> {
+    let lower: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    };
+    if lower.starts_with(".env.")
+        || lower.starts_with(".env-")
+        || lower.starts_with(".env_")
+        || lower.starts_with(".envrc.")
+    {
+        return Some("bash");
     }
     None
 }
@@ -325,6 +349,28 @@ mod tests {
             ("script.fish", Some("fish")),
             ("script.zsh", Some("zsh")),
             ("script.sh", Some("bash")),
+            (".env", Some("bash")),
+            (".ENV", Some("bash")),
+            ("config/.env", Some("bash")),
+            (".env.local", Some("bash")),
+            (".env.example", Some("bash")),
+            (".env.development", Some("bash")),
+            (".env.production.local", Some("bash")),
+            (".ENV.local", Some("bash")),
+            (".env-example", Some("bash")),
+            (".env_local", Some("bash")),
+            ("prod.env", Some("bash")),
+            ("app.ENV", Some("bash")),
+            (".envrc", Some("bash")),
+            (".envrc.local", Some("bash")),
+            ("project.envrc", Some("bash")),
+            (".env.json", Some("json")),
+            (".env.yaml", Some("yaml")),
+            (".env.toml", Some("toml")),
+            (".env.d.ts", Some("typescript")),
+            (".env.zsh", Some("zsh")),
+            (".env.fish", Some("fish")),
+            (".environment", None),
             ("script.ps1", Some("powershell")),
             ("config.kdl", Some("kdl")),
             ("config.ron", Some("ron")),
@@ -389,6 +435,9 @@ mod tests {
         assert_eq!(normalize_language_id("cs"), "c_sharp");
         assert_eq!(normalize_language_id("c++"), "cpp");
         assert_eq!(normalize_language_id("sh"), "bash");
+        assert_eq!(normalize_language_id("env"), "bash");
+        assert_eq!(normalize_language_id("dotenv"), "bash");
+        assert_eq!(normalize_language_id("DOTENV"), "bash");
         assert_eq!(normalize_language_id("zsh"), "zsh");
         assert_eq!(normalize_language_id("golang"), "go");
         assert_eq!(normalize_language_id("tex"), "latex");

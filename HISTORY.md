@@ -37,6 +37,7 @@
 - [x] refactor: remove capitalized and multiword commands (e.g LspInfo), every command should follow (<command> or <category> <command> or if applicable <category> <command> <subcommand...>)
 - [x] feat(core): support passing multiple file/directory CLI arguments (rooting workspace at a passed directory) and piping stdin (`cmd | vee` or `vee -`) with `/dev/tty` reattachment; piped buffers don't require saving by default, and `--require-save` marks them dirty and notifies the user.
 - [x] feat(core): add `:cd` (`:chdir`) command to change current working directory (supporting relative/absolute paths, `~`, `$VAR`, `..`, `-`, `%:h`, and spaces) with directory autocomplete unified through the editor's `cmp` `"path"` completion source and automatic `zoxide add -- <dir>` score bumping when zoxide is installed.
+- [x] feat(core): handle `.env` files (`.env`, `.env.*`, `.env-*`, `.env_*`, `*.env`, `.envrc`, `.envrc.*`, `*.envrc`, plus `env`/`dotenv` filetype aliases) as `sh` (`bash`) with identical Tree-sitter highlighting, `#` commenting, and `shellscript` LSP language ID while preserving explicit non-shell extensions such as `.env.json`/`.env.yaml`/`.env.toml`/`.env.d.ts`.
 
 ## Editor
 

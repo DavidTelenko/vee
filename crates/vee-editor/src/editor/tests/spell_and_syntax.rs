@@ -1749,3 +1749,64 @@ async fn toggle_all_folds_closes_and_opens_all_folds() {
     send_keys(&mut ed, &[key('z'), key('i')]).await;
     assert!(ed.active().folded_ranges.is_empty());
 }
+
+#[tokio::test]
+async fn dotenv_files_are_treated_as_sh_with_identical_highlighting() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = "# Config\nAPP_ENV=production\nAPI_URL=\"https://example.com/$APP_ENV\"\n";
+    let env_path = dir.path().join(".env");
+    let env_local_path = dir.path().join(".env.local");
+    let named_env_path = dir.path().join("prod.env");
+    let sh_path = dir.path().join("script.sh");
+    for p in [&env_path, &env_local_path, &named_env_path, &sh_path] {
+        std::fs::write(p, sample).unwrap();
+    }
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+
+    ed.open_path(&sh_path).await.unwrap();
+    let sh_lang = ed.active().language.clone();
+    let sh_highlights = ed.active().highlights.clone();
+    assert_eq!(sh_lang.as_deref(), Some("bash"));
+
+    for p in [&env_path, &env_local_path, &named_env_path] {
+        ed.open_path(p).await.unwrap();
+        assert_eq!(
+            ed.active().language,
+            sh_lang,
+            "{} should match .sh language",
+            p.display()
+        );
+        assert_eq!(
+            ed.active().highlights,
+            sh_highlights,
+            "{} should receive identical highlights to .sh",
+            p.display()
+        );
+        assert_eq!(
+            crate::features::lsp::lsp_language_id(ed.active().language.as_deref(), p),
+            "shellscript"
+        );
+    }
+
+    // Comment toggling (`gcc`) on `.env` uses `#` just like `.sh`.
+    ed.open_path(&env_path).await.unwrap();
+    send_keys(&mut ed, &[key('j'), key('g'), key('c'), key('c')]).await;
+    assert_eq!(
+        ed.active().text(),
+        "# Config\n# APP_ENV=production\nAPI_URL=\"https://example.com/$APP_ENV\"\n"
+    );
+
+    // Explicit `:set ft=env` and `:set ft=dotenv` normalize to `"bash"`.
+    ed.execute_ex_command("set ft=env").await;
+    assert_eq!(ed.active().language.as_deref(), Some("bash"));
+    ed.execute_ex_command("set ft=dotenv").await;
+    assert_eq!(ed.active().language.as_deref(), Some("bash"));
+}

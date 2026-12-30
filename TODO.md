@@ -16,8 +16,6 @@
 
 ## Treesitter
 
-- [ ] feat(editor/treesitter): add special file handling, files with special names should receive highlighting of specified languages. For example `.env` file should receive same highlighting as `sh` files.
-
 - [ ] fix(treesitter): ensure colors from treesitter match neovim's colors. Sometimes colors are different sometimes they are completely missing (e.g python module import). This probably happens due to incorrect interpretation of treesitter query or color palette mapping.
 
 - [ ] feat(treesitter): ensure that treesitter buffer highlighting works on all buffers where applicable. grill-me

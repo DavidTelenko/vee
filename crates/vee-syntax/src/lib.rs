@@ -3475,4 +3475,32 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn dotenv_files_receive_identical_highlighting_to_sh() {
+        let env_lang = vee_core::detect_language_from_path(Path::new(".env")).unwrap();
+        let env_local_lang = vee_core::detect_language_from_path(Path::new(".env.local")).unwrap();
+        let sh_lang = vee_core::detect_language_from_path(Path::new("script.sh")).unwrap();
+        assert_eq!(env_lang, sh_lang);
+        assert_eq!(env_local_lang, sh_lang);
+        assert_eq!(env_lang, "bash");
+
+        let reg = test_syntax_registry();
+        if let (Ok(mut env_state), Ok(mut sh_state)) = (
+            SyntaxState::new(env_lang, &reg),
+            SyntaxState::new(sh_lang, &reg),
+        ) {
+            let src = "# App environment\nAPP_ENV=production\nAPI_URL=\"https://example.com/$APP_ENV\"\nexport DEBUG=1\n";
+            let rope = Rope::from_str(src);
+            env_state.parse_full(&rope);
+            sh_state.parse_full(&rope);
+            let env_spans = env_state.highlights(&rope, &reg);
+            let sh_spans = sh_state.highlights(&rope, &reg);
+            assert!(
+                !env_spans.is_empty(),
+                ".env should produce bash Tree-sitter highlights"
+            );
+            assert_eq!(env_spans, sh_spans);
+        }
+    }
 }
