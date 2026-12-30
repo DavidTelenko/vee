@@ -15,14 +15,7 @@ fn generate_rust_source(lines: usize) -> String {
 }
 
 fn bench_registry() -> SyntaxRegistry {
-    let mut cfg = vee_syntax::SyntaxConfig::default();
-    if let Some(home) = std::env::var_os("HOME") {
-        let nvim_parsers = std::path::PathBuf::from(&home).join(".local/share/nvim/site/parser");
-        if nvim_parsers.is_dir() && !cfg.parser_dirs.contains(&nvim_parsers) {
-            cfg.parser_dirs.push(nvim_parsers);
-        }
-    }
-    SyntaxRegistry::with_config(cfg)
+    SyntaxRegistry::new()
 }
 
 fn bench_treesitter_parse(c: &mut Criterion) {

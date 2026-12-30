@@ -14,6 +14,7 @@
 - [x] refactor(core): eliminate all hardcoded keybindings from editor source code (`normal.rs`, `visual.rs`, `insert.rs`, `special_buffer.rs`, `keymap.rs`, `which_key.rs`), replace `examples/config/` with bundled `defaults/` config as the single source of truth, and make `which-key` automatically discover actual configured keys and groups from the resolved keymap tries.
 - [x] refactor: clean repository code across all workspace crates — eliminate duplication (`merge_toml_tables`), dead code (`set_status_warn`, stale `crates/vee-oil/PLAN.md`), fix cross-platform Windows drive path resolution in `quickfix.rs`, introduce `IncompleteSequence` and type aliases, and resolve all Clippy warnings (`cargo clippy --workspace --all-targets -- -D warnings`).
 - [x] docs: add `README.md` (with GitHub Actions CI status badge) and MIT `LICENSE`.
+- [x] chore: remove all hardcoded personal paths and user Neovim/Mason directory probes from tests, benchmarks, rustdoc comments, and `scripts/format.sh`, pinning the invariant with a workspace regression test.
 
 ## Core
 

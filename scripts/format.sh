@@ -19,26 +19,6 @@ resolve_tool() {
         return 0
     fi
 
-    # Unix Neovim Mason bin
-    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/share/nvim/mason/bin/$tool" ]; then
-        printf '%s\n' "$HOME/.local/share/nvim/mason/bin/$tool"
-        return 0
-    fi
-
-    # Windows Neovim Mason (prefer native .exe over .cmd wrapper in MSYS2/Git Bash)
-    if [ -n "${LOCALAPPDATA:-}" ]; then
-        for candidate in \
-            "$LOCALAPPDATA/nvim-data/mason/packages/$tool/$tool.exe" \
-            "$LOCALAPPDATA/nvim-data/mason/bin/$tool.exe" \
-            "$LOCALAPPDATA/nvim-data/mason/bin/$tool"
-        do
-            if [ -x "$candidate" ]; then
-                printf '%s\n' "$candidate"
-                return 0
-            fi
-        done
-    fi
-
     return 1
 }
 
@@ -116,7 +96,7 @@ status=0
 
 if [ -n "$rs_files" ]; then
     if ! rustfmt_bin="$(resolve_tool rustfmt)"; then
-        printf 'format.sh: error: `rustfmt` not found on PATH or Mason.\n' >&2
+        printf 'format.sh: error: `rustfmt` not found on PATH.\n' >&2
         printf 'Install with: rustup component add rustfmt\n' >&2
         printf '(Bypass hook with: git commit --no-verify)\n' >&2
         exit 1
@@ -139,8 +119,8 @@ fi
 
 if [ -n "$toml_files" ]; then
     if ! taplo_bin="$(resolve_tool taplo)"; then
-        printf 'format.sh: error: `taplo` not found on PATH or Mason.\n' >&2
-        printf 'Install with: cargo install taplo-cli  (or :MasonInstall taplo in Neovim)\n' >&2
+        printf 'format.sh: error: `taplo` not found on PATH.\n' >&2
+        printf 'Install with: cargo install taplo-cli\n' >&2
         printf '(Bypass hook with: git commit --no-verify)\n' >&2
         exit 1
     fi

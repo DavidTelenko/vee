@@ -1,5 +1,4 @@
 use std::io::Cursor;
-use std::path::PathBuf;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -9,7 +8,9 @@ use std::io::Write as _;
 use vee_spell::config::{CspellProjectConfig, add_word_to_project_config};
 use vee_spell::engine::{SpellEngine, SpellOptions, SpellSeverity};
 use vee_spell::lsp::{read_lsp_message, run_server_io, write_lsp_message};
-use vee_spell::manager::{discover_installed_dictionaries, uninstall_dictionary};
+use vee_spell::manager::{
+    default_dict_install_dir, discover_installed_dictionaries, uninstall_dictionary,
+};
 use vee_spell::tokenizer::tokenize_document;
 use vee_spell::trie::{LookupResult, Trie};
 
@@ -47,17 +48,25 @@ help$4
 
 #[test]
 fn trie_loads_real_cspell_en_us_if_present() {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(dict_dir) = default_dict_install_dir() else {
         return;
     };
-    let path = PathBuf::from(home).join(
-        ".local/share/nvim/mason/packages/cspell/node_modules/cspell/node_modules/@cspell/dict-en_us/en_US.trie.gz",
-    );
-    if !path.is_file() {
+    let found = discover_installed_dictionaries(&[dict_dir]);
+    let Some(en_us) = found.iter().find(|d| d.name.eq_ignore_ascii_case("en_us")) else {
         return;
-    }
+    };
+    let Some(path) = en_us.files.iter().find(|p| {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        name.ends_with(".trie") || name.ends_with(".trie.gz")
+    }) else {
+        return;
+    };
 
-    let trie = Trie::load_from_path(&path).expect("load real en_US.trie.gz");
+    let trie = Trie::load_from_path(path).expect("load real en_US trie");
     assert_eq!(trie.lookup("hello"), LookupResult::Valid);
     assert_eq!(trie.lookup("dictionary"), LookupResult::Valid);
     assert_eq!(trie.lookup("spelling"), LookupResult::Valid);
@@ -691,20 +700,29 @@ fn project_config_ignore_paths_regex_language_settings_and_problem_caps() {
 }
 
 #[test]
-fn real_mason_software_terms_parses_jsonc_if_present() {
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let mason_cspell = PathBuf::from(home)
-        .join(".local/share/nvim/mason/packages/cspell/node_modules/cspell/node_modules/@cspell");
-    if !mason_cspell
-        .join("dict-software-terms/cspell-ext.json")
-        .is_file()
-    {
-        return;
-    }
+fn software_terms_parses_jsonc_cspell_ext() {
+    // Always verify JSONC cspell-ext.json discovery with default vs opt-in dictionaries.
+    let dir = tempfile::tempdir().unwrap();
+    let sw_dir = dir.path().join("software-terms");
+    std::fs::create_dir_all(&sw_dir).unwrap();
+    std::fs::write(
+        sw_dir.join("cspell-ext.json"),
+        r#"{
+    // JSONC comment in cspell-ext.json
+    "id": "software-terms",
+    "dictionaries": ["softwareTerms"],
+    "dictionaryDefinitions": [
+        { "name": "softwareTerms", "path": "./dict/softwareTerms.txt", },
+        { "name": "networking-terms", "path": "./dict/networkingTerms.txt", },
+    ],
+}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(sw_dir.join("dict")).unwrap();
+    std::fs::write(sw_dir.join("dict/softwareTerms.txt"), "kubernetes\n").unwrap();
+    std::fs::write(sw_dir.join("dict/networkingTerms.txt"), "multicast\n").unwrap();
 
-    let found = discover_installed_dictionaries(&[mason_cspell]);
+    let found = discover_installed_dictionaries(&[dir.path().to_path_buf()]);
     let sw = found
         .iter()
         .find(|d| d.name == "software-terms")
@@ -721,6 +739,20 @@ fn real_mason_software_terms_parses_jsonc_if_present() {
             .any(|e| e.name == "networking-terms" && !e.default_enabled),
         "networking-terms should not be default_enabled"
     );
+
+    // Also validate the real installed software-terms dictionary in vee's data dir if present.
+    if let Some(dict_dir) = default_dict_install_dir() {
+        let installed = discover_installed_dictionaries(&[dict_dir]);
+        if let Some(real_sw) = installed.iter().find(|d| d.name == "software-terms") {
+            assert!(
+                real_sw
+                    .entries
+                    .iter()
+                    .any(|e| e.name == "softwareTerms" && e.default_enabled),
+                "installed softwareTerms should be default_enabled"
+            );
+        }
+    }
 }
 
 #[test]

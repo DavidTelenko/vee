@@ -67,8 +67,7 @@ impl ResultsOrder {
 }
 
 /// Configurable layout & appearance for the floating Finder overlay.
-/// Defaults replicate `~/.configs/configs/nvim` (`fff.lua` + `telescope.lua`):
-/// full-screen (1.0 x 1.0), prompt at bottom, preview on right (40%), rounded borders, flex @ 100 cols.
+/// Defaults: full-screen (1.0 x 1.0), prompt at bottom, preview on right (40%), rounded borders, flex @ 100 cols.
 #[derive(Debug, Clone)]
 pub struct FinderLayout {
     pub width: f32,
@@ -5125,7 +5124,7 @@ mod tests {
 
         render_buffer(&mut surface, &buf, &theme, &opts);
 
-        // Matches ~/.configs/configs/nvim/lua/plugins/core/git.lua gitsigns symbols
+        // Matches gitsigns.nvim signcolumn symbols
         assert_eq!(surface.cell_at(0, 0).unwrap().ch, '‾');
         assert_eq!(surface.cell_at(0, 0).unwrap().style.fg, theme.git_delete.fg);
         assert_eq!(surface.cell_at(0, 1).unwrap().ch, '+');

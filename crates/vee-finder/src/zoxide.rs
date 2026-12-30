@@ -312,14 +312,14 @@ mod tests {
 
     #[test]
     fn parses_zoxide_list_including_spaces_and_crlf() {
-        let raw = "2746.0 /home/david/.configs\r\n  412.5 /home/david/My Projects/vee editor\n\ninvalid_line\n  12.0 /tmp/work\n";
+        let raw = "2746.0 /home/dev/.config\r\n  412.5 /home/dev/My Projects/vee editor\n\ninvalid_line\n  12.0 /tmp/work\n";
         let entries = parse_zoxide_list(raw);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].path, PathBuf::from("/home/david/.configs"));
+        assert_eq!(entries[0].path, PathBuf::from("/home/dev/.config"));
         assert!((entries[0].score - 2746.0).abs() < 1e-6);
         assert_eq!(
             entries[1].path,
-            PathBuf::from("/home/david/My Projects/vee editor")
+            PathBuf::from("/home/dev/My Projects/vee editor")
         );
         assert!((entries[1].score - 412.5).abs() < 1e-6);
         assert_eq!(entries[2].path, PathBuf::from("/tmp/work"));

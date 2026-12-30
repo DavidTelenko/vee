@@ -1438,12 +1438,6 @@ async fn e2e_gm_ignores_brackets_inside_strings_and_comments() {
 
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
-    if let Some(home) = std::env::var_os("HOME") {
-        let nvim_parsers = PathBuf::from(&home).join(".local/share/nvim/site/parser");
-        if nvim_parsers.is_dir() {
-            cfg.treesitter.parser_dirs.push(nvim_parsers);
-        }
-    }
 
     let mut ed = Editor::new(
         dir.path().to_path_buf(),

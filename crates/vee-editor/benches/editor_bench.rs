@@ -87,12 +87,6 @@ fn bench_giant_oneliner(c: &mut Criterion) {
     if vendored_queries.is_dir() {
         cfg.treesitter.query_dirs.push(vendored_queries);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let nvim_parsers = std::path::PathBuf::from(&home).join(".local/share/nvim/site/parser");
-        if nvim_parsers.is_dir() {
-            cfg.treesitter.parser_dirs.push(nvim_parsers);
-        }
-    }
     let mut ed = Editor::new(
         dir.path().to_path_buf(),
         cfg,

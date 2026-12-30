@@ -72,7 +72,7 @@ pub fn resolve_scope(scope_name: &str, workspace_root: &Path) -> ResolvedGrapple
                 resolve_scope("cwd", &canonical_ws)
             }
         }
-        // Default: "git_branch" (matches grapple.nvim & ~/.configs/configs/nvim/lua/plugins/menus/grapple.lua)
+        // Default: "git_branch" (matches grapple.nvim)
         _ => {
             if let Some(root) = vee_git::find_repo_root(&canonical_ws) {
                 let canon_root = std::fs::canonicalize(&root).unwrap_or(root);

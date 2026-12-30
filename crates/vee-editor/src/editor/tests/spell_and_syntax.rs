@@ -5,12 +5,6 @@ async fn e2e_treesitter_tag_textobjects_and_jumps() {
     let dir = tempdir().unwrap();
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
-    if let Some(home) = crate::config::home_dir() {
-        let nvim_parsers = home.join(".local/share/nvim/site/parser");
-        if nvim_parsers.is_dir() {
-            cfg.treesitter.parser_dirs.push(nvim_parsers);
-        }
-    }
     let mut ed = Editor::new(
         dir.path().to_path_buf(),
         cfg,

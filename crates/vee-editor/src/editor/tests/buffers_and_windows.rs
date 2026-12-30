@@ -1396,19 +1396,19 @@ fn gf_extract_candidates_and_split_location_unit() {
     );
 
     // Windows drive letter without line suffix is preserved intact
-    let win_line = r"path = C:\Users\david\project\main.rs";
-    let (cands, _) = extract_gf_candidates(win_line, win_line.find("david").unwrap());
-    assert_eq!(cands, vec![r"C:\Users\david\project\main.rs"]);
+    let win_line = r"path = C:\Users\dev\project\main.rs";
+    let (cands, _) = extract_gf_candidates(win_line, win_line.find("dev").unwrap());
+    assert_eq!(cands, vec![r"C:\Users\dev\project\main.rs"]);
     assert_eq!(
         split_path_and_location(&cands[0]),
-        (r"C:\Users\david\project\main.rs", None)
+        (r"C:\Users\dev\project\main.rs", None)
     );
     assert_eq!(split_path_and_location("C:123"), ("C:123", None));
 
     // Windows drive letter WITH line:col suffix
     assert_eq!(
-        split_path_and_location(r"C:\Users\david\main.rs:10:3:"),
-        (r"C:\Users\david\main.rs", Some((9, Some(2))))
+        split_path_and_location(r"C:\Users\dev\main.rs:10:3:"),
+        (r"C:\Users\dev\main.rs", Some((9, Some(2))))
     );
 
     // Quoted path with spaces

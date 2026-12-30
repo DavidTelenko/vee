@@ -55,22 +55,35 @@ fn copy_file(src: &Path, dst: &Path) {
     fs::set_permissions(dst, perms).unwrap();
 }
 
+fn has_tool_on_path(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 #[test]
 fn pre_commit_hook_formats_staged_files_and_skips_partially_staged() {
     let dir = setup_hook_repo();
     let root = dir.path();
+    let has_taplo = has_tool_on_path("taplo");
 
-    // 1. Fully staged unformatted Rust and TOML files are auto-formatted and re-staged.
+    // 1. Fully staged unformatted Rust (and TOML when `taplo` is on PATH) files are auto-formatted and re-staged.
     let rs_path = root.join("sample.rs");
-    let toml_path = root.join("sample.toml");
     fs::write(
         &rs_path,
         "fn   main( ){\nlet x=1+2;\nprintln!(\"{}\",x);\n}\n",
     )
     .unwrap();
-    fs::write(&toml_path, "[section]\nkey=\"value\"\nnum =   42\n").unwrap();
+    let toml_path = root.join("sample.toml");
+    if has_taplo {
+        fs::write(&toml_path, "[section]\nkey=\"value\"\nnum =   42\n").unwrap();
+        vee_git::run_git(root, &["add", "sample.rs", "sample.toml"]).unwrap();
+    } else {
+        eprintln!("Skipping TOML pre-commit formatting check: `taplo` not found on PATH");
+        vee_git::run_git(root, &["add", "sample.rs"]).unwrap();
+    }
 
-    vee_git::run_git(root, &["add", "sample.rs", "sample.toml"]).unwrap();
     let commit = Command::new("git")
         .args(["commit", "-m", "format test"])
         .current_dir(root)
@@ -88,8 +101,10 @@ fn pre_commit_hook_formats_staged_files_and_skips_partially_staged() {
         "fn main() {\n    let x = 1 + 2;\n    println!(\"{}\", x);\n}\n"
     );
 
-    let committed_toml = vee_git::run_git(root, &["show", "HEAD:sample.toml"]).unwrap();
-    assert_eq!(committed_toml, "[section]\nkey = \"value\"\nnum = 42\n");
+    if has_taplo {
+        let committed_toml = vee_git::run_git(root, &["show", "HEAD:sample.toml"]).unwrap();
+        assert_eq!(committed_toml, "[section]\nkey = \"value\"\nnum = 42\n");
+    }
 
     let status =
         vee_git::run_git(root, &["status", "--porcelain", "--untracked-files=no"]).unwrap();

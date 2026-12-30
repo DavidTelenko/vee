@@ -265,7 +265,7 @@ pub fn parse_buffer(
                 continue;
             };
 
-            // Support moving/renaming into a new nested directory (David's feat/rename-move):
+            // Support moving/renaming into a new nested directory:
             // e.g. `/001 new/a.txt` or `/001 one/two/a.txt`
             if let Some((parent_dir, _)) = parsed.name.rsplit_once('/')
                 && !parent_dir.is_empty()

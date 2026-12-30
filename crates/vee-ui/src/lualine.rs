@@ -8,7 +8,6 @@ use crate::theme::{Style, Theme};
 use crate::viewport::ViewportOptions;
 
 /// Configuration for the `lualine.nvim`-style statusline.
-/// Defaults mirror `~/.configs/configs/nvim/lua/plugins/core/lualine.lua`.
 #[derive(Debug, Clone)]
 pub struct LualineOptions {
     pub enabled: bool,
@@ -76,7 +75,7 @@ struct Span {
     style: Style,
 }
 
-/// Gruvbox lualine palette matching `~/.configs/configs/nvim/lua/helpers/lualine/themes/gruvbox.lua`.
+/// Gruvbox Dark lualine mode palette.
 #[derive(Debug, Clone, Copy)]
 struct ModeSectionStyles {
     a: Style,

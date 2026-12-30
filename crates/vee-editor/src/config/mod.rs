@@ -64,7 +64,6 @@ impl QuickfixConfig {
 }
 
 /// Configurable layout & appearance for the floating Finder popup (`[finder]` in `config.toml`).
-/// Defaults replicate `~/.configs/configs/nvim` (`fff.lua` + `telescope.lua`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FinderConfig {
@@ -118,7 +117,7 @@ impl FinderConfig {
     }
 }
 
-/// Zen mode configuration (`[zen]` in `config.toml`), inferred from `~/.configs/configs/nvim/lua/helpers/zen.lua`.
+/// Zen mode configuration (`[zen]` in `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ZenConfig {
@@ -143,8 +142,7 @@ impl Default for ZenConfig {
     }
 }
 
-/// `nvim-spider` subword motion configuration (`[spider]` in `config.toml`),
-/// inferred from `~/.configs/configs/nvim/lua/plugins/motions/spider.lua`.
+/// `nvim-spider` subword motion configuration (`[spider]` in `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpiderConfig {
@@ -176,8 +174,7 @@ impl SpiderConfig {
     }
 }
 
-/// `hop.nvim` jump motion configuration (`[hop]` in `config.toml`),
-/// inferred from `~/.configs/configs/nvim/lua/plugins/motions/hop.lua`.
+/// `hop.nvim` jump motion configuration (`[hop]` in `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HopConfig {
@@ -201,8 +198,7 @@ impl Default for HopConfig {
     }
 }
 
-/// `lualine.nvim`-style statusline configuration (`[lualine]` in `config.toml`),
-/// inferred from `~/.configs/configs/nvim/lua/plugins/core/lualine.lua`.
+/// `lualine.nvim`-style statusline configuration (`[lualine]` in `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LualineConfig {
@@ -585,7 +581,7 @@ impl ListCharsConfig {
 }
 
 /// Vertical indent guide configuration (`[indent]` in `config.toml`),
-/// replicating `~/.configs/configs/nvim/lua/plugins/specifics/snacks.lua` (`snacks.indent`).
+/// inspired by `snacks.indent`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct IndentGuidesConfig {
@@ -627,8 +623,7 @@ impl IndentGuidesConfig {
     }
 }
 
-/// `nvim-surround` configuration (`[surround]` in `config.toml`), matching
-/// `~/.configs/configs/nvim/lua/plugins/motions/surround.lua`.
+/// `nvim-surround` configuration (`[surround]` in `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SurroundConfig {
@@ -1208,7 +1203,7 @@ impl ResolvedLspServer {
 }
 
 /// `which-key.nvim` live keybinding guide configuration (`[which_key]` in `config.toml`),
-/// matching `~/.configs/configs/nvim/lua/plugins/menus/which-key.lua` (`preset = 'helix'`).
+/// defaulting to the compact `"helix"` preset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhichKeyConfig {
@@ -1245,8 +1240,7 @@ impl Default for WhichKeyConfig {
     }
 }
 
-/// `grapple.nvim` per-branch quick list configuration (`[grapple]` in `config.toml`),
-/// matching `~/.configs/configs/nvim/lua/plugins/menus/grapple.lua`.
+/// `grapple.nvim` per-branch quick list configuration (`[grapple]` in `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GrappleConfig {
@@ -1303,7 +1297,7 @@ impl Default for LspConfig {
 }
 
 impl LspConfig {
-    /// Built-in default server definitions matching `~/.configs/configs/nvim/lua/plugins/core/lsp.lua`.
+    /// Built-in default language server definitions.
     pub fn default_servers() -> HashMap<String, LspServerConfig> {
         let mut s = HashMap::new();
         let mut add = |lang: &str, cmd: &str, args: &[&str]| {
@@ -1592,7 +1586,7 @@ impl Default for FormatConfig {
 }
 
 impl FormatConfig {
-    /// Built-in default formatter definitions matching `~/.configs/configs/nvim/lua/plugins/core/conform.lua`.
+    /// Built-in default external formatter definitions.
     pub fn default_formatters() -> HashMap<String, FormatterEntryConfig> {
         let mut f = HashMap::new();
         let mut add = |lang: &str, cmd: &str, args: &[&str]| {
@@ -1729,7 +1723,7 @@ pub struct EditorConfig {
     /// Debounce delay in milliseconds before showing `:` Ex command completion popup (0 = instant).
     pub cmdline_completion_delay_ms: u64,
     /// System clipboard sync mode (`"unnamedplus"` | `"unnamed"` | `"none"`).
-    /// Defaults to `"unnamedplus"` matching `~/.configs/configs/nvim/lua/configs/options.lua`.
+    /// Defaults to `"unnamedplus"`.
     pub clipboard: String,
     /// Persist compressed non-linear undo history across restarts (Neovim `vim.o.undofile = true`).
     pub undofile: bool,
@@ -2733,6 +2727,57 @@ enabled = false
     }
 
     #[test]
+    fn workspace_sources_have_no_hardcoded_user_or_neovim_paths() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let forbidden = [
+            concat!("/home/", "david"),
+            concat!("users\\", "david"),
+            concat!(".configs/", "configs/nvim"),
+            concat!(".local/share/", "nvim/site/parser"),
+            concat!(".local/share/", "nvim/mason"),
+            concat!("nvim-data/", "mason"),
+        ];
+        let mut stack = vec![
+            repo_root.join("src"),
+            repo_root.join("crates"),
+            repo_root.join("defaults"),
+            repo_root.join("scripts"),
+            repo_root.join("tests"),
+        ];
+        let mut files = vec![repo_root.join("build.rs")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("rs" | "toml" | "sh")
+                ) {
+                    files.push(path);
+                }
+            }
+        }
+        for file in files {
+            let content = std::fs::read_to_string(&file).unwrap();
+            let lower = content.to_ascii_lowercase();
+            for pat in forbidden {
+                assert!(
+                    !lower.contains(pat),
+                    "{} should not contain hardcoded user/Neovim path '{pat}'",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn treesitter_and_spell_parse_ensure_installed_only() {
         let parsed: EditorConfig = toml::from_str(
             r#"
@@ -3168,12 +3213,12 @@ display_name = "spell"
             return;
         };
 
-        let win_style = format!("%{var_name}%/nvim-data/mason/bin");
-        let posix_style = format!("${var_name}/nvim-data/mason/bin");
-        let braced_style = format!("${{{var_name}}}/nvim-data/mason/bin");
+        let win_style = format!("%{var_name}%/tools/lsp/bin");
+        let posix_style = format!("${var_name}/tools/lsp/bin");
+        let braced_style = format!("${{{var_name}}}/tools/lsp/bin");
         let expected = PathBuf::from(&expected_val)
-            .join("nvim-data")
-            .join("mason")
+            .join("tools")
+            .join("lsp")
             .join("bin");
 
         assert_eq!(expand_path_vars(Path::new(&win_style)), expected);
@@ -3181,7 +3226,7 @@ display_name = "spell"
         assert_eq!(expand_path_vars(Path::new(&braced_style)), expected);
 
         // Case-insensitive `%var%` lookup (Windows env var semantics)
-        let lower_win_style = format!("%{}%/nvim-data/mason/bin", var_name.to_ascii_lowercase());
+        let lower_win_style = format!("%{}%/tools/lsp/bin", var_name.to_ascii_lowercase());
         assert_eq!(expand_path_vars(Path::new(&lower_win_style)), expected);
 
         // Unknown env vars are preserved verbatim
@@ -3229,12 +3274,12 @@ level = "super-verbose"
         .unwrap();
         assert_eq!(invalid.log.parse_level(), (vee_core::LogLevel::Info, false));
 
-        // Personal config parses cleanly with level = WARNING
-        let personal = PathBuf::from("/home/david/.configs/configs/vee/config.toml");
-        if personal.is_file() {
-            let pcfg = EditorConfig::from_file(&personal).expect("personal config must parse");
-            assert_eq!(pcfg.log.parse_level(), (vee_core::LogLevel::Warn, true));
-        }
+        // File-loaded config parses cleanly with level = WARNING
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[log]\nlevel = \"WARNING\"\n").unwrap();
+        let file_cfg = EditorConfig::from_file(&cfg_path).expect("config file must parse");
+        assert_eq!(file_cfg.log.parse_level(), (vee_core::LogLevel::Warn, true));
     }
 
     #[test]

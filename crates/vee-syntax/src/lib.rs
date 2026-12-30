@@ -3206,12 +3206,6 @@ mod tests {
         if vendored_queries.is_dir() && !cfg.query_dirs.contains(&vendored_queries) {
             cfg.query_dirs.push(vendored_queries);
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            let nvim_parsers = PathBuf::from(&home).join(".local/share/nvim/site/parser");
-            if nvim_parsers.is_dir() && !cfg.parser_dirs.contains(&nvim_parsers) {
-                cfg.parser_dirs.push(nvim_parsers);
-            }
-        }
         SyntaxRegistry::with_config(cfg)
     }
 
@@ -3444,19 +3438,7 @@ mod tests {
         let small = Rope::from_str("fn main() {\n    println!(\"hi\");\n}\n");
         assert!(!rope_has_giant_line(&small));
 
-        let mut cfg = SyntaxConfig::default();
-        let vendored_queries = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/nvim-treesitter/runtime/queries");
-        if vendored_queries.is_dir() {
-            cfg.query_dirs.push(vendored_queries);
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let nvim_parsers = PathBuf::from(&home).join(".local/share/nvim/site/parser");
-            if nvim_parsers.is_dir() {
-                cfg.parser_dirs.push(nvim_parsers);
-            }
-        }
-        let reg = SyntaxRegistry::with_config(cfg);
+        let reg = test_syntax_registry();
         if let Ok(mut st) = SyntaxState::new("json", &reg) {
             st.parse_full(&rope);
             assert!(st.is_windowed());
