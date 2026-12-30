@@ -287,6 +287,19 @@ pub struct HighlightSpan {
     pub capture: Cow<'static, str>,
 }
 
+/// A resolved color span from LSP `textDocument/documentColor` (0-based char columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentColor {
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
 /// The central unified buffer structure.
 #[derive(Debug, Clone)]
 pub struct Buffer {
@@ -300,6 +313,7 @@ pub struct Buffer {
     pub version: u64,
     pub language: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
+    pub document_colors: Vec<DocumentColor>,
     pub git_signs: HashMap<usize, GitSignKind>,
     pub highlights: Vec<HighlightSpan>,
     pub scroll_line: usize,
@@ -328,6 +342,7 @@ impl Buffer {
             version: 0,
             language,
             diagnostics: Vec::new(),
+            document_colors: Vec::new(),
             git_signs: HashMap::new(),
             highlights: Vec::new(),
             scroll_line: 0,

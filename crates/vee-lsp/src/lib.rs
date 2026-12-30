@@ -213,6 +213,59 @@ pub enum PullDiagnosticsResult {
     },
 }
 
+/// A single `ColorInformation` item returned by LSP `textDocument/documentColor`
+/// (0-based lines and LSP UTF-16 character columns, RGBA channels scaled to `0..=255`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LspDocumentColor {
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+/// Parses an LSP `textDocument/documentColor` response (`ColorInformation[] | null`).
+pub fn parse_document_colors(res: &Value) -> Vec<LspDocumentColor> {
+    let Some(arr) = res.as_array() else {
+        return Vec::new();
+    };
+    let channel = |v: Option<&Value>, default: u8| -> u8 {
+        match v.and_then(|x| x.as_f64()) {
+            Some(f) if f.is_finite() => (f.clamp(0.0, 1.0) * 255.0).round() as u8,
+            _ => default,
+        }
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let range = item.get("range")?;
+            let start = range.get("start")?;
+            let end = range.get("end")?;
+            let color = item.get("color")?;
+            let line = start.get("line")?.as_u64()? as usize;
+            let col = start.get("character")?.as_u64()? as usize;
+            let end_line = end.get("line")?.as_u64()? as usize;
+            let end_col = end.get("character")?.as_u64()? as usize;
+            let r = channel(color.get("red"), 0);
+            let g = channel(color.get("green"), 0);
+            let b = channel(color.get("blue"), 0);
+            let a = channel(color.get("alpha"), 255);
+            Some(LspDocumentColor {
+                line,
+                col,
+                end_line,
+                end_col,
+                r,
+                g,
+                b,
+                a,
+            })
+        })
+        .collect()
+}
+
 /// Normalizes a project root directory path for stable client-key matching (resolves symlinks
 /// when the path exists on disk; preserves empty paths for unit/mock clients).
 pub fn normalize_root_dir(path: &Path) -> PathBuf {
@@ -252,6 +305,13 @@ pub enum LspEvent {
         server: String,
         root_dir: PathBuf,
     },
+    DocumentColors {
+        server: String,
+        root_dir: PathBuf,
+        path: PathBuf,
+        version: Option<i64>,
+        colors: Vec<LspDocumentColor>,
+    },
     ApplyEdit {
         label: Option<String>,
         edit: WorkspaceEdit,
@@ -282,6 +342,7 @@ pub struct LspClient {
     save_include_text: AtomicBool,
     document_formatting_provider: AtomicBool,
     diagnostic_provider: AtomicBool,
+    color_provider: AtomicBool,
     rename_provider: AtomicBool,
     rename_prepare_provider: AtomicBool,
     code_action_provider: AtomicBool,
@@ -636,6 +697,7 @@ impl LspClient {
             save_include_text: AtomicBool::new(false),
             document_formatting_provider: AtomicBool::new(false),
             diagnostic_provider: AtomicBool::new(false),
+            color_provider: AtomicBool::new(false),
             rename_provider: AtomicBool::new(false),
             rename_prepare_provider: AtomicBool::new(false),
             code_action_provider: AtomicBool::new(false),
@@ -742,6 +804,9 @@ impl LspClient {
                                 "dynamicRegistration": false,
                                 "relatedDocumentSupport": false
                             },
+                            "colorProvider": {
+                                "dynamicRegistration": false
+                            },
                             "rename": {
                                 "dynamicRegistration": false,
                                 "prepareSupport": true
@@ -789,6 +854,10 @@ impl LspClient {
             .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
         self.diagnostic_provider
             .store(diag_provider, Ordering::Relaxed);
+        let color_provider = caps
+            .and_then(|c| c.get("colorProvider"))
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        self.color_provider.store(color_provider, Ordering::Relaxed);
         let rename_cap = caps.and_then(|c| c.get("renameProvider"));
         let rename_provider =
             rename_cap.is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
@@ -851,6 +920,21 @@ impl LspClient {
             .map(|arr| parse_lsp_diagnostics(arr))
             .unwrap_or_default();
         Ok(PullDiagnosticsResult::Full { items, result_id })
+    }
+
+    /// Returns whether the server advertised `colorProvider` (`textDocument/documentColor`).
+    pub fn supports_document_color(&self) -> bool {
+        self.color_provider.load(Ordering::Relaxed)
+    }
+
+    /// Sends LSP `textDocument/documentColor` for `path`.
+    pub async fn document_colors(&self, path: &Path) -> Result<Vec<LspDocumentColor>> {
+        let uri = self.cached_uri(path)?;
+        let params = json!({
+            "textDocument": { "uri": uri.as_ref() }
+        });
+        let res = self.request("textDocument/documentColor", params).await?;
+        Ok(parse_document_colors(&res))
     }
 
     pub fn supports_rename(&self) -> bool {
@@ -2052,6 +2136,91 @@ mod tests {
         assert!(
             matches!(ev, LspEvent::DiagnosticRefresh { ref server, .. } if server == "tsc"),
             "expected DiagnosticRefresh event (and no LogMessage from window/logMessage)"
+        );
+    }
+
+    #[tokio::test]
+    async fn document_color_capability_and_response_parsing() {
+        let root_dir =
+            std::env::temp_dir().join(format!("vee_lsp_doc_color_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root_dir);
+        let css_file = root_dir.join("theme.css");
+        std::fs::write(&css_file, "a { color: #123456; }\n").unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").and_then(|v| v.as_i64());
+                match method {
+                    "initialize" => {
+                        assert!(
+                            msg["params"]["capabilities"]["textDocument"]["colorProvider"]
+                                .is_object(),
+                            "client must advertise textDocument.colorProvider"
+                        );
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "capabilities": {
+                                    "colorProvider": true
+                                }
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "textDocument/documentColor" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": [{
+                                "range": {
+                                    "start": { "line": 0, "character": 11 },
+                                    "end": { "line": 0, "character": 18 }
+                                },
+                                "color": {
+                                    "red": 0x12 as f64 / 255.0,
+                                    "green": 0x34 as f64 / 255.0,
+                                    "blue": 0x56 as f64 / 255.0,
+                                    "alpha": 1.0
+                                }
+                            }]
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = LspClient::from_streams_named("css", "css", c_write, c_read, tx);
+        client.initialize(&root_dir).await.unwrap();
+        assert!(client.supports_document_color());
+
+        let colors = client.document_colors(&css_file).await.unwrap();
+        let _ = std::fs::remove_dir_all(&root_dir);
+        assert_eq!(
+            colors,
+            vec![LspDocumentColor {
+                line: 0,
+                col: 11,
+                end_line: 0,
+                end_col: 18,
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+                a: 255,
+            }]
         );
     }
 }

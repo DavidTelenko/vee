@@ -157,6 +157,52 @@ impl Editor {
         }
     }
 
+    /// Rebuilds `buf.document_colors` by merging per-server colors from all active LSP servers,
+    /// sorted by range start and deduplicated by range so overlapping multi-server reports do not
+    /// render duplicate inline swatches.
+    pub(crate) fn rebuild_buffer_document_colors(&mut self, id: BufferId) {
+        let mut merged: Vec<vee_core::DocumentColor> = self
+            .lsp_document_colors
+            .iter()
+            .filter(|((bid, _), _)| *bid == id)
+            .flat_map(|(_, colors)| colors.iter().copied())
+            .collect();
+        merged.sort_by_key(|c| (c.line, c.col, c.end_line, c.end_col));
+        merged.dedup_by(|a, b| {
+            a.line == b.line && a.col == b.col && a.end_line == b.end_line && a.end_col == b.end_col
+        });
+        if let Some(buf) = self.buffers.get_mut(&id) {
+            buf.document_colors = merged;
+        }
+    }
+
+    /// Spawns a non-blocking `textDocument/documentColor` request for servers advertising
+    /// `colorProvider` when `[lsp.document_color].enabled` is true.
+    pub(crate) fn spawn_document_colors(
+        &self,
+        client: Arc<LspClient>,
+        path: PathBuf,
+        version: i64,
+    ) {
+        if !self.config.lsp.document_color.enabled || !client.supports_document_color() {
+            return;
+        }
+        let tx = self.lsp_events_tx.clone();
+        let server = client.server_id.clone();
+        let root_dir = client.root_dir.clone();
+        tokio::spawn(async move {
+            if let Ok(colors) = client.document_colors(&path).await {
+                let _ = tx.send(LspEvent::DocumentColors {
+                    server,
+                    root_dir,
+                    path,
+                    version: Some(version),
+                    colors,
+                });
+            }
+        });
+    }
+
     /// Spawns a non-blocking `textDocument/diagnostic` pull request for servers advertising
     /// LSP 3.17 `diagnosticProvider` (such as `tsc --lsp --stdio`).
     pub(crate) fn spawn_pull_diagnostics(
@@ -197,7 +243,8 @@ impl Editor {
             if let Err(e) = client.did_change_watched_files(path, 2) {
                 tracing::warn!(target: "vee_editor::lsp", server = %client_key.server_id, root = %client_key.root_dir.display(), path = %path.display(), error = %e, "LSP didChangeWatchedFiles failed");
             }
-            self.spawn_pull_diagnostics(client, path.to_path_buf(), ver);
+            self.spawn_pull_diagnostics(client.clone(), path.to_path_buf(), ver);
+            self.spawn_document_colors(client, path.to_path_buf(), ver);
         }
     }
 
@@ -224,7 +271,8 @@ impl Editor {
         if let Some(client) = self.lsp_clients.get(&key).cloned() {
             if self.lsp_opened_docs.insert((key, path.clone())) {
                 let _ = client.did_open(&path, &lsp_lang_id, version, &text);
-                self.spawn_pull_diagnostics(client, path, version_i64);
+                self.spawn_pull_diagnostics(client.clone(), path.clone(), version_i64);
+                self.spawn_document_colors(client, path, version_i64);
             }
             return;
         }
@@ -474,6 +522,64 @@ impl Editor {
                         }
                     }
                 }
+                LspEvent::DocumentColors {
+                    server,
+                    root_dir,
+                    path,
+                    version,
+                    colors,
+                } => {
+                    let key = LspClientKey::new(server, root_dir);
+                    let matching_ids: Vec<BufferId> = self
+                        .buffers
+                        .values()
+                        .filter_map(|b| {
+                            let buf_path = b.kind.file_path()?;
+                            if !paths_match(buf_path, &path) {
+                                return None;
+                            }
+                            if let Some(col_ver) = version
+                                && col_ver < b.version as i64
+                            {
+                                return None;
+                            }
+                            Some(b.id)
+                        })
+                        .collect();
+                    for bid in matching_ids {
+                        let resolved: Vec<vee_core::DocumentColor> = if let Some(buf) =
+                            self.buffers.get(&bid)
+                        {
+                            colors
+                                .iter()
+                                .map(|c| {
+                                    let start_abs =
+                                        Self::utf16_col_to_char_offset(&buf.rope, c.line, c.col);
+                                    let end_abs = Self::utf16_col_to_char_offset(
+                                        &buf.rope, c.end_line, c.end_col,
+                                    );
+                                    let (line, col) = buf.cursor_line_col(start_abs);
+                                    let (end_line, end_col) = buf.cursor_line_col(end_abs);
+                                    vee_core::DocumentColor {
+                                        line,
+                                        col,
+                                        end_line,
+                                        end_col,
+                                        r: c.r,
+                                        g: c.g,
+                                        b: c.b,
+                                        a: c.a,
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        self.lsp_document_colors
+                            .insert((bid, key.clone()), resolved);
+                        self.rebuild_buffer_document_colors(bid);
+                    }
+                }
                 LspEvent::ApplyEdit { label, edit } => {
                     let lbl = label.as_deref().unwrap_or("lsp applyEdit");
                     self.apply_workspace_edit(edit, lbl);
@@ -529,7 +635,8 @@ impl Editor {
                             if let Err(e) = client.did_open(&path, &lang_id, ver, &text) {
                                 tracing::warn!(target: "vee_editor::lsp", server = %key.server_id, root = %key.root_dir.display(), path = %path.display(), error = %e, "LSP didOpen failed");
                             }
-                            self.spawn_pull_diagnostics(client.clone(), path, ver_i64);
+                            self.spawn_pull_diagnostics(client.clone(), path.clone(), ver_i64);
+                            self.spawn_document_colors(client.clone(), path, ver_i64);
                         }
                     }
                     self.lsp_clients.insert(key, client);
@@ -1207,7 +1314,8 @@ impl Editor {
                 if let Err(e) = client.did_change(path, ver, &text) {
                     tracing::warn!(target: "vee_editor::lsp", server = %client_key.server_id, root = %client_key.root_dir.display(), path = %path.display(), error = %e, "LSP didChange failed");
                 }
-                self.spawn_pull_diagnostics(client, path.to_path_buf(), ver_i64);
+                self.spawn_pull_diagnostics(client.clone(), path.to_path_buf(), ver_i64);
+                self.spawn_document_colors(client, path.to_path_buf(), ver_i64);
             }
         }
     }
@@ -1424,6 +1532,7 @@ impl Editor {
             self.lsp_spawn_errors.remove(key);
             self.lsp_opened_docs.retain(|(k, _)| k != key);
             self.lsp_diagnostics.retain(|(_, k), _| k != key);
+            self.lsp_document_colors.retain(|(_, k), _| k != key);
             let still_used = self
                 .lsp_clients
                 .keys()
@@ -1439,6 +1548,7 @@ impl Editor {
         let all_buf_ids: Vec<BufferId> = self.buffers.keys().copied().collect();
         for bid in all_buf_ids {
             self.rebuild_buffer_diagnostics(bid);
+            self.rebuild_buffer_document_colors(bid);
         }
     }
 

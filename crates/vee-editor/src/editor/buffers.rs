@@ -122,6 +122,7 @@ impl Editor {
         }
         self.hover_cache.retain(|entry| entry.buffer_id != id);
         self.lsp_diagnostics.retain(|(bid, _), _| *bid != id);
+        self.lsp_document_colors.retain(|(bid, _), _| *bid != id);
 
         if let Some(buf) = removed
             && let BufferKind::File(path) = buf.kind
@@ -1239,6 +1240,7 @@ impl Editor {
         self.lsp_spawn_errors.clear();
         self.lsp_opened_docs.clear();
         self.lsp_diagnostics.clear();
+        self.lsp_document_colors.clear();
         self.lsp_server_display_names.clear();
         self.hover_cache.clear();
         self.hover_in_flight = None;
@@ -1248,6 +1250,7 @@ impl Editor {
         for id in &buffer_ids {
             if let Some(buf) = self.buffers.get_mut(id) {
                 buf.diagnostics.clear();
+                buf.document_colors.clear();
                 buf.highlights.clear();
                 if self.config.wrap {
                     buf.scroll_col = 0;

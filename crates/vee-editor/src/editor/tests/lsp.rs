@@ -1404,3 +1404,221 @@ async fn symlinked_project_paths_share_single_canonical_lsp_client_key() {
         ed.resolved_servers_for_buffer(b2)[0].key()
     );
 }
+
+#[tokio::test]
+async fn e2e_lsp_document_color_virtual_text_and_toml_config() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    // 1. Pin TOML configuration parsing (table + boolean shorthand)
+    let cfg_custom: EditorConfig = toml::from_str(
+        r#"
+        enable_lsp = false
+        [listchars]
+        enabled = false
+        [spell]
+        enabled = false
+        [lsp.document_color]
+        enabled = true
+        style = "virtual"
+        symbol = "● "
+        "#,
+    )
+    .unwrap();
+    assert!(cfg_custom.lsp.document_color.enabled);
+    assert_eq!(cfg_custom.lsp.document_color.symbol, "● ");
+    assert_eq!(
+        cfg_custom.lsp.document_color.to_options().style,
+        vee_ui::DocumentColorStyle::Virtual
+    );
+
+    let cfg_disabled: EditorConfig = toml::from_str(
+        r#"
+        [lsp]
+        document_color = false
+        "#,
+    )
+    .unwrap();
+    assert!(!cfg_disabled.lsp.document_color.enabled);
+
+    let dir = tempdir().unwrap();
+    let css = dir.path().join("app.css");
+    // Include an astral-plane emoji (`🎨`, 2 UTF-16 code units, 1 char) before `#ff0000`
+    // to verify exact UTF-16 -> char column conversion!
+    std::fs::write(&css, "/* 🎨 */ color: #ff0000;\n").unwrap();
+
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg_custom,
+        LanguagesConfig::default(),
+        false,
+    );
+    let bid = ed.open_path(&css).await.unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(16384);
+    let (c_read, c_write) = tokio::io::split(client_io);
+    let (s_read, mut s_write) = tokio::io::split(server_io);
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(s_read);
+        let mut latest_text = String::new();
+
+        async fn read_msg<R: tokio::io::AsyncRead + Unpin>(
+            r: &mut BufReader<R>,
+        ) -> Option<serde_json::Value> {
+            let mut len = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).await.ok()? == 0 {
+                    return None;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                    len = rest.trim().parse::<usize>().ok();
+                }
+            }
+            let mut buf = vec![0u8; len?];
+            r.read_exact(&mut buf).await.ok()?;
+            serde_json::from_slice(&buf).ok()
+        }
+
+        while let Some(msg) = read_msg(&mut reader).await {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").and_then(|v| v.as_i64());
+            match method {
+                "initialize" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "capabilities": {
+                                "textDocumentSync": 1,
+                                "colorProvider": true
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "textDocument/didOpen" => {
+                    latest_text = msg["params"]["textDocument"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                }
+                "textDocument/didChange" => {
+                    latest_text = msg["params"]["contentChanges"][0]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                }
+                "textDocument/documentColor" => {
+                    let mut items = Vec::new();
+                    for (line_idx, line_str) in latest_text.lines().enumerate() {
+                        if let Some(byte_pos) = line_str.find("#ff0000") {
+                            let start_u16: usize =
+                                line_str[..byte_pos].chars().map(char::len_utf16).sum();
+                            items.push(serde_json::json!({
+                                "range": {
+                                    "start": { "line": line_idx, "character": start_u16 },
+                                    "end": { "line": line_idx, "character": start_u16 + 7 }
+                                },
+                                "color": { "red": 1.0, "green": 0.0, "blue": 0.0, "alpha": 1.0 }
+                            }));
+                        }
+                        if let Some(byte_pos) = line_str.find("#00ff00") {
+                            let start_u16: usize =
+                                line_str[..byte_pos].chars().map(char::len_utf16).sum();
+                            items.push(serde_json::json!({
+                                "range": {
+                                    "start": { "line": line_idx, "character": start_u16 },
+                                    "end": { "line": line_idx, "character": start_u16 + 7 }
+                                },
+                                "color": { "red": 0.0, "green": 1.0, "blue": 0.0, "alpha": 1.0 }
+                            }));
+                        }
+                    }
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": items
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let client = Arc::new(LspClient::from_streams_named(
+        "css",
+        "css",
+        c_write,
+        c_read,
+        ed.lsp_events_tx.clone(),
+    ));
+    client.initialize(dir.path()).await.unwrap();
+    ed.lsp_events_tx
+        .send(LspEvent::ClientReady {
+            server: "css".into(),
+            root_dir: PathBuf::new(),
+            language: "css".into(),
+            client,
+        })
+        .unwrap();
+
+    // Poll until initial documentColor response arrives
+    for _ in 0..40 {
+        ed.poll_lsp_events();
+        if !ed.buffers[&bid].document_colors.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let expected_col = "/* 🎨 */ color: ".chars().count();
+    assert_eq!(ed.buffers[&bid].document_colors.len(), 1);
+    assert_eq!(ed.buffers[&bid].document_colors[0].col, expected_col);
+    assert_eq!(ed.buffers[&bid].document_colors[0].r, 255);
+
+    // Render and verify inline virtual swatch `● ` appears directly before `#ff0000` in red,
+    // without mutating buffer text.
+    let mut surface = Surface::new(80, 10);
+    ed.render(&mut surface);
+    let row0: String = (0..80).map(|x| surface.cell_at(x, 0).unwrap().ch).collect();
+    assert!(row0.contains("color: ● #ff0000;"), "row0: {row0:?}");
+    let swatch_x = row0.chars().position(|c| c == '●').unwrap() as u16;
+    assert_eq!(
+        surface.cell_at(swatch_x, 0).unwrap().style.fg,
+        crossterm::style::Color::Rgb { r: 255, g: 0, b: 0 }
+    );
+    assert_eq!(ed.buffers[&bid].text(), "/* 🎨 */ color: #ff0000;\n");
+
+    // Edit buffer to change `#ff0000` -> `#00ff00` and verify live refresh via didChange
+    let pos = ed.buffers[&bid].text().find("#ff0000").unwrap();
+    let char_pos = ed.buffers[&bid].rope.byte_to_char(pos);
+    ed.apply_tx(
+        Transaction::from_changes(vec![Change::new(char_pos, char_pos + 7, "#00ff00")]),
+        "change color",
+        Assoc::Before,
+    );
+    for _ in 0..40 {
+        ed.poll_lsp_events();
+        if ed.buffers[&bid]
+            .document_colors
+            .first()
+            .is_some_and(|c| c.g == 255 && c.r == 0)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(ed.buffers[&bid].document_colors[0].g, 255);
+    assert_eq!(ed.buffers[&bid].document_colors[0].r, 0);
+}

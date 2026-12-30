@@ -11,7 +11,6 @@
 ## LSP
 
 - [ ] fix(lsp): emmet language server does not seem to work as expected, it should expand the tag, instead it just prints it.
-- [!] feat(lsp): implement inline color preview via virtual text, handle `textDocument/documentColor` lsp feature. Make it toml configurable.
 
 ## Fuzzy finder
 

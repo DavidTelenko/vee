@@ -121,6 +121,7 @@
 - [x] Measure performance of LSP hover, optimize to tens of millisecond / nanosecond response times.
 - [x] feat: implement refactor features for LSPs that support it, rename, extract, inline.
 - [x] feat: Add action and keybinding for showing detailed error in floating popup (`<leader>e` in nvim).
+- [x] feat(lsp): implement inline color preview via virtual text, handle `textDocument/documentColor` lsp feature. Make it toml configurable.
 - [x] feat: For rename feature, change the input field to be buffer query not command one
 - [x] fix: When rename buffer is focused the word `focused` is cut, make sure it can fit the prompt no matter what.
 - [x] feat: let multiple lsp servers be configured and run at the same time.

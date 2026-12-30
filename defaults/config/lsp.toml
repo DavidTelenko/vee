@@ -6,6 +6,11 @@
 enabled = true
 bin_dirs = []
 
+[lsp.document_color]
+enabled = true
+style = "virtual"
+symbol = "■ "
+
 [lsp.servers.rust]
 command = "rust-analyzer"
 

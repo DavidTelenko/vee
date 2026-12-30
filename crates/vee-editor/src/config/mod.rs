@@ -1272,6 +1272,104 @@ impl Default for GrappleConfig {
     }
 }
 
+/// Display style for LSP `textDocument/documentColor` previews (`[lsp.document_color].style`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DocumentColorStyleConfig {
+    /// Inline virtual text swatch before each color token (matches `vim.lsp.document_color` `'virtual'`).
+    #[default]
+    Virtual,
+    /// Color token background fill with luminance-contrasting foreground.
+    Background,
+    /// Color token foreground tint.
+    Foreground,
+}
+
+/// Configuration for LSP `textDocument/documentColor` previews (`[lsp.document_color]`).
+///
+/// Accepts either a boolean shorthand (`document_color = false`) or a table:
+/// ```toml
+/// [lsp.document_color]
+/// enabled = true
+/// style = "virtual"   # "virtual" | "background" | "foreground"
+/// symbol = "■ "
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocumentColorConfig {
+    pub enabled: bool,
+    pub style: DocumentColorStyleConfig,
+    pub symbol: String,
+}
+
+impl Default for DocumentColorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: DocumentColorStyleConfig::Virtual,
+            symbol: "■ ".to_string(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DocumentColorConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct RawTable {
+            enabled: bool,
+            style: DocumentColorStyleConfig,
+            symbol: String,
+        }
+
+        impl Default for RawTable {
+            fn default() -> Self {
+                let d = DocumentColorConfig::default();
+                Self {
+                    enabled: d.enabled,
+                    style: d.style,
+                    symbol: d.symbol,
+                }
+            }
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Table(RawTable),
+        }
+
+        match Raw::deserialize(deserializer)? {
+            Raw::Bool(enabled) => Ok(Self {
+                enabled,
+                ..Self::default()
+            }),
+            Raw::Table(t) => Ok(Self {
+                enabled: t.enabled,
+                style: t.style,
+                symbol: t.symbol,
+            }),
+        }
+    }
+}
+
+impl DocumentColorConfig {
+    pub fn to_options(&self) -> vee_ui::DocumentColorOptions {
+        vee_ui::DocumentColorOptions {
+            enabled: self.enabled,
+            style: match self.style {
+                DocumentColorStyleConfig::Virtual => vee_ui::DocumentColorStyle::Virtual,
+                DocumentColorStyleConfig::Background => vee_ui::DocumentColorStyle::Background,
+                DocumentColorStyleConfig::Foreground => vee_ui::DocumentColorStyle::Foreground,
+            },
+            symbol: self.symbol.clone(),
+        }
+    }
+}
+
 /// LSP configuration (`[lsp]` in `config.toml`).
 /// Optional extra binary directories (e.g. Mason) can be configured via `bin_dirs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1281,6 +1379,8 @@ pub struct LspConfig {
     pub enabled: bool,
     /// Extra directories searched for LSP binaries before falling back to `PATH` (supports `~/...`).
     pub bin_dirs: Vec<PathBuf>,
+    /// Inline color preview configuration (`textDocument/documentColor`).
+    pub document_color: DocumentColorConfig,
     /// Per-language or named server definitions under `[lsp.servers.<key>]` or `[[lsp.servers.<lang>]]`.
     /// Merged on top of built-in defaults.
     pub servers: HashMap<String, LspServerEntry>,
@@ -1291,6 +1391,7 @@ impl Default for LspConfig {
         Self {
             enabled: true,
             bin_dirs: Vec::new(),
+            document_color: DocumentColorConfig::default(),
             servers: HashMap::new(),
         }
     }

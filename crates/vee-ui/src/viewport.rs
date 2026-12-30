@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use crossterm::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind, HighlightSpan};
 
@@ -546,6 +547,69 @@ impl Default for VirtualTextOptions {
     }
 }
 
+/// Display style for LSP `textDocument/documentColor` previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocumentColorStyle {
+    /// Render an inline virtual text swatch (e.g. `■ `) before the color token.
+    #[default]
+    Virtual,
+    /// Highlight the color token text with its color as background and contrasting foreground.
+    Background,
+    /// Highlight the color token text with its color as foreground.
+    Foreground,
+}
+
+/// Configuration for LSP `textDocument/documentColor` previews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentColorOptions {
+    /// Master toggle for LSP document color previews.
+    pub enabled: bool,
+    /// Visual presentation style (`Virtual`, `Background`, or `Foreground`).
+    pub style: DocumentColorStyle,
+    /// Virtual text string rendered before each color token when `style == Virtual`.
+    pub symbol: String,
+}
+
+impl Default for DocumentColorOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: DocumentColorStyle::Virtual,
+            symbol: "■ ".to_string(),
+        }
+    }
+}
+
+#[inline]
+fn blend_document_color(c: &vee_core::DocumentColor, base_bg: Color) -> (u8, u8, u8) {
+    if c.a == 255 {
+        return (c.r, c.g, c.b);
+    }
+    let (br, bg, bb) = match base_bg {
+        Color::Rgb { r, g, b } => (r, g, b),
+        _ => (0, 0, 0),
+    };
+    let a = u16::from(c.a);
+    let inv = 255 - a;
+    let mix =
+        |fg: u8, bg: u8| -> u8 { ((u16::from(fg) * a + u16::from(bg) * inv + 127) / 255) as u8 };
+    (mix(c.r, br), mix(c.g, bg), mix(c.b, bb))
+}
+
+#[inline]
+fn contrast_fg_for_rgb(r: u8, g: u8, b: u8) -> Color {
+    let lum = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+    if lum > 150.0 {
+        Color::Rgb { r: 0, g: 0, b: 0 }
+    } else {
+        Color::Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        }
+    }
+}
+
 /// An inline replacement preview rendered directly in-place over buffer char range
 /// `[start_char, end_char)` while typing `:s/pattern/replacement` (without mutating the buffer).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -566,6 +630,7 @@ pub struct ViewportOptions {
     pub list_chars: ListCharsOptions,
     pub indent_guides: IndentGuidesOptions,
     pub virtual_text: VirtualTextOptions,
+    pub document_color: DocumentColorOptions,
     pub mode_name: String,
     pub is_visual: bool,
     pub is_visual_line: bool,
@@ -613,6 +678,7 @@ impl Default for ViewportOptions {
             list_chars: ListCharsOptions::default(),
             indent_guides: IndentGuidesOptions::default(),
             virtual_text: VirtualTextOptions::default(),
+            document_color: DocumentColorOptions::default(),
             mode_name: "NORMAL".to_string(),
             is_visual: false,
             is_visual_line: false,
@@ -919,6 +985,10 @@ pub fn render_buffer_in_rect(
     };
     let mut ig_parent_indent = 0usize;
     let mut ig_current_indent: Option<usize> = None;
+    let show_doc_colors = opts.document_color.enabled && !buf.document_colors.is_empty();
+    let doc_color_is_virtual =
+        show_doc_colors && opts.document_color.style == DocumentColorStyle::Virtual;
+    let mut doc_color_idx = 0usize;
     let mut screen_row = 0usize;
     let mut line_idx = buf.scroll_line;
 
@@ -1269,7 +1339,32 @@ pub fn render_buffer_in_rect(
         } else {
             usize::MAX
         };
-        let start_char_in_line = if !line_previews.is_empty() {
+        let mut line_color_start = doc_color_idx;
+        let mut line_color_end = doc_color_idx;
+        if show_doc_colors {
+            while doc_color_idx < buf.document_colors.len()
+                && buf.document_colors[doc_color_idx].end_line < line_idx
+            {
+                doc_color_idx += 1;
+            }
+            line_color_start = doc_color_idx;
+            let mut scan = doc_color_idx;
+            while scan < buf.document_colors.len() && buf.document_colors[scan].line <= line_idx {
+                scan += 1;
+            }
+            line_color_end = scan;
+        }
+        let line_colors = if show_doc_colors {
+            &buf.document_colors[line_color_start..line_color_end]
+        } else {
+            &[]
+        };
+        let has_virtual_colors_on_line = doc_color_is_virtual
+            && !opts.document_color.symbol.is_empty()
+            && !wrap_layout.is_virtual()
+            && line_colors.iter().any(|c| c.line == line_idx);
+
+        let start_char_in_line = if !line_previews.is_empty() || has_virtual_colors_on_line {
             0
         } else if wrap {
             if skip_rows == 0 {
@@ -1362,6 +1457,7 @@ pub fn render_buffer_in_rect(
         };
         let mut next_wrap_idx = skip_rows;
         let mut preview_idx = 0usize;
+        let mut virtual_color_idx = 0usize;
         let emit_preview = |replacement: &str,
                             surface: &mut Surface,
                             next_wrap_idx: &mut usize,
@@ -1510,6 +1606,94 @@ pub fn render_buffer_in_rect(
                 y = oy + screen_row as u16;
                 x = gutter_w;
             }
+            if has_virtual_colors_on_line {
+                while virtual_color_idx < line_colors.len()
+                    && (line_colors[virtual_color_idx].line != line_idx
+                        || line_colors[virtual_color_idx].col < char_offset)
+                {
+                    virtual_color_idx += 1;
+                }
+                while virtual_color_idx < line_colors.len()
+                    && line_colors[virtual_color_idx].line == line_idx
+                    && line_colors[virtual_color_idx].col == char_offset
+                {
+                    let dc = &line_colors[virtual_color_idx];
+                    let (r, g, b) = blend_document_color(dc, theme.normal.bg);
+                    let mut swatch_style = Style {
+                        fg: Color::Rgb { r, g, b },
+                        bg: if line_visual_selected {
+                            theme.selection.bg
+                        } else {
+                            theme.normal.bg
+                        },
+                        ..Style::default()
+                    };
+                    if hop_dimmed {
+                        swatch_style.fg = theme.hop_unmatched.fg;
+                    }
+                    for vch in opts.document_color.symbol.chars() {
+                        let cw = UnicodeWidthChar::width(vch).unwrap_or(0);
+                        if cw == 0 {
+                            continue;
+                        }
+                        if wrap {
+                            if x + cw as u16 > w {
+                                screen_row += 1;
+                                if screen_row >= text_height {
+                                    line_clipped_bottom = true;
+                                    break;
+                                }
+                                y = oy + screen_row as u16;
+                                x = gutter_w;
+                            }
+                            if cw == 2 {
+                                if ox + x + 1 < max_x {
+                                    surface.set(ox + x, y, vch, swatch_style);
+                                    surface.set(ox + x + 1, y, '\0', swatch_style);
+                                    x += 2;
+                                } else {
+                                    x += 1;
+                                }
+                            } else if x < w {
+                                surface.set(ox + x, y, vch, swatch_style);
+                                x += 1;
+                            }
+                        } else {
+                            if visible_col >= buf.scroll_col && x < w {
+                                if cw == 2 {
+                                    if ox + x + 1 < max_x {
+                                        surface.set(ox + x, y, vch, swatch_style);
+                                        surface.set(ox + x + 1, y, '\0', swatch_style);
+                                        x += 2;
+                                    } else {
+                                        x += 1;
+                                    }
+                                } else {
+                                    surface.set(ox + x, y, vch, swatch_style);
+                                    x += 1;
+                                }
+                            }
+                            visible_col += 1;
+                        }
+                    }
+                    virtual_color_idx += 1;
+                    if line_clipped_bottom {
+                        break;
+                    }
+                }
+                if line_clipped_bottom {
+                    break;
+                }
+            }
+            if wrap && has_virtual_colors_on_line && x >= w {
+                screen_row += 1;
+                if screen_row >= text_height {
+                    line_clipped_bottom = true;
+                    break;
+                }
+                y = oy + screen_row as u16;
+                x = gutter_w;
+            }
             if !wrap && x >= w {
                 break;
             }
@@ -1565,6 +1749,33 @@ pub fn render_buffer_in_rect(
                     } else {
                         theme.normal
                     };
+
+                // LSP documentColor background / foreground highlight styles
+                if show_doc_colors
+                    && !doc_color_is_virtual
+                    && !hop_dimmed
+                    && let Some(dc) = line_colors.iter().find(|c| {
+                        let start = if line_idx == c.line { c.col } else { 0 };
+                        let end = if line_idx == c.end_line {
+                            c.end_col
+                        } else {
+                            usize::MAX
+                        };
+                        char_offset >= start && char_offset < end
+                    })
+                {
+                    let (r, g, b) = blend_document_color(dc, theme.normal.bg);
+                    match opts.document_color.style {
+                        DocumentColorStyle::Background => {
+                            style.bg = Color::Rgb { r, g, b };
+                            style.fg = contrast_fg_for_rgb(r, g, b);
+                        }
+                        DocumentColorStyle::Foreground => {
+                            style.fg = Color::Rgb { r, g, b };
+                        }
+                        DocumentColorStyle::Virtual => {}
+                    }
+                }
 
                 // Visual selection highlight
                 if line_visual_selected
@@ -5823,6 +6034,104 @@ mod tests {
         render_buffer(&mut s_sev, &buf, &theme, &opts_sev);
         assert!(!row_text(&s_sev, 0).contains("spell issue"));
         assert!(row_text(&s_sev, 1).contains("● rust-analyzer: type error"));
+    }
+
+    #[test]
+    fn document_color_renders_virtual_background_foreground_and_preserves_cursor() {
+        use vee_core::{Buffer, BufferId, BufferKind, Cursor, CursorSet, DocumentColor};
+
+        let mut buf = Buffer::new(
+            BufferId(1),
+            BufferKind::Scratch("style.css".into()),
+            "color: #ff0000;\nbg: #00ff00;\n",
+        );
+        buf.document_colors = vec![
+            DocumentColor {
+                line: 0,
+                col: 7,
+                end_line: 0,
+                end_col: 14,
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            DocumentColor {
+                line: 1,
+                col: 4,
+                end_line: 1,
+                end_col: 11,
+                r: 0,
+                g: 255,
+                b: 0,
+                a: 255,
+            },
+        ];
+        // Put primary cursor on '#' of `#ff0000` (col 7)
+        buf.cursors = CursorSet::single(Cursor::point(7));
+
+        let theme = Theme::default();
+        let row_text = |s: &Surface, y: u16| -> String {
+            (0..s.width)
+                .map(|x| s.cell_at(x, y).unwrap().ch)
+                .collect::<String>()
+        };
+
+        // 1. Default Virtual style renders `■ ` right before `#ff0000` and shifts cursor onto `#`
+        let mut s_virt = Surface::new(60, 5);
+        let mut opts_virt = ViewportOptions::default();
+        opts_virt.list_chars.enabled = false;
+        let cursor_pos = render_buffer(&mut s_virt, &buf, &theme, &opts_virt)
+            .expect("primary cursor should be visible");
+        let r0 = row_text(&s_virt, 0);
+        let r1 = row_text(&s_virt, 1);
+        assert!(r0.contains("color: ■ #ff0000;"), "row0: {r0:?}");
+        assert!(r1.contains("bg: ■ #00ff00;"), "row1: {r1:?}");
+
+        let swatch_x = r0.chars().position(|c| c == '■').unwrap() as u16;
+        assert_eq!(
+            s_virt.cell_at(swatch_x, 0).unwrap().style.fg,
+            Color::Rgb { r: 255, g: 0, b: 0 }
+        );
+        // Hardware cursor lands directly on '#' (2 cells after '■')
+        assert_eq!(cursor_pos, (swatch_x + 2, 0));
+        assert_eq!(s_virt.cell_at(cursor_pos.0, 0).unwrap().ch, '#');
+
+        // 2. Background style paints `#ff0000` cells without shifting text
+        let mut s_bg = Surface::new(60, 5);
+        let mut opts_bg = ViewportOptions::default();
+        opts_bg.list_chars.enabled = false;
+        opts_bg.document_color.style = DocumentColorStyle::Background;
+        let bg_cursor = render_buffer(&mut s_bg, &buf, &theme, &opts_bg).unwrap();
+        let bg_r0 = row_text(&s_bg, 0);
+        assert!(bg_r0.contains("color: #ff0000;"), "row0: {bg_r0:?}");
+        assert!(!bg_r0.contains('■'));
+        assert_eq!(
+            s_bg.cell_at(bg_cursor.0, 0).unwrap().style.bg,
+            Color::Rgb { r: 255, g: 0, b: 0 }
+        );
+
+        // 3. Foreground style paints `#00ff00` foreground
+        let mut s_fg = Surface::new(60, 5);
+        let mut opts_fg = ViewportOptions::default();
+        opts_fg.document_color.style = DocumentColorStyle::Foreground;
+        render_buffer(&mut s_fg, &buf, &theme, &opts_fg);
+        let fg_r1 = row_text(&s_fg, 1);
+        let hash1_x = fg_r1.chars().position(|c| c == '#').unwrap() as u16;
+        assert_eq!(
+            s_fg.cell_at(hash1_x, 1).unwrap().style.fg,
+            Color::Rgb { r: 0, g: 255, b: 0 }
+        );
+
+        // 4. Disabled hides swatch completely
+        let mut s_off = Surface::new(60, 5);
+        let mut opts_off = ViewportOptions::default();
+        opts_off.document_color.enabled = false;
+        render_buffer(&mut s_off, &buf, &theme, &opts_off);
+        assert!(!row_text(&s_off, 0).contains('■'));
+
+        // Buffer rope text is never mutated by virtual swatches
+        assert_eq!(buf.text(), "color: #ff0000;\nbg: #00ff00;\n");
     }
 
     #[test]

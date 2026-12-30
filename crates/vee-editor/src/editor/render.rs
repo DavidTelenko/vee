@@ -405,6 +405,7 @@ impl Editor {
             list_chars: self.config.listchars.to_options(),
             indent_guides: self.config.indent.to_options(self.config.tab_size),
             virtual_text: self.config.virtual_text.to_options(),
+            document_color: self.config.lsp.document_color.to_options(),
             mode_name: self.mode.label().to_string(),
             is_visual: ex_is_visual
                 || matches!(
