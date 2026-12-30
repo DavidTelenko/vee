@@ -615,7 +615,8 @@ pub struct Editor {
     pub(crate) lsp_manually_stopped: std::collections::HashSet<LspClientKey>,
     pub(crate) lsp_spawn_errors: HashMap<LspClientKey, String>,
     pub(crate) lsp_opened_docs: std::collections::HashSet<(LspClientKey, PathBuf)>,
-    pub(crate) lsp_diagnostics: HashMap<(BufferId, LspClientKey), Vec<vee_core::Diagnostic>>,
+    pub(crate) lsp_diagnostics:
+        HashMap<(BufferId, LspClientKey), (Option<i64>, Vec<vee_lsp::LspDiagnostic>)>,
     pub(crate) lsp_document_colors: HashMap<(BufferId, LspClientKey), Vec<vee_core::DocumentColor>>,
     pub(crate) lsp_server_display_names: HashMap<String, String>,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,

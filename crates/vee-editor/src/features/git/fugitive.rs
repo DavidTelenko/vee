@@ -1122,6 +1122,21 @@ impl Editor {
                                 ));
                             }
                         }
+                    } else if is_second_arg && tokens[0] == "action" {
+                        for (kind_name, detail) in self.lsp_code_action_kind_candidates() {
+                            if let Some(rank) =
+                                match_rank(&kind_name.to_ascii_lowercase(), &partial_lower)
+                            {
+                                suggestions.push((
+                                    u16::from(rank),
+                                    CmdSuggestion {
+                                        label: kind_name,
+                                        kind: "kind".into(),
+                                        detail: Some(detail),
+                                    },
+                                ));
+                            }
+                        }
                     } else if !is_second_arg {
                         for &(sub, desc) in LSP_SUBCOMMANDS {
                             if let Some(rank) =
@@ -4170,7 +4185,10 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
         "Manage CSpell dictionaries (install, uninstall, update)",
     ),
     ("svg", "SVG commands (preview)"),
-    ("lsp", "LSP control commands (info, restart, stop, start)"),
+    (
+        "lsp",
+        "LSP control commands (info, action, restart, stop, start)",
+    ),
     (
         "quickfix",
         "Quickfix list commands (open, close, next, prev, ...)",
@@ -4297,6 +4315,10 @@ const GRAPPLE_SUBCOMMANDS: &[(&str, &str)] = &[
 
 const LSP_SUBCOMMANDS: &[(&str, &str)] = &[
     ("info", "Show active LSP servers"),
+    (
+        "action",
+        "Run LSP code actions (optional kind filter, e.g. source)",
+    ),
     ("restart", "Restart LSP server(s) for current buffer"),
     ("stop", "Stop LSP server(s) for current buffer"),
     ("start", "Start LSP server(s) for current buffer"),

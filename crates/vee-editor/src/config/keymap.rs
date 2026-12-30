@@ -731,6 +731,8 @@ pub enum KeyAction {
     LspHover,
     LspRename,
     LspCodeAction,
+    LspSourceAction,
+    LspOrganizeImports,
     SpellSuggest,
     LspRefactorExtract,
     LspRefactorInline,
@@ -1083,6 +1085,8 @@ impl KeyAction {
             | Self::LspHover
             | Self::LspRename
             | Self::LspCodeAction
+            | Self::LspSourceAction
+            | Self::LspOrganizeImports
             | Self::SpellSuggest
             | Self::LspRefactorExtract
             | Self::LspRefactorInline
@@ -1338,6 +1342,8 @@ impl KeyAction {
             "lsp_hover" | "hover" => Self::LspHover,
             "lsp_rename" | "rename_symbol" => Self::LspRename,
             "lsp_code_action" | "code_action" => Self::LspCodeAction,
+            "lsp_source_action" | "source_action" => Self::LspSourceAction,
+            "lsp_organize_imports" | "organize_imports" => Self::LspOrganizeImports,
             "spell_suggest" | "spell_suggestions" => Self::SpellSuggest,
             "lsp_refactor_extract" | "refactor_extract" => Self::LspRefactorExtract,
             "lsp_refactor_inline" | "refactor_inline" => Self::LspRefactorInline,
@@ -1694,6 +1700,8 @@ impl KeyAction {
             Self::LspHover => "Hover docs".into(),
             Self::LspRename => "LSP rename".into(),
             Self::LspCodeAction => "LSP code action".into(),
+            Self::LspSourceAction => "LSP source action".into(),
+            Self::LspOrganizeImports => "LSP organize imports".into(),
             Self::SpellSuggest => "Spell suggestions".into(),
             Self::LspRefactorExtract => "LSP extract".into(),
             Self::LspRefactorInline => "LSP inline".into(),

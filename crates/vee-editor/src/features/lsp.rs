@@ -136,7 +136,7 @@ impl Editor {
             .lsp_diagnostics
             .iter()
             .filter(|((bid, _), _)| *bid == id)
-            .flat_map(|(_, diags)| diags.iter().cloned())
+            .flat_map(|(_, (_, diags))| diags.iter().map(|d| d.diagnostic.clone()))
             .collect();
         merged.sort_by(|a, b| {
             let sev = |s: DiagnosticSeverity| match s {
@@ -519,7 +519,7 @@ impl Editor {
                         .collect();
                     for bid in matching_ids {
                         self.lsp_diagnostics
-                            .insert((bid, key.clone()), diagnostics.clone());
+                            .insert((bid, key.clone()), (version, diagnostics.clone()));
                         self.rebuild_buffer_diagnostics(bid);
                     }
                 }
@@ -696,10 +696,11 @@ impl Editor {
         line: usize,
         utf16_col: usize,
     ) -> usize {
-        let max_line = rope.len_lines().saturating_sub(1);
-        let clamped_line = line.min(max_line);
-        let line_start = rope.line_to_char(clamped_line);
-        let line_slice = rope.line(clamped_line);
+        if line >= rope.len_lines() {
+            return rope.len_chars();
+        }
+        let line_start = rope.line_to_char(line);
+        let line_slice = rope.line(line);
         let mut u16_acc = 0usize;
         let mut char_off = 0usize;
         for ch in line_slice.chars() {
@@ -724,128 +725,157 @@ impl Editor {
             .sum()
     }
 
-    /// Applies an LSP `WorkspaceEdit` (text edits across open & unopened files + resource ops).
+    /// Applies an LSP `WorkspaceEdit` (ordered text edits across open & unopened files + resource ops).
     /// Returns `(files_touched, edits_applied)`.
     pub fn apply_workspace_edit(
         &mut self,
         edit: vee_lsp::WorkspaceEdit,
         label: &str,
     ) -> (usize, usize) {
-        let mut files_touched = 0usize;
+        let mut touched_files: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
         let mut edits_applied = 0usize;
+        let mut resource_ops_applied = 0usize;
 
-        for (path, lsp_edits) in edit.file_edits {
-            if lsp_edits.is_empty() {
-                continue;
-            }
-            // Find existing open buffer or load the file into a buffer so edits are undoable
-            let buf_id = self
-                .buffers
-                .iter()
-                .find_map(|(&id, b)| {
-                    b.kind
-                        .file_path()
-                        .is_some_and(|p| p == path.as_path())
-                        .then_some(id)
-                })
-                .or_else(|| {
-                    let text = std::fs::read_to_string(&path).ok()?;
-                    let id = self.create_buffer(BufferKind::File(path.clone()), &text);
-                    if let Ok(meta) = std::fs::metadata(&path)
-                        && let Ok(mtime) = meta.modified()
-                    {
-                        self.buffer_mtimes.insert(id, mtime);
-                    }
-                    Some(id)
-                });
-            let Some(buf_id) = buf_id else {
-                continue;
-            };
-            let changes: Vec<Change> = {
-                let rope = &self.buffers[&buf_id].rope;
-                lsp_edits
-                    .into_iter()
-                    .map(|e| {
-                        let from = Self::utf16_col_to_char_offset(rope, e.start_line, e.start_col);
-                        let to = Self::utf16_col_to_char_offset(rope, e.end_line, e.end_col);
-                        Change::new(from.min(to), from.max(to), e.new_text)
-                    })
-                    .collect()
-            };
-            if !changes.is_empty() {
-                edits_applied += changes.len();
-                files_touched += 1;
-                self.apply_tx_to_buffer(
-                    buf_id,
-                    Transaction::from_changes(changes),
-                    label,
-                    Assoc::Before,
-                );
-            }
-        }
-
-        for op in edit.resource_ops {
+        for op in edit.ops {
             match op {
-                vee_lsp::ResourceOp::Create { path, overwrite } => {
-                    if overwrite || !path.exists() {
-                        if let Some(parent) = path.parent()
-                            && let Err(e) = std::fs::create_dir_all(parent)
-                        {
-                            tracing::error!(target: "vee_editor::lsp", path = %parent.display(), error = %e, "workspaceEdit create_dir_all failed");
-                        }
-                        if let Err(e) = std::fs::write(&path, "") {
-                            tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit create file failed");
-                        }
+                vee_lsp::WorkspaceEditOp::TextEdits { path, edits } => {
+                    if edits.is_empty() {
+                        continue;
+                    }
+                    // Find existing open buffer (via normalized path matching) or load from disk
+                    // so edits remain undoable across all touched files.
+                    let buf_id = self
+                        .buffers
+                        .iter()
+                        .find_map(|(&id, b)| {
+                            b.kind
+                                .file_path()
+                                .is_some_and(|p| paths_match(p, &path))
+                                .then_some(id)
+                        })
+                        .or_else(|| {
+                            let text = std::fs::read_to_string(&path).ok()?;
+                            let id = self.create_buffer(BufferKind::File(path.clone()), &text);
+                            if let Ok(meta) = std::fs::metadata(&path)
+                                && let Ok(mtime) = meta.modified()
+                            {
+                                self.buffer_mtimes.insert(id, mtime);
+                            }
+                            Some(id)
+                        });
+                    let Some(buf_id) = buf_id else {
+                        tracing::warn!(
+                            target: "vee_editor::lsp",
+                            path = %path.display(),
+                            "workspaceEdit could not open target file"
+                        );
+                        continue;
+                    };
+                    let changes: Vec<Change> = {
+                        let rope = &self.buffers[&buf_id].rope;
+                        edits
+                            .into_iter()
+                            .map(|e| {
+                                let from =
+                                    Self::utf16_col_to_char_offset(rope, e.start_line, e.start_col);
+                                let to =
+                                    Self::utf16_col_to_char_offset(rope, e.end_line, e.end_col);
+                                Change::new(from.min(to), from.max(to), e.new_text)
+                            })
+                            .collect()
+                    };
+                    if !changes.is_empty() {
+                        edits_applied += changes.len();
+                        touched_files.insert(path);
+                        self.apply_tx_to_buffer(
+                            buf_id,
+                            Transaction::from_changes(changes),
+                            label,
+                            Assoc::Before,
+                        );
                     }
                 }
-                vee_lsp::ResourceOp::Rename {
-                    old_path,
-                    new_path,
-                    overwrite,
-                } => {
-                    if old_path.exists() && (overwrite || !new_path.exists()) {
-                        if let Some(parent) = new_path.parent()
-                            && let Err(e) = std::fs::create_dir_all(parent)
-                        {
-                            tracing::error!(target: "vee_editor::lsp", path = %parent.display(), error = %e, "workspaceEdit rename create_dir_all failed");
-                        }
-                        match std::fs::rename(&old_path, &new_path) {
-                            Ok(()) => {
-                                for buf in self.buffers.values_mut() {
-                                    if buf.kind.file_path() == Some(old_path.as_path()) {
-                                        buf.kind = BufferKind::File(new_path.clone());
-                                    }
+                vee_lsp::WorkspaceEditOp::Resource(res_op) => match res_op {
+                    vee_lsp::ResourceOp::Create { path, overwrite } => {
+                        if overwrite || !path.exists() {
+                            if let Some(parent) = path.parent()
+                                && let Err(e) = std::fs::create_dir_all(parent)
+                            {
+                                tracing::error!(target: "vee_editor::lsp", path = %parent.display(), error = %e, "workspaceEdit create_dir_all failed");
+                            }
+                            match std::fs::write(&path, "") {
+                                Ok(()) => resource_ops_applied += 1,
+                                Err(e) => {
+                                    tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit create file failed");
                                 }
                             }
-                            Err(e) => {
-                                tracing::error!(
-                                    target: "vee_editor::lsp",
-                                    from = %old_path.display(),
-                                    to = %new_path.display(),
-                                    error = %e,
-                                    "workspaceEdit rename failed"
-                                );
+                        }
+                    }
+                    vee_lsp::ResourceOp::Rename {
+                        old_path,
+                        new_path,
+                        overwrite,
+                    } => {
+                        if old_path.exists() && (overwrite || !new_path.exists()) {
+                            if let Some(parent) = new_path.parent()
+                                && let Err(e) = std::fs::create_dir_all(parent)
+                            {
+                                tracing::error!(target: "vee_editor::lsp", path = %parent.display(), error = %e, "workspaceEdit rename create_dir_all failed");
+                            }
+                            match std::fs::rename(&old_path, &new_path) {
+                                Ok(()) => {
+                                    resource_ops_applied += 1;
+                                    for buf in self.buffers.values_mut() {
+                                        if buf
+                                            .kind
+                                            .file_path()
+                                            .is_some_and(|p| paths_match(p, &old_path))
+                                        {
+                                            buf.kind = BufferKind::File(new_path.clone());
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        target: "vee_editor::lsp",
+                                        from = %old_path.display(),
+                                        to = %new_path.display(),
+                                        error = %e,
+                                        "workspaceEdit rename failed"
+                                    );
+                                }
                             }
                         }
                     }
-                }
-                vee_lsp::ResourceOp::Delete { path, recursive } => {
-                    if path.is_dir() && recursive {
-                        if let Err(e) = std::fs::remove_dir_all(&path) {
-                            tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit remove_dir_all failed");
+                    vee_lsp::ResourceOp::Delete { path, recursive } => {
+                        if path.is_dir() && recursive {
+                            match std::fs::remove_dir_all(&path) {
+                                Ok(()) => resource_ops_applied += 1,
+                                Err(e) => {
+                                    tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit remove_dir_all failed");
+                                }
+                            }
+                        } else if path.is_file() {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => resource_ops_applied += 1,
+                                Err(e) => {
+                                    tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit remove_file failed");
+                                }
+                            }
                         }
-                    } else if path.is_file()
-                        && let Err(e) = std::fs::remove_file(&path)
-                    {
-                        tracing::error!(target: "vee_editor::lsp", path = %path.display(), error = %e, "workspaceEdit remove_file failed");
                     }
-                }
+                },
             }
         }
 
+        let files_touched = touched_files.len();
         if files_touched > 0 {
             self.status_message =
                 format!("{label}: applied {edits_applied} edit(s) across {files_touched} file(s)");
+        } else if resource_ops_applied > 0 {
+            self.status_message =
+                format!("{label}: applied {resource_ops_applied} file operation(s)");
         }
         (files_touched, edits_applied)
     }
@@ -985,9 +1015,18 @@ impl Editor {
     }
 
     pub(crate) async fn lsp_code_actions(&mut self, only_kinds: Option<&[&str]>, is_visual: bool) {
-        let Some((lang, path, sl, sc, el, ec, diags)) = ({
+        let buf_id = self.active_buffer;
+        let is_visual_line = is_visual && self.mode == Mode::VisualLine;
+        let Some((lang, path, buf_version, sl, sc, el, ec)) = ({
             let buf = self.active();
-            let (start_pos, end_pos) = if is_visual {
+            let (start_pos, end_pos) = if is_visual_line {
+                let (s, e) = buf.cursors.primary().range();
+                let (s_line, _) = buf.cursor_line_col(s);
+                let (e_line, _) = buf.cursor_line_col(e);
+                let line_start = motion::line_start_char(&buf.rope, s_line);
+                let line_end = motion::line_last_char(&buf.rope, e_line, true);
+                (line_start, line_end)
+            } else if is_visual {
                 let (s, e) = buf.cursors.primary().range();
                 (s, (e + 1).min(buf.rope.len_chars()))
             } else {
@@ -1000,7 +1039,7 @@ impl Editor {
             let ec = Self::char_col_to_utf16(&buf.rope, el, ec_char);
             match (buf.language.clone(), buf.kind.file_path()) {
                 (Some(l), Some(p)) => {
-                    Some((l, p.to_path_buf(), sl, sc, el, ec, buf.diagnostics.clone()))
+                    Some((l, p.to_path_buf(), buf.version as i64, sl, sc, el, ec))
                 }
                 _ => None,
             }
@@ -1012,7 +1051,7 @@ impl Editor {
             self.mode = Mode::Normal;
             self.active_mut().cursors.collapse_selections();
         }
-        let clients = self.clients_for_buffer(self.active_buffer);
+        let clients = self.clients_for_buffer(buf_id);
         if clients.is_empty() {
             self.status_message = format!("LSP code action: no active client for {lang}");
             return;
@@ -1025,43 +1064,143 @@ impl Editor {
             self.status_message = format!("LSP: {lang} server does not support code actions");
             return;
         }
+
+        // Prepare per-server verbatim diagnostics (and track which pull-diagnostic servers
+        // have stale/missing diagnostics for the current buffer version).
+        let only_owned: Option<Vec<String>> =
+            only_kinds.map(|ks| ks.iter().map(|s| (*s).to_string()).collect());
+        let mut handles = Vec::with_capacity(capable.len());
+        for (client_key, client) in capable {
+            let (cached_ver, cached_diags) = self
+                .lsp_diagnostics
+                .get(&(buf_id, client_key.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let needs_pull = client.supports_pull_diagnostics() && cached_ver != Some(buf_version);
+            let path_clone = path.clone();
+            let only_clone = only_owned.clone();
+            handles.push(tokio::spawn(async move {
+                let mut refreshed_diags: Option<Vec<vee_lsp::LspDiagnostic>> = None;
+                let diags = if needs_pull {
+                    match client.pull_diagnostics(&path_clone, None).await {
+                        Ok(PullDiagnosticsResult::Full { items, .. }) => {
+                            refreshed_diags = Some(items.clone());
+                            items
+                        }
+                        _ => cached_diags,
+                    }
+                } else {
+                    cached_diags
+                };
+                let only_refs: Option<Vec<&str>> = only_clone
+                    .as_ref()
+                    .map(|v| v.iter().map(String::as_str).collect());
+                let res = client
+                    .code_actions(&path_clone, sl, sc, el, ec, only_refs.as_deref(), &diags)
+                    .await;
+                (client_key, refreshed_diags, res)
+            }));
+        }
+
         let mut collected: Vec<(LspClientKey, vee_lsp::CodeActionItem)> = Vec::new();
         let mut last_err: Option<String> = None;
-        for (client_key, client) in capable {
-            match client
-                .code_actions(&path, sl, sc, el, ec, only_kinds, &diags)
-                .await
-            {
+        let mut diags_updated = false;
+        for h in handles {
+            let Ok((client_key, refreshed_diags, res)) = h.await else {
+                continue;
+            };
+            if let Some(items) = refreshed_diags {
+                self.lsp_diagnostics
+                    .insert((buf_id, client_key.clone()), (Some(buf_version), items));
+                diags_updated = true;
+            }
+            match res {
                 Ok(items) => {
                     for item in items {
+                        if let Some(kinds) = only_kinds
+                            && !vee_lsp::code_action_matches_kinds(item.kind.as_deref(), kinds)
+                        {
+                            continue;
+                        }
                         collected.push((client_key.clone(), item));
                     }
                 }
                 Err(err) => {
+                    tracing::warn!(
+                        target: "vee_editor::lsp",
+                        server = %client_key.server_id,
+                        error = %err,
+                        "LSP codeAction request failed"
+                    );
                     last_err = Some(err.to_string());
                 }
             }
         }
+        if diags_updated {
+            self.rebuild_buffer_diagnostics(buf_id);
+        }
+
+        // Sort: enabled preferred actions first, then enabled actions, then disabled actions
+        // (preserving server order within each bucket).
+        collected.sort_by_key(|(_, item)| (item.disabled.is_some(), !item.is_preferred));
+
         if collected.is_empty() {
             if let Some(err) = last_err {
                 self.status_message = format!("LSP codeAction error: {err}");
+            } else if let Some(kind) = only_kinds.and_then(|k| k.first().copied()) {
+                self.status_message = format!("LSP: no {kind} actions available");
             } else {
-                let label = only_kinds
-                    .and_then(|k| k.first().copied())
-                    .unwrap_or("code action");
-                self.status_message = format!("LSP: no {label} actions available");
+                self.status_message = "LSP: no code actions available".into();
             }
-        } else if only_kinds.is_some() && collected.len() == 1 {
+        } else if only_kinds.is_some() && collected.len() == 1 && collected[0].1.disabled.is_none()
+        {
             let (client_key, item) = collected.remove(0);
             self.execute_code_action_item(&client_key, item).await;
         } else {
             let title = match only_kinds.and_then(|k| k.first().copied()) {
                 Some("refactor.extract") => "LSP Extract".to_string(),
                 Some("refactor.inline") => "LSP Inline".to_string(),
-                _ => "LSP Code Actions".to_string(),
+                Some("source") => "LSP Source Actions".to_string(),
+                Some("source.organizeImports") => "LSP Organize Imports".to_string(),
+                Some(kind) => format!("LSP Code Actions ({kind})"),
+                None => "LSP Code Actions".to_string(),
             };
             self.open_code_action_menu(title, collected);
         }
+    }
+
+    /// Returns deduplicated `codeActionKinds` advertised by active LSP clients for the
+    /// active buffer, augmented with standard LSP 3.17 fallback kinds for `:lsp action` completion.
+    pub(crate) fn lsp_code_action_kind_candidates(&self) -> Vec<(String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (key, client) in self.clients_for_buffer(self.active_buffer) {
+            if !client.supports_code_action() {
+                continue;
+            }
+            let srv = self.lsp_display_name(&key.server_id);
+            for kind in client.code_action_kinds() {
+                if seen.insert(kind.clone()) {
+                    out.push((kind, srv.clone()));
+                }
+            }
+        }
+        const STANDARD_KINDS: &[(&str, &str)] = &[
+            ("quickfix", "Quick fixes"),
+            ("refactor", "Refactorings"),
+            ("refactor.extract", "Extract refactorings"),
+            ("refactor.inline", "Inline refactorings"),
+            ("refactor.rewrite", "Rewrite refactorings"),
+            ("source", "Source actions"),
+            ("source.organizeImports", "Organize imports"),
+            ("source.fixAll", "Fix all auto-fixable issues"),
+        ];
+        for &(kind, desc) in STANDARD_KINDS {
+            if seen.insert(kind.to_string()) {
+                out.push((kind.to_string(), desc.to_string()));
+            }
+        }
+        out
     }
 
     pub(crate) fn jump_diagnostic(

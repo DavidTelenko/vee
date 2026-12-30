@@ -67,11 +67,73 @@ pub enum ResourceOp {
     },
 }
 
-/// Parsed LSP `WorkspaceEdit` supporting both `changes` and `documentChanges`.
+/// Ordered operation inside an LSP `WorkspaceEdit` (`documentChanges` preserves order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceEditOp {
+    TextEdits {
+        path: PathBuf,
+        edits: Vec<LspTextEdit>,
+    },
+    Resource(ResourceOp),
+}
+
+/// Parsed LSP `WorkspaceEdit` supporting both `changes` and ordered `documentChanges`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceEdit {
-    pub file_edits: Vec<(PathBuf, Vec<LspTextEdit>)>,
-    pub resource_ops: Vec<ResourceOp>,
+    pub ops: Vec<WorkspaceEditOp>,
+}
+
+impl WorkspaceEdit {
+    pub fn from_file_edits(file_edits: Vec<(PathBuf, Vec<LspTextEdit>)>) -> Self {
+        Self {
+            ops: file_edits
+                .into_iter()
+                .filter(|(_, edits)| !edits.is_empty())
+                .map(|(path, edits)| WorkspaceEditOp::TextEdits { path, edits })
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// A parsed LSP diagnostic paired with its verbatim JSON payload from the server so
+/// `textDocument/codeAction` echoes exact types (integer vs string `code`, `data`,
+/// `tags`, `codeDescription`, `relatedInformation`) without lossy reconstruction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspDiagnostic {
+    pub diagnostic: Diagnostic,
+    pub raw: Value,
+}
+
+impl LspDiagnostic {
+    /// Synthesizes an `LspDiagnostic` from a `vee_core::Diagnostic` (used only as a
+    /// fallback when no raw server payload is cached, e.g. in unit tests).
+    pub fn from_diagnostic(d: Diagnostic) -> Self {
+        let sev = match d.severity {
+            DiagnosticSeverity::Error => 1,
+            DiagnosticSeverity::Warning => 2,
+            DiagnosticSeverity::Info => 3,
+            DiagnosticSeverity::Hint => 4,
+        };
+        let mut raw = json!({
+            "range": {
+                "start": { "line": d.line, "character": d.col },
+                "end": { "line": d.end_line, "character": d.end_col }
+            },
+            "severity": sev,
+            "message": d.message,
+        });
+        if let Some(src) = &d.source {
+            raw["source"] = json!(src);
+        }
+        if let Some(code) = &d.code {
+            raw["code"] = json!(code);
+        }
+        Self { diagnostic: d, raw }
+    }
 }
 
 /// Result of `textDocument/prepareRename`.
@@ -196,16 +258,38 @@ pub struct CodeActionItem {
     pub title: String,
     pub kind: Option<String>,
     pub is_preferred: bool,
+    /// `true` when the server returned an LSP `Command` rather than a `CodeAction` literal
+    /// (raw `Command` items must never be sent to `codeAction/resolve`).
+    pub is_command: bool,
+    /// Optional disabled reason from LSP 3.16 `CodeAction.disabled.reason`.
+    pub disabled: Option<String>,
     pub edit: Option<WorkspaceEdit>,
     pub command: Option<(String, Vec<Value>)>,
     pub raw: Value,
 }
 
+/// Returns whether a code action's `kind` matches at least one requested hierarchical kind
+/// in `only_kinds` (e.g. `"source.organizeImports"` matches `"source"` and `"source.organizeImports"`).
+pub fn code_action_matches_kinds(action_kind: Option<&str>, only_kinds: &[&str]) -> bool {
+    if only_kinds.is_empty() {
+        return true;
+    }
+    only_kinds.iter().any(|only| {
+        if only.is_empty() {
+            return true;
+        }
+        action_kind.is_some_and(|k| {
+            k == *only
+                || (k.len() > only.len() && k.starts_with(only) && k.as_bytes()[only.len()] == b'.')
+        })
+    })
+}
+
 /// Result of an LSP 3.17 `textDocument/diagnostic` pull request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PullDiagnosticsResult {
     Full {
-        items: Vec<Diagnostic>,
+        items: Vec<LspDiagnostic>,
         result_id: Option<String>,
     },
     Unchanged {
@@ -299,7 +383,7 @@ pub enum LspEvent {
         root_dir: PathBuf,
         path: PathBuf,
         version: Option<i64>,
-        diagnostics: Vec<Diagnostic>,
+        diagnostics: Vec<LspDiagnostic>,
     },
     DiagnosticRefresh {
         server: String,
@@ -333,12 +417,30 @@ pub enum LspEvent {
 
 type PendingMap = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
 
-/// Async JSON-RPC 2.0 Language Server Protocol client over stdio.
-pub struct LspClient {
-    pub server_id: String,
-    pub language: String,
-    pub root_dir: PathBuf,
-    next_id: AtomicI64,
+#[derive(Debug, Clone)]
+struct DynamicRegistration {
+    method: String,
+    resolve_provider: bool,
+    prepare_provider: bool,
+    code_action_kinds: Vec<String>,
+}
+
+#[derive(Default)]
+struct CapabilitySnapshot {
+    static_formatting: bool,
+    static_diagnostic: bool,
+    static_color: bool,
+    static_rename: bool,
+    static_rename_prepare: bool,
+    static_code_action: bool,
+    static_code_action_resolve: bool,
+    static_code_action_kinds: Vec<String>,
+    registrations: HashMap<String, DynamicRegistration>,
+}
+
+/// Thread-safe server capability tracker combining static `initialize` capabilities
+/// with dynamic `client/registerCapability` / `client/unregisterCapability` updates.
+struct ServerCapabilities {
     save_include_text: AtomicBool,
     document_formatting_provider: AtomicBool,
     diagnostic_provider: AtomicBool,
@@ -347,6 +449,198 @@ pub struct LspClient {
     rename_prepare_provider: AtomicBool,
     code_action_provider: AtomicBool,
     code_action_resolve_provider: AtomicBool,
+    code_action_kinds: StdRwLock<Vec<String>>,
+    snapshot: StdMutex<CapabilitySnapshot>,
+}
+
+impl ServerCapabilities {
+    fn new() -> Self {
+        Self {
+            save_include_text: AtomicBool::new(false),
+            document_formatting_provider: AtomicBool::new(false),
+            diagnostic_provider: AtomicBool::new(false),
+            color_provider: AtomicBool::new(false),
+            rename_provider: AtomicBool::new(false),
+            rename_prepare_provider: AtomicBool::new(false),
+            code_action_provider: AtomicBool::new(false),
+            code_action_resolve_provider: AtomicBool::new(false),
+            code_action_kinds: StdRwLock::new(Vec::new()),
+            snapshot: StdMutex::new(CapabilitySnapshot::default()),
+        }
+    }
+
+    fn recompute_locked(&self, snap: &CapabilitySnapshot) {
+        let mut fmt = snap.static_formatting;
+        let mut diag = snap.static_diagnostic;
+        let mut color = snap.static_color;
+        let mut rename = snap.static_rename;
+        let mut rename_prepare = snap.static_rename_prepare;
+        let mut ca = snap.static_code_action;
+        let mut ca_resolve = snap.static_code_action_resolve;
+        let mut kinds = snap.static_code_action_kinds.clone();
+
+        for reg in snap.registrations.values() {
+            match reg.method.as_str() {
+                "textDocument/formatting" => fmt = true,
+                "textDocument/diagnostic" => diag = true,
+                "textDocument/documentColor" => color = true,
+                "textDocument/rename" => {
+                    rename = true;
+                    rename_prepare |= reg.prepare_provider;
+                }
+                "textDocument/codeAction" => {
+                    ca = true;
+                    ca_resolve |= reg.resolve_provider;
+                    for k in &reg.code_action_kinds {
+                        if !kinds.contains(k) {
+                            kinds.push(k.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.document_formatting_provider
+            .store(fmt, Ordering::Relaxed);
+        self.diagnostic_provider.store(diag, Ordering::Relaxed);
+        self.color_provider.store(color, Ordering::Relaxed);
+        self.rename_provider.store(rename, Ordering::Relaxed);
+        self.rename_prepare_provider
+            .store(rename_prepare, Ordering::Relaxed);
+        self.code_action_provider.store(ca, Ordering::Relaxed);
+        self.code_action_resolve_provider
+            .store(ca_resolve, Ordering::Relaxed);
+        if let Ok(mut guard) = self.code_action_kinds.write() {
+            *guard = kinds;
+        }
+    }
+
+    fn apply_initialize(&self, caps: Option<&Value>) {
+        let include_text = caps
+            .and_then(|c| c.get("textDocumentSync"))
+            .and_then(|sync| sync.get("save"))
+            .and_then(|save| save.get("includeText"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.save_include_text
+            .store(include_text, Ordering::Relaxed);
+
+        let fmt_provider = caps
+            .and_then(|c| c.get("documentFormattingProvider"))
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        let diag_provider = caps
+            .and_then(|c| c.get("diagnosticProvider"))
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        let color_provider = caps
+            .and_then(|c| c.get("colorProvider"))
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        let rename_cap = caps.and_then(|c| c.get("renameProvider"));
+        let rename_provider =
+            rename_cap.is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        let rename_prepare = rename_cap
+            .and_then(|v| v.get("prepareProvider"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ca_cap = caps.and_then(|c| c.get("codeActionProvider"));
+        let ca_provider = ca_cap.is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
+        let ca_resolve = ca_cap
+            .and_then(|v| v.get("resolveProvider"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ca_kinds = extract_code_action_kinds(ca_cap);
+
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.static_formatting = fmt_provider;
+            snap.static_diagnostic = diag_provider;
+            snap.static_color = color_provider;
+            snap.static_rename = rename_provider;
+            snap.static_rename_prepare = rename_prepare;
+            snap.static_code_action = ca_provider;
+            snap.static_code_action_resolve = ca_resolve;
+            snap.static_code_action_kinds = ca_kinds;
+            self.recompute_locked(&snap);
+        }
+    }
+
+    fn register(&self, params: Option<&Value>) {
+        let Some(regs) = params
+            .and_then(|p| p.get("registrations"))
+            .and_then(|v| v.as_array())
+        else {
+            return;
+        };
+        if let Ok(mut snap) = self.snapshot.lock() {
+            for reg in regs {
+                let Some(id) = reg.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(method) = reg.get("method").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let opts = reg.get("registerOptions");
+                let resolve_provider = opts
+                    .and_then(|o| o.get("resolveProvider"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let prepare_provider = opts
+                    .and_then(|o| o.get("prepareProvider"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let code_action_kinds = extract_code_action_kinds(opts);
+                snap.registrations.insert(
+                    id.to_string(),
+                    DynamicRegistration {
+                        method: method.to_string(),
+                        resolve_provider,
+                        prepare_provider,
+                        code_action_kinds,
+                    },
+                );
+            }
+            self.recompute_locked(&snap);
+        }
+    }
+
+    fn unregister(&self, params: Option<&Value>) {
+        let Some(unregs) = params
+            .and_then(|p| {
+                p.get("unregisterations")
+                    .or_else(|| p.get("unregistrations"))
+            })
+            .and_then(|v| v.as_array())
+        else {
+            return;
+        };
+        if let Ok(mut snap) = self.snapshot.lock() {
+            for item in unregs {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    snap.registrations.remove(id);
+                }
+            }
+            self.recompute_locked(&snap);
+        }
+    }
+}
+
+fn extract_code_action_kinds(cap: Option<&Value>) -> Vec<String> {
+    cap.and_then(|v| v.get("codeActionKinds"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|k| k.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Async JSON-RPC 2.0 Language Server Protocol client over stdio.
+pub struct LspClient {
+    pub server_id: String,
+    pub language: String,
+    pub root_dir: PathBuf,
+    next_id: AtomicI64,
+    capabilities: Arc<ServerCapabilities>,
     outbound_tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
     uri_cache: StdRwLock<HashMap<PathBuf, Arc<str>>>,
@@ -546,6 +840,7 @@ impl LspClient {
         let root_dir = normalize_root_dir(&root_dir.into());
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+        let capabilities = Arc::new(ServerCapabilities::new());
 
         // Writer task (reuses a single framing buffer to avoid per-message format! allocations)
         let writer_server_id = server_id.clone();
@@ -578,6 +873,7 @@ impl LspClient {
 
         // Reader task (reuses header and body buffers across messages)
         let pending_reader = pending.clone();
+        let capabilities_reader = capabilities.clone();
         let outbound_reply = outbound_tx.clone();
         let reader_server_id = server_id.clone();
         let reader_root_dir = root_dir.clone();
@@ -667,6 +963,14 @@ impl LspClient {
                             });
                             Value::Null
                         }
+                        "client/registerCapability" => {
+                            capabilities_reader.register(msg.get("params"));
+                            Value::Null
+                        }
+                        "client/unregisterCapability" => {
+                            capabilities_reader.unregister(msg.get("params"));
+                            Value::Null
+                        }
                         _ => Value::Null,
                     };
                     let reply = json!({
@@ -694,14 +998,7 @@ impl LspClient {
             language: language.into(),
             root_dir,
             next_id: AtomicI64::new(1),
-            save_include_text: AtomicBool::new(false),
-            document_formatting_provider: AtomicBool::new(false),
-            diagnostic_provider: AtomicBool::new(false),
-            color_provider: AtomicBool::new(false),
-            rename_provider: AtomicBool::new(false),
-            rename_prepare_provider: AtomicBool::new(false),
-            code_action_provider: AtomicBool::new(false),
-            code_action_resolve_provider: AtomicBool::new(false),
+            capabilities,
             outbound_tx,
             pending,
             uri_cache: StdRwLock::new(HashMap::new()),
@@ -812,9 +1109,12 @@ impl LspClient {
                                 "prepareSupport": true
                             },
                             "codeAction": {
-                                "dynamicRegistration": false,
+                                "dynamicRegistration": true,
                                 "isPreferredSupport": true,
-                                "resolveSupport": { "properties": ["edit"] },
+                                "disabledSupport": true,
+                                "dataSupport": true,
+                                "honorsChangeAnnotations": false,
+                                "resolveSupport": { "properties": ["edit", "command"] },
                                 "codeActionLiteralSupport": {
                                     "codeActionKind": {
                                         "valueSet": [
@@ -825,7 +1125,8 @@ impl LspClient {
                                             "refactor.inline",
                                             "refactor.rewrite",
                                             "source",
-                                            "source.organizeImports"
+                                            "source.organizeImports",
+                                            "source.fixAll"
                                         ]
                                     }
                                 }
@@ -835,62 +1136,23 @@ impl LspClient {
                 }),
             )
             .await?;
-        let caps = res.get("capabilities");
-        let include_text = caps
-            .and_then(|c| c.get("textDocumentSync"))
-            .and_then(|sync| sync.get("save"))
-            .and_then(|save| save.get("includeText"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        self.save_include_text
-            .store(include_text, Ordering::Relaxed);
-        let fmt_provider = caps
-            .and_then(|c| c.get("documentFormattingProvider"))
-            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
-        self.document_formatting_provider
-            .store(fmt_provider, Ordering::Relaxed);
-        let diag_provider = caps
-            .and_then(|c| c.get("diagnosticProvider"))
-            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
-        self.diagnostic_provider
-            .store(diag_provider, Ordering::Relaxed);
-        let color_provider = caps
-            .and_then(|c| c.get("colorProvider"))
-            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
-        self.color_provider.store(color_provider, Ordering::Relaxed);
-        let rename_cap = caps.and_then(|c| c.get("renameProvider"));
-        let rename_provider =
-            rename_cap.is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
-        let rename_prepare = rename_cap
-            .and_then(|v| v.get("prepareProvider"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        self.rename_provider
-            .store(rename_provider, Ordering::Relaxed);
-        self.rename_prepare_provider
-            .store(rename_prepare, Ordering::Relaxed);
-        let ca_cap = caps.and_then(|c| c.get("codeActionProvider"));
-        let ca_provider = ca_cap.is_some_and(|v| v.as_bool().unwrap_or_else(|| v.is_object()));
-        let ca_resolve = ca_cap
-            .and_then(|v| v.get("resolveProvider"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        self.code_action_provider
-            .store(ca_provider, Ordering::Relaxed);
-        self.code_action_resolve_provider
-            .store(ca_resolve, Ordering::Relaxed);
+        self.capabilities.apply_initialize(res.get("capabilities"));
         self.notify("initialized", json!({}))?;
         Ok(res)
     }
 
     /// Returns whether the server advertised `documentFormattingProvider` during `initialize`.
     pub fn supports_formatting(&self) -> bool {
-        self.document_formatting_provider.load(Ordering::Relaxed)
+        self.capabilities
+            .document_formatting_provider
+            .load(Ordering::Relaxed)
     }
 
     /// Returns whether the server advertised LSP 3.17 `diagnosticProvider` (pull diagnostics).
     pub fn supports_pull_diagnostics(&self) -> bool {
-        self.diagnostic_provider.load(Ordering::Relaxed)
+        self.capabilities
+            .diagnostic_provider
+            .load(Ordering::Relaxed)
     }
 
     /// Sends LSP 3.17 `textDocument/diagnostic` (pull diagnostics) for `path`.
@@ -924,7 +1186,7 @@ impl LspClient {
 
     /// Returns whether the server advertised `colorProvider` (`textDocument/documentColor`).
     pub fn supports_document_color(&self) -> bool {
-        self.color_provider.load(Ordering::Relaxed)
+        self.capabilities.color_provider.load(Ordering::Relaxed)
     }
 
     /// Sends LSP `textDocument/documentColor` for `path`.
@@ -938,19 +1200,34 @@ impl LspClient {
     }
 
     pub fn supports_rename(&self) -> bool {
-        self.rename_provider.load(Ordering::Relaxed)
+        self.capabilities.rename_provider.load(Ordering::Relaxed)
     }
 
     pub fn supports_prepare_rename(&self) -> bool {
-        self.rename_prepare_provider.load(Ordering::Relaxed)
+        self.capabilities
+            .rename_prepare_provider
+            .load(Ordering::Relaxed)
     }
 
     pub fn supports_code_action(&self) -> bool {
-        self.code_action_provider.load(Ordering::Relaxed)
+        self.capabilities
+            .code_action_provider
+            .load(Ordering::Relaxed)
     }
 
     pub fn supports_code_action_resolve(&self) -> bool {
-        self.code_action_resolve_provider.load(Ordering::Relaxed)
+        self.capabilities
+            .code_action_resolve_provider
+            .load(Ordering::Relaxed)
+    }
+
+    /// Returns the `codeActionKinds` advertised by this server (static or dynamically registered).
+    pub fn code_action_kinds(&self) -> Vec<String> {
+        self.capabilities
+            .code_action_kinds
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn did_open(&self, path: &Path, language_id: &str, version: i32, text: &str) -> Result<()> {
@@ -981,7 +1258,7 @@ impl LspClient {
 
     pub fn did_save(&self, path: &Path, text: Option<&str>) -> Result<()> {
         let uri = path_to_uri(path)?;
-        let params = if self.save_include_text.load(Ordering::Relaxed) {
+        let params = if self.capabilities.save_include_text.load(Ordering::Relaxed) {
             if let Some(t) = text {
                 json!({ "textDocument": { "uri": uri }, "text": t })
             } else {
@@ -1256,37 +1533,49 @@ impl LspClient {
         end_line: usize,
         end_col: usize,
         only_kinds: Option<&[&str]>,
-        diagnostics: &[Diagnostic],
+        diagnostics: &[LspDiagnostic],
     ) -> Result<Vec<CodeActionItem>> {
         let uri = self.cached_uri(path)?;
-        let lsp_diags: Vec<Value> = diagnostics
-            .iter()
-            .filter(|d| d.end_line >= start_line && d.line <= end_line)
-            .map(|d| {
-                let sev = match d.severity {
-                    DiagnosticSeverity::Error => 1,
-                    DiagnosticSeverity::Warning => 2,
-                    DiagnosticSeverity::Info => 3,
-                    DiagnosticSeverity::Hint => 4,
-                };
-                let mut obj = json!({
-                    "range": {
-                        "start": { "line": d.line, "character": d.col },
-                        "end": { "line": d.end_line, "character": d.end_col }
-                    },
-                    "severity": sev,
-                    "message": d.message,
-                });
-                if let Some(src) = &d.source {
-                    obj["source"] = json!(src);
+        let is_source_request = only_kinds.is_some_and(|kinds| {
+            kinds
+                .iter()
+                .any(|k| *k == "source" || k.starts_with("source."))
+        });
+        let is_point = start_line == end_line && start_col == end_col;
+        let lsp_diags: Vec<Value> = if is_source_request {
+            diagnostics.iter().map(|d| d.raw.clone()).collect()
+        } else if is_point {
+            let mut containing = Vec::new();
+            let mut same_line = Vec::new();
+            let cursor = (start_line, start_col);
+            for item in diagnostics {
+                let d = &item.diagnostic;
+                if d.end_line >= start_line && d.line <= end_line {
+                    if (d.line, d.col) <= cursor && cursor <= (d.end_line, d.end_col) {
+                        containing.push(item.raw.clone());
+                    } else {
+                        same_line.push(item.raw.clone());
+                    }
                 }
-                if let Some(code) = &d.code {
-                    obj["code"] = json!(code);
-                }
-                obj
-            })
-            .collect();
-        let mut context = json!({ "diagnostics": lsp_diags });
+            }
+            containing.extend(same_line);
+            containing
+        } else {
+            let sel_start = (start_line, start_col);
+            let sel_end = (end_line, end_col);
+            diagnostics
+                .iter()
+                .filter(|item| {
+                    let d = &item.diagnostic;
+                    (d.end_line, d.end_col) >= sel_start && (d.line, d.col) <= sel_end
+                })
+                .map(|item| item.raw.clone())
+                .collect()
+        };
+        let mut context = json!({
+            "diagnostics": lsp_diags,
+            "triggerKind": 1,
+        });
         if let Some(kinds) = only_kinds {
             context["only"] = json!(kinds);
         }
@@ -1398,8 +1687,10 @@ pub fn parse_workspace_edit(val: &Value) -> Option<WorkspaceEdit> {
                                 .and_then(|o| o.get("overwrite"))
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
-                            out.resource_ops
-                                .push(ResourceOp::Create { path, overwrite });
+                            out.ops.push(WorkspaceEditOp::Resource(ResourceOp::Create {
+                                path,
+                                overwrite,
+                            }));
                         }
                     }
                     "rename" => {
@@ -1414,11 +1705,11 @@ pub fn parse_workspace_edit(val: &Value) -> Option<WorkspaceEdit> {
                                 .and_then(|o| o.get("overwrite"))
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
-                            out.resource_ops.push(ResourceOp::Rename {
+                            out.ops.push(WorkspaceEditOp::Resource(ResourceOp::Rename {
                                 old_path,
                                 new_path,
                                 overwrite,
-                            });
+                            }));
                         }
                     }
                     "delete" => {
@@ -1430,8 +1721,10 @@ pub fn parse_workspace_edit(val: &Value) -> Option<WorkspaceEdit> {
                                 .and_then(|o| o.get("recursive"))
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
-                            out.resource_ops
-                                .push(ResourceOp::Delete { path, recursive });
+                            out.ops.push(WorkspaceEditOp::Resource(ResourceOp::Delete {
+                                path,
+                                recursive,
+                            }));
                         }
                     }
                     _ => {}
@@ -1445,7 +1738,7 @@ pub fn parse_workspace_edit(val: &Value) -> Option<WorkspaceEdit> {
             {
                 let edits = parse_text_edits(edits_arr);
                 if !edits.is_empty() {
-                    out.file_edits.push((path, edits));
+                    out.ops.push(WorkspaceEditOp::TextEdits { path, edits });
                 }
             }
         }
@@ -1456,16 +1749,12 @@ pub fn parse_workspace_edit(val: &Value) -> Option<WorkspaceEdit> {
             {
                 let edits = parse_text_edits(arr);
                 if !edits.is_empty() {
-                    out.file_edits.push((path, edits));
+                    out.ops.push(WorkspaceEditOp::TextEdits { path, edits });
                 }
             }
         }
     }
-    if out.file_edits.is_empty() && out.resource_ops.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.ops.is_empty() { None } else { Some(out) }
 }
 
 fn parse_command(val: &Value) -> Option<(String, Vec<Value>)> {
@@ -1486,6 +1775,8 @@ pub fn parse_single_code_action(item: &Value) -> Option<CodeActionItem> {
             title,
             kind: None,
             is_preferred: false,
+            is_command: true,
+            disabled: None,
             edit: None,
             command,
             raw: item.clone(),
@@ -1496,12 +1787,19 @@ pub fn parse_single_code_action(item: &Value) -> Option<CodeActionItem> {
         .get("isPreferred")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let disabled = item
+        .get("disabled")
+        .and_then(|d| d.get("reason"))
+        .and_then(|r| r.as_str())
+        .map(String::from);
     let edit = item.get("edit").and_then(parse_workspace_edit);
     let command = item.get("command").and_then(parse_command);
     Some(CodeActionItem {
         title,
         kind,
         is_preferred,
+        is_command: false,
+        disabled,
         edit,
         command,
         raw: item.clone(),
@@ -1558,7 +1856,7 @@ fn extract_locations(val: &Value) -> Vec<(PathBuf, usize, usize)> {
     out
 }
 
-fn parse_lsp_diagnostics(arr: &[Value]) -> Vec<Diagnostic> {
+fn parse_lsp_diagnostics(arr: &[Value]) -> Vec<LspDiagnostic> {
     let mut diags = Vec::with_capacity(arr.len());
     for d in arr {
         let severity = match d.get("severity").and_then(|v| v.as_u64()) {
@@ -1573,15 +1871,18 @@ fn parse_lsp_diagnostics(arr: &[Value]) -> Vec<Diagnostic> {
                 .map(String::from)
                 .or_else(|| v.as_i64().map(|n| n.to_string()))
         });
-        diags.push(Diagnostic {
-            line: range["start"]["line"].as_u64().unwrap_or(0) as usize,
-            col: range["start"]["character"].as_u64().unwrap_or(0) as usize,
-            end_line: range["end"]["line"].as_u64().unwrap_or(0) as usize,
-            end_col: range["end"]["character"].as_u64().unwrap_or(0) as usize,
-            severity,
-            message: d["message"].as_str().unwrap_or("").to_string(),
-            source: d.get("source").and_then(|v| v.as_str()).map(String::from),
-            code,
+        diags.push(LspDiagnostic {
+            diagnostic: Diagnostic {
+                line: range["start"]["line"].as_u64().unwrap_or(0) as usize,
+                col: range["start"]["character"].as_u64().unwrap_or(0) as usize,
+                end_line: range["end"]["line"].as_u64().unwrap_or(0) as usize,
+                end_col: range["end"]["character"].as_u64().unwrap_or(0) as usize,
+                severity,
+                message: d["message"].as_str().unwrap_or("").to_string(),
+                source: d.get("source").and_then(|v| v.as_str()).map(String::from),
+                code,
+            },
+            raw: d.clone(),
         });
     }
     diags
@@ -1763,7 +2064,7 @@ mod tests {
             } => {
                 assert_eq!(version, None);
                 assert_eq!(diagnostics.len(), 1);
-                assert_eq!(diagnostics[0].message, "unused variable");
+                assert_eq!(diagnostics[0].diagnostic.message, "unused variable");
             }
             _ => panic!("expected diagnostics event"),
         }
@@ -1932,15 +2233,20 @@ mod tests {
             ]
         }))
         .expect("should parse documentChanges");
-        assert_eq!(doc_edit.file_edits.len(), 1);
-        assert_eq!(doc_edit.file_edits[0].0, p1);
-        assert_eq!(doc_edit.file_edits[0].1[0].new_text, "bar");
+        assert_eq!(doc_edit.ops.len(), 2);
+        match &doc_edit.ops[0] {
+            WorkspaceEditOp::TextEdits { path, edits } => {
+                assert_eq!(path, &p1);
+                assert_eq!(edits[0].new_text, "bar");
+            }
+            other => panic!("expected TextEdits first, got {other:?}"),
+        }
         assert_eq!(
-            doc_edit.resource_ops,
-            vec![ResourceOp::Create {
+            doc_edit.ops[1],
+            WorkspaceEditOp::Resource(ResourceOp::Create {
                 path: p2.clone(),
                 overwrite: true
-            }]
+            })
         );
 
         let prep = parse_prepare_rename(&json!({
@@ -2111,9 +2417,10 @@ mod tests {
             PullDiagnosticsResult::Full { items, result_id } => {
                 assert_eq!(result_id.as_deref(), Some("r1"));
                 assert_eq!(items.len(), 1);
-                assert_eq!(items[0].severity, DiagnosticSeverity::Error);
-                assert_eq!(items[0].code.as_deref(), Some("2322"));
-                assert_eq!(items[0].source.as_deref(), Some("ts"));
+                assert_eq!(items[0].diagnostic.severity, DiagnosticSeverity::Error);
+                assert_eq!(items[0].diagnostic.code.as_deref(), Some("2322"));
+                assert_eq!(items[0].diagnostic.source.as_deref(), Some("ts"));
+                assert_eq!(items[0].raw["code"], json!(2322));
             }
             other => panic!("expected Full diagnostics, got {other:?}"),
         }
@@ -2222,5 +2529,222 @@ mod tests {
                 a: 255,
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn code_actions_preserve_integer_code_and_data_and_handle_dynamic_registration() {
+        let root_dir =
+            std::env::temp_dir().join(format!("vee_lsp_ca_proto_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root_dir);
+        let ts_file = root_dir.join("app.ts");
+        std::fs::write(&ts_file, "const a = greet();\nconst b = 1;\n").unwrap();
+        let ts_uri = path_to_uri(&ts_file).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").and_then(|v| v.as_i64());
+                match method {
+                    "initialize" => {
+                        let ca_caps = &msg["params"]["capabilities"]["textDocument"]["codeAction"];
+                        assert_eq!(ca_caps["dataSupport"], json!(true));
+                        assert_eq!(ca_caps["disabledSupport"], json!(true));
+                        assert_eq!(ca_caps["dynamicRegistration"], json!(true));
+                        assert_eq!(
+                            ca_caps["resolveSupport"]["properties"],
+                            json!(["edit", "command"])
+                        );
+                        // Advertise pull diagnostics, but NOT static codeActionProvider
+                        // (will register dynamically right after `initialized`).
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "capabilities": {
+                                    "diagnosticProvider": { "identifier": "typescript" }
+                                }
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "initialized" => {
+                        let reg = json!({
+                            "jsonrpc": "2.0",
+                            "id": "reg-ca-1",
+                            "method": "client/registerCapability",
+                            "params": {
+                                "registrations": [{
+                                    "id": "ca-1",
+                                    "method": "textDocument/codeAction",
+                                    "registerOptions": {
+                                        "resolveProvider": true,
+                                        "codeActionKinds": ["quickfix", "source.organizeImports"]
+                                    }
+                                }]
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", reg.len(), reg);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "textDocument/diagnostic" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "kind": "full",
+                                "items": [{
+                                    "range": {
+                                        "start": { "line": 0, "character": 10 },
+                                        "end": { "line": 0, "character": 15 }
+                                    },
+                                    "severity": 1,
+                                    "code": 2304,
+                                    "source": "ts",
+                                    "message": "Cannot find name 'greet'.",
+                                    "data": { "fixId": "addImport", "symbol": "greet" }
+                                }]
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    "textDocument/codeAction" => {
+                        let ctx = &msg["params"]["context"];
+                        assert_eq!(ctx["triggerKind"], json!(1));
+                        let diags = ctx["diagnostics"].as_array().unwrap();
+                        let is_source = ctx
+                            .get("only")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|a| a.iter().any(|x| x == "source"));
+                        // Verify integer `code` and `data` were preserved verbatim!
+                        assert_eq!(diags.len(), 1);
+                        assert!(
+                            diags[0]["code"].is_i64(),
+                            "diagnostic code must remain integer, got: {}",
+                            diags[0]["code"]
+                        );
+                        assert_eq!(diags[0]["code"], json!(2304));
+                        assert_eq!(diags[0]["data"]["fixId"], json!("addImport"));
+
+                        let result = if is_source {
+                            json!([{
+                                "title": "Organize Imports",
+                                "kind": "source.organizeImports",
+                                "edit": { "changes": { ts_uri.clone(): [] } }
+                            }])
+                        } else {
+                            json!([
+                                {
+                                    "title": "Add import from \"./helper\"",
+                                    "kind": "quickfix",
+                                    "isPreferred": true,
+                                    "edit": {
+                                        "changes": {
+                                            ts_uri.clone(): [{
+                                                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                                                "newText": "import { greet } from \"./helper\";\n"
+                                            }]
+                                        }
+                                    }
+                                },
+                                {
+                                    "title": "Legacy command",
+                                    "command": "ts.legacy",
+                                    "arguments": [1]
+                                },
+                                {
+                                    "title": "Disabled refactor",
+                                    "kind": "refactor",
+                                    "disabled": { "reason": "Not valid here" }
+                                }
+                            ])
+                        };
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": result
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        s_write.write_all(framed.as_bytes()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = LspClient::from_streams_named("tsc", "typescript", c_write, c_read, tx);
+        client.initialize(&root_dir).await.unwrap();
+
+        // Wait briefly for dynamic `client/registerCapability` to arrive after `initialized`.
+        for _ in 0..50 {
+            if client.supports_code_action() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(client.supports_code_action());
+        assert!(client.supports_code_action_resolve());
+        assert_eq!(
+            client.code_action_kinds(),
+            vec!["quickfix".to_string(), "source.organizeImports".to_string()]
+        );
+
+        let PullDiagnosticsResult::Full { items: diags, .. } =
+            client.pull_diagnostics(&ts_file, None).await.unwrap()
+        else {
+            panic!("expected full diagnostics");
+        };
+
+        // Point query on line 0 receives verbatim integer code + data.
+        let actions = client
+            .code_actions(&ts_file, 0, 12, 0, 12, None, &diags)
+            .await
+            .unwrap();
+        assert_eq!(actions.len(), 3);
+        assert!(actions[0].is_preferred);
+        assert!(!actions[0].is_command);
+        assert!(actions[0].disabled.is_none());
+        assert!(actions[1].is_command);
+        assert_eq!(actions[1].command.as_ref().unwrap().0, "ts.legacy");
+        assert_eq!(actions[2].disabled.as_deref(), Some("Not valid here"));
+
+        // Source query from line 1 still receives line 0 diagnostics (whole-file).
+        let src_actions = client
+            .code_actions(&ts_file, 1, 0, 1, 0, Some(&["source"]), &diags)
+            .await
+            .unwrap();
+        assert_eq!(src_actions.len(), 1);
+        assert_eq!(
+            src_actions[0].kind.as_deref(),
+            Some("source.organizeImports")
+        );
+
+        // Hierarchical kind matcher tests.
+        assert!(code_action_matches_kinds(
+            Some("source.organizeImports"),
+            &["source"]
+        ));
+        assert!(code_action_matches_kinds(
+            Some("source.organizeImports"),
+            &["source.organizeImports"]
+        ));
+        assert!(!code_action_matches_kinds(
+            Some("source2.organizeImports"),
+            &["source"]
+        ));
+        assert!(!code_action_matches_kinds(None, &["quickfix"]));
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

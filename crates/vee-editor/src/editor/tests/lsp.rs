@@ -187,16 +187,18 @@ async fn e2e_lsp_diagnostics_clear_on_save_and_undo() {
         root_dir: PathBuf::new(),
         path: file.clone(),
         version: Some(stale_ver),
-        diagnostics: vec![vee_core::Diagnostic {
-            line: 0,
-            col: 0,
-            end_line: 0,
-            end_col: 3,
-            severity: DiagnosticSeverity::Error,
-            message: "stale error".into(),
-            source: None,
-            code: None,
-        }],
+        diagnostics: vec![vee_lsp::LspDiagnostic::from_diagnostic(
+            vee_core::Diagnostic {
+                line: 0,
+                col: 0,
+                end_line: 0,
+                end_col: 3,
+                severity: DiagnosticSeverity::Error,
+                message: "stale error".into(),
+                source: None,
+                code: None,
+            },
+        )],
     });
     ed.poll_lsp_events();
     assert!(
@@ -529,31 +531,28 @@ async fn e2e_lsp_workspace_edit_multifile_and_utf16_and_code_action_menu() {
     let id1 = ed.open_path(&f1).await.unwrap();
 
     // Compute UTF-16 column of `foo` in f1: `let s = "` (9) + `🦀` (2 UTF-16) + `"; let ` (7) = 18
-    let edit = vee_lsp::WorkspaceEdit {
-        file_edits: vec![
-            (
-                f1.clone(),
-                vec![vee_lsp::LspTextEdit {
-                    start_line: 0,
-                    start_col: 18,
-                    end_line: 0,
-                    end_col: 21,
-                    new_text: "bar".into(),
-                }],
-            ),
-            (
-                f2.clone(),
-                vec![vee_lsp::LspTextEdit {
-                    start_line: 0,
-                    start_col: 15,
-                    end_line: 0,
-                    end_col: 18,
-                    new_text: "bar".into(),
-                }],
-            ),
-        ],
-        resource_ops: Vec::new(),
-    };
+    let edit = vee_lsp::WorkspaceEdit::from_file_edits(vec![
+        (
+            f1.clone(),
+            vec![vee_lsp::LspTextEdit {
+                start_line: 0,
+                start_col: 18,
+                end_line: 0,
+                end_col: 21,
+                new_text: "bar".into(),
+            }],
+        ),
+        (
+            f2.clone(),
+            vec![vee_lsp::LspTextEdit {
+                start_line: 0,
+                start_col: 15,
+                end_line: 0,
+                end_col: 18,
+                new_text: "bar".into(),
+            }],
+        ),
+    ]);
 
     let (files, edits) = ed.apply_workspace_edit(edit, "LSP rename");
     assert_eq!((files, edits), (2, 2));
@@ -582,6 +581,8 @@ async fn e2e_lsp_workspace_edit_multifile_and_utf16_and_code_action_menu() {
                     title: "Extract variable".into(),
                     kind: Some("refactor.extract".into()),
                     is_preferred: false,
+                    is_command: false,
+                    disabled: None,
                     edit: None,
                     command: None,
                     raw: serde_json::Value::Null,
@@ -593,19 +594,18 @@ async fn e2e_lsp_workspace_edit_multifile_and_utf16_and_code_action_menu() {
                     title: "Extract into function".into(),
                     kind: Some("refactor.extract".into()),
                     is_preferred: true,
-                    edit: Some(vee_lsp::WorkspaceEdit {
-                        file_edits: vec![(
-                            f1.clone(),
-                            vec![vee_lsp::LspTextEdit {
-                                start_line: 0,
-                                start_col: 24,
-                                end_line: 0,
-                                end_col: 25,
-                                new_text: "compute()".into(),
-                            }],
-                        )],
-                        resource_ops: Vec::new(),
-                    }),
+                    is_command: false,
+                    disabled: None,
+                    edit: Some(vee_lsp::WorkspaceEdit::from_file_edits(vec![(
+                        f1.clone(),
+                        vec![vee_lsp::LspTextEdit {
+                            start_line: 0,
+                            start_col: 24,
+                            end_line: 0,
+                            end_col: 25,
+                            new_text: "compute()".into(),
+                        }],
+                    )])),
                     command: None,
                     raw: serde_json::Value::Null,
                 },
@@ -1621,4 +1621,604 @@ async fn e2e_lsp_document_color_virtual_text_and_toml_config() {
     }
     assert_eq!(ed.buffers[&bid].document_colors[0].g, 255);
     assert_eq!(ed.buffers[&bid].document_colors[0].r, 0);
+}
+
+#[tokio::test]
+async fn e2e_lsp_code_actions_tsc_integer_codes_per_server_isolation_and_source_actions() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempdir().unwrap();
+    let ts_file = dir.path().join("app.ts");
+    std::fs::write(
+        &ts_file,
+        "import { unused } from \"./helper\";\nconst x = greet(\"hi\");\n",
+    )
+    .unwrap();
+    let ts_uri = url::Url::from_file_path(&ts_file).unwrap().to_string();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    let bid = ed.open_path(&ts_file).await.unwrap();
+
+    // Server 1: strict `tsc`-like pull-diagnostics server requiring integer `code: 2304`,
+    // verbatim `data`, and NO foreign diagnostics from other servers.
+    let (tsc_c_io, tsc_s_io) = tokio::io::duplex(16384);
+    let (tsc_c_read, tsc_c_write) = tokio::io::split(tsc_c_io);
+    let (tsc_s_read, mut tsc_s_write) = tokio::io::split(tsc_s_io);
+    let ts_uri_clone = ts_uri.clone();
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(tsc_s_read);
+        while let Some(msg) = {
+            let mut cl = None;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(rest) = t.strip_prefix("Content-Length:") {
+                    cl = rest.trim().parse::<usize>().ok();
+                }
+            }
+            if let Some(len) = cl {
+                let mut body = vec![0u8; len];
+                reader
+                    .read_exact(&mut body)
+                    .await
+                    .ok()
+                    .map(|_| serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+            } else {
+                None
+            }
+        } {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").and_then(|v| v.as_i64());
+            match method {
+                "initialize" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "capabilities": {
+                                "diagnosticProvider": { "identifier": "typescript" },
+                                "codeActionProvider": {
+                                    "codeActionKinds": [
+                                        "quickfix",
+                                        "source.organizeImports",
+                                        "source.fixAll"
+                                    ]
+                                }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    tsc_s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "textDocument/diagnostic" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "kind": "full",
+                            "items": [{
+                                "range": {
+                                    "start": { "line": 1, "character": 10 },
+                                    "end": { "line": 1, "character": 15 }
+                                },
+                                "severity": 1,
+                                "code": 2304,
+                                "source": "ts",
+                                "message": "Cannot find name 'greet'.",
+                                "data": { "fix": "import-greet" }
+                            }]
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    tsc_s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "textDocument/codeAction" => {
+                    let ctx = &msg["params"]["context"];
+                    assert_eq!(ctx["triggerKind"], serde_json::json!(1));
+                    let diags = ctx["diagnostics"].as_array().unwrap();
+                    let is_source = ctx
+                        .get("only")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.iter().any(|x| x == "source"));
+
+                    // Must NEVER receive foreign server diagnostics
+                    assert!(
+                        diags.iter().all(|d| d["source"] == "ts"),
+                        "tsc received non-ts diagnostic: {diags:?}"
+                    );
+
+                    let result = if is_source {
+                        serde_json::json!([
+                            {
+                                "title": "Organize Imports",
+                                "kind": "source.organizeImports",
+                                "edit": {
+                                    "changes": {
+                                        ts_uri_clone.clone(): [{
+                                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 1, "character": 0 } },
+                                            "newText": ""
+                                        }]
+                                    }
+                                }
+                            },
+                            {
+                                "title": "Irrelevant quickfix ignored by client filter",
+                                "kind": "quickfix"
+                            }
+                        ])
+                    } else {
+                        // Strict tsc check: only return quickfix if integer code 2304 + data arrived intact
+                        let has_ts_2304 = diags.iter().any(|d| {
+                            d["code"].as_i64() == Some(2304) && d["data"]["fix"] == "import-greet"
+                        });
+                        if has_ts_2304 {
+                            serde_json::json!([{
+                                "title": "Update import from \"./helper\"",
+                                "kind": "quickfix",
+                                "isPreferred": true,
+                                "edit": {
+                                    "changes": {
+                                        ts_uri_clone.clone(): [{
+                                            "range": { "start": { "line": 0, "character": 15 }, "end": { "line": 0, "character": 15 } },
+                                            "newText": ", greet"
+                                        }]
+                                    }
+                                }
+                            }])
+                        } else {
+                            serde_json::json!([])
+                        }
+                    };
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": result
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    tsc_s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Server 2: second attached server (e.g. linter) with its own string-code diagnostic on line 1
+    let (lint_c_io, lint_s_io) = tokio::io::duplex(16384);
+    let (lint_c_read, lint_c_write) = tokio::io::split(lint_c_io);
+    let (lint_s_read, mut lint_s_write) = tokio::io::split(lint_s_io);
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(lint_s_read);
+        while let Some(msg) = {
+            let mut cl = None;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(rest) = t.strip_prefix("Content-Length:") {
+                    cl = rest.trim().parse::<usize>().ok();
+                }
+            }
+            if let Some(len) = cl {
+                let mut body = vec![0u8; len];
+                reader
+                    .read_exact(&mut body)
+                    .await
+                    .ok()
+                    .map(|_| serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+            } else {
+                None
+            }
+        } {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").and_then(|v| v.as_i64());
+            match method {
+                "initialize" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "capabilities": {
+                                "codeActionProvider": true
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    lint_s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "textDocument/codeAction" => {
+                    let ctx = &msg["params"]["context"];
+                    let diags = ctx["diagnostics"].as_array().unwrap();
+                    assert!(
+                        diags.iter().all(|d| d["source"] == "mock-lint"),
+                        "linter must only receive its own diagnostics, got: {diags:?}"
+                    );
+                    let is_source = ctx
+                        .get("only")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.iter().any(|x| x == "source"));
+                    let result = if is_source {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!([{
+                            "title": "Disable lint rule",
+                            "kind": "quickfix"
+                        }])
+                    };
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": result
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    lint_s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let tsc_client = Arc::new(LspClient::from_streams_named(
+        "tsc",
+        "typescript",
+        tsc_c_write,
+        tsc_c_read,
+        ed.lsp_events_tx.clone(),
+    ));
+    tsc_client.initialize(dir.path()).await.unwrap();
+    let lint_client = Arc::new(LspClient::from_streams_named(
+        "mock-lint",
+        "typescript",
+        lint_c_write,
+        lint_c_read,
+        ed.lsp_events_tx.clone(),
+    ));
+    lint_client.initialize(dir.path()).await.unwrap();
+
+    ed.lsp_clients
+        .insert(LspClientKey::new("tsc", PathBuf::new()), tsc_client);
+    ed.lsp_clients
+        .insert(LspClientKey::new("mock-lint", PathBuf::new()), lint_client);
+
+    // Seed only mock-lint's diagnostic; tsc has NOT pulled diagnostics yet — lsp_code_actions
+    // must automatically pull fresh diagnostics for tsc before querying codeAction!
+    ed.lsp_events_tx
+        .send(LspEvent::Diagnostics {
+            server: "mock-lint".into(),
+            root_dir: PathBuf::new(),
+            path: ts_file.clone(),
+            version: Some(ed.buffers[&bid].version as i64),
+            diagnostics: vec![vee_lsp::LspDiagnostic {
+                diagnostic: vee_core::Diagnostic {
+                    line: 1,
+                    col: 0,
+                    end_line: 1,
+                    end_col: 5,
+                    severity: DiagnosticSeverity::Warning,
+                    message: "lint warning".into(),
+                    source: Some("mock-lint".into()),
+                    code: Some("no-foo".into()),
+                },
+                raw: serde_json::json!({
+                    "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 5 } },
+                    "severity": 2,
+                    "code": "no-foo",
+                    "source": "mock-lint",
+                    "message": "lint warning"
+                }),
+            }],
+        })
+        .unwrap();
+    ed.poll_lsp_events();
+
+    // Move cursor to line 1 (`const x = greet("hi");`) and press `<leader>ca`
+    send_keys(&mut ed, &[key('j'), key(' '), key('c'), key('a')]).await;
+
+    let menu = ed
+        .code_action_menu
+        .as_ref()
+        .expect("code action menu should open with actions from both servers");
+    assert_eq!(menu.items.len(), 2);
+    // Preferred tsc quickfix is sorted first
+    assert_eq!(menu.items[0].1.title, "Update import from \"./helper\"");
+    assert_eq!(menu.items[1].1.title, "Disable lint rule");
+
+    // Multi-server overlay includes server attribution tags
+    if let Some(Overlay::Popup { lines, .. }) = &ed.overlay {
+        assert!(lines[0].contains("(tsc)"), "line 0: {}", lines[0]);
+        assert!(lines[1].contains("(mock-lint)"), "line 1: {}", lines[1]);
+    } else {
+        panic!("expected code action popup overlay");
+    }
+
+    // Press Enter to apply preferred tsc quickfix
+    send_keys(
+        &mut ed,
+        &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+    )
+    .await;
+    assert_eq!(
+        ed.buffers[&bid].text(),
+        "import { unused, greet } from \"./helper\";\nconst x = greet(\"hi\");\n"
+    );
+
+    // Command completion for `:lsp action ` surfaces advertised kinds
+    ed.mode = Mode::Command(CmdKind::Ex);
+    ed.cmd_set_input("lsp action ".into());
+    ed.update_cmdline_suggestions_inner(true);
+    assert!(
+        ed.cmd_suggestions
+            .iter()
+            .any(|s| s.label == "source.organizeImports"),
+        "expected source.organizeImports in :lsp action completion, got: {:?}",
+        ed.cmd_suggestions
+    );
+    ed.mode = Mode::Normal;
+
+    // `:lsp action source` filters out the non-source quickfix client-side and auto-applies
+    // the sole matching `source.organizeImports` action!
+    ed.execute_ex_command("lsp action source").await;
+    assert_eq!(ed.buffers[&bid].text(), "const x = greet(\"hi\");\n");
+}
+
+#[tokio::test]
+async fn e2e_lsp_code_actions_resolve_disabled_raw_command_visual_line_and_ordered_doc_changes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempdir().unwrap();
+    let src_file = dir.path().join("mod.rs");
+    let created_file = dir.path().join("extracted.rs");
+    std::fs::write(&src_file, "fn main() {\n    let a = 1;\n}\n").unwrap();
+    let src_uri = url::Url::from_file_path(&src_file).unwrap().to_string();
+    let created_uri = url::Url::from_file_path(&created_file).unwrap().to_string();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    let bid = ed.open_path(&src_file).await.unwrap();
+
+    let resolved_called = Arc::new(AtomicBool::new(false));
+    let resolved_called_srv = resolved_called.clone();
+    let cmd_called = Arc::new(AtomicBool::new(false));
+    let cmd_called_srv = cmd_called.clone();
+
+    let (c_io, s_io) = tokio::io::duplex(16384);
+    let (c_read, c_write) = tokio::io::split(c_io);
+    let (s_read, mut s_write) = tokio::io::split(s_io);
+
+    let src_uri_srv = src_uri.clone();
+    let created_uri_srv = created_uri.clone();
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(s_read);
+        while let Some(msg) = {
+            let mut cl = None;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(rest) = t.strip_prefix("Content-Length:") {
+                    cl = rest.trim().parse::<usize>().ok();
+                }
+            }
+            if let Some(len) = cl {
+                let mut body = vec![0u8; len];
+                reader
+                    .read_exact(&mut body)
+                    .await
+                    .ok()
+                    .map(|_| serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+            } else {
+                None
+            }
+        } {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").and_then(|v| v.as_i64());
+            match method {
+                "initialize" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "capabilities": {
+                                "codeActionProvider": { "resolveProvider": true }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "textDocument/codeAction" => {
+                    let range = &msg["params"]["range"];
+                    // VisualLine selection on line 1 must cover full line (0..14)
+                    let is_full_line1 = range["start"]["line"] == 1
+                        && range["start"]["character"] == 0
+                        && range["end"]["line"] == 1
+                        && range["end"]["character"].as_u64().unwrap_or(0) >= 14;
+                    let result = if is_full_line1 {
+                        serde_json::json!([
+                            {
+                                "title": "Move to new file (lazy resolve)",
+                                "kind": "refactor.extract",
+                                "isPreferred": true,
+                                "data": { "target": "extracted.rs" }
+                            },
+                            {
+                                "title": "Raw server command",
+                                "command": "mock.apply",
+                                "arguments": ["ok"]
+                            },
+                            {
+                                "title": "Unavailable action",
+                                "kind": "refactor",
+                                "disabled": { "reason": "Cannot extract empty selection" }
+                            }
+                        ])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": result
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "codeAction/resolve" => {
+                    // Must NEVER be called for raw Command items!
+                    assert_eq!(msg["params"]["title"], "Move to new file (lazy resolve)");
+                    resolved_called_srv.store(true, Ordering::SeqCst);
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "title": "Move to new file (lazy resolve)",
+                            "kind": "refactor.extract",
+                            "edit": {
+                                "documentChanges": [
+                                    {
+                                        "kind": "create",
+                                        "uri": created_uri_srv.clone(),
+                                        "options": { "overwrite": true }
+                                    },
+                                    {
+                                        "textDocument": { "uri": created_uri_srv.clone(), "version": null },
+                                        "edits": [{
+                                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                                            "newText": "pub const A: i32 = 1;\n"
+                                        }]
+                                    },
+                                    {
+                                        "textDocument": { "uri": src_uri_srv.clone(), "version": null },
+                                        "edits": [{
+                                            "range": { "start": { "line": 1, "character": 4 }, "end": { "line": 1, "character": 14 } },
+                                            "newText": "let a = A;"
+                                        }]
+                                    }
+                                ]
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "workspace/executeCommand" => {
+                    assert_eq!(msg["params"]["command"], "mock.apply");
+                    cmd_called_srv.store(true, Ordering::SeqCst);
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": null
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let client = Arc::new(LspClient::from_streams_named(
+        "rust",
+        "rust",
+        c_write,
+        c_read,
+        ed.lsp_events_tx.clone(),
+    ));
+    client.initialize(dir.path()).await.unwrap();
+    ed.lsp_clients
+        .insert(LspClientKey::new("rust", PathBuf::new()), client);
+
+    // 1. VisualLine (`V`) on line 1 + `<leader>ca` -> selects full line 1
+    send_keys(&mut ed, &[key('j'), key('V'), key(' '), key('c'), key('a')]).await;
+    let menu = ed.code_action_menu.as_ref().expect("menu should open");
+    assert_eq!(menu.items.len(), 3);
+    // Disabled item sorted last
+    assert_eq!(menu.items[2].1.title, "Unavailable action");
+
+    // Selecting disabled item #3 reports reason without crashing or resolving
+    send_keys(&mut ed, &[key('3')]).await;
+    assert!(ed.status_message.contains("Cannot extract empty selection"));
+    assert!(!resolved_called.load(Ordering::SeqCst));
+
+    // 2. Re-open and select raw Command (#2) -> executes command directly WITHOUT calling resolve
+    send_keys(&mut ed, &[key('V'), key(' '), key('c'), key('a')]).await;
+    send_keys(&mut ed, &[key('2')]).await;
+    assert!(cmd_called.load(Ordering::SeqCst));
+    assert!(!resolved_called.load(Ordering::SeqCst));
+
+    // 3. Re-open and select lazy-resolved action (#1) -> Create runs BEFORE TextEdits on new file!
+    send_keys(&mut ed, &[key('V'), key(' '), key('c'), key('a')]).await;
+    send_keys(&mut ed, &[key('1')]).await;
+    assert!(resolved_called.load(Ordering::SeqCst));
+    assert!(created_file.exists());
+    let created_buf = ed
+        .buffers
+        .values()
+        .find(|b| {
+            b.kind
+                .file_path()
+                .is_some_and(|p| p == created_file.as_path())
+        })
+        .expect("newly created file should be opened with applied text edits");
+    assert_eq!(created_buf.text(), "pub const A: i32 = 1;\n");
+    assert_eq!(ed.buffers[&bid].text(), "fn main() {\n    let a = A;\n}\n");
+
+    // 4. EOF line out-of-bounds edit (no trailing newline) appends cleanly at EOF
+    let eof_file = dir.path().join("eof.txt");
+    std::fs::write(&eof_file, "line1\nline2").unwrap();
+    let eof_bid = ed.open_path(&eof_file).await.unwrap();
+    ed.apply_workspace_edit(
+        vee_lsp::WorkspaceEdit::from_file_edits(vec![(
+            eof_file.clone(),
+            vec![vee_lsp::LspTextEdit {
+                start_line: 2,
+                start_col: 0,
+                end_line: 2,
+                end_col: 0,
+                new_text: "\nline3".into(),
+            }],
+        )]),
+        "EOF append",
+    );
+    assert_eq!(ed.buffers[&eof_bid].text(), "line1\nline2\nline3");
 }

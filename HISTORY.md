@@ -130,6 +130,7 @@
 - [x] feat: support `display_name` in `lsp.toml` and fix `:LspInfo` (`:lsp info`) to render a floating popup overlay.
 - [x] fix(lsp): tsc does not work properly, ensure LSP works for all supported languages. The errors are not reported for tsc, and instead when I hit save with autoformat and blatant issue it reformats the whole file incorrectly.
 - [x] feat(lsp): add `:lsp restart <lsp>`, `:lsp stop <lsp>`, and `:lsp start <lsp>` with ex-command autocompletion for active/configured buffer LSP servers and manual-stop tracking.
+- [x] feat(lsp): implement proper LSP 3.17 code action support — preserve verbatim per-server raw JSON diagnostics (fixing `tsc` integer diagnostic codes and `diagnostic.data` round-tripping), advertise full `codeAction` capabilities with dynamic `client/registerCapability`/`unregisterCapability` support and `triggerKind: Invoked`, refresh stale pull diagnostics before querying code actions concurrently across attached servers, add client-side `only` kind filtering, `disabled` guards, safe `codeAction/resolve` (never resolving raw `Command` items), ordered `WorkspaceEdit` `documentChanges` + `paths_match` + EOF handling, `VisualLine` full-line selection, scrollable server-attributed code action menu, `:lsp action [kind...]` with `codeActionKinds` completion, and `lsp_source_action` (`<leader>cs`) / `lsp_organize_imports`.
 
 ## Treesitter
 

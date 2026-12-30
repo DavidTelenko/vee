@@ -55,27 +55,69 @@ impl Editor {
         let Some(menu) = &self.code_action_menu else {
             return;
         };
-        let mut lines = Vec::with_capacity(menu.items.len() + 2);
-        for (i, (_, item)) in menu.items.iter().enumerate() {
-            let marker = if i == menu.selected { "▶" } else { " " };
-            let star = if item.is_preferred { " ★" } else { "" };
+        let distinct_servers: std::collections::HashSet<&str> = menu
+            .items
+            .iter()
+            .map(|(k, _)| k.server_id.as_str())
+            .collect();
+        let show_server = distinct_servers.len() > 1;
+        let max_visible = (self.last_surface_size.1 as usize).saturating_sub(8).max(6);
+        let total = menu.items.len();
+        let scroll = if total > max_visible {
+            let half = max_visible / 2;
+            menu.selected
+                .saturating_sub(half)
+                .min(total.saturating_sub(max_visible))
+        } else {
+            0
+        };
+        let end = (scroll + max_visible).min(total);
+
+        let mut lines = Vec::with_capacity((end - scroll) + 2);
+        for (i, (key, item)) in menu.items[scroll..end].iter().enumerate() {
+            let abs_idx = scroll + i;
+            let marker = if abs_idx == menu.selected { "▶" } else { " " };
+            let star = if item.is_preferred && item.disabled.is_none() {
+                " ★"
+            } else {
+                ""
+            };
             let kind_tag = item
                 .kind
                 .as_deref()
                 .map(|k| format!("[{k}] "))
                 .unwrap_or_default();
+            let server_tag = if show_server {
+                format!(" ({})", self.lsp_display_name(&key.server_id))
+            } else {
+                String::new()
+            };
+            let disabled_tag = item
+                .disabled
+                .as_deref()
+                .map(|r| format!(" [disabled: {r}]"))
+                .unwrap_or_default();
             lines.push(format!(
-                "{marker} {}. {kind_tag}{}{star}",
-                i + 1,
+                "{marker} {}. {kind_tag}{}{server_tag}{star}{disabled_tag}",
+                abs_idx + 1,
                 item.title
             ));
         }
         lines.push(String::new());
-        lines.push("j/k: navigate · <CR>/1-9: apply · <Esc>/q: cancel".into());
+        if total > max_visible {
+            lines.push(format!(
+                "j/k/g/G: navigate ({}-{}/{total}) · <CR>/1-9: apply · <Esc>/q: cancel",
+                scroll + 1,
+                end
+            ));
+        } else {
+            lines.push("j/k: navigate · <CR>/1-9: apply · <Esc>/q: cancel".into());
+        }
         self.set_popup_overlay(menu.title.clone(), lines);
     }
 
     pub(crate) async fn handle_code_action_menu_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.code_action_menu = None;
@@ -89,11 +131,41 @@ impl Editor {
                 }
                 self.sync_code_action_overlay();
             }
+            KeyCode::Char('n') if ctrl => {
+                if let Some(menu) = &mut self.code_action_menu
+                    && !menu.items.is_empty()
+                {
+                    menu.selected = (menu.selected + 1) % menu.items.len();
+                }
+                self.sync_code_action_overlay();
+            }
             KeyCode::Char('k') | KeyCode::Up => {
                 if let Some(menu) = &mut self.code_action_menu
                     && !menu.items.is_empty()
                 {
                     menu.selected = menu.selected.checked_sub(1).unwrap_or(menu.items.len() - 1);
+                }
+                self.sync_code_action_overlay();
+            }
+            KeyCode::Char('p') if ctrl => {
+                if let Some(menu) = &mut self.code_action_menu
+                    && !menu.items.is_empty()
+                {
+                    menu.selected = menu.selected.checked_sub(1).unwrap_or(menu.items.len() - 1);
+                }
+                self.sync_code_action_overlay();
+            }
+            KeyCode::Char('g') => {
+                if let Some(menu) = &mut self.code_action_menu {
+                    menu.selected = 0;
+                }
+                self.sync_code_action_overlay();
+            }
+            KeyCode::Char('G') => {
+                if let Some(menu) = &mut self.code_action_menu
+                    && !menu.items.is_empty()
+                {
+                    menu.selected = menu.items.len() - 1;
                 }
                 self.sync_code_action_overlay();
             }
@@ -172,6 +244,17 @@ impl Editor {
                 .into_iter()
                 .find(|(key, c)| key.server_id == "vee-spell" && c.supports_code_action())
         {
+            let spell_diags: Vec<vee_lsp::LspDiagnostic> = self
+                .lsp_diagnostics
+                .get(&(self.active_buffer, client_key.clone()))
+                .map(|(_, ds)| ds.clone())
+                .unwrap_or_else(|| {
+                    diags
+                        .iter()
+                        .cloned()
+                        .map(vee_lsp::LspDiagnostic::from_diagnostic)
+                        .collect()
+                });
             match client
                 .code_actions(
                     path,
@@ -180,7 +263,7 @@ impl Editor {
                     el,
                     ec,
                     Some(&[vee_spell::CODE_ACTION_KIND_SPELL]),
-                    &diags,
+                    &spell_diags,
                 )
                 .await
             {
@@ -243,25 +326,24 @@ impl Editor {
         let local_spell_key = LspClientKey::new(LOCAL_SPELL_SERVER_ID, PathBuf::new());
         let mut collected: Vec<(LspClientKey, vee_lsp::CodeActionItem)> = Vec::new();
         for (idx, sugg) in suggestions.into_iter().enumerate() {
-            let edit = vee_lsp::WorkspaceEdit {
-                file_edits: vec![(
-                    target_path.clone(),
-                    vec![vee_lsp::LspTextEdit {
-                        start_line: span.line,
-                        start_col: span.start_col,
-                        end_line: span.line,
-                        end_col: span.end_col,
-                        new_text: sugg.clone(),
-                    }],
-                )],
-                resource_ops: Vec::new(),
-            };
+            let edit = vee_lsp::WorkspaceEdit::from_file_edits(vec![(
+                target_path.clone(),
+                vec![vee_lsp::LspTextEdit {
+                    start_line: span.line,
+                    start_col: span.start_col,
+                    end_line: span.line,
+                    end_col: span.end_col,
+                    new_text: sugg.clone(),
+                }],
+            )]);
             collected.push((
                 local_spell_key.clone(),
                 vee_lsp::CodeActionItem {
                     title: format!("Change \"{}\" to \"{}\"", span.word, sugg),
                     kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
                     is_preferred: idx == 0,
+                    is_command: false,
+                    disabled: None,
                     edit: Some(edit),
                     command: None,
                     raw: serde_json::Value::Null,
@@ -277,6 +359,8 @@ impl Editor {
                         title: format!("Add \"{}\" to dictionary \"{}\"", span.word, dict.name),
                         kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
                         is_preferred: false,
+                        is_command: false,
+                        disabled: None,
                         edit: None,
                         command: Some((
                             vee_spell::CMD_ADD_TO_DICTIONARY.to_string(),
@@ -295,6 +379,8 @@ impl Editor {
                     title: format!("Add \"{}\" to user dictionary", span.word),
                     kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
                     is_preferred: false,
+                    is_command: false,
+                    disabled: None,
                     edit: None,
                     command: Some((
                         vee_spell::CMD_ADD_USER_WORD.to_string(),
@@ -310,6 +396,8 @@ impl Editor {
                     title: format!("Add \"{}\" to project {}", span.word, cfg_name),
                     kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
                     is_preferred: false,
+                    is_command: false,
+                    disabled: None,
                     edit: None,
                     command: Some((
                         vee_spell::CMD_ADD_PROJECT_WORD.to_string(),
@@ -335,11 +423,13 @@ impl Editor {
         if client_key.server_id == "__vee_spell_local__" {
             let title = item.title.clone();
             if let Some(edit) = item.edit {
-                if edit.file_edits.len() == 1 && edit.file_edits[0].0.as_os_str().is_empty() {
+                if edit.ops.len() == 1
+                    && let vee_lsp::WorkspaceEditOp::TextEdits { path, edits } = &edit.ops[0]
+                    && path.as_os_str().is_empty()
+                {
                     let changes: Vec<Change> = {
                         let rope = &self.active().rope;
-                        edit.file_edits[0]
-                            .1
+                        edits
                             .iter()
                             .map(|e| {
                                 let from =
@@ -437,23 +527,55 @@ impl Editor {
             return;
         }
 
+        if let Some(reason) = &item.disabled {
+            self.set_status_error(format!("LSP code action disabled: {reason}"));
+            return;
+        }
+
         let client = self.lsp_clients.get(client_key).cloned();
-        if item.edit.is_none()
+        let needs_resolve = !item.is_command
+            && (item.edit.is_none() || (item.command.is_none() && item.raw.get("data").is_some()));
+        if needs_resolve
             && let Some(c) = &client
             && c.supports_code_action_resolve()
-            && let Ok(Some(resolved)) = c.resolve_code_action(item.raw.clone()).await
         {
-            item = resolved;
+            match c.resolve_code_action(item.raw.clone()).await {
+                Ok(Some(resolved)) => item = resolved,
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target: "vee_editor::lsp",
+                        server = %client_key.server_id,
+                        title = %item.title,
+                        error = %err,
+                        "LSP codeAction/resolve failed"
+                    );
+                    if item.edit.is_none() && item.command.is_none() {
+                        self.set_status_error(format!("LSP codeAction/resolve error: {err}"));
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(reason) = &item.disabled {
+            self.set_status_error(format!("LSP code action disabled: {reason}"));
+            return;
         }
         let title = item.title.clone();
+        let had_edit = item.edit.is_some();
         if let Some(edit) = item.edit {
             self.apply_workspace_edit(edit, &title);
         }
+        let had_command = item.command.is_some();
         if let Some((cmd, args)) = item.command
             && let Some(c) = client
             && let Err(err) = c.execute_command(&cmd, args).await
         {
-            self.status_message = format!("LSP executeCommand error: {err}");
+            self.set_status_error(format!("LSP executeCommand error: {err}"));
+            return;
+        }
+        if !had_edit && !had_command {
+            self.status_message = format!("{title}: no changes needed");
         }
     }
 

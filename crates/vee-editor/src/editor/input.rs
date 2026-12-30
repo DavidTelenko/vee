@@ -1634,6 +1634,13 @@ impl Editor {
                 KeyAction::LspHover => self.lsp_hover().await,
                 KeyAction::LspRename => self.lsp_rename_start().await,
                 KeyAction::LspCodeAction => self.lsp_code_actions(None, is_visual).await,
+                KeyAction::LspSourceAction => {
+                    self.lsp_code_actions(Some(&["source"]), is_visual).await
+                }
+                KeyAction::LspOrganizeImports => {
+                    self.lsp_code_actions(Some(&["source.organizeImports"]), is_visual)
+                        .await
+                }
                 KeyAction::SpellSuggest => self.spell_suggestions(is_visual).await,
                 KeyAction::LspRefactorExtract => {
                     self.lsp_code_actions(Some(&["refactor.extract"]), is_visual)

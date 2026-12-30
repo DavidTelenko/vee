@@ -1017,14 +1017,23 @@ impl Editor {
             "lsp" => {
                 let mut lsp_parts = arg.split_whitespace();
                 let sub = lsp_parts.next().unwrap_or("");
-                let target = lsp_parts.next();
                 match sub {
                     "info" => self.show_lsp_info(),
-                    "restart" => self.restart_lsp_for_active_buffer(target),
-                    "stop" => self.stop_lsp_for_active_buffer(target),
-                    "start" => self.start_lsp_for_active_buffer(target),
+                    "restart" => self.restart_lsp_for_active_buffer(lsp_parts.next()),
+                    "stop" => self.stop_lsp_for_active_buffer(lsp_parts.next()),
+                    "start" => self.start_lsp_for_active_buffer(lsp_parts.next()),
+                    "action" => {
+                        let kinds: Vec<&str> = lsp_parts.collect();
+                        let only = if kinds.is_empty() {
+                            None
+                        } else {
+                            Some(kinds.as_slice())
+                        };
+                        self.lsp_code_actions(only, false).await;
+                    }
                     "" => {
-                        self.status_message = "Usage: :lsp <info|restart|stop|start> [lsp]".into()
+                        self.status_message =
+                            "Usage: :lsp <info|action|restart|stop|start> [arg]".into()
                     }
                     other => self.status_message = format!("Unknown lsp subcommand: {other}"),
                 }
