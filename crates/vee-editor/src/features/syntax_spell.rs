@@ -799,12 +799,12 @@ impl Editor {
     pub(crate) fn restart_spell_lsp(&mut self) {
         let sid = "vee-spell";
         self.local_spell_engine = None;
-        self.lsp_clients.remove(sid);
-        self.lsp_spawning.remove(sid);
-        self.lsp_spawn_errors.remove(sid);
+        self.lsp_clients.retain(|k, _| k.server_id != sid);
+        self.lsp_spawning.retain(|k| k.server_id != sid);
+        self.lsp_spawn_errors.retain(|k, _| k.server_id != sid);
         self.lsp_server_display_names.remove(sid);
-        self.lsp_opened_docs.retain(|(s, _)| s != sid);
-        self.lsp_diagnostics.retain(|(_, s), _| s != sid);
+        self.lsp_opened_docs.retain(|(k, _)| k.server_id != sid);
+        self.lsp_diagnostics.retain(|(_, k), _| k.server_id != sid);
 
         let all_buf_ids: Vec<BufferId> = self.buffers.keys().copied().collect();
         for bid in &all_buf_ids {

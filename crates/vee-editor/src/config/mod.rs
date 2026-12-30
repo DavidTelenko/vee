@@ -1,6 +1,8 @@
 pub mod defaults;
 pub mod keyboard;
 pub mod keymap;
+pub mod lsp_roots;
+mod nvim_lsp_registry;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -15,6 +17,9 @@ use vee_ui::{
 };
 
 use crate::config::keymap::KeysConfig;
+pub use crate::config::lsp_roots::{
+    BuiltinLspRootSpec, RootMarkerEntry, RootStrategy, lookup_builtin_lsp_root, resolve_root_dir,
+};
 
 /// Quickfix list configuration (`[quickfix]` in `config.toml`),
 /// taking inspiration from `quicker.nvim`.
@@ -930,12 +935,22 @@ impl SpellConfig {
         args.push("--severity".to_string());
         args.push(self.severity.clone());
 
+        let root_markers = if self.root_markers.is_empty() {
+            Vec::new()
+        } else {
+            vec![RootMarkerEntry::Group(self.root_markers.clone())]
+        };
+
         Some(ResolvedLspServer {
             id: "vee-spell".to_string(),
             command: exe,
             display_name: "vee-spell".to_string(),
             args,
-            root_markers: self.root_markers.clone(),
+            root_markers,
+            root_strategy: RootStrategy::Markers,
+            // Attachment gating (including `always_enabled_filetypes`) is handled by
+            // `SpellConfig::should_attach_to_buffer` before calling `resolve_root_dir`.
+            require_root_markers: false,
         })
     }
 }
@@ -1128,8 +1143,16 @@ pub struct LspServerConfig {
     pub args: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional root markers searched upward from the buffer's directory to determine `rootUri`.
+    /// Supports both flat entries (`[".luarc.json", ".git"]`) and Neovim 0.11+ tiered priority
+    /// groups (`[[".luarc.json", ".luarc.jsonc"], [".stylua.toml"], [".git"]]`).
+    /// When omitted, inherits the built-in Neovim `nvim-lspconfig` root markers for this server.
     #[serde(default)]
-    pub root_markers: Vec<String>,
+    pub root_markers: Vec<RootMarkerEntry>,
+    /// When `true`, the server only attaches if a root marker matches (matching Neovim's
+    /// `workspace_required = true`). When omitted, inherits the built-in Neovim default.
+    #[serde(default)]
+    pub require_root_markers: Option<bool>,
     /// Optional list of filetypes/languages this server attaches to (supports `"*"` for all buffers).
     /// When omitted under `[lsp.servers.<key>]`, `<key>` is treated as the language name.
     #[serde(default)]
@@ -1154,17 +1177,33 @@ impl LspServerEntry {
     }
 }
 
-/// Resolved LSP server ready to spawn.
+/// Resolved LSP server ready to bind to a buffer's project root and spawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedLspServer {
-    /// Stable server identifier used to deduplicate and share running server instances across buffers.
+    /// Stable logical server identifier (e.g. `lua-language-server`, `rust-analyzer`).
     pub id: String,
     /// Resolved executable path (from explicit path, `bin_dirs` such as Mason, or bare command for `PATH`).
     pub command: PathBuf,
     /// Display name (configured `display_name`, or basename of the binary, e.g. `rust-analyzer`).
     pub display_name: String,
     pub args: Vec<String>,
-    pub root_markers: Vec<String>,
+    pub root_markers: Vec<RootMarkerEntry>,
+    pub root_strategy: RootStrategy,
+    pub require_root_markers: bool,
+}
+
+impl ResolvedLspServer {
+    /// Resolves the project `root_dir` for `file_path` using this server's markers and strategy.
+    /// Returns `None` if the server should not attach to `file_path`.
+    pub fn resolve_root_dir(&self, file_path: &Path, workspace_root: &Path) -> Option<PathBuf> {
+        resolve_root_dir(
+            file_path,
+            workspace_root,
+            &self.root_markers,
+            self.root_strategy,
+            self.require_root_markers,
+        )
+    }
 }
 
 /// `which-key.nvim` live keybinding guide configuration (`[which_key]` in `config.toml`),
@@ -1276,6 +1315,7 @@ impl LspConfig {
                     args: args.iter().map(|a| (*a).to_string()).collect(),
                     enabled: true,
                     root_markers: Vec::new(),
+                    require_root_markers: None,
                     filetypes: Vec::new(),
                 },
             );
@@ -1312,7 +1352,12 @@ impl LspConfig {
         resolve_binary_in_dirs(command, &self.bin_dirs)
     }
 
-    fn build_resolved(&self, spec: &LspServerConfig, named_key: Option<&str>) -> ResolvedLspServer {
+    fn build_resolved(
+        &self,
+        spec: &LspServerConfig,
+        named_key: Option<&str>,
+        lang: Option<&str>,
+    ) -> ResolvedLspServer {
         let resolved_cmd = self.resolve_binary(&spec.command);
         let binary_name = resolved_cmd
             .file_name()
@@ -1333,13 +1378,29 @@ impl LspConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| named_key.map(str::to_string))
-            .unwrap_or(binary_name);
+            .unwrap_or_else(|| binary_name.clone());
+
+        let builtin =
+            lookup_builtin_lsp_root(spec.name.as_deref().or(named_key), &binary_name, lang);
+        let (root_markers, root_strategy) = if !spec.root_markers.is_empty() {
+            (spec.root_markers.clone(), RootStrategy::Markers)
+        } else if let Some(b) = builtin {
+            (b.owned_markers(), b.strategy)
+        } else {
+            (vec![RootMarkerEntry::single(".git")], RootStrategy::Markers)
+        };
+        let require_root_markers = spec
+            .require_root_markers
+            .unwrap_or_else(|| builtin.is_some_and(|b| b.workspace_required));
+
         ResolvedLspServer {
             id,
             command: resolved_cmd,
             display_name,
             args: spec.args.clone(),
-            root_markers: spec.root_markers.clone(),
+            root_markers,
+            root_strategy,
+            require_root_markers,
         }
     }
 
@@ -1395,10 +1456,10 @@ impl LspConfig {
                     {
                         continue;
                     }
-                    push_unique(self.build_resolved(spec, None));
+                    push_unique(self.build_resolved(spec, None, Some(lang_str)));
                 }
             } else if let Some(default_spec) = Self::default_servers().remove(lang_str) {
-                push_unique(self.build_resolved(&default_spec, None));
+                push_unique(self.build_resolved(&default_spec, None, Some(lang_str)));
             } else if let Some(entry) = fallback_langs.languages.get(lang_str)
                 && let Some(cmd) = entry.lsp_command.as_ref()
                 && !cmd.trim().is_empty()
@@ -1410,9 +1471,10 @@ impl LspConfig {
                     args: entry.lsp_args.clone(),
                     enabled: true,
                     root_markers: Vec::new(),
+                    require_root_markers: None,
                     filetypes: Vec::new(),
                 };
-                push_unique(self.build_resolved(&spec, None));
+                push_unique(self.build_resolved(&spec, None, Some(lang_str)));
             }
         }
 
@@ -1435,7 +1497,7 @@ impl LspConfig {
                     .any(|ft| Self::filetype_matches(ft, lang))
                 {
                     let named_key = if is_many { None } else { Some(key.as_str()) };
-                    push_unique(self.build_resolved(spec, named_key));
+                    push_unique(self.build_resolved(spec, named_key, lang));
                 }
             }
         }

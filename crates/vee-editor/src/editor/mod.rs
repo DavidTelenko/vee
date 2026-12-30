@@ -21,7 +21,7 @@ pub(crate) use vee_image::{
     CellRect, ImageInfo, ImagePlacementRequest, TerminalCapabilities, clamp_zoom, format_file_size,
     is_image_path, probe_image_info,
 };
-pub(crate) use vee_lsp::{LspClient, LspEvent, PullDiagnosticsResult};
+pub(crate) use vee_lsp::{LspClient, LspClientKey, LspEvent, PullDiagnosticsResult};
 pub(crate) use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
 pub(crate) use vee_spell::{DictSpec, SpellInstallEvent};
 pub(crate) use vee_syntax::{InstallEvent, ParserSpec, SyntaxRegistry, SyntaxState};
@@ -158,7 +158,7 @@ pub enum CmdKind {
 #[derive(Debug, Clone)]
 pub(crate) struct CodeActionMenuState {
     pub title: String,
-    pub items: Vec<(String, vee_lsp::CodeActionItem)>,
+    pub items: Vec<(LspClientKey, vee_lsp::CodeActionItem)>,
     pub selected: usize,
 }
 
@@ -609,13 +609,13 @@ pub struct Editor {
     pub grapple_menu: Option<GrappleSession>,
     pub(crate) grapple_store: Option<GrappleStore>,
 
-    pub lsp_clients: HashMap<String, Arc<LspClient>>,
-    pub(crate) lsp_spawning: std::collections::HashSet<String>,
-    /// Server IDs explicitly stopped by `:lsp stop` so `ensure_lsp_for_buffer` does not respawn them.
-    pub(crate) lsp_manually_stopped: std::collections::HashSet<String>,
-    pub(crate) lsp_spawn_errors: HashMap<String, String>,
-    pub(crate) lsp_opened_docs: std::collections::HashSet<(String, PathBuf)>,
-    pub(crate) lsp_diagnostics: HashMap<(BufferId, String), Vec<vee_core::Diagnostic>>,
+    pub lsp_clients: HashMap<LspClientKey, Arc<LspClient>>,
+    pub(crate) lsp_spawning: std::collections::HashSet<LspClientKey>,
+    /// Client keys explicitly stopped by `:lsp stop` so `ensure_lsp_for_buffer` does not respawn them.
+    pub(crate) lsp_manually_stopped: std::collections::HashSet<LspClientKey>,
+    pub(crate) lsp_spawn_errors: HashMap<LspClientKey, String>,
+    pub(crate) lsp_opened_docs: std::collections::HashSet<(LspClientKey, PathBuf)>,
+    pub(crate) lsp_diagnostics: HashMap<(BufferId, LspClientKey), Vec<vee_core::Diagnostic>>,
     pub(crate) lsp_server_display_names: HashMap<String, String>,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
     pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,

@@ -163,7 +163,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use vee_editor::editor::highlight_lsp_hover;
 use vee_finder::PickerKind;
-use vee_lsp::{LspClient, LspEvent};
+use vee_lsp::{LspClient, LspClientKey, LspEvent};
 use vee_syntax::SyntaxRegistry;
 
 fn bench_finder_cursor_move(c: &mut Criterion) {
@@ -366,7 +366,10 @@ fn bench_lsp_hover(c: &mut Criterion) {
         false,
     );
     rt.block_on(ed.open_path(&file)).unwrap();
-    ed.lsp_clients.insert("rust".into(), client.clone());
+    ed.lsp_clients.insert(
+        LspClientKey::new("rust", std::path::PathBuf::new()),
+        client.clone(),
+    );
     // Place cursor on `compute_0` (col 7..16)
     rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)));
     rt.block_on(ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)));

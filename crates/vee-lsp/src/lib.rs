@@ -213,16 +213,44 @@ pub enum PullDiagnosticsResult {
     },
 }
 
+/// Normalizes a project root directory path for stable client-key matching (resolves symlinks
+/// when the path exists on disk; preserves empty paths for unit/mock clients).
+pub fn normalize_root_dir(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Unique identity of a running LSP client instance: logical `server_id` scoped to its `root_dir`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LspClientKey {
+    pub server_id: String,
+    pub root_dir: PathBuf,
+}
+
+impl LspClientKey {
+    pub fn new(server_id: impl Into<String>, root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            server_id: server_id.into(),
+            root_dir: normalize_root_dir(&root_dir.into()),
+        }
+    }
+}
+
 /// Server-initiated events delivered to the editor's async event loop.
 pub enum LspEvent {
     Diagnostics {
         server: String,
+        root_dir: PathBuf,
         path: PathBuf,
         version: Option<i64>,
         diagnostics: Vec<Diagnostic>,
     },
     DiagnosticRefresh {
         server: String,
+        root_dir: PathBuf,
     },
     ApplyEdit {
         label: Option<String>,
@@ -230,11 +258,13 @@ pub enum LspEvent {
     },
     ClientReady {
         server: String,
+        root_dir: PathBuf,
         language: String,
         client: Arc<LspClient>,
     },
     SpawnFailed {
         server: String,
+        root_dir: PathBuf,
         language: String,
         error: String,
     },
@@ -247,6 +277,7 @@ type PendingMap = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
 pub struct LspClient {
     pub server_id: String,
     pub language: String,
+    pub root_dir: PathBuf,
     next_id: AtomicI64,
     save_include_text: AtomicBool,
     document_formatting_provider: AtomicBool,
@@ -363,9 +394,16 @@ impl LspClient {
             }
         });
 
-        let client =
-            Self::from_streams_named(server_id.clone(), language, stdin, stdout, events_tx);
-        if let Err(e) = client.initialize(root_dir).await {
+        let normalized_root = normalize_root_dir(root_dir);
+        let client = Self::from_streams_with_root(
+            server_id.clone(),
+            language,
+            normalized_root.clone(),
+            stdin,
+            stdout,
+            events_tx,
+        );
+        if let Err(e) = client.initialize(&normalized_root).await {
             tracing::error!(
                 target: "vee_lsp",
                 server = %server_id,
@@ -374,8 +412,16 @@ impl LspClient {
             );
             return Err(e);
         }
-        tracing::info!(target: "vee_lsp", server = %server_id, "LSP server initialized");
+        tracing::info!(target: "vee_lsp", server = %server_id, root = %normalized_root.display(), "LSP server initialized");
         Ok(client)
+    }
+
+    /// Returns the `(server_id, root_dir)` key uniquely identifying this LSP client instance.
+    pub fn key(&self) -> LspClientKey {
+        LspClientKey {
+            server_id: self.server_id.clone(),
+            root_dir: self.root_dir.clone(),
+        }
     }
 
     /// Creates an LSP client over arbitrary async streams (also used for in-process mock testing).
@@ -390,13 +436,43 @@ impl LspClient {
         R: AsyncRead + Unpin + Send + 'static,
     {
         let lang = language.into();
-        Self::from_streams_named(lang.clone(), lang, writer, reader, events_tx)
+        Self::from_streams_with_root(
+            lang.clone(),
+            lang,
+            PathBuf::new(),
+            writer,
+            reader,
+            events_tx,
+        )
     }
 
     /// Creates an LSP client over arbitrary async streams tagged with an explicit `server_id`.
     pub fn from_streams_named<W, R>(
         server_id: impl Into<String>,
         language: impl Into<String>,
+        writer: W,
+        reader: R,
+        events_tx: mpsc::UnboundedSender<LspEvent>,
+    ) -> Self
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        Self::from_streams_with_root(
+            server_id,
+            language,
+            PathBuf::new(),
+            writer,
+            reader,
+            events_tx,
+        )
+    }
+
+    /// Creates an LSP client over arbitrary async streams tagged with `server_id` and `root_dir`.
+    pub fn from_streams_with_root<W, R>(
+        server_id: impl Into<String>,
+        language: impl Into<String>,
+        root_dir: impl Into<PathBuf>,
         mut writer: W,
         reader: R,
         events_tx: mpsc::UnboundedSender<LspEvent>,
@@ -406,6 +482,7 @@ impl LspClient {
         R: AsyncRead + Unpin + Send + 'static,
     {
         let server_id = server_id.into();
+        let root_dir = normalize_root_dir(&root_dir.into());
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
 
@@ -442,6 +519,7 @@ impl LspClient {
         let pending_reader = pending.clone();
         let outbound_reply = outbound_tx.clone();
         let reader_server_id = server_id.clone();
+        let reader_root_dir = root_dir.clone();
         tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             let mut header_buf = String::with_capacity(64);
@@ -524,6 +602,7 @@ impl LspClient {
                         "workspace/diagnostic/refresh" => {
                             let _ = events_tx.send(LspEvent::DiagnosticRefresh {
                                 server: reader_server_id.clone(),
+                                root_dir: reader_root_dir.clone(),
                             });
                             Value::Null
                         }
@@ -538,7 +617,13 @@ impl LspClient {
                     continue;
                 }
                 if let Some(method) = has_method {
-                    handle_notification(&reader_server_id, method, msg.get("params"), &events_tx);
+                    handle_notification(
+                        &reader_server_id,
+                        &reader_root_dir,
+                        method,
+                        msg.get("params"),
+                        &events_tx,
+                    );
                 }
             }
         });
@@ -546,6 +631,7 @@ impl LspClient {
         Self {
             server_id,
             language: language.into(),
+            root_dir,
             next_id: AtomicI64::new(1),
             save_include_text: AtomicBool::new(false),
             document_formatting_provider: AtomicBool::new(false),
@@ -617,12 +703,21 @@ impl LspClient {
 
     pub async fn initialize(&self, root_dir: &Path) -> Result<Value> {
         let root_uri = path_to_uri(root_dir)?;
+        let folder_name = root_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace");
         let res = self
             .request(
                 "initialize",
                 json!({
                     "processId": std::process::id(),
                     "rootUri": root_uri,
+                    "workspaceFolders": [{
+                        "uri": root_uri,
+                        "name": folder_name
+                    }],
                     "capabilities": {
                         "workspace": {
                             "applyEdit": true,
@@ -1410,6 +1505,7 @@ fn parse_lsp_diagnostics(arr: &[Value]) -> Vec<Diagnostic> {
 
 fn handle_notification(
     server: &str,
+    root_dir: &Path,
     method: &str,
     params: Option<&Value>,
     events_tx: &mpsc::UnboundedSender<LspEvent>,
@@ -1432,6 +1528,7 @@ fn handle_notification(
             let version = p.get("version").and_then(|v| v.as_i64());
             let _ = events_tx.send(LspEvent::Diagnostics {
                 server: server.to_string(),
+                root_dir: root_dir.to_path_buf(),
                 path,
                 version,
                 diagnostics: diags,
@@ -1953,7 +2050,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(ev, LspEvent::DiagnosticRefresh { ref server } if server == "tsc"),
+            matches!(ev, LspEvent::DiagnosticRefresh { ref server, .. } if server == "tsc"),
             "expected DiagnosticRefresh event (and no LogMessage from window/logMessage)"
         );
     }

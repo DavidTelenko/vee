@@ -41,7 +41,7 @@ impl Editor {
     pub(crate) fn open_code_action_menu(
         &mut self,
         title: String,
-        items: Vec<(String, vee_lsp::CodeActionItem)>,
+        items: Vec<(LspClientKey, vee_lsp::CodeActionItem)>,
     ) {
         self.code_action_menu = Some(CodeActionMenuState {
             title,
@@ -167,10 +167,10 @@ impl Editor {
 
         // 1. Prefer attached `vee-spell` LSP client when present for this file buffer.
         if let Some(path) = file_path.as_deref()
-            && let Some((server_id, client)) = self
+            && let Some((client_key, client)) = self
                 .clients_for_buffer(self.active_buffer)
                 .into_iter()
-                .find(|(sid, c)| sid == "vee-spell" && c.supports_code_action())
+                .find(|(key, c)| key.server_id == "vee-spell" && c.supports_code_action())
         {
             match client
                 .code_actions(
@@ -187,7 +187,7 @@ impl Editor {
                 Ok(items) if !items.is_empty() => {
                     let collected = items
                         .into_iter()
-                        .map(|item| (server_id.clone(), item))
+                        .map(|item| (client_key.clone(), item))
                         .collect();
                     self.open_code_action_menu("Spell Suggestions".to_string(), collected);
                     return;
@@ -240,7 +240,8 @@ impl Editor {
 
         let suggestions = engine.suggest(&span.word, lang.as_deref(), 9);
         let target_path = file_path.unwrap_or_default();
-        let mut collected: Vec<(String, vee_lsp::CodeActionItem)> = Vec::new();
+        let local_spell_key = LspClientKey::new(LOCAL_SPELL_SERVER_ID, PathBuf::new());
+        let mut collected: Vec<(LspClientKey, vee_lsp::CodeActionItem)> = Vec::new();
         for (idx, sugg) in suggestions.into_iter().enumerate() {
             let edit = vee_lsp::WorkspaceEdit {
                 file_edits: vec![(
@@ -256,7 +257,7 @@ impl Editor {
                 resource_ops: Vec::new(),
             };
             collected.push((
-                LOCAL_SPELL_SERVER_ID.to_string(),
+                local_spell_key.clone(),
                 vee_lsp::CodeActionItem {
                     title: format!("Change \"{}\" to \"{}\"", span.word, sugg),
                     kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
@@ -271,7 +272,7 @@ impl Editor {
         if engine.check_word(&span.word, lang.as_deref()) != vee_spell::LookupResult::Valid {
             for dict in engine.writable_dictionaries(lang.as_deref()) {
                 collected.push((
-                    LOCAL_SPELL_SERVER_ID.to_string(),
+                    local_spell_key.clone(),
                     vee_lsp::CodeActionItem {
                         title: format!("Add \"{}\" to dictionary \"{}\"", span.word, dict.name),
                         kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
@@ -289,7 +290,7 @@ impl Editor {
                 ));
             }
             collected.push((
-                LOCAL_SPELL_SERVER_ID.to_string(),
+                local_spell_key.clone(),
                 vee_lsp::CodeActionItem {
                     title: format!("Add \"{}\" to user dictionary", span.word),
                     kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
@@ -304,7 +305,7 @@ impl Editor {
             ));
             let cfg_name = engine.project_config_display_name();
             collected.push((
-                LOCAL_SPELL_SERVER_ID.to_string(),
+                local_spell_key.clone(),
                 vee_lsp::CodeActionItem {
                     title: format!("Add \"{}\" to project {}", span.word, cfg_name),
                     kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
@@ -328,10 +329,10 @@ impl Editor {
 
     pub(crate) async fn execute_code_action_item(
         &mut self,
-        server_id: &str,
+        client_key: &LspClientKey,
         mut item: vee_lsp::CodeActionItem,
     ) {
-        if server_id == "__vee_spell_local__" {
+        if client_key.server_id == "__vee_spell_local__" {
             let title = item.title.clone();
             if let Some(edit) = item.edit {
                 if edit.file_edits.len() == 1 && edit.file_edits[0].0.as_os_str().is_empty() {
@@ -436,7 +437,7 @@ impl Editor {
             return;
         }
 
-        let client = self.lsp_clients.get(server_id).cloned();
+        let client = self.lsp_clients.get(client_key).cloned();
         if item.edit.is_none()
             && let Some(c) = &client
             && c.supports_code_action_resolve()

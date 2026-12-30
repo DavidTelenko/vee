@@ -331,8 +331,8 @@ impl Editor {
         {
             let mut lsp_clients: Vec<Arc<LspClient>> = Vec::new();
             let mut spell_clients: Vec<Arc<LspClient>> = Vec::new();
-            for (sid, client) in self.clients_for_buffer(bid) {
-                if sid == "vee-spell" {
+            for (key, client) in self.clients_for_buffer(bid) {
+                if key.server_id == "vee-spell" {
                     if spell_enabled && (manual || word_len >= spell_min_kw) {
                         spell_clients.push(client);
                     }

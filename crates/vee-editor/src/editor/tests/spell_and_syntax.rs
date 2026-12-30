@@ -1152,11 +1152,13 @@ args = ["--stdio"]
 
     let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
         server: "html-ls".into(),
+        root_dir: dir.path().to_path_buf(),
         language: "html".into(),
         client: client_a,
     });
     let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
         server: "emmet-ls".into(),
+        root_dir: dir.path().to_path_buf(),
         language: "html".into(),
         client: client_b,
     });

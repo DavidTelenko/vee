@@ -10,6 +10,7 @@ async fn e2e_lsp_diagnostics_clear_on_save_and_undo() {
 
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
     let mut ed = Editor::new(
         dir.path().to_path_buf(),
         cfg,
@@ -134,6 +135,7 @@ async fn e2e_lsp_diagnostics_clear_on_save_and_undo() {
     client.initialize(dir.path()).await.unwrap();
     let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
         server: "rust".into(),
+        root_dir: PathBuf::new(),
         language: "rust".into(),
         client,
     });
@@ -182,6 +184,7 @@ async fn e2e_lsp_diagnostics_clear_on_save_and_undo() {
     let stale_ver = (ed.active().version as i64) - 1;
     let _ = ed.lsp_events_tx.send(LspEvent::Diagnostics {
         server: "rust".into(),
+        root_dir: PathBuf::new(),
         path: file.clone(),
         version: Some(stale_ver),
         diagnostics: vec![vee_core::Diagnostic {
@@ -276,6 +279,7 @@ async fn e2e_lsp_hover_async_and_range_cache() {
 
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
     let mut ed = Editor::new(
         dir.path().to_path_buf(),
         cfg,
@@ -289,7 +293,8 @@ async fn e2e_lsp_hover_async_and_range_cache() {
         c_read,
         ed.lsp_events_tx.clone(),
     ));
-    ed.lsp_clients.insert("rust".into(), client);
+    ed.lsp_clients
+        .insert(LspClientKey::new("rust", PathBuf::new()), client);
 
     // Move cursor onto `compute_0` (col 7)
     send_keys(&mut ed, &[key('w'), key('w')]).await;
@@ -362,6 +367,7 @@ async fn jump_diagnostic_visits_same_line_and_multi_line_forward_and_backward() 
     std::fs::write(&file, "first speling and typooo here\nsecond wrold line\n").unwrap();
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
     let mut ed = Editor::new(
         dir.path().to_path_buf(),
         cfg,
@@ -436,6 +442,7 @@ async fn e2e_diagnostic_float_popup_and_double_press_focus() {
     std::fs::write(&file, "let x: i32 = \"oops\";\nlet ok = 1;\n").unwrap();
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
     let mut ed = Editor::new(
         dir.path().to_path_buf(),
         cfg,
@@ -512,6 +519,7 @@ async fn e2e_lsp_workspace_edit_multifile_and_utf16_and_code_action_menu() {
 
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
     let mut ed = Editor::new(
         dir.path().to_path_buf(),
         cfg,
@@ -569,7 +577,7 @@ async fn e2e_lsp_workspace_edit_multifile_and_utf16_and_code_action_menu() {
         "LSP Extract".into(),
         vec![
             (
-                "rust".into(),
+                LspClientKey::new("rust", PathBuf::new()),
                 vee_lsp::CodeActionItem {
                     title: "Extract variable".into(),
                     kind: Some("refactor.extract".into()),
@@ -580,7 +588,7 @@ async fn e2e_lsp_workspace_edit_multifile_and_utf16_and_code_action_menu() {
                 },
             ),
             (
-                "rust".into(),
+                LspClientKey::new("rust", PathBuf::new()),
                 vee_lsp::CodeActionItem {
                     title: "Extract into function".into(),
                     kind: Some("refactor.extract".into()),
@@ -626,6 +634,7 @@ async fn e2e_lsp_rename_uses_editable_floating_buffer_popup() {
 
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
     let mut ed = Editor::new(
         dir.path().to_path_buf(),
         cfg,
@@ -751,10 +760,14 @@ display_name = "emmet"
         bc_r,
         ed.lsp_events_tx.clone(),
     ));
-    ed.lsp_clients
-        .insert("vscode-html-language-server".into(), client_a);
-    ed.lsp_clients
-        .insert("emmet-language-server".into(), client_b);
+    ed.lsp_clients.insert(
+        LspClientKey::new("vscode-html-language-server", dir.path()),
+        client_a,
+    );
+    ed.lsp_clients.insert(
+        LspClientKey::new("emmet-language-server", dir.path()),
+        client_b,
+    );
 
     // 1. Lualine renders custom display_names ("html-ls" and "emmet") instead of binary names.
     let mut surface = Surface::new(100, 20);
@@ -995,6 +1008,7 @@ async fn lsp_pull_diagnostics_populate_buffer_and_external_format_error_skips_ls
     // Deliver ClientReady and poll until pull diagnostics arrive
     let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
         server: "tsc".to_string(),
+        root_dir: dir.path().to_path_buf(),
         language: "typescript".to_string(),
         client,
     });
@@ -1054,8 +1068,10 @@ display_name = "emmet"
         false,
     );
     ed.open_path(&html_path).await.unwrap();
-    ed.lsp_spawning.insert("vscode-html-language-server".into());
-    ed.lsp_spawning.insert("emmet-language-server".into());
+    let html_key = LspClientKey::new("vscode-html-language-server", dir.path());
+    let emmet_key = LspClientKey::new("emmet-language-server", dir.path());
+    ed.lsp_spawning.insert(html_key.clone());
+    ed.lsp_spawning.insert(emmet_key.clone());
 
     // 1. `:lsp ` suggests info, restart, stop, start
     ed.mode = Mode::Command(CmdKind::Ex);
@@ -1083,13 +1099,10 @@ display_name = "emmet"
         "got: {}",
         ed.status_message
     );
-    assert!(!ed.lsp_spawning.contains("emmet-language-server"));
-    assert!(ed.lsp_spawning.contains("vscode-html-language-server"));
-    assert!(ed.lsp_manually_stopped.contains("emmet-language-server"));
-    assert!(
-        !ed.lsp_manually_stopped
-            .contains("vscode-html-language-server")
-    );
+    assert!(!ed.lsp_spawning.contains(&emmet_key));
+    assert!(ed.lsp_spawning.contains(&html_key));
+    assert!(ed.lsp_manually_stopped.contains(&emmet_key));
+    assert!(!ed.lsp_manually_stopped.contains(&html_key));
 
     // `:lsp stop ` now only suggests running servers (`html-ls`), not stopped `emmet`
     ed.cmd_set_input("lsp stop ".into());
@@ -1100,7 +1113,7 @@ display_name = "emmet"
     // 4. `:lsp start emmet` clears manually_stopped and starts emmet (when enable_lsp is true)
     ed.config.enable_lsp = true;
     ed.execute_ex_command("lsp start emmet").await;
-    assert!(!ed.lsp_manually_stopped.contains("emmet-language-server"));
+    assert!(!ed.lsp_manually_stopped.contains(&emmet_key));
     assert!(
         ed.status_message.contains("LSP starting: emmet"),
         "got: {}",
@@ -1117,5 +1130,277 @@ display_name = "emmet"
         ed.status_message.contains("unknown server 'nonexistent'"),
         "got: {}",
         ed.status_message
+    );
+}
+
+#[tokio::test]
+async fn e2e_sibling_root_markers_isolate_clients_did_open_diagnostics_and_commands() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+
+    let nvim_dir = root.join("configs/nvim");
+    let wez_dir = root.join("configs/wezterm");
+    std::fs::create_dir_all(&nvim_dir).unwrap();
+    std::fs::create_dir_all(&wez_dir).unwrap();
+    std::fs::write(nvim_dir.join(".luarc.json"), "{}").unwrap();
+    std::fs::write(wez_dir.join(".luarc.json"), "{}").unwrap();
+
+    let nvim_file = nvim_dir.join("init.lua");
+    let wez_file = wez_dir.join("wezterm.lua");
+    std::fs::write(&nvim_file, "vim.opt.number = true\n").unwrap();
+    std::fs::write(&wez_file, "local wezterm = require 'wezterm'\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
+    let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+    let nvim_buf = ed.open_path(&nvim_file).await.unwrap();
+    let wez_buf = ed.open_path(&wez_file).await.unwrap();
+
+    // 1. Each buffer resolves to its own sibling `.luarc.json` root directory.
+    let nvim_resolved = ed.resolved_servers_for_buffer(nvim_buf);
+    let wez_resolved = ed.resolved_servers_for_buffer(wez_buf);
+    assert_eq!(nvim_resolved.len(), 1);
+    assert_eq!(wez_resolved.len(), 1);
+    assert_eq!(
+        nvim_resolved[0].root_dir,
+        vee_lsp::normalize_root_dir(&nvim_dir)
+    );
+    assert_eq!(
+        wez_resolved[0].root_dir,
+        vee_lsp::normalize_root_dir(&wez_dir)
+    );
+    assert_ne!(nvim_resolved[0].key(), wez_resolved[0].key());
+
+    // Helper spawning an in-process mock LuaLS that records opened URIs and publishes a tagged diagnostic.
+    async fn spawn_mock_luals(
+        root_dir: &Path,
+        tag: &'static str,
+        events_tx: tokio::sync::mpsc::UnboundedSender<LspEvent>,
+    ) -> (
+        Arc<LspClient>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::Mutex<Option<String>>>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let init_root_uri = Arc::new(std::sync::Mutex::new(None::<String>));
+        let opened_bg = opened.clone();
+        let init_bg = init_root_uri.clone();
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            async fn read_msg<R: tokio::io::AsyncRead + Unpin>(
+                r: &mut BufReader<R>,
+            ) -> Option<serde_json::Value> {
+                let mut len = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).await.ok()? == 0 {
+                        return None;
+                    }
+                    let t = line.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = t.strip_prefix("Content-Length:") {
+                        len = rest.trim().parse::<usize>().ok();
+                    }
+                }
+                let mut buf = vec![0u8; len?];
+                r.read_exact(&mut buf).await.ok()?;
+                serde_json::from_slice(&buf).ok()
+            }
+
+            while let Some(msg) = read_msg(&mut reader).await {
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").and_then(|v| v.as_i64());
+                match method {
+                    "initialize" => {
+                        *init_bg.lock().unwrap() =
+                            msg["params"]["rootUri"].as_str().map(str::to_string);
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "capabilities": { "textDocumentSync": 1 } }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        let _ = s_write.write_all(framed.as_bytes()).await;
+                    }
+                    "textDocument/didOpen" => {
+                        let uri = msg["params"]["textDocument"]["uri"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        opened_bg.lock().unwrap().push(uri.clone());
+                        let notif = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics",
+                            "params": {
+                                "uri": uri,
+                                "diagnostics": [{
+                                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                                    "severity": 2,
+                                    "message": format!("from {tag}")
+                                }]
+                            }
+                        })
+                        .to_string();
+                        let framed = format!("Content-Length: {}\r\n\r\n{}", notif.len(), notif);
+                        let _ = s_write.write_all(framed.as_bytes()).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = Arc::new(LspClient::from_streams_with_root(
+            "lua-language-server",
+            "lua",
+            root_dir,
+            c_write,
+            c_read,
+            events_tx,
+        ));
+        client.initialize(root_dir).await.unwrap();
+        (client, opened, init_root_uri)
+    }
+
+    let (nvim_client, nvim_opened, nvim_init_uri) =
+        spawn_mock_luals(&nvim_dir, "nvim-root", ed.lsp_events_tx.clone()).await;
+    let (wez_client, wez_opened, wez_init_uri) =
+        spawn_mock_luals(&wez_dir, "wezterm-root", ed.lsp_events_tx.clone()).await;
+
+    assert!(
+        nvim_init_uri
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap()
+            .ends_with("/configs/nvim")
+    );
+    assert!(
+        wez_init_uri
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap()
+            .ends_with("/configs/wezterm")
+    );
+
+    let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+        server: "lua-language-server".into(),
+        root_dir: nvim_dir.clone(),
+        language: "lua".into(),
+        client: nvim_client,
+    });
+    let _ = ed.lsp_events_tx.send(LspEvent::ClientReady {
+        server: "lua-language-server".into(),
+        root_dir: wez_dir.clone(),
+        language: "lua".into(),
+        client: wez_client,
+    });
+
+    for _ in 0..40 {
+        ed.poll_lsp_events();
+        if !ed.buffers[&nvim_buf].diagnostics.is_empty()
+            && !ed.buffers[&wez_buf].diagnostics.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // 2. Each sibling server ONLY received didOpen for its own project's buffer.
+    {
+        let n = nvim_opened.lock().unwrap();
+        let w = wez_opened.lock().unwrap();
+        assert_eq!(n.len(), 1, "nvim server opened wrong files: {n:?}");
+        assert!(n[0].ends_with("/configs/nvim/init.lua"));
+        assert_eq!(w.len(), 1, "wezterm server opened wrong files: {w:?}");
+        assert!(w[0].ends_with("/configs/wezterm/wezterm.lua"));
+    }
+
+    // 3. clients_for_buffer and diagnostics are completely isolated per root.
+    assert_eq!(ed.clients_for_buffer(nvim_buf).len(), 1);
+    assert_eq!(
+        ed.clients_for_buffer(nvim_buf)[0].0.root_dir,
+        vee_lsp::normalize_root_dir(&nvim_dir)
+    );
+    assert_eq!(ed.clients_for_buffer(wez_buf).len(), 1);
+    assert_eq!(
+        ed.clients_for_buffer(wez_buf)[0].0.root_dir,
+        vee_lsp::normalize_root_dir(&wez_dir)
+    );
+    assert_eq!(
+        ed.buffers[&nvim_buf].diagnostics[0].message,
+        "from nvim-root"
+    );
+    assert_eq!(
+        ed.buffers[&wez_buf].diagnostics[0].message,
+        "from wezterm-root"
+    );
+
+    // 4. `:lsp info` shows buffer's resolved root and both active sibling instances.
+    ed.switch_buffer(wez_buf);
+    ed.execute_ex_command("lsp info").await;
+    if let Some(Overlay::Popup { lines, .. }) = &ed.overlay {
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains(&vee_lsp::normalize_root_dir(&wez_dir).display().to_string()),
+            "expected wezterm root in :lsp info, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("configs/nvim") && joined.contains("configs/wezterm"),
+            "expected both sibling roots in Active workspace servers, got:\n{joined}"
+        );
+    } else {
+        panic!("expected LSP Info popup");
+    }
+
+    // 5. `:lsp stop` on wezterm stops ONLY the wezterm instance, leaving nvim running!
+    ed.execute_ex_command("lsp stop").await;
+    assert!(ed.clients_for_buffer(wez_buf).is_empty());
+    assert_eq!(ed.clients_for_buffer(nvim_buf).len(), 1);
+    assert_eq!(ed.buffers[&wez_buf].diagnostics.len(), 0);
+    assert_eq!(ed.buffers[&nvim_buf].diagnostics.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_project_paths_share_single_canonical_lsp_client_key() {
+    let dir = tempdir().unwrap();
+    let real_nvim = dir.path().join("configs/nvim");
+    std::fs::create_dir_all(&real_nvim).unwrap();
+    std::fs::write(real_nvim.join(".luarc.json"), "{}").unwrap();
+    std::fs::write(real_nvim.join("init.lua"), "").unwrap();
+
+    let symlink_parent = dir.path().join("dotconfig");
+    std::fs::create_dir_all(&symlink_parent).unwrap();
+    let link_nvim = symlink_parent.join("nvim");
+    std::os::unix::fs::symlink(&real_nvim, &link_nvim).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    let b1 = ed.open_path(&real_nvim.join("init.lua")).await.unwrap();
+    let b2 = ed.open_path(&link_nvim.join("init.lua")).await.unwrap();
+
+    assert_eq!(
+        ed.resolved_servers_for_buffer(b1)[0].key(),
+        ed.resolved_servers_for_buffer(b2)[0].key()
     );
 }

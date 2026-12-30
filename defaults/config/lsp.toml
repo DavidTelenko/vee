@@ -1,4 +1,6 @@
-# Server entry fields: command, args, enabled, name, display_name, root_markers, filetypes (supports "*")
+# Server entry fields: command, args, enabled, name, display_name, root_markers, require_root_markers, filetypes (supports "*")
+# `root_markers` accepts flat entries (`[".luarc.json", ".git"]`) or tiered priority groups (`[[".luarc.json"], [".git"]]`).
+# When omitted, `root_markers` and `require_root_markers` inherit Neovim's built-in `nvim-lspconfig` defaults.
 # Multiple servers per language: use [[lsp.servers.<lang>]] or a named table with `filetypes = [...]`.
 [lsp]
 enabled = true

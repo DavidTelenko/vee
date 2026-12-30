@@ -332,13 +332,13 @@ impl Editor {
         let lsp_clients: Vec<String> = self
             .clients_for_buffer(self.active_buffer)
             .into_iter()
-            .map(|(sid, _)| {
+            .map(|(key, _)| {
                 resolved_active_servers
                     .iter()
-                    .find(|s| s.id == sid)
-                    .map(|s| s.display_name.clone())
-                    .or_else(|| self.lsp_server_display_names.get(&sid).cloned())
-                    .unwrap_or(sid)
+                    .find(|b| b.server.id == key.server_id)
+                    .map(|b| b.server.display_name.clone())
+                    .or_else(|| self.lsp_server_display_names.get(&key.server_id).cloned())
+                    .unwrap_or(key.server_id)
             })
             .collect();
 

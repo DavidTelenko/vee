@@ -1,21 +1,40 @@
 use crate::editor::*;
 
+/// A configured LSP server bound to the concrete project `root_dir` resolved for a buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BufferLspServer {
+    pub server: crate::config::ResolvedLspServer,
+    pub root_dir: PathBuf,
+}
+
+impl BufferLspServer {
+    pub(crate) fn key(&self) -> LspClientKey {
+        LspClientKey::new(self.server.id.clone(), self.root_dir.clone())
+    }
+}
+
 impl Editor {
-    /// Returns all configured LSP servers that apply to buffer `id` (including multi-server, `"*"`, and `vee-spell`).
-    pub(crate) fn resolved_servers_for_buffer(
-        &self,
-        id: BufferId,
-    ) -> Vec<crate::config::ResolvedLspServer> {
+    /// Returns all configured LSP servers that apply to buffer `id` (including multi-server, `"*"`,
+    /// and `vee-spell`), each bound to its resolved project `root_dir`.
+    /// Servers whose root markers are required and absent for this buffer are omitted.
+    pub(crate) fn resolved_servers_for_buffer(&self, id: BufferId) -> Vec<BufferLspServer> {
         let Some(buf) = self.buffers.get(&id) else {
             return Vec::new();
         };
         let Some(file_path) = buf.kind.file_path() else {
             return Vec::new();
         };
-        let mut servers = self
+        let mut out: Vec<BufferLspServer> = Vec::new();
+        let servers = self
             .config
             .lsp
             .resolve_servers_for_buffer(buf.language.as_deref(), &self.languages);
+        for server in servers {
+            if let Some(root_dir) = server.resolve_root_dir(file_path, &self.workspace_root) {
+                out.push(BufferLspServer { server, root_dir });
+            }
+        }
+
         let spell_exe =
             resolve_restart_exe(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vee")));
         if self.config.spell.should_attach_to_buffer(
@@ -23,58 +42,87 @@ impl Editor {
             buf.language.as_deref(),
             &self.workspace_root,
         ) && let Some(mut spell_srv) = self.config.spell.resolved_lsp_server(spell_exe)
-            && !servers.iter().any(|s| s.id == spell_srv.id)
+            && !out.iter().any(|b| b.server.id == spell_srv.id)
         {
             spell_srv.args.push("--log-level".to_string());
             spell_srv
                 .args
                 .push(self.config.log.parse_level().0.as_str().to_string());
-            servers.push(spell_srv);
+            let root_dir = spell_srv
+                .resolve_root_dir(file_path, &self.workspace_root)
+                .unwrap_or_else(|| vee_lsp::normalize_root_dir(&self.workspace_root));
+            out.push(BufferLspServer {
+                server: spell_srv,
+                root_dir,
+            });
         }
-        servers
+        out
     }
 
     /// Returns all active LSP clients attached to buffer `id`, in deterministic order.
-    pub(crate) fn clients_for_buffer(&self, id: BufferId) -> Vec<(String, Arc<LspClient>)> {
+    pub(crate) fn clients_for_buffer(&self, id: BufferId) -> Vec<(LspClientKey, Arc<LspClient>)> {
         let Some(buf) = self.buffers.get(&id) else {
             return Vec::new();
         };
-        if buf.kind.file_path().is_none() {
+        let Some(file_path) = buf.kind.file_path() else {
             return Vec::new();
-        }
-        let mut out: Vec<(String, Arc<LspClient>)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        };
+        let abs_file = if file_path.is_absolute() {
+            file_path.to_path_buf()
+        } else {
+            self.workspace_root.join(file_path)
+        };
+        let buf_dir =
+            vee_lsp::normalize_root_dir(abs_file.parent().unwrap_or(&self.workspace_root));
 
-        for resolved in self.resolved_servers_for_buffer(id) {
-            if let Some(client) = self.lsp_clients.get(&resolved.id)
-                && seen.insert(resolved.id.clone())
+        let mut out: Vec<(LspClientKey, Arc<LspClient>)> = Vec::new();
+        let mut seen: std::collections::HashSet<LspClientKey> = std::collections::HashSet::new();
+        let mut configured_server_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        for binding in self.resolved_servers_for_buffer(id) {
+            configured_server_ids.insert(binding.server.id.clone());
+            let key = binding.key();
+            if let Some(client) = self.lsp_clients.get(&key)
+                && seen.insert(key.clone())
             {
-                out.push((resolved.id, client.clone()));
+                out.push((key, client.clone()));
             }
         }
 
-        // Also match clients inserted directly by language key or carrying `client.language == lang`
-        // (supports direct test/benchmark injection and servers spawned before config reload).
+        // Also match directly injected clients (tests/benchmarks) whose root covers this buffer
+        // (or has an empty root) and whose server_id/language matches, without leaking sibling
+        // roots of already-configured servers.
         if let Some(lang) = buf.language.as_deref() {
-            if let Some(client) = self.lsp_clients.get(lang)
-                && seen.insert(lang.to_string())
-            {
-                out.push((lang.to_string(), client.clone()));
-            }
-            let mut extra_keys: Vec<&String> = self
+            let mut extra_keys: Vec<LspClientKey> = self
                 .lsp_clients
                 .iter()
                 .filter(|(k, c)| {
-                    !seen.contains(k.as_str()) && (c.language == lang || c.language == "*")
+                    if seen.contains(*k) {
+                        return false;
+                    }
+                    let root_covers_buf =
+                        k.root_dir.as_os_str().is_empty() || buf_dir.starts_with(&k.root_dir);
+                    if !root_covers_buf {
+                        return false;
+                    }
+                    // Never fall back to a parent-root instance of a server that resolved to a
+                    // specific (different) root for this buffer.
+                    if configured_server_ids.contains(&k.server_id)
+                        && !k.root_dir.as_os_str().is_empty()
+                    {
+                        return false;
+                    }
+                    k.server_id == lang || c.language == lang || c.language == "*"
                 })
-                .map(|(k, _)| k)
+                .map(|(k, _)| k.clone())
                 .collect();
             extra_keys.sort();
             for key in extra_keys {
-                if let Some(client) = self.lsp_clients.get(key)
+                if let Some(client) = self.lsp_clients.get(&key)
                     && seen.insert(key.clone())
                 {
-                    out.push((key.clone(), client.clone()));
+                    out.push((key, client.clone()));
                 }
             }
         }
@@ -122,12 +170,14 @@ impl Editor {
         }
         let tx = self.lsp_events_tx.clone();
         let server = client.server_id.clone();
+        let root_dir = client.root_dir.clone();
         tokio::spawn(async move {
             if let Ok(PullDiagnosticsResult::Full { items, .. }) =
                 client.pull_diagnostics(&path, None).await
             {
                 let _ = tx.send(LspEvent::Diagnostics {
                     server,
+                    root_dir,
                     path,
                     version: Some(version),
                     diagnostics: items,
@@ -140,23 +190,19 @@ impl Editor {
     /// and pulls diagnostics for servers using LSP 3.17 pull diagnostics.
     pub(crate) fn notify_lsp_did_save(&self, id: BufferId, path: &Path, text: &str) {
         let ver = self.buffers.get(&id).map_or(0, |b| b.version as i64);
-        for (server_id, client) in self.clients_for_buffer(id) {
+        for (client_key, client) in self.clients_for_buffer(id) {
             if let Err(e) = client.did_save(path, Some(text)) {
-                tracing::warn!(target: "vee_editor::lsp", server = %server_id, path = %path.display(), error = %e, "LSP didSave failed");
+                tracing::warn!(target: "vee_editor::lsp", server = %client_key.server_id, root = %client_key.root_dir.display(), path = %path.display(), error = %e, "LSP didSave failed");
             }
             if let Err(e) = client.did_change_watched_files(path, 2) {
-                tracing::warn!(target: "vee_editor::lsp", server = %server_id, path = %path.display(), error = %e, "LSP didChangeWatchedFiles failed");
+                tracing::warn!(target: "vee_editor::lsp", server = %client_key.server_id, root = %client_key.root_dir.display(), path = %path.display(), error = %e, "LSP didChangeWatchedFiles failed");
             }
             self.spawn_pull_diagnostics(client, path.to_path_buf(), ver);
         }
     }
 
     /// Spawns a single resolved LSP server (or attaches `didOpen` if already running) for buffer `id`.
-    pub(crate) fn spawn_lsp_server_for_buffer(
-        &mut self,
-        id: BufferId,
-        resolved: crate::config::ResolvedLspServer,
-    ) {
+    pub(crate) fn spawn_lsp_server_for_buffer(&mut self, id: BufferId, binding: BufferLspServer) {
         let Some(buf) = self.buffers.get(&id) else {
             return;
         };
@@ -168,31 +214,31 @@ impl Editor {
         let version = buf.version as i32;
         let version_i64 = buf.version as i64;
         let text = buf.text();
+        let key = binding.key();
 
-        self.lsp_server_display_names
-            .insert(resolved.id.clone(), resolved.display_name.clone());
+        self.lsp_server_display_names.insert(
+            binding.server.id.clone(),
+            binding.server.display_name.clone(),
+        );
 
-        if let Some(client) = self.lsp_clients.get(&resolved.id).cloned() {
-            if self
-                .lsp_opened_docs
-                .insert((resolved.id.clone(), path.clone()))
-            {
+        if let Some(client) = self.lsp_clients.get(&key).cloned() {
+            if self.lsp_opened_docs.insert((key, path.clone())) {
                 let _ = client.did_open(&path, &lsp_lang_id, version, &text);
                 self.spawn_pull_diagnostics(client, path, version_i64);
             }
             return;
         }
 
-        if self.lsp_spawning.contains(&resolved.id) {
+        if self.lsp_spawning.contains(&key) {
             return;
         }
 
-        self.lsp_spawning.insert(resolved.id.clone());
-        let server_id = resolved.id;
+        self.lsp_spawning.insert(key.clone());
+        let server_id = key.server_id;
+        let root = key.root_dir;
         let lang_for_spawn = lsp_lang_id;
-        let cmd = resolved.command.to_string_lossy().into_owned();
-        let args = resolved.args;
-        let root = self.workspace_root.clone();
+        let cmd = binding.server.command.to_string_lossy().into_owned();
+        let args = binding.server.args;
         let tx = self.lsp_events_tx.clone();
         tokio::spawn(async move {
             match LspClient::spawn_named(
@@ -209,6 +255,7 @@ impl Editor {
                     let client = Arc::new(client);
                     let _ = tx.send(LspEvent::ClientReady {
                         server: server_id,
+                        root_dir: root,
                         language: lang_for_spawn,
                         client,
                     });
@@ -216,6 +263,7 @@ impl Editor {
                 Err(err) => {
                     let _ = tx.send(LspEvent::SpawnFailed {
                         server: server_id,
+                        root_dir: root,
                         language: lang_for_spawn,
                         error: err.to_string(),
                     });
@@ -230,11 +278,11 @@ impl Editor {
             return;
         }
         let servers = self.resolved_servers_for_buffer(id);
-        for resolved in servers {
-            if self.lsp_manually_stopped.contains(&resolved.id) {
+        for binding in servers {
+            if self.lsp_manually_stopped.contains(&binding.key()) {
                 continue;
             }
-            self.spawn_lsp_server_for_buffer(id, resolved);
+            self.spawn_lsp_server_for_buffer(id, binding);
         }
     }
 
@@ -375,10 +423,12 @@ impl Editor {
             match ev {
                 LspEvent::Diagnostics {
                     server,
+                    root_dir,
                     path,
                     version,
                     diagnostics,
                 } => {
+                    let key = LspClientKey::new(server, root_dir);
                     let matching_ids: Vec<BufferId> = self
                         .buffers
                         .values()
@@ -397,12 +447,13 @@ impl Editor {
                         .collect();
                     for bid in matching_ids {
                         self.lsp_diagnostics
-                            .insert((bid, server.clone()), diagnostics.clone());
+                            .insert((bid, key.clone()), diagnostics.clone());
                         self.rebuild_buffer_diagnostics(bid);
                     }
                 }
-                LspEvent::DiagnosticRefresh { server } => {
-                    if let Some(client) = self.lsp_clients.get(&server).cloned() {
+                LspEvent::DiagnosticRefresh { server, root_dir } => {
+                    let key = LspClientKey::new(server, root_dir);
+                    if let Some(client) = self.lsp_clients.get(&key).cloned() {
                         let targets: Vec<(PathBuf, i64)> = self
                             .buffers
                             .values()
@@ -410,7 +461,7 @@ impl Editor {
                                 let path = b.kind.file_path()?;
                                 if self
                                     .lsp_opened_docs
-                                    .contains(&(server.clone(), path.to_path_buf()))
+                                    .contains(&(key.clone(), path.to_path_buf()))
                                 {
                                     Some((path.to_path_buf(), b.version as i64))
                                 } else {
@@ -429,26 +480,38 @@ impl Editor {
                 }
                 LspEvent::ClientReady {
                     server,
+                    root_dir,
                     language,
                     client,
                 } => {
-                    self.lsp_spawning.remove(&server);
-                    self.lsp_spawn_errors.remove(&server);
-                    // Send didOpen once for every open file buffer this server attaches to.
-                    let open_targets: Vec<(PathBuf, String, i32, i64, String)> = self
-                        .buffers
-                        .values()
-                        .filter_map(|b| {
+                    let key = LspClientKey::new(server, root_dir);
+                    self.lsp_spawning.remove(&key);
+                    self.lsp_spawn_errors.remove(&key);
+                    // Send didOpen once for every open file buffer bound to this `(server, root_dir)`.
+                    let buf_ids: Vec<BufferId> = self.buffers.keys().copied().collect();
+                    let open_targets: Vec<(PathBuf, String, i32, i64, String)> = buf_ids
+                        .into_iter()
+                        .filter_map(|bid| {
+                            let b = self.buffers.get(&bid)?;
                             let path = b.kind.file_path()?;
-                            let matches_config = self
-                                .config
-                                .lsp
-                                .resolve_servers_for_buffer(b.language.as_deref(), &self.languages)
-                                .iter()
-                                .any(|s| s.id == server);
-                            let matches_lang =
-                                b.language.as_deref() == Some(language.as_str()) || language == "*";
-                            if !matches_config && !matches_lang {
+                            let bindings = self.resolved_servers_for_buffer(bid);
+                            let matches_binding = bindings.iter().any(|bs| bs.key() == key);
+                            let matches_injected = !matches_binding
+                                && !bindings.iter().any(|bs| bs.server.id == key.server_id)
+                                && (key.root_dir.as_os_str().is_empty() || {
+                                    let abs = if path.is_absolute() {
+                                        path.to_path_buf()
+                                    } else {
+                                        self.workspace_root.join(path)
+                                    };
+                                    let bdir = vee_lsp::normalize_root_dir(
+                                        abs.parent().unwrap_or(&self.workspace_root),
+                                    );
+                                    bdir.starts_with(&key.root_dir)
+                                })
+                                && (b.language.as_deref() == Some(language.as_str())
+                                    || language == "*");
+                            if !matches_binding && !matches_injected {
                                 return None;
                             }
                             let lang_id = lsp_language_id(b.language.as_deref(), path);
@@ -462,29 +525,32 @@ impl Editor {
                         })
                         .collect();
                     for (path, lang_id, ver, ver_i64, text) in open_targets {
-                        if self.lsp_opened_docs.insert((server.clone(), path.clone())) {
+                        if self.lsp_opened_docs.insert((key.clone(), path.clone())) {
                             if let Err(e) = client.did_open(&path, &lang_id, ver, &text) {
-                                tracing::warn!(target: "vee_editor::lsp", server = %server, path = %path.display(), error = %e, "LSP didOpen failed");
+                                tracing::warn!(target: "vee_editor::lsp", server = %key.server_id, root = %key.root_dir.display(), path = %path.display(), error = %e, "LSP didOpen failed");
                             }
                             self.spawn_pull_diagnostics(client.clone(), path, ver_i64);
                         }
                     }
-                    self.lsp_clients.insert(server, client);
+                    self.lsp_clients.insert(key, client);
                 }
                 LspEvent::SpawnFailed {
                     server,
+                    root_dir,
                     language,
                     error,
                 } => {
+                    let key = LspClientKey::new(server, root_dir);
                     tracing::error!(
                         target: "vee_editor::lsp",
-                        server = %server,
+                        server = %key.server_id,
+                        root = %key.root_dir.display(),
                         language = %language,
                         error = %error,
                         "LSP server spawn failed"
                     );
-                    self.lsp_spawning.remove(&server);
-                    self.lsp_spawn_errors.insert(server, error);
+                    self.lsp_spawning.remove(&key);
+                    self.lsp_spawn_errors.insert(key, error);
                 }
                 LspEvent::LogMessage(msg) => {
                     self.status_message = msg;
@@ -820,7 +886,7 @@ impl Editor {
             self.status_message = format!("LSP code action: no active client for {lang}");
             return;
         }
-        let capable: Vec<(String, Arc<LspClient>)> = clients
+        let capable: Vec<(LspClientKey, Arc<LspClient>)> = clients
             .into_iter()
             .filter(|(_, c)| c.supports_code_action())
             .collect();
@@ -828,16 +894,16 @@ impl Editor {
             self.status_message = format!("LSP: {lang} server does not support code actions");
             return;
         }
-        let mut collected: Vec<(String, vee_lsp::CodeActionItem)> = Vec::new();
+        let mut collected: Vec<(LspClientKey, vee_lsp::CodeActionItem)> = Vec::new();
         let mut last_err: Option<String> = None;
-        for (server_id, client) in capable {
+        for (client_key, client) in capable {
             match client
                 .code_actions(&path, sl, sc, el, ec, only_kinds, &diags)
                 .await
             {
                 Ok(items) => {
                     for item in items {
-                        collected.push((server_id.clone(), item));
+                        collected.push((client_key.clone(), item));
                     }
                 }
                 Err(err) => {
@@ -855,8 +921,8 @@ impl Editor {
                 self.status_message = format!("LSP: no {label} actions available");
             }
         } else if only_kinds.is_some() && collected.len() == 1 {
-            let (server_id, item) = collected.remove(0);
-            self.execute_code_action_item(&server_id, item).await;
+            let (client_key, item) = collected.remove(0);
+            self.execute_code_action_item(&client_key, item).await;
         } else {
             let title = match only_kinds.and_then(|k| k.first().copied()) {
                 Some("refactor.extract") => "LSP Extract".to_string(),
@@ -1137,9 +1203,9 @@ impl Editor {
             let ver = buf.version as i32;
             let ver_i64 = buf.version as i64;
             let text = buf.text();
-            for (server_id, client) in self.clients_for_buffer(id) {
+            for (client_key, client) in self.clients_for_buffer(id) {
                 if let Err(e) = client.did_change(path, ver, &text) {
-                    tracing::warn!(target: "vee_editor::lsp", server = %server_id, path = %path.display(), error = %e, "LSP didChange failed");
+                    tracing::warn!(target: "vee_editor::lsp", server = %client_key.server_id, root = %client_key.root_dir.display(), path = %path.display(), error = %e, "LSP didChange failed");
                 }
                 self.spawn_pull_diagnostics(client, path.to_path_buf(), ver_i64);
             }
@@ -1153,19 +1219,48 @@ impl Editor {
             .unwrap_or_else(|| server_id.to_string())
     }
 
+    fn format_root_label(&self, root_dir: &Path) -> String {
+        let norm_ws = vee_lsp::normalize_root_dir(&self.workspace_root);
+        if root_dir.as_os_str().is_empty() {
+            return "(none)".to_string();
+        }
+        if root_dir == norm_ws {
+            return ".".to_string();
+        }
+        if let Ok(rel) = root_dir.strip_prefix(&norm_ws) {
+            return rel.display().to_string();
+        }
+        root_dir.display().to_string()
+    }
+
     /// Displays active and configured LSP servers in a centered floating popup (`:LspInfo` / `:lsp info`)
     /// and updates `status_message` with a one-line summary.
     pub(crate) fn show_lsp_info(&mut self) {
         let resolved = self.resolved_servers_for_buffer(self.active_buffer);
+        let norm_ws = vee_lsp::normalize_root_dir(&self.workspace_root);
+        let mut server_id_counts: HashMap<&str, usize> = HashMap::new();
+        for key in self.lsp_clients.keys() {
+            *server_id_counts.entry(key.server_id.as_str()).or_insert(0) += 1;
+        }
         let mut active_lsps: Vec<String> = self
             .lsp_clients
             .keys()
-            .map(|sid| {
-                resolved
+            .map(|key| {
+                let name = resolved
                     .iter()
-                    .find(|s| s.id == *sid)
-                    .map(|s| s.display_name.clone())
-                    .unwrap_or_else(|| self.lsp_display_name(sid))
+                    .find(|b| b.server.id == key.server_id)
+                    .map(|b| b.server.display_name.clone())
+                    .unwrap_or_else(|| self.lsp_display_name(&key.server_id));
+                let multi = server_id_counts
+                    .get(key.server_id.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+                if multi || (!key.root_dir.as_os_str().is_empty() && key.root_dir != norm_ws) {
+                    format!("{name} ({})", self.format_root_label(&key.root_dir))
+                } else {
+                    name
+                }
             })
             .collect();
         active_lsps.sort();
@@ -1176,27 +1271,30 @@ impl Editor {
         let lsp_enabled = self.config.enable_lsp && self.config.lsp.enabled;
 
         let mut lines: Vec<String> = Vec::new();
-        lines.push(format!("Buffer:   {buf_label}"));
-        lines.push(format!("Filetype: {lang_label}"));
-        lines.push(format!("Root:     {}", self.workspace_root.display()));
+        lines.push(format!("Buffer:    {buf_label}"));
+        lines.push(format!("Filetype:  {lang_label}"));
+        lines.push(format!("Workspace: {}", self.workspace_root.display()));
         if !lsp_enabled {
-            lines.push("Status:   disabled in config".into());
+            lines.push("Status:    disabled in config".into());
         }
         lines.push(String::new());
         lines.push("Configured / attached servers for this buffer:".into());
 
         let mut summary_parts: Vec<String> = Vec::new();
-        let mut shown_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut shown_keys: std::collections::HashSet<LspClientKey> =
+            std::collections::HashSet::new();
 
-        for s in &resolved {
-            shown_ids.insert(s.id.clone());
-            let state = if self.lsp_clients.contains_key(&s.id) {
+        for binding in &resolved {
+            let s = &binding.server;
+            let key = binding.key();
+            shown_keys.insert(key.clone());
+            let state = if self.lsp_clients.contains_key(&key) {
                 "active".to_string()
-            } else if self.lsp_manually_stopped.contains(&s.id) {
+            } else if self.lsp_manually_stopped.contains(&key) {
                 "stopped".to_string()
-            } else if let Some(err) = self.lsp_spawn_errors.get(&s.id) {
+            } else if let Some(err) = self.lsp_spawn_errors.get(&key) {
                 format!("failed: {err}")
-            } else if self.lsp_spawning.contains(&s.id) {
+            } else if self.lsp_spawning.contains(&key) {
                 "starting".to_string()
             } else {
                 "inactive".to_string()
@@ -1207,9 +1305,10 @@ impl Editor {
                 format!("{} {}", s.command.display(), s.args.join(" "))
             };
             lines.push(format!("  • {} [{state}]", s.display_name));
-            lines.push(format!("      cmd: {cmd_line}"));
+            lines.push(format!("      root: {}", binding.root_dir.display()));
+            lines.push(format!("      cmd:  {cmd_line}"));
             if s.id != s.display_name {
-                lines.push(format!("      id:  {}", s.id));
+                lines.push(format!("      id:   {}", s.id));
             }
             let is_custom_id = s.id != s.display_name
                 && s.command.file_name().and_then(|n| n.to_str()) != Some(s.id.as_str());
@@ -1229,10 +1328,13 @@ impl Editor {
             }
         }
 
-        for (sid, _) in &attached_clients {
-            if shown_ids.insert(sid.clone()) {
-                let label = self.lsp_display_name(sid);
+        for (key, _) in &attached_clients {
+            if shown_keys.insert(key.clone()) {
+                let label = self.lsp_display_name(&key.server_id);
                 lines.push(format!("  • {label} [active]"));
+                if !key.root_dir.as_os_str().is_empty() {
+                    lines.push(format!("      root: {}", key.root_dir.display()));
+                }
                 summary_parts.push(format!("{label} [active]"));
             }
         }
@@ -1278,20 +1380,21 @@ impl Editor {
         let id = self.active_buffer;
         let resolved = self.resolved_servers_for_buffer(id);
         let attached = self.clients_for_buffer(id);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<LspClientKey> = std::collections::HashSet::new();
         let mut out = Vec::new();
 
-        for s in &resolved {
-            if !seen.insert(s.id.clone()) {
+        for binding in &resolved {
+            let key = binding.key();
+            if !seen.insert(key.clone()) {
                 continue;
             }
             let is_running =
-                self.lsp_clients.contains_key(&s.id) || self.lsp_spawning.contains(&s.id);
-            let status = if self.lsp_clients.contains_key(&s.id) {
+                self.lsp_clients.contains_key(&key) || self.lsp_spawning.contains(&key);
+            let status = if self.lsp_clients.contains_key(&key) {
                 "active"
-            } else if self.lsp_spawning.contains(&s.id) {
+            } else if self.lsp_spawning.contains(&key) {
                 "starting"
-            } else if self.lsp_manually_stopped.contains(&s.id) {
+            } else if self.lsp_manually_stopped.contains(&key) {
                 "stopped"
             } else {
                 "inactive"
@@ -1299,12 +1402,12 @@ impl Editor {
             if subcmd == "stop" && !is_running {
                 continue;
             }
-            out.push((s.display_name.clone(), status.to_string()));
+            out.push((binding.server.display_name.clone(), status.to_string()));
         }
 
-        for (sid, _) in &attached {
-            if seen.insert(sid.clone()) {
-                out.push((self.lsp_display_name(sid), "active".to_string()));
+        for (key, _) in &attached {
+            if seen.insert(key.clone()) {
+                out.push((self.lsp_display_name(&key.server_id), "active".to_string()));
             }
         }
         out
@@ -1314,14 +1417,24 @@ impl Editor {
         id.eq_ignore_ascii_case(target) || display_name.eq_ignore_ascii_case(target)
     }
 
-    fn teardown_lsp_servers(&mut self, server_ids: &[String]) {
-        for sid in server_ids {
-            self.lsp_clients.remove(sid);
-            self.lsp_spawning.remove(sid);
-            self.lsp_spawn_errors.remove(sid);
-            self.lsp_server_display_names.remove(sid);
-            self.lsp_opened_docs.retain(|(s, _)| s != sid);
-            self.lsp_diagnostics.retain(|(_, s), _| s != sid);
+    fn teardown_lsp_servers(&mut self, keys: &[LspClientKey]) {
+        for key in keys {
+            self.lsp_clients.remove(key);
+            self.lsp_spawning.remove(key);
+            self.lsp_spawn_errors.remove(key);
+            self.lsp_opened_docs.retain(|(k, _)| k != key);
+            self.lsp_diagnostics.retain(|(_, k), _| k != key);
+            let still_used = self
+                .lsp_clients
+                .keys()
+                .any(|k| k.server_id == key.server_id)
+                || self
+                    .lsp_spawning
+                    .iter()
+                    .any(|k| k.server_id == key.server_id);
+            if !still_used {
+                self.lsp_server_display_names.remove(&key.server_id);
+            }
         }
         let all_buf_ids: Vec<BufferId> = self.buffers.keys().copied().collect();
         for bid in all_buf_ids {
@@ -1333,40 +1446,43 @@ impl Editor {
         let id = self.active_buffer;
         let resolved = self.resolved_servers_for_buffer(id);
         let attached = self.clients_for_buffer(id);
-        let mut server_ids: Vec<String> = Vec::new();
+        let mut keys: Vec<LspClientKey> = Vec::new();
         let mut labels: Vec<String> = Vec::new();
 
-        for s in &resolved {
+        for binding in &resolved {
+            let s = &binding.server;
+            let key = binding.key();
             let matches =
                 target.is_none_or(|t| Self::lsp_matches_target(&s.id, &s.display_name, t));
             if matches
-                && (self.lsp_clients.contains_key(&s.id) || self.lsp_spawning.contains(&s.id))
-                && !server_ids.contains(&s.id)
+                && (self.lsp_clients.contains_key(&key) || self.lsp_spawning.contains(&key))
+                && !keys.contains(&key)
             {
-                server_ids.push(s.id.clone());
+                keys.push(key);
                 labels.push(s.display_name.clone());
             }
         }
-        for (sid, _) in attached {
-            let label = self.lsp_display_name(&sid);
-            let matches = target.is_none_or(|t| Self::lsp_matches_target(&sid, &label, t));
-            if matches && !server_ids.contains(&sid) {
-                server_ids.push(sid);
+        for (key, _) in attached {
+            let label = self.lsp_display_name(&key.server_id);
+            let matches =
+                target.is_none_or(|t| Self::lsp_matches_target(&key.server_id, &label, t));
+            if matches && !keys.contains(&key) {
+                keys.push(key);
                 labels.push(label);
             }
         }
 
-        if server_ids.is_empty() {
+        if keys.is_empty() {
             self.status_message = match target {
                 Some(name) => format!("LSP: '{name}' is not running for current buffer"),
                 None => "LSP: no running servers for current buffer".into(),
             };
             return;
         }
-        for sid in &server_ids {
-            self.lsp_manually_stopped.insert(sid.clone());
+        for key in &keys {
+            self.lsp_manually_stopped.insert(key.clone());
         }
-        self.teardown_lsp_servers(&server_ids);
+        self.teardown_lsp_servers(&keys);
         self.status_message = format!("LSP stopped: {}", labels.join(", "));
     }
 
@@ -1377,9 +1493,13 @@ impl Editor {
         }
         let id = self.active_buffer;
         let resolved = self.resolved_servers_for_buffer(id);
-        let matched: Vec<crate::config::ResolvedLspServer> = resolved
+        let matched: Vec<BufferLspServer> = resolved
             .into_iter()
-            .filter(|s| target.is_none_or(|t| Self::lsp_matches_target(&s.id, &s.display_name, t)))
+            .filter(|b| {
+                target.is_none_or(|t| {
+                    Self::lsp_matches_target(&b.server.id, &b.server.display_name, t)
+                })
+            })
             .collect();
 
         if matched.is_empty() {
@@ -1392,13 +1512,14 @@ impl Editor {
 
         let mut started: Vec<String> = Vec::new();
         let mut already_running: Vec<String> = Vec::new();
-        for s in matched {
-            self.lsp_manually_stopped.remove(&s.id);
-            if self.lsp_clients.contains_key(&s.id) || self.lsp_spawning.contains(&s.id) {
-                already_running.push(s.display_name.clone());
+        for binding in matched {
+            let key = binding.key();
+            self.lsp_manually_stopped.remove(&key);
+            if self.lsp_clients.contains_key(&key) || self.lsp_spawning.contains(&key) {
+                already_running.push(binding.server.display_name.clone());
             } else {
-                started.push(s.display_name.clone());
-                self.spawn_lsp_server_for_buffer(id, s);
+                started.push(binding.server.display_name.clone());
+                self.spawn_lsp_server_for_buffer(id, binding);
             }
         }
         if !started.is_empty() {
@@ -1411,47 +1532,50 @@ impl Editor {
     pub(crate) fn restart_lsp_for_active_buffer(&mut self, target: Option<&str>) {
         let id = self.active_buffer;
         let resolved = self.resolved_servers_for_buffer(id);
-        let active_ids: Vec<String> = self
+        let active_keys: Vec<LspClientKey> = self
             .clients_for_buffer(id)
             .into_iter()
-            .map(|(sid, _)| sid)
+            .map(|(k, _)| k)
             .collect();
-        let mut server_ids: Vec<String> = Vec::new();
+        let mut keys: Vec<LspClientKey> = Vec::new();
         let mut restart_labels: Vec<String> = Vec::new();
-        let mut matched_resolved: Vec<crate::config::ResolvedLspServer> = Vec::new();
+        let mut matched_resolved: Vec<BufferLspServer> = Vec::new();
 
-        for s in resolved {
+        for binding in resolved {
+            let key = binding.key();
+            let matches = target.is_none_or(|t| {
+                Self::lsp_matches_target(&binding.server.id, &binding.server.display_name, t)
+            });
+            if matches && !keys.contains(&key) {
+                keys.push(key);
+                restart_labels.push(binding.server.display_name.clone());
+                matched_resolved.push(binding);
+            }
+        }
+        for key in active_keys {
+            let label = self.lsp_display_name(&key.server_id);
             let matches =
-                target.is_none_or(|t| Self::lsp_matches_target(&s.id, &s.display_name, t));
-            if matches && !server_ids.contains(&s.id) {
-                server_ids.push(s.id.clone());
-                restart_labels.push(s.display_name.clone());
-                matched_resolved.push(s);
-            }
-        }
-        for sid in active_ids {
-            let label = self.lsp_display_name(&sid);
-            let matches = target.is_none_or(|t| Self::lsp_matches_target(&sid, &label, t));
-            if matches && !server_ids.contains(&sid) {
+                target.is_none_or(|t| Self::lsp_matches_target(&key.server_id, &label, t));
+            if matches && !keys.contains(&key) {
                 restart_labels.push(label);
-                server_ids.push(sid);
+                keys.push(key);
             }
         }
-        if server_ids.is_empty() {
+        if keys.is_empty() {
             self.status_message = match target {
                 Some(name) => format!("LSP: unknown server '{name}' for current buffer"),
                 None => "LSP: no servers configured for current buffer".into(),
             };
             return;
         }
-        for sid in &server_ids {
-            self.lsp_manually_stopped.remove(sid);
+        for key in &keys {
+            self.lsp_manually_stopped.remove(key);
         }
-        self.teardown_lsp_servers(&server_ids);
+        self.teardown_lsp_servers(&keys);
         if target.is_some() {
             if self.config.enable_lsp && self.config.lsp.enabled {
-                for s in matched_resolved {
-                    self.spawn_lsp_server_for_buffer(id, s);
+                for binding in matched_resolved {
+                    self.spawn_lsp_server_for_buffer(id, binding);
                 }
             }
         } else {

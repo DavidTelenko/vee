@@ -126,15 +126,16 @@ impl Editor {
         if let Some(buf) = removed
             && let BufferKind::File(path) = buf.kind
         {
-            let matching_keys: Vec<(String, PathBuf)> = self
+            let matching_keys: Vec<(LspClientKey, PathBuf)> = self
                 .lsp_opened_docs
                 .iter()
                 .filter(|(_, p)| p == &path)
                 .cloned()
                 .collect();
-            for (server_id, p) in matching_keys {
-                self.lsp_opened_docs.remove(&(server_id.clone(), p.clone()));
-                if let Some(client) = self.lsp_clients.get(&server_id) {
+            for (client_key, p) in matching_keys {
+                self.lsp_opened_docs
+                    .remove(&(client_key.clone(), p.clone()));
+                if let Some(client) = self.lsp_clients.get(&client_key) {
                     let _ = client.did_close(&p);
                 }
             }
