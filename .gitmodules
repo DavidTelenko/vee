@@ -4,3 +4,9 @@
 [submodule "vendor/nvim-lspconfig"]
 	path = vendor/nvim-lspconfig
 	url = https://github.com/neovim/nvim-lspconfig.git
+[submodule "vendor/nvim-web-devicons"]
+	path = vendor/nvim-web-devicons
+	url = https://github.com/nvim-tree/nvim-web-devicons.git
+[submodule "vendor/nvim-treesitter"]
+	path = vendor/nvim-treesitter
+	url = https://github.com/nvim-treesitter/nvim-treesitter.git

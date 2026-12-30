@@ -3201,15 +3201,15 @@ mod tests {
 
     fn test_syntax_registry() -> SyntaxRegistry {
         let mut cfg = SyntaxConfig::default();
+        let vendored_queries = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/nvim-treesitter/runtime/queries");
+        if vendored_queries.is_dir() && !cfg.query_dirs.contains(&vendored_queries) {
+            cfg.query_dirs.push(vendored_queries);
+        }
         if let Some(home) = std::env::var_os("HOME") {
             let nvim_parsers = PathBuf::from(&home).join(".local/share/nvim/site/parser");
             if nvim_parsers.is_dir() && !cfg.parser_dirs.contains(&nvim_parsers) {
                 cfg.parser_dirs.push(nvim_parsers);
-            }
-            let nvim_queries =
-                PathBuf::from(&home).join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries");
-            if nvim_queries.is_dir() && !cfg.query_dirs.contains(&nvim_queries) {
-                cfg.query_dirs.push(nvim_queries);
             }
         }
         SyntaxRegistry::with_config(cfg)
@@ -3445,15 +3445,15 @@ mod tests {
         assert!(!rope_has_giant_line(&small));
 
         let mut cfg = SyntaxConfig::default();
+        let vendored_queries = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/nvim-treesitter/runtime/queries");
+        if vendored_queries.is_dir() {
+            cfg.query_dirs.push(vendored_queries);
+        }
         if let Some(home) = std::env::var_os("HOME") {
             let nvim_parsers = PathBuf::from(&home).join(".local/share/nvim/site/parser");
             if nvim_parsers.is_dir() {
                 cfg.parser_dirs.push(nvim_parsers);
-            }
-            let nvim_queries =
-                PathBuf::from(&home).join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries");
-            if nvim_queries.is_dir() {
-                cfg.query_dirs.push(nvim_queries);
             }
         }
         let reg = SyntaxRegistry::with_config(cfg);

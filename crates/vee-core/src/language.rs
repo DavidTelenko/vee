@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-#[path = "language_data.rs"]
-mod data;
+mod data {
+    include!(concat!(env!("OUT_DIR"), "/language_data.rs"));
+}
 
 pub use data::TREESITTER_LANGUAGES;
 

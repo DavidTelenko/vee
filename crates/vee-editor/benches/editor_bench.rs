@@ -82,15 +82,15 @@ fn bench_giant_oneliner(c: &mut Criterion) {
     let mut cfg = EditorConfig::default();
     cfg.enable_lsp = false;
     cfg.wrap = true;
+    let vendored_queries = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/nvim-treesitter/runtime/queries");
+    if vendored_queries.is_dir() {
+        cfg.treesitter.query_dirs.push(vendored_queries);
+    }
     if let Some(home) = std::env::var_os("HOME") {
         let nvim_parsers = std::path::PathBuf::from(&home).join(".local/share/nvim/site/parser");
         if nvim_parsers.is_dir() {
             cfg.treesitter.parser_dirs.push(nvim_parsers);
-        }
-        let nvim_queries = std::path::PathBuf::from(&home)
-            .join(".local/share/nvim/lazy/nvim-treesitter/runtime/queries");
-        if nvim_queries.is_dir() {
-            cfg.treesitter.query_dirs.push(nvim_queries);
         }
     }
     let mut ed = Editor::new(

@@ -1,8 +1,9 @@
 use crossterm::style::Color;
 use vee_core::DiagnosticSeverity;
 
-#[path = "icons_data.rs"]
-mod data;
+mod data {
+    include!(concat!(env!("OUT_DIR"), "/icons_data.rs"));
+}
 
 /// A Nerd Font icon glyph paired with its `nvim-web-devicons` foreground color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
