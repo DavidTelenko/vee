@@ -219,15 +219,17 @@ impl Editor {
                     } else {
                         cmp.selected - 1
                     };
-                    let replace_len = cmp.active_len;
-                    let insert_text = cmp.items[next_idx].insert_text.clone();
+                    let (before_text, after_text) = cmp.preview_replacement(next_idx)?;
+                    let del_before = cmp.active_before_len;
+                    let del_after = cmp.active_after_len;
                     cmp.selected = next_idx;
                     cmp.inserted = true;
-                    cmp.active_len = insert_text.chars().count();
-                    Some((replace_len, insert_text))
+                    cmp.active_before_len = before_text.chars().count();
+                    cmp.active_after_len = after_text.chars().count();
+                    Some((del_before, del_after, before_text, after_text))
                 });
-                if let Some((replace_len, insert_text)) = step {
-                    self.replace_cmp_text(replace_len, &insert_text);
+                if let Some((del_before, del_after, before_text, after_text)) = step {
+                    self.replace_cmp_span(del_before, del_after, &before_text, &after_text);
                 }
                 return;
             }
@@ -236,7 +238,12 @@ impl Editor {
                     && let Some(item) = cmp.items.get(cmp.selected)
                 {
                     if !cmp.inserted {
-                        self.replace_cmp_text(cmp.active_len, &item.insert_text);
+                        self.replace_cmp_span(
+                            item.replace_len,
+                            item.replace_after,
+                            &item.insert_text,
+                            "",
+                        );
                     }
                     self.finish_cmp_confirm(item).await;
                 }
@@ -259,7 +266,12 @@ impl Editor {
                 if let Some(cmp) = self.cmp.take()
                     && cmp.inserted
                 {
-                    self.replace_cmp_text(cmp.active_len, &cmp.prefix);
+                    self.replace_cmp_span(
+                        cmp.active_before_len,
+                        cmp.active_after_len,
+                        &cmp.original_before,
+                        &cmp.original_after,
+                    );
                 }
                 return;
             }

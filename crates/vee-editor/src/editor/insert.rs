@@ -293,7 +293,8 @@ impl Editor {
         if items.is_empty() {
             self.cmp = None;
         } else {
-            let mut next = crate::features::cmp::CmpState::new(items, prefix, line, col);
+            let mut next =
+                crate::features::cmp::CmpState::new(items, prefix, &self.active().rope, line, col);
             if let Some(prev) = &self.cmp
                 && prev.anchor_line == line
                 && prev.anchor_col <= col
@@ -341,6 +342,7 @@ impl Editor {
                 }
             }
             if !lsp_clients.is_empty() || !spell_clients.is_empty() {
+                let u16_col = Self::char_col_to_utf16(&self.active().rope, line, col);
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.cmp_lsp_pending = Some((bid, ver, line, col, manual, rx));
                 tokio::spawn(async move {
@@ -348,14 +350,20 @@ impl Editor {
                     for client in lsp_clients {
                         let p = path.clone();
                         lsp_handles.push(tokio::spawn(async move {
-                            client.completion(&p, line, col).await.unwrap_or_default()
+                            client
+                                .completion(&p, line, u16_col)
+                                .await
+                                .unwrap_or_default()
                         }));
                     }
                     let mut spell_handles = Vec::with_capacity(spell_clients.len());
                     for client in spell_clients {
                         let p = path.clone();
                         spell_handles.push(tokio::spawn(async move {
-                            client.completion(&p, line, col).await.unwrap_or_default()
+                            client
+                                .completion(&p, line, u16_col)
+                                .await
+                                .unwrap_or_default()
                         }));
                     }
                     let mut merged_lsp = Vec::new();
@@ -445,21 +453,66 @@ impl Editor {
         }
     }
 
-    pub(crate) fn replace_cmp_text(&mut self, replace_len: usize, text: &str) {
+    pub(crate) fn replace_cmp_span(
+        &mut self,
+        delete_before: usize,
+        delete_after: usize,
+        before_text: &str,
+        after_text: &str,
+    ) {
+        let len = self.active().rope.len_chars();
+        let combined = if after_text.is_empty() {
+            before_text.to_string()
+        } else {
+            format!("{before_text}{after_text}")
+        };
         let changes: Vec<Change> = self
             .active()
             .cursors
             .cursors()
             .iter()
             .map(|c| {
-                let start = c.head.saturating_sub(replace_len);
-                Change::new(start, c.head, text.to_string())
+                let start = c.head.saturating_sub(delete_before);
+                let end = (c.head + delete_after).min(len);
+                Change::new(start, end, combined.clone())
             })
             .collect();
         self.apply_tx(Transaction::from_changes(changes), "complete", Assoc::After);
+        let after_chars = after_text.chars().count();
+        if after_chars > 0 {
+            let primary_idx = self.active().cursors.primary_index();
+            let next: Vec<Cursor> = self
+                .active()
+                .cursors
+                .cursors()
+                .iter()
+                .map(|c| Cursor::point(c.head.saturating_sub(after_chars)))
+                .collect();
+            self.active_mut().cursors = CursorSet::from_cursors(next, primary_idx);
+        }
     }
 
     pub(crate) async fn finish_cmp_confirm(&mut self, item: &crate::features::cmp::CompletionItem) {
+        if !item.additional_text_edits.is_empty() {
+            let changes: Vec<Change> = {
+                let rope = &self.active().rope;
+                item.additional_text_edits
+                    .iter()
+                    .map(|e| {
+                        let from = Self::utf16_col_to_char_offset(rope, e.start_line, e.start_col);
+                        let to = Self::utf16_col_to_char_offset(rope, e.end_line, e.end_col);
+                        Change::new(from.min(to), from.max(to), e.new_text.clone())
+                    })
+                    .collect()
+            };
+            if !changes.is_empty() {
+                self.apply_tx(
+                    Transaction::from_changes(changes),
+                    "complete additional",
+                    Assoc::Before,
+                );
+            }
+        }
         // `nvim-autopairs` cmp integration: append `()` after callable LSP completions
         let is_callable = item.source == "lsp"
             && (matches!(

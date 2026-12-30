@@ -431,8 +431,9 @@ impl Editor {
                             let prefix = crate::features::cmp::active_completion_prefix(
                                 &buf.rope, line, col,
                             );
-                            let mut next =
-                                crate::features::cmp::CmpState::new(items, prefix, line, col);
+                            let mut next = crate::features::cmp::CmpState::new(
+                                items, prefix, &buf.rope, line, col,
+                            );
                             if let Some(prev) = &self.cmp
                                 && prev.anchor_line == line
                                 && prev.anchor_col <= col
@@ -700,16 +701,7 @@ impl Editor {
             return rope.len_chars();
         }
         let line_start = rope.line_to_char(line);
-        let line_slice = rope.line(line);
-        let mut u16_acc = 0usize;
-        let mut char_off = 0usize;
-        for ch in line_slice.chars() {
-            if ch == '\n' || ch == '\r' || u16_acc >= utf16_col {
-                break;
-            }
-            u16_acc += ch.len_utf16();
-            char_off += 1;
-        }
+        let char_off = crate::features::cmp::utf16_col_to_char_col(rope.line(line), utf16_col);
         (line_start + char_off).min(rope.len_chars())
     }
 

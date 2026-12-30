@@ -213,10 +213,54 @@ pub struct LspCompletionItem {
     pub detail: String,
     pub kind: Option<LspCompletionKind>,
     pub insert_text: Option<String>,
+    pub filter_text: Option<String>,
+    pub text_edit: Option<LspTextEdit>,
+    pub additional_text_edits: Vec<LspTextEdit>,
+}
+
+/// Parses an LSP `Range` object (`{ start: { line, character }, end: { line, character } }`).
+fn parse_lsp_range(range: &Value) -> Option<(usize, usize, usize, usize)> {
+    let s = range.get("start")?;
+    let e = range.get("end")?;
+    Some((
+        s.get("line")?.as_u64()? as usize,
+        s.get("character")?.as_u64()? as usize,
+        e.get("line")?.as_u64()? as usize,
+        e.get("character")?.as_u64()? as usize,
+    ))
+}
+
+/// Parses an LSP `Range | { insert: Range, replace: Range }` (used by `itemDefaults.editRange`).
+fn parse_edit_range(val: &Value) -> Option<(usize, usize, usize, usize)> {
+    parse_lsp_range(val).or_else(|| {
+        val.get("insert")
+            .or_else(|| val.get("replace"))
+            .and_then(parse_lsp_range)
+    })
+}
+
+/// Parses an LSP `TextEdit | InsertReplaceEdit` object.
+fn parse_completion_text_edit(val: &Value) -> Option<LspTextEdit> {
+    let range_val = val
+        .get("range")
+        .or_else(|| val.get("insert"))
+        .or_else(|| val.get("replace"))?;
+    let (start_line, start_col, end_line, end_col) = parse_lsp_range(range_val)?;
+    let new_text = val.get("newText")?.as_str()?.to_string();
+    Some(LspTextEdit {
+        start_line,
+        start_col,
+        end_line,
+        end_col,
+        new_text,
+    })
 }
 
 /// Parses an LSP `textDocument/completion` response (`CompletionItem[] | CompletionList | null`).
 pub fn parse_completion_items(res: &Value) -> Vec<LspCompletionItem> {
+    let default_edit_range = res
+        .pointer("/itemDefaults/editRange")
+        .and_then(parse_edit_range);
     let items = if let Some(arr) = res.as_array() {
         arr.as_slice()
     } else if let Some(arr) = res.get("items").and_then(|v| v.as_array()) {
@@ -242,11 +286,43 @@ pub fn parse_completion_items(res: &Value) -> Vec<LspCompletionItem> {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let filter_text = item
+                .get("filterText")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let text_edit = item
+                .get("textEdit")
+                .and_then(parse_completion_text_edit)
+                .or_else(|| {
+                    let (start_line, start_col, end_line, end_col) = default_edit_range?;
+                    let new_text = item
+                        .get("textEditText")
+                        .and_then(|v| v.as_str())
+                        .or(insert_text.as_deref())
+                        .unwrap_or(&label)
+                        .to_string();
+                    Some(LspTextEdit {
+                        start_line,
+                        start_col,
+                        end_line,
+                        end_col,
+                        new_text,
+                    })
+                });
+            let additional_text_edits = item
+                .get("additionalTextEdits")
+                .and_then(|v| v.as_array())
+                .map(|arr| parse_text_edits(arr))
+                .unwrap_or_default();
             Some(LspCompletionItem {
                 label,
                 detail,
                 kind,
                 insert_text,
+                filter_text,
+                text_edit,
+                additional_text_edits,
             })
         })
         .collect()
@@ -2311,6 +2387,106 @@ mod tests {
         assert_eq!(parsed[1].kind, Some(LspCompletionKind::Struct));
         assert_eq!(parsed[1].insert_text, None);
         assert_eq!(parsed[2].kind, None);
+        assert_eq!(parsed[2].text_edit, None);
+        assert!(parsed[2].additional_text_edits.is_empty());
+    }
+
+    #[test]
+    fn parse_completion_items_extracts_text_edit_insert_replace_defaults_and_additional() {
+        let list = json!({
+            "isIncomplete": false,
+            "itemDefaults": {
+                "editRange": {
+                    "start": { "line": 4, "character": 2 },
+                    "end": { "line": 4, "character": 5 }
+                }
+            },
+            "items": [
+                {
+                    "label": "name?",
+                    "kind": 5,
+                    "filterText": ".name",
+                    "insertText": "?.name",
+                    "textEdit": {
+                        "range": {
+                            "start": { "line": 2, "character": 4 },
+                            "end": { "line": 2, "character": 5 }
+                        },
+                        "newText": "?.name"
+                    },
+                    "additionalTextEdits": [
+                        {
+                            "range": {
+                                "start": { "line": 0, "character": 0 },
+                                "end": { "line": 0, "character": 0 }
+                            },
+                            "newText": "import { User } from './user';\n"
+                        }
+                    ]
+                },
+                {
+                    "label": "insertReplace",
+                    "kind": 2,
+                    "textEdit": {
+                        "insert": {
+                            "start": { "line": 3, "character": 1 },
+                            "end": { "line": 3, "character": 3 }
+                        },
+                        "replace": {
+                            "start": { "line": 3, "character": 1 },
+                            "end": { "line": 3, "character": 8 }
+                        },
+                        "newText": "?.method"
+                    }
+                },
+                {
+                    "label": "fromDefaults",
+                    "textEditText": "defaultEdited"
+                }
+            ]
+        });
+
+        let parsed = parse_completion_items(&list);
+        assert_eq!(parsed.len(), 3);
+
+        assert_eq!(parsed[0].filter_text.as_deref(), Some(".name"));
+        assert_eq!(
+            parsed[0].text_edit,
+            Some(LspTextEdit {
+                start_line: 2,
+                start_col: 4,
+                end_line: 2,
+                end_col: 5,
+                new_text: "?.name".into(),
+            })
+        );
+        assert_eq!(parsed[0].additional_text_edits.len(), 1);
+        assert_eq!(
+            parsed[0].additional_text_edits[0].new_text,
+            "import { User } from './user';\n"
+        );
+
+        assert_eq!(
+            parsed[1].text_edit,
+            Some(LspTextEdit {
+                start_line: 3,
+                start_col: 1,
+                end_line: 3,
+                end_col: 3,
+                new_text: "?.method".into(),
+            })
+        );
+
+        assert_eq!(
+            parsed[2].text_edit,
+            Some(LspTextEdit {
+                start_line: 4,
+                start_col: 2,
+                end_line: 4,
+                end_col: 5,
+                new_text: "defaultEdited".into(),
+            })
+        );
     }
 
     #[tokio::test]

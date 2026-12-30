@@ -2222,3 +2222,305 @@ async fn e2e_lsp_code_actions_resolve_disabled_raw_command_visual_line_and_order
     );
     assert_eq!(ed.buffers[&eof_bid].text(), "line1\nline2\nline3");
 }
+
+#[tokio::test]
+async fn e2e_lsp_ts_optional_chaining_completion_tab_cycle_abort_and_additional_edits() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ts_file = dir.path().join("app.ts");
+    std::fs::write(
+        &ts_file,
+        "const namespace = 1;\ndeclare const user: { id: number } | undefined;\n\n",
+    )
+    .unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&ts_file).await.unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(16384);
+    let (c_read, c_write) = tokio::io::split(client_io);
+    let (s_read, mut s_write) = tokio::io::split(server_io);
+
+    let saw_utf16_col_18 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_utf16_col_18_srv = saw_utf16_col_18.clone();
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(s_read);
+        let mut latest_text = String::new();
+        while let Some(msg) = {
+            let mut cl = None;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(rest) = t.strip_prefix("Content-Length:") {
+                    cl = rest.trim().parse::<usize>().ok();
+                }
+            }
+            if let Some(len) = cl {
+                let mut body = vec![0u8; len];
+                reader
+                    .read_exact(&mut body)
+                    .await
+                    .ok()
+                    .map(|_| serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+            } else {
+                None
+            }
+        } {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").and_then(|v| v.as_i64());
+            match method {
+                "initialize" => {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": {
+                            "capabilities": {
+                                "completionProvider": { "triggerCharacters": ["."] }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                "textDocument/didOpen" => {
+                    if let Some(t) = msg
+                        .pointer("/params/textDocument/text")
+                        .and_then(|v| v.as_str())
+                    {
+                        latest_text = t.to_string();
+                    }
+                }
+                "textDocument/didChange" => {
+                    if let Some(t) = msg
+                        .pointer("/params/contentChanges/0/text")
+                        .and_then(|v| v.as_str())
+                    {
+                        latest_text = t.to_string();
+                    }
+                }
+                "textDocument/completion" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0) as usize;
+                    let col = msg["params"]["position"]["character"].as_u64().unwrap_or(0) as usize;
+                    let line_text = latest_text.lines().nth(line).unwrap_or("");
+                    let items = if line_text.contains('😀') {
+                        if col == 18 {
+                            saw_utf16_col_18_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        serde_json::json!([{
+                            "label": "opt?",
+                            "kind": 5,
+                            "filterText": ".opt",
+                            "insertText": "?.opt",
+                            "textEdit": {
+                                "range": {
+                                    "start": { "line": line, "character": 17 },
+                                    "end": { "line": line, "character": col }
+                                },
+                                "newText": "?.opt"
+                            }
+                        }])
+                    } else if line_text.starts_with("imp") {
+                        serde_json::json!([{
+                            "label": "ImportedHelper",
+                            "kind": 3,
+                            "insertText": "ImportedHelper",
+                            "additionalTextEdits": [{
+                                "range": {
+                                    "start": { "line": 0, "character": 0 },
+                                    "end": { "line": 0, "character": 0 }
+                                },
+                                "newText": "import { ImportedHelper } from './helper';\n"
+                            }]
+                        }])
+                    } else if let Some(dot_pos) = line_text.rfind('.') {
+                        serde_json::json!([
+                            {
+                                "label": "name?",
+                                "kind": 5,
+                                "filterText": ".name",
+                                "insertText": "?.name",
+                                "textEdit": {
+                                    "range": {
+                                        "start": { "line": line, "character": dot_pos },
+                                        "end": { "line": line, "character": col }
+                                    },
+                                    "newText": "?.name"
+                                }
+                            },
+                            {
+                                "label": "foo-bar?",
+                                "kind": 5,
+                                "filterText": ".foo-bar",
+                                "insertText": "?.[\"foo-bar\"]",
+                                "textEdit": {
+                                    "range": {
+                                        "start": { "line": line, "character": dot_pos },
+                                        "end": { "line": line, "character": dot_pos + 1 }
+                                    },
+                                    "newText": "?.[\"foo-bar\"]"
+                                }
+                            }
+                        ])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "isIncomplete": false, "items": items }
+                    })
+                    .to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    s_write.write_all(framed.as_bytes()).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let client = Arc::new(LspClient::from_streams_named(
+        "typescript",
+        "typescript",
+        c_write,
+        c_read,
+        ed.lsp_events_tx.clone(),
+    ));
+    client.initialize(dir.path()).await.unwrap();
+    ed.lsp_clients
+        .insert(LspClientKey::new("typescript", PathBuf::new()), client);
+
+    async fn wait_for_lsp_cmp(ed: &mut Editor, expected_label: &str) {
+        for _ in 0..50 {
+            ed.poll_lsp_events();
+            if ed
+                .cmp
+                .as_ref()
+                .is_some_and(|c| c.items.iter().any(|it| it.label == expected_label))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "timed out waiting for LSP cmp item `{expected_label}`, got: {:?}",
+            ed.cmp
+                .as_ref()
+                .map(|c| c.items.iter().map(|i| &i.label).collect::<Vec<_>>())
+        );
+    }
+
+    // 1. Type `user.` and press `<Tab>` -> must produce `user?.["foo-bar"]`, NEVER `user.?.["foo-bar"]`!
+    send_keys(&mut ed, &[key('G'), key('o')]).await;
+    for ch in "user.".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    wait_for_lsp_cmp(&mut ed, "foo-bar?").await;
+    let foo_idx = ed
+        .cmp
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .position(|i| i.label == "foo-bar?")
+        .unwrap();
+    ed.cmp.as_mut().unwrap().selected = foo_idx;
+    ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        ed.active().rope.line(3).to_string().trim_end(),
+        "user?.[\"foo-bar\"]"
+    );
+
+    // 2. Type `user.na` -> LSP `name?` (replaces `.na`) + buffer `namespace` (replaces `na`).
+    // Cycle `<Down>` -> `user.namespace` (preserves `.`), `<Up>` -> `user?.name`, `<C-e>` -> `user.na`,
+    // then re-trigger and `<Tab>` -> `user?.name`.
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    for ch in "user.na".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    wait_for_lsp_cmp(&mut ed, "name?").await;
+    assert_eq!(ed.cmp.as_ref().unwrap().items[0].label, "name?");
+    assert_eq!(ed.cmp.as_ref().unwrap().items[1].label, "namespace");
+
+    ed.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        ed.active().rope.line(4).to_string().trim_end(),
+        "user.namespace",
+        "<Down> to buffer item must preserve preceding dot"
+    );
+    ed.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        ed.active().rope.line(4).to_string().trim_end(),
+        "user?.name",
+        "<Up> back to LSP optional item must replace `.namespace` with `?.name`"
+    );
+    ed.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL))
+        .await;
+    assert_eq!(
+        ed.active().rope.line(4).to_string().trim_end(),
+        "user.na",
+        "<C-e> abort must restore original `.na`"
+    );
+    ed.trigger_cmp(true).await;
+    wait_for_lsp_cmp(&mut ed, "name?").await;
+    ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        ed.active().rope.line(4).to_string().trim_end(),
+        "user?.name"
+    );
+
+    // 3. UTF-16 line with emoji (`const s = '😀'; u.`): sends UTF-16 col 18 and `<Tab>` produces `u?.opt`
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    for ch in "const s = '😀'; u.".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    wait_for_lsp_cmp(&mut ed, "opt?").await;
+    assert!(
+        saw_utf16_col_18.load(std::sync::atomic::Ordering::SeqCst),
+        "completion request must send UTF-16 character column (18), not char column (17)"
+    );
+    ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        ed.active().rope.line(5).to_string().trim_end(),
+        "const s = '😀'; u?.opt"
+    );
+
+    // 4. `additionalTextEdits` applies on `<Tab>` confirm (inserting import at line 0)
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    for ch in "imp".chars() {
+        ed.handle_key(key(ch)).await;
+    }
+    wait_for_lsp_cmp(&mut ed, "ImportedHelper").await;
+    ed.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+        .await;
+    assert!(
+        ed.active()
+            .text()
+            .starts_with("import { ImportedHelper } from './helper';\n"),
+        "additionalTextEdits must apply on confirm, got:\n{}",
+        ed.active().text()
+    );
+}

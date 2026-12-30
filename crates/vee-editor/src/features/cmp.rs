@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ropey::Rope;
+use ropey::{Rope, RopeSlice};
 use vee_core::BufferKind;
-use vee_lsp::{LspCompletionItem, LspCompletionKind};
+use vee_lsp::{LspCompletionItem, LspCompletionKind, LspTextEdit};
 use vee_ui::{CompletionKind, CompletionOverlayItem};
 
 use crate::config::{CmpConfig, CmpSourceConfig, expand_path_vars, home_dir};
@@ -49,12 +49,33 @@ pub fn map_lsp_kind(kind: Option<LspCompletionKind>) -> CompletionKind {
     }
 }
 
+/// Converts an LSP UTF-16 column offset on `line_slice` into a char column offset (stopping before `\r`/`\n`).
+pub(crate) fn utf16_col_to_char_col(line_slice: RopeSlice<'_>, utf16_col: usize) -> usize {
+    let mut u16_acc = 0usize;
+    let mut char_off = 0usize;
+    for ch in line_slice.chars() {
+        if ch == '\n' || ch == '\r' || u16_acc >= utf16_col {
+            break;
+        }
+        u16_acc += ch.len_utf16();
+        char_off += 1;
+    }
+    char_off
+}
+
+fn slice_from_char(s: &str, char_idx: usize) -> &str {
+    match s.char_indices().nth(char_idx) {
+        Some((byte_idx, _)) => &s[byte_idx..],
+        None => "",
+    }
+}
+
 /// A single inline completion candidate from a configured `cmp` source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionItem {
     /// Display label shown in the completion menu.
     pub label: String,
-    /// Actual text inserted to replace the `replace_len` characters before the cursor.
+    /// Actual text inserted to replace `[cursor - replace_len .. cursor + replace_after]`.
     pub insert_text: String,
     /// Optional detail (e.g. LSP signature/type) displayed after the suggestion.
     pub detail: String,
@@ -64,6 +85,10 @@ pub struct CompletionItem {
     pub source: &'static str,
     /// Number of characters immediately before the cursor to replace on confirm.
     pub replace_len: usize,
+    /// Number of characters immediately after the cursor to replace on confirm (from LSP `textEdit`).
+    pub replace_after: usize,
+    /// Optional LSP `additionalTextEdits` applied only when confirming the completion.
+    pub additional_text_edits: Vec<LspTextEdit>,
     /// Composite ranking key (higher = better).
     pub score: i64,
 }
@@ -76,10 +101,16 @@ pub struct CmpState {
     pub selected: usize,
     /// Whether `<Down>`/`<Up>` has already inserted the currently selected item into the buffer.
     pub inserted: bool,
-    /// Original typed prefix before any `<Down>`/`<Up>` inline insertion (for match highlight & `<C-e>` abort).
+    /// Original typed prefix before any `<Down>`/`<Up>` inline insertion (for match highlight).
     pub prefix: String,
+    /// Exact characters before the original cursor spanning the widest candidate replacement.
+    pub original_before: String,
+    /// Exact characters after the original cursor spanning the widest candidate replacement.
+    pub original_after: String,
     /// Number of characters currently before the cursor belonging to the active completion slot.
-    pub active_len: usize,
+    pub active_before_len: usize,
+    /// Number of characters currently after the cursor belonging to the active completion slot.
+    pub active_after_len: usize,
     /// Buffer line where this completion popup was anchored.
     pub anchor_line: usize,
     /// Buffer character column where the popup's left edge is pinned (start of the token when opened).
@@ -90,23 +121,64 @@ impl CmpState {
     pub fn new(
         items: Vec<CompletionItem>,
         prefix: String,
+        rope: &Rope,
         cursor_line: usize,
         cursor_col: usize,
     ) -> Self {
-        let active_len = items
+        let first_replace_len = items
             .first()
             .map(|it| it.replace_len)
             .unwrap_or_else(|| prefix.chars().count());
-        let anchor_col = cursor_col.saturating_sub(active_len);
+        let base_before = items
+            .iter()
+            .map(|it| it.replace_len)
+            .max()
+            .unwrap_or(first_replace_len);
+        let base_after = items.iter().map(|it| it.replace_after).max().unwrap_or(0);
+        let line_chars: Vec<char> = if cursor_line < rope.len_lines() {
+            rope.line(cursor_line)
+                .chars()
+                .take_while(|&c| c != '\n' && c != '\r')
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let col = cursor_col.min(line_chars.len());
+        let before_start = col.saturating_sub(base_before);
+        let after_end = (col + base_after).min(line_chars.len());
+        let original_before: String = line_chars[before_start..col].iter().collect();
+        let original_after: String = line_chars[col..after_end].iter().collect();
+        let active_before_len = original_before.chars().count();
+        let active_after_len = original_after.chars().count();
+        let anchor_col = cursor_col.saturating_sub(first_replace_len);
         Self {
             items,
             selected: 0,
             inserted: false,
             prefix,
-            active_len,
+            original_before,
+            original_after,
+            active_before_len,
+            active_after_len,
             anchor_line: cursor_line,
             anchor_col,
         }
+    }
+
+    /// Computes `(before_cursor_text, after_cursor_text)` to substitute for the active slot
+    /// when previewing item `idx`, preserving any prefix/suffix outside that item's edit range.
+    pub fn preview_replacement(&self, idx: usize) -> Option<(String, String)> {
+        let item = self.items.get(idx)?;
+        let base_before = self.original_before.chars().count();
+        let keep_before = base_before.saturating_sub(item.replace_len);
+        let mut before_text: String = self.original_before.chars().take(keep_before).collect();
+        before_text.push_str(&item.insert_text);
+        let after_text: String = self
+            .original_after
+            .chars()
+            .skip(item.replace_after)
+            .collect();
+        Some((before_text, after_text))
     }
 
     pub fn to_overlay_items(&self) -> Vec<CompletionOverlayItem> {
@@ -345,7 +417,7 @@ pub fn collect_completions(cfg: &CmpConfig, ctx: &CompletionContext<'_>) -> Vec<
                 if !ctx.manual && word_len < min_kw && !before_cursor.ends_with(['.', ':', '>']) {
                     continue;
                 }
-                collect_lsp_source(ctx.lsp_items, word_prefix, src_rank)
+                collect_lsp_source(ctx, &before_cursor, word_prefix, src_rank)
             }
             "path" => {
                 let Some((dir_part, file_prefix)) = path_ctx else {
@@ -402,26 +474,72 @@ pub fn collect_completions(cfg: &CmpConfig, ctx: &CompletionContext<'_>) -> Vec<
 }
 
 fn collect_lsp_source(
-    lsp_items: &[LspCompletionItem],
+    ctx: &CompletionContext<'_>,
+    before_cursor: &str,
     word_prefix: &str,
     src_rank: i64,
 ) -> Vec<CompletionItem> {
-    let replace_len = word_prefix.chars().count();
+    let default_replace_len = word_prefix.chars().count();
+    let line_slice = ctx.rope.line(ctx.cursor_line);
     let mut out = Vec::new();
-    for item in lsp_items {
-        let Some(ms) = match_score(word_prefix, &item.label) else {
+    for item in ctx.lsp_items {
+        let (insert_text, replace_len, replace_after, edit_prefix) = if let Some(te) =
+            &item.text_edit
+            && te.start_line == ctx.cursor_line
+            && te.end_line == ctx.cursor_line
+        {
+            let start_char = utf16_col_to_char_col(line_slice, te.start_col);
+            let end_char = utf16_col_to_char_col(line_slice, te.end_col);
+            if start_char <= ctx.cursor_col {
+                (
+                    te.new_text.clone(),
+                    ctx.cursor_col - start_char,
+                    end_char.saturating_sub(ctx.cursor_col),
+                    slice_from_char(before_cursor, start_char),
+                )
+            } else {
+                (te.new_text.clone(), default_replace_len, 0, word_prefix)
+            }
+        } else {
+            (
+                item.insert_text
+                    .clone()
+                    .unwrap_or_else(|| item.label.clone()),
+                default_replace_len,
+                0,
+                word_prefix,
+            )
+        };
+
+        let ms = if word_prefix.is_empty() {
+            Some(10)
+        } else {
+            let filter_target = item.filter_text.as_deref().unwrap_or(&item.label);
+            let stripped = filter_target.strip_prefix('.').unwrap_or(filter_target);
+            let word_ms = match_score(word_prefix, stripped);
+            let edit_ms = if edit_prefix != word_prefix {
+                match_score(edit_prefix, filter_target)
+            } else {
+                None
+            };
+            match (word_ms, edit_ms) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        };
+        let Some(ms) = ms else {
             continue;
         };
+
         out.push(CompletionItem {
             label: item.label.clone(),
-            insert_text: item
-                .insert_text
-                .clone()
-                .unwrap_or_else(|| item.label.clone()),
+            insert_text,
             detail: item.detail.clone(),
             kind: map_lsp_kind(item.kind),
             source: "lsp",
             replace_len,
+            replace_after,
+            additional_text_edits: item.additional_text_edits.clone(),
             score: src_rank + ms,
         });
     }
@@ -452,6 +570,8 @@ fn collect_spell_source(
             kind: CompletionKind::Spell,
             source: "spell",
             replace_len,
+            replace_after: 0,
+            additional_text_edits: Vec::new(),
             score: src_rank + bonus,
         });
     }
@@ -509,6 +629,8 @@ fn collect_path_entries(
             kind: CompletionKind::PathDir,
             source: "path",
             replace_len,
+            replace_after: 0,
+            additional_text_edits: Vec::new(),
             score: src_rank + 1020,
         });
     }
@@ -526,6 +648,8 @@ fn collect_path_entries(
             kind: CompletionKind::PathDir,
             source: "path",
             replace_len,
+            replace_after: 0,
+            additional_text_edits: Vec::new(),
             score: src_rank + 1020,
         });
     }
@@ -586,6 +710,8 @@ fn collect_path_entries(
             },
             source: "path",
             replace_len,
+            replace_after: 0,
+            additional_text_edits: Vec::new(),
             score: src_rank + ms + dir_bonus,
         });
     }
@@ -687,6 +813,8 @@ fn collect_buffer_source(
             kind: CompletionKind::Buffer,
             source: "buffer",
             replace_len,
+            replace_after: 0,
+            additional_text_edits: Vec::new(),
             score: src_rank + ms + prox_bonus,
         });
     }
@@ -717,6 +845,9 @@ mod tests {
             detail: "fn()".to_string(),
             kind: Some(LspCompletionKind::Function),
             insert_text: None,
+            filter_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
         }];
         let ctx = CompletionContext {
             rope: &rope,
@@ -746,6 +877,9 @@ mod tests {
             detail: "fn".to_string(),
             kind: Some(LspCompletionKind::Function),
             insert_text: None,
+            filter_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
         }];
         let ctx_path = CompletionContext {
             rope: &rope_path,
@@ -809,6 +943,9 @@ mod tests {
             detail: "spell".to_string(),
             kind: Some(LspCompletionKind::Text),
             insert_text: None,
+            filter_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
         })
         .collect();
 
@@ -957,5 +1094,146 @@ mod tests {
         assert_eq!(items[0].source, "path");
         assert_eq!(items[0].kind, CompletionKind::PathDir);
         assert_eq!(items[0].replace_len, 2);
+    }
+
+    #[test]
+    fn cmp_lsp_text_edit_handles_ts_optional_chaining_utf16_and_mixed_preview() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("app.ts");
+        let kind = BufferKind::File(file);
+        let cfg = CmpConfig::default();
+
+        // 1. After `user.` (cursor col 5): textEdit replaces `.` (4..5) with `?.name`
+        let rope = Rope::from_str("user.");
+        let lsp = vec![LspCompletionItem {
+            label: "name?".into(),
+            detail: "(property) name?: string".into(),
+            kind: Some(LspCompletionKind::Field),
+            insert_text: Some("?.name".into()),
+            filter_text: Some(".name".into()),
+            text_edit: Some(LspTextEdit {
+                start_line: 0,
+                start_col: 4,
+                end_line: 0,
+                end_col: 5,
+                new_text: "?.name".into(),
+            }),
+            additional_text_edits: Vec::new(),
+        }];
+        let ctx = CompletionContext {
+            rope: &rope,
+            buffer_kind: &kind,
+            workspace_root: dir.path(),
+            cursor_line: 0,
+            cursor_col: 5,
+            has_lsp: true,
+            manual: false,
+            lsp_items: &lsp,
+            spell_items: &[],
+        };
+        let items = collect_completions(&cfg, &ctx);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insert_text, "?.name");
+        assert_eq!(items[0].replace_len, 1);
+        assert_eq!(items[0].replace_after, 0);
+
+        // 2. After `user.na` (cursor col 7) with a buffer word `namespace`:
+        // LSP item replaces `.na` (len 3), buffer item replaces `na` (len 2).
+        // `address?` with `filterText: ".address"` is filtered out.
+        let rope_na = Rope::from_str("const namespace = 1;\nuser.na");
+        let lsp_na = vec![
+            LspCompletionItem {
+                label: "name?".into(),
+                detail: String::new(),
+                kind: Some(LspCompletionKind::Field),
+                insert_text: Some("?.name".into()),
+                filter_text: Some(".name".into()),
+                text_edit: Some(LspTextEdit {
+                    start_line: 1,
+                    start_col: 4,
+                    end_line: 1,
+                    end_col: 5, // server end < cursor_col still replaces up to cursor
+                    new_text: "?.name".into(),
+                }),
+                additional_text_edits: Vec::new(),
+            },
+            LspCompletionItem {
+                label: "address?".into(),
+                detail: String::new(),
+                kind: Some(LspCompletionKind::Field),
+                insert_text: Some("?.address".into()),
+                filter_text: Some(".address".into()),
+                text_edit: Some(LspTextEdit {
+                    start_line: 1,
+                    start_col: 4,
+                    end_line: 1,
+                    end_col: 5,
+                    new_text: "?.address".into(),
+                }),
+                additional_text_edits: Vec::new(),
+            },
+        ];
+        let ctx_na = CompletionContext {
+            rope: &rope_na,
+            buffer_kind: &kind,
+            workspace_root: dir.path(),
+            cursor_line: 1,
+            cursor_col: 7,
+            has_lsp: true,
+            manual: false,
+            lsp_items: &lsp_na,
+            spell_items: &[],
+        };
+        let items_na = collect_completions(&cfg, &ctx_na);
+        assert_eq!(items_na.len(), 2);
+        assert_eq!(items_na[0].label, "name?");
+        assert_eq!(items_na[0].replace_len, 3);
+        assert_eq!(items_na[1].label, "namespace");
+        assert_eq!(items_na[1].replace_len, 2);
+
+        let cmp_state = CmpState::new(items_na, "na".into(), &rope_na, 1, 7);
+        assert_eq!(cmp_state.original_before, ".na");
+        assert_eq!(
+            cmp_state.preview_replacement(0),
+            Some(("?.name".into(), String::new()))
+        );
+        assert_eq!(
+            cmp_state.preview_replacement(1),
+            Some((".namespace".into(), String::new()))
+        );
+
+        // 3. UTF-16 surrogate pair (`😀` = 1 char, 2 UTF-16 code units):
+        // `const s = '😀'; u.` -> `.` is at char col 16, UTF-16 col 17; cursor is at char col 17.
+        let rope_u16 = Rope::from_str("const s = '😀'; u.");
+        let lsp_u16 = vec![LspCompletionItem {
+            label: "opt?".into(),
+            detail: String::new(),
+            kind: Some(LspCompletionKind::Field),
+            insert_text: Some("?.opt".into()),
+            filter_text: Some(".opt".into()),
+            text_edit: Some(LspTextEdit {
+                start_line: 0,
+                start_col: 17,
+                end_line: 0,
+                end_col: 18,
+                new_text: "?.opt".into(),
+            }),
+            additional_text_edits: Vec::new(),
+        }];
+        let ctx_u16 = CompletionContext {
+            rope: &rope_u16,
+            buffer_kind: &kind,
+            workspace_root: dir.path(),
+            cursor_line: 0,
+            cursor_col: 17,
+            has_lsp: true,
+            manual: false,
+            lsp_items: &lsp_u16,
+            spell_items: &[],
+        };
+        let items_u16 = collect_completions(&cfg, &ctx_u16);
+        assert_eq!(items_u16.len(), 1);
+        assert_eq!(items_u16[0].replace_len, 1);
+        assert_eq!(items_u16[0].insert_text, "?.opt");
     }
 }
