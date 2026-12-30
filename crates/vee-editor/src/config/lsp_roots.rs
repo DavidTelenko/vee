@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vee_lsp::normalize_root_dir;
 
+use super::home_dir;
 use super::nvim_lsp_registry::BUILTIN_LSP_ROOTS;
 
-/// Single entry in an LSP server's `root_markers` list, matching Neovim 0.11+ `vim.fs.root`
-/// semantics:
+/// Single entry in a user-configured LSP server's `root_markers` list, matching Neovim 0.11+
+/// `vim.fs.root` semantics:
 /// - `Single("foo")` searches upward for `"foo"`.
 /// - `Group(["a", "b"])` searches upward for the closest ancestor containing *any* marker in the
 ///   group (equal priority within a tier).
@@ -41,75 +42,286 @@ impl RootMarkerEntry {
     }
 }
 
-/// Static counterpart to [`RootMarkerEntry`] used in [`BUILTIN_LSP_ROOTS`].
+/// Content predicate evaluated against a candidate marker file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StaticMarker {
-    S(&'static str),
-    G(&'static [&'static str]),
+pub enum FileContentCheck {
+    /// File text contains ANY of the substrings.
+    ContainsAny(&'static [&'static str]),
+    /// File text contains ALL of the substrings.
+    ContainsAll(&'static [&'static str]),
+    /// File contains a trimmed line equal to `[<section>]` or starting with `[<section>.`.
+    TomlSection(&'static str),
+    /// First non-blank, non-`#`-comment line (with ASCII whitespace stripped) starts with prefix.
+    FirstCodeLinePrefix(&'static str),
 }
 
-impl StaticMarker {
-    pub fn to_owned_entry(self) -> RootMarkerEntry {
+impl FileContentCheck {
+    fn matches_file(self, path: &Path) -> bool {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return false;
+        };
         match self {
-            Self::S(s) => RootMarkerEntry::Single(s.to_string()),
-            Self::G(gs) => RootMarkerEntry::Group(gs.iter().map(|s| (*s).to_string()).collect()),
+            Self::ContainsAny(needles) => needles.iter().any(|n| content.contains(n)),
+            Self::ContainsAll(needles) => needles.iter().all(|n| content.contains(n)),
+            Self::TomlSection(section) => content.lines().any(|line| {
+                let trimmed = line.trim();
+                let Some(rest) = trimmed.strip_prefix('[') else {
+                    return false;
+                };
+                let Some(after) = rest.strip_prefix(section) else {
+                    return false;
+                };
+                after == "]" || after.starts_with('.')
+            }),
+            Self::FirstCodeLinePrefix(prefix) => {
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let compact: String = trimmed
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    return compact.starts_with(prefix);
+                }
+                false
+            }
         }
     }
 }
 
-/// Root-resolution strategy mirroring `nvim-lspconfig`'s static `root_markers` and custom
-/// `root_dir` handlers.
+/// Static declarative marker tier used in [`BUILTIN_LSP_ROOTS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticMarker {
+    /// Exact filename, relative subpath, trailing-`/` dir, or `*`/`?` glob; nearest ancestor wins.
+    S(&'static str),
+    /// Equal-priority group of filenames/subpaths/globs; nearest ancestor matching ANY wins.
+    G(&'static [&'static str]),
+    /// Nearest ancestor containing any of `files` whose content satisfies `check`.
+    FileContent {
+        files: &'static [&'static str],
+        check: FileContentCheck,
+    },
+    /// Equal-priority tier combining filename/glob markers AND content-checked files;
+    /// nearest ancestor matching ANY wins.
+    AnyOf {
+        names: &'static [&'static str],
+        content: &'static [(&'static [&'static str], FileContentCheck)],
+    },
+    /// Outermost ancestor (up to `max_levels`, `None` = unbounded) matching `marker`
+    /// (optionally gated by `content`).
+    Outermost {
+        marker: &'static str,
+        content: Option<FileContentCheck>,
+        max_levels: Option<usize>,
+    },
+    /// Matches when the normalized path contains `segment` (e.g. `"/lean/library"`),
+    /// returning the path prefix up to and including `segment`.
+    PathSegment(&'static str),
+}
+
+impl StaticMarker {
+    fn resolve(&self, abs_file: &Path, start_dir: &Path) -> Option<PathBuf> {
+        match *self {
+            Self::S(m) => {
+                for dir in start_dir.ancestors() {
+                    if marker_exists_in_dir(dir, m) {
+                        return Some(normalize_root_dir(dir));
+                    }
+                }
+                None
+            }
+            Self::G(ms) => {
+                for dir in start_dir.ancestors() {
+                    if ms.iter().any(|m| marker_exists_in_dir(dir, m)) {
+                        return Some(normalize_root_dir(dir));
+                    }
+                }
+                None
+            }
+            Self::FileContent { files, check } => {
+                for dir in start_dir.ancestors() {
+                    if dir_matches_content(dir, files, check) {
+                        return Some(normalize_root_dir(dir));
+                    }
+                }
+                None
+            }
+            Self::AnyOf { names, content } => {
+                for dir in start_dir.ancestors() {
+                    if names.iter().any(|m| marker_exists_in_dir(dir, m))
+                        || content
+                            .iter()
+                            .any(|(files, check)| dir_matches_content(dir, files, *check))
+                    {
+                        return Some(normalize_root_dir(dir));
+                    }
+                }
+                None
+            }
+            Self::Outermost {
+                marker,
+                content,
+                max_levels,
+            } => {
+                let mut found = None;
+                let mut count = 0usize;
+                for dir in start_dir.ancestors() {
+                    let matched = match content {
+                        Some(check) => dir_matches_content(dir, &[marker], check),
+                        None => marker_exists_in_dir(dir, marker),
+                    };
+                    if matched {
+                        found = Some(normalize_root_dir(dir));
+                        count += 1;
+                        if max_levels.is_some_and(|limit| count >= limit) {
+                            break;
+                        }
+                    }
+                }
+                found
+            }
+            Self::PathSegment(segment) => {
+                let normalized = abs_file.to_string_lossy().replace('\\', "/");
+                let idx = normalized.find(segment)?;
+                let prefix = &normalized[..idx + segment.len()];
+                Some(normalize_root_dir(Path::new(prefix)))
+            }
+        }
+    }
+}
+
+/// Optional path-level gate evaluated before marker search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathGate {
+    /// Buffer's parent directory (normalized with `/`) must end with one of these suffixes.
+    ParentSuffix(&'static [&'static str]),
+    /// Either parent directory ends with one of `parent_suffixes`, or full file path ends with
+    /// one of `path_suffixes`.
+    ParentOrPathSuffix {
+        parent_suffixes: &'static [&'static str],
+        path_suffixes: &'static [&'static str],
+    },
+    /// Buffer's normalized full file path must end with one of these suffixes.
+    FileSuffix(&'static [&'static str]),
+}
+
+impl PathGate {
+    fn matches(self, abs_file: &Path, start_dir: &Path) -> bool {
+        let norm_parent = start_dir.to_string_lossy().replace('\\', "/");
+        let norm_file = abs_file.to_string_lossy().replace('\\', "/");
+        match self {
+            Self::ParentSuffix(suffixes) => suffixes.iter().any(|s| norm_parent.ends_with(s)),
+            Self::ParentOrPathSuffix {
+                parent_suffixes,
+                path_suffixes,
+            } => {
+                parent_suffixes.iter().any(|s| norm_parent.ends_with(s))
+                    || path_suffixes.iter().any(|s| norm_file.ends_with(s))
+            }
+            Self::FileSuffix(suffixes) => suffixes.iter().any(|s| norm_file.ends_with(s)),
+        }
+    }
+}
+
+/// Exclusion or relative-precedence check against competing project ecosystems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootExclusion {
+    /// Abort attachment if ANY of these markers exists in any ancestor directory.
+    AnyAncestor(&'static [&'static str]),
+    /// Abort attachment if any `strict` marker is strictly closer than the resolved root
+    /// (or root is `None`), OR any `non_strict` marker is closer-or-equal to the resolved root.
+    CloserThanRoot {
+        strict: &'static [&'static str],
+        non_strict: &'static [&'static str],
+    },
+    /// Attach ONLY if a `strict` marker is strictly closer than all `competitors`,
+    /// OR a `non_strict` marker is closer-or-equal to all `competitors`.
+    RequireCloserThan {
+        strict: &'static [&'static str],
+        non_strict: &'static [&'static str],
+        competitors: &'static [&'static str],
+    },
+}
+
+/// Requires at least one matching config file (or content-checked file) between `start_dir`
+/// and the resolved project root (inclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InRootGate {
+    pub names: &'static [&'static str],
+    pub content: &'static [(&'static [&'static str], FileContentCheck)],
+}
+
+impl InRootGate {
+    fn matches(self, start_dir: &Path, stop_inclusive: &Path) -> bool {
+        for dir in start_dir.ancestors() {
+            if self.names.iter().any(|m| marker_exists_in_dir(dir, m))
+                || self
+                    .content
+                    .iter()
+                    .any(|(files, check)| dir_matches_content(dir, files, *check))
+            {
+                return true;
+            }
+            if dir == stop_inclusive {
+                break;
+            }
+        }
+        false
+    }
+}
+
+/// Optional post-processing applied to a matched root directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RootStrategy {
-    /// Standard Neovim `vim.fs.root(path, root_markers)` tiered upward marker search.
+pub enum RootPostProcess {
     #[default]
-    Markers,
-    /// Rust (`rust_analyzer`, `rust_glancer`): upward `Cargo.toml`, preferring the outermost
-    /// ancestor `Cargo.toml` declaring `[workspace]`, falling back to `rust-project.json`, `.git`.
-    CargoWorkspace,
-    /// Elixir (`expert`, `elixirls`): searches upward for up to 2 `mix.exs` files and prefers the
-    /// outermost one (umbrella root).
-    ElixirUmbrella,
-    /// Node JS/TS (`ts_ls`, `tsc`, `tsgo`, `vtsls`, `stylelint_lsp`):
-    /// lockfile tier -> `.git`, aborting if a Deno project (`deno.lock`/`deno.json(c)`) is closer.
-    NodeNonDeno,
-    /// Deno (`denols`): attaches only when `deno.lock` or `deno.json(c)` is present and closer
-    /// than any Node package manager lockfile.
-    Deno,
-    /// Biome: lockfile tier -> biome config files -> `.git`, gated on a Biome config file (or
-    /// `biome` in `package.json`) within the project root.
-    Biome,
-    /// ESLint: lockfile tier -> `.git` (excluding Deno), gated on an ESLint config file (or
-    /// `eslintConfig` in `package.json`) within the project root.
-    Eslint,
-    /// Oxlint: attaches at nearest `.oxlintrc.json(c)`, `oxlint.config.ts`, `package.json` with
-    /// `oxlint`/`vite-plus`, or `vite.config.ts` with `vite-plus` + `lint:`.
-    Oxlint,
-    /// Oxfmt: attaches at nearest `.oxfmtrc.json(c)`, `oxfmt.config.ts`, `package.json` with
-    /// `oxfmt`/`vite-plus`, or `vite.config.ts` with `vite-plus` + `fmt:`.
-    Oxfmt,
-    /// TailwindCSS: attaches at nearest `tailwind.config.*` / `postcss.config.*` / `package.json`
-    /// with `tailwindcss` / `mix.lock` or `Gemfile.lock` with `tailwind` / `.git`.
-    TailwindCss,
-    /// GitHub / Forgejo / Gitea Actions (`gh_actions_ls`): attaches only when the file's parent
-    /// directory ends with `/.github/workflows`, `/.forgejo/workflows`, or `/.gitea/workflows`.
-    WorkflowDir,
+    None,
+    /// Expand an anchored match upward to an enclosing marker if present (else keep anchor).
+    ExpandToMarker(&'static str),
+    /// Prefer `workspace_root` when the matched root is a descendant of `workspace_root`.
+    PreferWorkspaceIfDescendant,
+}
+
+/// Fallback when no marker matches and `require_root_markers` is `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RootFallback {
+    /// Use `workspace_root` if the buffer is inside it, else the buffer's parent directory.
+    #[default]
+    Workspace,
+    /// Always use the buffer's parent directory.
+    FileDir,
+    /// Use the user's home directory (falling back to `Workspace` if unavailable).
+    HomeDir,
 }
 
 /// Built-in Neovim `nvim-lspconfig` root specification for a single language server.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinLspRootSpec {
     pub name: &'static str,
+    /// Unambiguous standalone executable basenames (from `nvim-lspconfig` and Mason).
     pub bins: &'static [&'static str],
+    /// Optional generic runtime launcher match `(launcher_bins, arg_substring_hint)`
+    /// (e.g. `(&["dart"], "language-server")`, `(&["dotnet"], "FSharpLanguageServer.dll")`).
+    pub launcher: Option<(&'static [&'static str], &'static str)>,
+    /// Filetypes declared in `nvim-lspconfig` (used to disambiguate shared binaries).
+    pub filetypes: &'static [&'static str],
     pub markers: &'static [StaticMarker],
-    pub strategy: RootStrategy,
+    pub path_gate: Option<PathGate>,
+    pub exclusion: Option<RootExclusion>,
+    pub in_root_gate: Option<InRootGate>,
+    pub post_process: RootPostProcess,
+    pub fallback: RootFallback,
     pub workspace_required: bool,
 }
 
-impl BuiltinLspRootSpec {
-    pub fn owned_markers(&self) -> Vec<RootMarkerEntry> {
-        self.markers.iter().map(|m| m.to_owned_entry()).collect()
-    }
+/// Concrete root resolver attached to a [`super::ResolvedLspServer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootResolver {
+    /// Inherit the full built-in `nvim-lspconfig` specification (zero allocation).
+    Builtin(&'static BuiltinLspRootSpec),
+    /// User-configured or default fallback marker list (Neovim `vim.fs.root` tiered search).
+    Custom(Vec<RootMarkerEntry>),
 }
 
 /// Strips Windows executable extensions (`.exe`, `.cmd`, `.bat`, `.ps1`) and lowercases for lookup.
@@ -127,76 +339,98 @@ fn normalize_bin_name(raw: &str) -> String {
     lower
 }
 
-/// Looks up the built-in Neovim `nvim-lspconfig` root specification by server name, executable
-/// basename, or canonical language alias.
+fn normalize_server_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+fn spec_matches_lang(spec: &BuiltinLspRootSpec, lang: &str) -> bool {
+    let norm_lang = vee_core::language::normalize_language_id(lang);
+    spec.filetypes.iter().any(|ft| {
+        ft.eq_ignore_ascii_case(lang) || vee_core::language::normalize_language_id(ft) == norm_lang
+    })
+}
+
+/// Looks up the built-in Neovim `nvim-lspconfig` root specification by:
+/// 1. Explicit `server_name` (exact case-insensitive, then `-`/`_` normalized),
+/// 2. Generic runtime `launcher` binary + `args` hint,
+/// 3. Unambiguous executable basename (disambiguating shared binaries via `lang` / `filetypes`).
+///
+/// Unknown binaries return `None` rather than guessing from language name alone.
 pub fn lookup_builtin_lsp_root(
     server_name: Option<&str>,
     binary_name: &str,
+    args: &[String],
     lang: Option<&str>,
 ) -> Option<&'static BuiltinLspRootSpec> {
     if let Some(name) = server_name {
-        let lower = name.trim().to_ascii_lowercase();
-        if let Some(spec) = BUILTIN_LSP_ROOTS
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(&lower))
-        {
-            return Some(spec);
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            if let Some(spec) = BUILTIN_LSP_ROOTS
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(trimmed))
+            {
+                return Some(spec);
+            }
+            let normalized = normalize_server_key(trimmed);
+            if let Some(spec) = BUILTIN_LSP_ROOTS
+                .iter()
+                .find(|s| normalize_server_key(s.name) == normalized)
+            {
+                return Some(spec);
+            }
         }
     }
 
     let bin = normalize_bin_name(binary_name);
-    if !bin.is_empty()
-        && let Some(spec) = BUILTIN_LSP_ROOTS
-            .iter()
-            .find(|s| s.bins.iter().any(|b| b.eq_ignore_ascii_case(&bin)))
-    {
-        return Some(spec);
+    if bin.is_empty() {
+        return None;
     }
 
-    if let Some(lang) = lang {
-        let alias = match lang.to_ascii_lowercase().as_str() {
-            "rust" => Some("rust_analyzer"),
-            "lua" => Some("lua_ls"),
-            "python" => Some("pyright"),
-            "go" => Some("gopls"),
-            "typescript" | "tsx" | "javascript" | "jsx" => Some("tsc"),
-            "bash" | "sh" => Some("bashls"),
-            "json" | "jsonc" => Some("jsonls"),
-            "yaml" | "yml" => Some("yamlls"),
-            "css" | "scss" | "less" => Some("cssls"),
-            "html" => Some("html"),
-            "toml" => Some("taplo"),
-            "typst" => Some("tinymist"),
-            "svelte" => Some("svelte"),
-            "odin" => Some("ols"),
-            "elixir" => Some("expert"),
-            "c" | "cpp" => Some("clangd"),
-            "zig" => Some("zls"),
-            "c3" => Some("c3_lsp"),
-            "nu" | "nushell" => Some("nushell"),
-            "gleam" => Some("gleam"),
-            _ => None,
-        };
-        if let Some(target) = alias
-            && let Some(spec) = BUILTIN_LSP_ROOTS.iter().find(|s| s.name == target)
-        {
-            return Some(spec);
+    // Launcher + argument hint match (e.g. `dart language-server`, `dotnet FSharpLanguageServer.dll`)
+    if !args.is_empty() {
+        for spec in BUILTIN_LSP_ROOTS {
+            if let Some((launcher_bins, hint)) = spec.launcher
+                && launcher_bins.iter().any(|b| b.eq_ignore_ascii_case(&bin))
+            {
+                let hint_lower = hint.to_ascii_lowercase();
+                if args
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().contains(&hint_lower))
+                {
+                    return Some(spec);
+                }
+            }
         }
     }
 
-    None
+    // Unambiguous executable basename match (disambiguate shared binaries by `lang`)
+    let mut first_match: Option<&'static BuiltinLspRootSpec> = None;
+    for spec in BUILTIN_LSP_ROOTS {
+        if spec.bins.iter().any(|b| b.eq_ignore_ascii_case(&bin)) {
+            if let Some(l) = lang
+                && spec_matches_lang(spec, l)
+            {
+                return Some(spec);
+            }
+            if first_match.is_none() {
+                first_match = Some(spec);
+            }
+        }
+    }
+
+    first_match
 }
 
-/// Resolves the concrete `root_dir` for a buffer file path according to `markers`, `strategy`,
-/// and `require_root_markers`.
+/// Resolves the concrete `root_dir` for a buffer file path according to `resolver` and
+/// `require_root_markers`.
 ///
 /// Returns `None` when the server should *not* attach to this buffer (e.g. `require_root_markers`
-/// is `true` and no marker matched, or a Deno/Node exclusion rule rejected the buffer).
+/// is `true` and no marker matched, a path/in-root config gate did not pass, or an exclusion rule
+/// rejected the buffer).
 pub fn resolve_root_dir(
     file_path: &Path,
     workspace_root: &Path,
-    markers: &[RootMarkerEntry],
-    strategy: RootStrategy,
+    resolver: &RootResolver,
     require_root_markers: bool,
 ) -> Option<PathBuf> {
     let abs_file = if file_path.is_absolute() {
@@ -211,7 +445,7 @@ pub fn resolve_root_dir(
     let start_dir = normalize_root_dir(start_dir);
     let norm_workspace = normalize_root_dir(workspace_root);
 
-    let fallback = || -> PathBuf {
+    let workspace_fallback = || -> PathBuf {
         if start_dir.starts_with(&norm_workspace) {
             norm_workspace.clone()
         } else {
@@ -219,65 +453,117 @@ pub fn resolve_root_dir(
         }
     };
 
-    match strategy {
-        RootStrategy::Markers => {
+    match resolver {
+        RootResolver::Custom(markers) => {
             if let Some(found) = find_root_with_markers(&start_dir, markers) {
                 Some(found)
             } else if require_root_markers {
                 None
             } else {
-                Some(fallback())
+                Some(workspace_fallback())
             }
         }
-        RootStrategy::CargoWorkspace => {
-            if let Some(found) = resolve_cargo_workspace_root(&start_dir) {
-                Some(found)
-            } else if require_root_markers {
-                None
+        RootResolver::Builtin(spec) => {
+            // 1. Optional path gate
+            if let Some(gate) = spec.path_gate
+                && !gate.matches(&abs_file, &start_dir)
+            {
+                return None;
+            }
+
+            // 2. Pre-search exclusion checks
+            if let Some(excl) = spec.exclusion {
+                match excl {
+                    RootExclusion::AnyAncestor(markers) => {
+                        if find_first_any_marker(&start_dir, markers).is_some() {
+                            return None;
+                        }
+                    }
+                    RootExclusion::RequireCloserThan {
+                        strict,
+                        non_strict,
+                        competitors,
+                    } => {
+                        let strict_root = find_first_any_marker(&start_dir, strict);
+                        let non_strict_root = find_first_any_marker(&start_dir, non_strict);
+                        let comp_root = find_first_any_marker(&start_dir, competitors);
+                        let strict_wins = strict_root.as_ref().is_some_and(|s| {
+                            comp_root
+                                .as_ref()
+                                .is_none_or(|c| path_depth(s) > path_depth(c))
+                        });
+                        let non_strict_wins = non_strict_root.as_ref().is_some_and(|ns| {
+                            comp_root
+                                .as_ref()
+                                .is_none_or(|c| path_depth(ns) >= path_depth(c))
+                        });
+                        if !strict_wins && !non_strict_wins {
+                            return None;
+                        }
+                    }
+                    RootExclusion::CloserThanRoot { .. } => {}
+                }
+            }
+
+            // 3. Tiered marker search (or path-gate-only server such as workflow dirs)
+            let found_root = if spec.markers.is_empty() && spec.path_gate.is_some() {
+                Some(start_dir.clone())
             } else {
-                Some(fallback())
+                find_root_with_static_markers(&abs_file, &start_dir, spec.markers)
+            };
+
+            // 4. Post-search exclusion check
+            if let Some(RootExclusion::CloserThanRoot { strict, non_strict }) = spec.exclusion {
+                if let Some(sr) = find_first_any_marker(&start_dir, strict)
+                    && found_root
+                        .as_ref()
+                        .is_none_or(|r| path_depth(&sr) > path_depth(r))
+                {
+                    return None;
+                }
+                if let Some(nsr) = find_first_any_marker(&start_dir, non_strict)
+                    && found_root
+                        .as_ref()
+                        .is_none_or(|r| path_depth(&nsr) >= path_depth(r))
+                {
+                    return None;
+                }
             }
-        }
-        RootStrategy::ElixirUmbrella => {
-            if let Some(found) = find_outermost_marker(&start_dir, "mix.exs", 2) {
-                Some(found)
-            } else if require_root_markers {
-                None
-            } else {
-                Some(fallback())
+
+            // 5. Post-process match or apply fallback / require_root_markers
+            let resolved = match found_root {
+                Some(root) => match spec.post_process {
+                    RootPostProcess::None => root,
+                    RootPostProcess::ExpandToMarker(marker) => {
+                        find_first_any_marker(&root, &[marker]).unwrap_or(root)
+                    }
+                    RootPostProcess::PreferWorkspaceIfDescendant => {
+                        if root.starts_with(&norm_workspace) {
+                            norm_workspace.clone()
+                        } else {
+                            root
+                        }
+                    }
+                },
+                None if require_root_markers && spec.in_root_gate.is_none() => return None,
+                None => match spec.fallback {
+                    RootFallback::Workspace => workspace_fallback(),
+                    RootFallback::FileDir => start_dir.clone(),
+                    RootFallback::HomeDir => home_dir()
+                        .map(|h| normalize_root_dir(&h))
+                        .unwrap_or_else(workspace_fallback),
+                },
+            };
+
+            // 6. Optional in-root config gate (e.g. biome / eslint / stylelint)
+            if let Some(gate) = spec.in_root_gate
+                && require_root_markers
+                && !gate.matches(&start_dir, &resolved)
+            {
+                return None;
             }
-        }
-        RootStrategy::NodeNonDeno => resolve_node_non_deno(&start_dir, markers, &fallback),
-        RootStrategy::Deno => resolve_deno(&start_dir),
-        RootStrategy::Biome => resolve_biome(&start_dir, &fallback, require_root_markers),
-        RootStrategy::Eslint => resolve_eslint(&start_dir, &fallback, require_root_markers),
-        RootStrategy::Oxlint => resolve_ox_tool(
-            &start_dir,
-            &[".oxlintrc.json", ".oxlintrc.jsonc", "oxlint.config.ts"],
-            &["oxlint", "vite-plus"],
-            "lint:",
-            require_root_markers,
-            &fallback,
-        ),
-        RootStrategy::Oxfmt => resolve_ox_tool(
-            &start_dir,
-            &[".oxfmtrc.json", ".oxfmtrc.jsonc", "oxfmt.config.ts"],
-            &["oxfmt", "vite-plus"],
-            "fmt:",
-            require_root_markers,
-            &fallback,
-        ),
-        RootStrategy::TailwindCss => {
-            resolve_tailwindcss(&start_dir, require_root_markers, &fallback)
-        }
-        RootStrategy::WorkflowDir => {
-            if matches_workflow_dir(&start_dir) {
-                Some(start_dir)
-            } else if require_root_markers {
-                None
-            } else {
-                Some(fallback())
-            }
+
+            Some(resolved)
         }
     }
 }
@@ -294,6 +580,19 @@ pub fn find_root_with_markers(start_dir: &Path, markers: &[RootMarkerEntry]) -> 
     None
 }
 
+fn find_root_with_static_markers(
+    abs_file: &Path,
+    start_dir: &Path,
+    markers: &[StaticMarker],
+) -> Option<PathBuf> {
+    for entry in markers {
+        if let Some(found) = entry.resolve(abs_file, start_dir) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn find_first_any_marker(start_dir: &Path, markers: &[&str]) -> Option<PathBuf> {
     for dir in start_dir.ancestors() {
         if markers.iter().any(|m| marker_exists_in_dir(dir, m)) {
@@ -303,78 +602,10 @@ fn find_first_any_marker(start_dir: &Path, markers: &[&str]) -> Option<PathBuf> 
     None
 }
 
-fn find_first_any_marker_until(
-    start_dir: &Path,
-    markers: &[&str],
-    stop_inclusive: &Path,
-) -> Option<PathBuf> {
-    for dir in start_dir.ancestors() {
-        if markers.iter().any(|m| marker_exists_in_dir(dir, m)) {
-            return Some(normalize_root_dir(dir));
-        }
-        if dir == stop_inclusive {
-            break;
-        }
-    }
-    None
-}
-
-fn find_outermost_marker(start_dir: &Path, marker: &str, limit: usize) -> Option<PathBuf> {
-    let mut found = None;
-    let mut count = 0usize;
-    for dir in start_dir.ancestors() {
-        if marker_exists_in_dir(dir, marker) {
-            found = Some(normalize_root_dir(dir));
-            count += 1;
-            if count >= limit {
-                break;
-            }
-        }
-    }
-    found
-}
-
-/// Resolves Rust project roots matching `rust_analyzer.lua`:
-/// walks upward for `Cargo.toml` and prefers the outermost ancestor `Cargo.toml` containing a
-/// `[workspace]` table; otherwise returns the nearest `Cargo.toml`, then `rust-project.json`,
-/// then `.git`.
-fn resolve_cargo_workspace_root(start_dir: &Path) -> Option<PathBuf> {
-    let mut nearest_cargo: Option<PathBuf> = None;
-    let mut workspace_cargo: Option<PathBuf> = None;
-
-    for dir in start_dir.ancestors() {
-        let cargo_toml = dir.join("Cargo.toml");
-        if cargo_toml.is_file() {
-            if nearest_cargo.is_none() {
-                nearest_cargo = Some(normalize_root_dir(dir));
-            }
-            if cargo_toml_has_workspace(&cargo_toml) {
-                workspace_cargo = Some(normalize_root_dir(dir));
-            }
-        }
-    }
-
-    if let Some(ws) = workspace_cargo {
-        return Some(ws);
-    }
-    if let Some(crate_dir) = nearest_cargo {
-        return Some(crate_dir);
-    }
-
-    let fallback_markers = [
-        RootMarkerEntry::single("rust-project.json"),
-        RootMarkerEntry::single(".git"),
-    ];
-    find_root_with_markers(start_dir, &fallback_markers)
-}
-
-fn cargo_toml_has_workspace(path: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    content.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed == "[workspace]" || trimmed.starts_with("[workspace.")
+fn dir_matches_content(dir: &Path, files: &[&str], check: FileContentCheck) -> bool {
+    files.iter().any(|name| {
+        let candidate = dir.join(name);
+        candidate.is_file() && check.matches_file(&candidate)
     })
 }
 
@@ -382,275 +613,27 @@ fn path_depth(p: &Path) -> usize {
     p.components().count()
 }
 
-fn resolve_node_non_deno(
-    start_dir: &Path,
-    markers: &[RootMarkerEntry],
-    fallback: &dyn Fn() -> PathBuf,
-) -> Option<PathBuf> {
-    let deno_root = find_first_any_marker(start_dir, &["deno.json", "deno.jsonc"]);
-    let deno_lock_root = find_first_any_marker(start_dir, &["deno.lock"]);
-    let project_root = find_root_with_markers(start_dir, markers);
-
-    if let Some(ref dl) = deno_lock_root
-        && project_root
-            .as_ref()
-            .is_none_or(|pr| path_depth(dl) > path_depth(pr))
-    {
-        return None;
-    }
-    if let Some(ref dr) = deno_root
-        && project_root
-            .as_ref()
-            .is_none_or(|pr| path_depth(dr) >= path_depth(pr))
-    {
-        return None;
-    }
-
-    Some(project_root.unwrap_or_else(fallback))
-}
-
-fn resolve_deno(start_dir: &Path) -> Option<PathBuf> {
-    let deno_root = find_first_any_marker(start_dir, &["deno.json", "deno.jsonc"]);
-    let deno_lock_root = find_first_any_marker(start_dir, &["deno.lock"]);
-    let node_lock_root = find_first_any_marker(
-        start_dir,
-        &[
-            "package-lock.json",
-            "yarn.lock",
-            "pnpm-lock.yaml",
-            "bun.lockb",
-            "bun.lock",
-        ],
-    );
-
-    let deno_lock_wins = deno_lock_root.as_ref().is_some_and(|dl| {
-        node_lock_root
-            .as_ref()
-            .is_none_or(|nl| path_depth(dl) > path_depth(nl))
-    });
-    let deno_cfg_wins = deno_root.as_ref().is_some_and(|dr| {
-        node_lock_root
-            .as_ref()
-            .is_none_or(|nl| path_depth(dr) >= path_depth(nl))
-    });
-
-    if deno_lock_wins || deno_cfg_wins {
-        let markers = [
-            RootMarkerEntry::group(["deno.lock", "deno.json", "deno.jsonc"]),
-            RootMarkerEntry::single(".git"),
-        ];
-        find_root_with_markers(start_dir, &markers)
-            .or(deno_lock_root)
-            .or(deno_root)
-    } else {
-        None
-    }
-}
-
-fn resolve_biome(
-    start_dir: &Path,
-    fallback: &dyn Fn() -> PathBuf,
-    require_root_markers: bool,
-) -> Option<PathBuf> {
-    const BIOME_CONFIGS: &[&str] = &["biome.json", "biome.jsonc", ".biome.json", ".biome.jsonc"];
-    let root_markers = [
-        RootMarkerEntry::group([
-            "package-lock.json",
-            "yarn.lock",
-            "pnpm-lock.yaml",
-            "bun.lockb",
-            "bun.lock",
-            "deno.lock",
-        ]),
-        RootMarkerEntry::group(BIOME_CONFIGS.iter().copied()),
-        RootMarkerEntry::single(".git"),
-    ];
-    let project_root = find_root_with_markers(start_dir, &root_markers).unwrap_or_else(fallback);
-
-    let has_biome_cfg = find_first_any_marker_until(start_dir, BIOME_CONFIGS, &project_root)
-        .is_some()
-        || find_package_json_with_any_key(start_dir, &["biome"], Some(&project_root)).is_some();
-
-    if has_biome_cfg || !require_root_markers {
-        Some(project_root)
-    } else {
-        None
-    }
-}
-
-fn resolve_eslint(
-    start_dir: &Path,
-    fallback: &dyn Fn() -> PathBuf,
-    require_root_markers: bool,
-) -> Option<PathBuf> {
-    if find_first_any_marker(start_dir, &["deno.json", "deno.jsonc", "deno.lock"]).is_some() {
-        return None;
-    }
-
-    const ESLINT_CONFIGS: &[&str] = &[
-        ".eslintrc",
-        ".eslintrc.js",
-        ".eslintrc.cjs",
-        ".eslintrc.yaml",
-        ".eslintrc.yml",
-        ".eslintrc.json",
-        "eslint.config.js",
-        "eslint.config.mjs",
-        "eslint.config.cjs",
-        "eslint.config.ts",
-        "eslint.config.mts",
-        "eslint.config.cts",
-    ];
-    let root_markers = [
-        RootMarkerEntry::group([
-            "package-lock.json",
-            "yarn.lock",
-            "pnpm-lock.yaml",
-            "bun.lockb",
-            "bun.lock",
-        ]),
-        RootMarkerEntry::single(".git"),
-    ];
-    let project_root = find_root_with_markers(start_dir, &root_markers).unwrap_or_else(fallback);
-
-    let has_eslint_cfg = find_first_any_marker_until(start_dir, ESLINT_CONFIGS, &project_root)
-        .is_some()
-        || find_package_json_with_any_key(start_dir, &["eslintConfig"], Some(&project_root))
-            .is_some();
-
-    if has_eslint_cfg || !require_root_markers {
-        Some(project_root)
-    } else {
-        None
-    }
-}
-
-fn resolve_ox_tool(
-    start_dir: &Path,
-    config_files: &[&str],
-    pkg_keys: &[&str],
-    vite_field: &str,
-    require_root_markers: bool,
-    fallback: &dyn Fn() -> PathBuf,
-) -> Option<PathBuf> {
-    for dir in start_dir.ancestors() {
-        if config_files.iter().any(|m| marker_exists_in_dir(dir, m)) {
-            return Some(normalize_root_dir(dir));
-        }
-        let pkg = dir.join("package.json");
-        if pkg.is_file() && file_contains_any(&pkg, pkg_keys) {
-            return Some(normalize_root_dir(dir));
-        }
-        let vite = dir.join("vite.config.ts");
-        if vite.is_file() && file_contains_all(&vite, &["vite-plus", vite_field]) {
-            return Some(normalize_root_dir(dir));
-        }
-    }
-    if require_root_markers {
-        None
-    } else {
-        Some(fallback())
-    }
-}
-
-fn resolve_tailwindcss(
-    start_dir: &Path,
-    require_root_markers: bool,
-    fallback: &dyn Fn() -> PathBuf,
-) -> Option<PathBuf> {
-    const TW_FILES: &[&str] = &[
-        "tailwind.config.js",
-        "tailwind.config.cjs",
-        "tailwind.config.mjs",
-        "tailwind.config.ts",
-        "postcss.config.js",
-        "postcss.config.cjs",
-        "postcss.config.mjs",
-        "postcss.config.ts",
-        "theme/static_src/tailwind.config.js",
-        "theme/static_src/tailwind.config.cjs",
-        "theme/static_src/tailwind.config.mjs",
-        "theme/static_src/tailwind.config.ts",
-        "theme/static_src/postcss.config.js",
-    ];
-    for dir in start_dir.ancestors() {
-        if TW_FILES.iter().any(|m| marker_exists_in_dir(dir, m)) {
-            return Some(normalize_root_dir(dir));
-        }
-        let pkg = dir.join("package.json");
-        if pkg.is_file() && file_contains_any(&pkg, &["tailwindcss"]) {
-            return Some(normalize_root_dir(dir));
-        }
-        for lock in ["mix.lock", "Gemfile.lock"] {
-            let lp = dir.join(lock);
-            if lp.is_file() && file_contains_any(&lp, &["tailwind"]) {
-                return Some(normalize_root_dir(dir));
-            }
-        }
-    }
-    // Fallback for Tailwind v4 (where tailwind.config.* is optional) when `.git` exists
-    if let Some(git_root) = find_first_any_marker(start_dir, &[".git"]) {
-        return Some(git_root);
-    }
-    if require_root_markers {
-        None
-    } else {
-        Some(fallback())
-    }
-}
-
-fn find_package_json_with_any_key(
-    start_dir: &Path,
-    keys: &[&str],
-    stop_inclusive: Option<&Path>,
-) -> Option<PathBuf> {
-    for dir in start_dir.ancestors() {
-        let pkg = dir.join("package.json");
-        if pkg.is_file() && file_contains_any(&pkg, keys) {
-            return Some(normalize_root_dir(dir));
-        }
-        if stop_inclusive.is_some_and(|stop| dir == stop) {
-            break;
-        }
-    }
-    None
-}
-
-fn file_contains_any(path: &Path, needles: &[&str]) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    needles.iter().any(|n| content.contains(n))
-}
-
-fn file_contains_all(path: &Path, needles: &[&str]) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    needles.iter().all(|n| content.contains(n))
-}
-
-fn matches_workflow_dir(dir: &Path) -> bool {
-    let normalized = dir.to_string_lossy().replace('\\', "/");
-    normalized.ends_with("/.github/workflows")
-        || normalized.ends_with("/.forgejo/workflows")
-        || normalized.ends_with("/.gitea/workflows")
-}
-
-/// Checks whether a marker (exact filename, relative subpath, or simple `*`/`?` glob pattern)
-/// exists inside `dir`.
+/// Checks whether a marker (exact filename, relative subpath, trailing-`/` directory,
+/// or `*`/`?` glob pattern) exists inside `dir`.
 pub fn marker_exists_in_dir(dir: &Path, marker: &str) -> bool {
     let trimmed = marker.trim();
     if trimmed.is_empty() {
         return false;
     }
+    if let Some(dir_only) = trimmed.strip_suffix('/') {
+        return !dir_only.is_empty() && dir.join(dir_only).is_dir();
+    }
     if trimmed.contains('*') || trimmed.contains('?') {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let (search_dir, pattern) = match trimmed.rsplit_once('/') {
+            Some((sub, pat)) => (dir.join(sub), pat),
+            None => (dir.to_path_buf(), trimmed),
+        };
+        let Ok(entries) = std::fs::read_dir(&search_dir) else {
             return false;
         };
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
-                && glob_match(trimmed, name)
+                && glob_match(pattern, name)
             {
                 return true;
             }
@@ -662,7 +645,7 @@ pub fn marker_exists_in_dir(dir: &Path, marker: &str) -> bool {
 }
 
 /// Minimal `*` / `?` wildcard matcher for LSP root-marker globs (e.g. `*.sln`, `*.csproj`,
-/// `*.odin`, `.graphqlrc*`).
+/// `*.*proj`, `.graphqlrc*`).
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -696,129 +679,285 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::EditorConfig;
+    use std::collections::HashSet;
     use tempfile::tempdir;
 
+    fn resolve_builtin(
+        spec: &'static BuiltinLspRootSpec,
+        file_path: &Path,
+        workspace_root: &Path,
+    ) -> Option<PathBuf> {
+        resolve_root_dir(
+            file_path,
+            workspace_root,
+            &RootResolver::Builtin(spec),
+            spec.workspace_required,
+        )
+    }
+
     #[test]
-    fn builtin_registry_matches_neovim_for_all_default_and_common_servers() {
-        let expected_bins = [
-            ("rust-analyzer", RootStrategy::CargoWorkspace, false),
-            ("lua-language-server", RootStrategy::Markers, false),
-            ("pyright-langserver", RootStrategy::Markers, false),
-            ("gopls", RootStrategy::Markers, false),
-            ("tsc", RootStrategy::NodeNonDeno, false),
-            ("tsgo", RootStrategy::NodeNonDeno, false),
-            (
-                "typescript-language-server",
-                RootStrategy::NodeNonDeno,
-                false,
-            ),
-            ("vtsls", RootStrategy::NodeNonDeno, false),
-            ("bash-language-server", RootStrategy::Markers, false),
-            ("vscode-json-language-server", RootStrategy::Markers, false),
-            ("yaml-language-server", RootStrategy::Markers, false),
-            ("vscode-css-language-server", RootStrategy::Markers, false),
-            ("vscode-html-language-server", RootStrategy::Markers, false),
-            ("emmet-language-server", RootStrategy::Markers, false),
-            ("taplo", RootStrategy::Markers, false),
-            ("tinymist", RootStrategy::Markers, false),
-            ("svelteserver", RootStrategy::Markers, false),
-            ("ols", RootStrategy::Markers, false),
-            ("expert", RootStrategy::ElixirUmbrella, false),
-            ("clangd", RootStrategy::Markers, false),
-            ("zls", RootStrategy::Markers, false),
-            ("c3-lsp", RootStrategy::Markers, false),
-            ("c3lsp", RootStrategy::Markers, false),
-            ("nu", RootStrategy::Markers, false),
-            ("gleam", RootStrategy::Markers, false),
-            ("biome", RootStrategy::Biome, true),
-            ("vscode-eslint-language-server", RootStrategy::Eslint, true),
-            (
-                "tailwindcss-language-server",
-                RootStrategy::TailwindCss,
-                true,
-            ),
-            ("oxlint", RootStrategy::Oxlint, true),
-            ("oxfmt", RootStrategy::Oxfmt, true),
-            ("deno", RootStrategy::Deno, true),
-            (
-                "gh-actions-language-server",
-                RootStrategy::WorkflowDir,
-                true,
-            ),
-        ];
-        for (bin, strategy, ws_req) in expected_bins {
-            let spec = lookup_builtin_lsp_root(None, bin, None)
-                .unwrap_or_else(|| panic!("missing builtin nvim-lspconfig entry for `{bin}`"));
-            assert_eq!(spec.strategy, strategy, "strategy mismatch for `{bin}`");
-            assert_eq!(
-                spec.workspace_required, ws_req,
-                "workspace_required mismatch for `{bin}`"
+    fn registry_invariants_hold_for_all_nvim_lspconfig_servers() {
+        assert!(
+            BUILTIN_LSP_ROOTS.len() >= 428,
+            "expected all nvim-lspconfig servers, got {}",
+            BUILTIN_LSP_ROOTS.len()
+        );
+
+        let mut seen_names = HashSet::new();
+        for spec in BUILTIN_LSP_ROOTS {
+            assert!(!spec.name.is_empty());
+            assert!(
+                seen_names.insert(spec.name),
+                "duplicate server name `{}`",
+                spec.name
             );
+
+            // Lookup by exact name and `-`/`_` normalized name
+            assert_eq!(
+                lookup_builtin_lsp_root(Some(spec.name), "", &[], None),
+                Some(spec),
+                "name lookup failed for `{}`",
+                spec.name
+            );
+            let dashed = spec.name.replace('_', "-");
+            assert!(
+                lookup_builtin_lsp_root(Some(&dashed), "", &[], None).is_some(),
+                "normalized name lookup failed for `{}`",
+                spec.name
+            );
+
+            // No duplicate binaries within a single server spec
+            let mut local_bins = HashSet::new();
+            for &bin in spec.bins {
+                assert!(
+                    local_bins.insert(bin.to_ascii_lowercase()),
+                    "duplicate bin `{bin}` in `{}`",
+                    spec.name
+                );
+                let lang = spec.filetypes.first().copied();
+                let found = lookup_builtin_lsp_root(None, bin, &[], lang)
+                    .unwrap_or_else(|| panic!("bin lookup failed for `{bin}` (`{}`)", spec.name));
+                assert_eq!(
+                    (
+                        found.markers,
+                        found.path_gate,
+                        found.exclusion,
+                        found.in_root_gate,
+                        found.post_process,
+                        found.fallback,
+                        found.workspace_required,
+                    ),
+                    (
+                        spec.markers,
+                        spec.path_gate,
+                        spec.exclusion,
+                        spec.in_root_gate,
+                        spec.post_process,
+                        spec.fallback,
+                        spec.workspace_required,
+                    ),
+                    "bin `{bin}` resolved to incompatible spec `{}` instead of `{}`",
+                    found.name,
+                    spec.name
+                );
+            }
+
+            // Launcher + arg hint lookup succeeds with hint and does not falsely match without args
+            if let Some((launcher_bins, hint)) = spec.launcher {
+                let args = vec![format!("--flag={hint}")];
+                for &lb in launcher_bins {
+                    let found =
+                        lookup_builtin_lsp_root(None, lb, &args, None).unwrap_or_else(|| {
+                            panic!(
+                                "launcher lookup failed for `{lb}` + `{hint}` (`{}`)",
+                                spec.name
+                            )
+                        });
+                    assert_eq!(found.name, spec.name);
+                    assert_ne!(
+                        lookup_builtin_lsp_root(None, lb, &[], None).map(|s| s.name),
+                        Some(spec.name),
+                        "generic launcher `{lb}` must not match `{}` without arg hint",
+                        spec.name
+                    );
+                }
+            }
         }
-        // Windows .exe/.cmd normalization
+    }
+
+    #[test]
+    fn lookup_handles_windows_extensions_mason_bins_launchers_disambiguation_and_unknowns() {
+        // Windows .exe / .cmd normalization
         assert_eq!(
-            lookup_builtin_lsp_root(None, "lua-language-server.exe", None)
+            lookup_builtin_lsp_root(None, "lua-language-server.exe", &[], None)
                 .unwrap()
                 .name,
             "lua_ls"
         );
         assert_eq!(
-            lookup_builtin_lsp_root(None, "vscode-html-language-server.cmd", None)
+            lookup_builtin_lsp_root(None, "vscode-html-language-server.cmd", &[], None)
                 .unwrap()
                 .name,
             "html"
         );
+
+        // Mason standalone wrapper binaries
+        assert_eq!(
+            lookup_builtin_lsp_root(None, "bicep-lsp", &[], None)
+                .unwrap()
+                .name,
+            "bicep"
+        );
+        assert_eq!(
+            lookup_builtin_lsp_root(None, "julia-lsp", &[], None)
+                .unwrap()
+                .name,
+            "julials"
+        );
+        assert_eq!(
+            lookup_builtin_lsp_root(None, "actions-languageserver", &[], None)
+                .unwrap()
+                .name,
+            "gh_actions_ls"
+        );
+
+        // Runtime launcher + args matching
+        assert_eq!(
+            lookup_builtin_lsp_root(
+                None,
+                "dart",
+                &["language-server".into(), "--protocol=lsp".into()],
+                None
+            )
+            .unwrap()
+            .name,
+            "dartls"
+        );
+        assert_eq!(
+            lookup_builtin_lsp_root(None, "dotnet", &["FSharpLanguageServer.dll".into()], None)
+                .unwrap()
+                .name,
+            "fsharp_language_server"
+        );
+        assert_eq!(
+            lookup_builtin_lsp_root(
+                None,
+                "racket",
+                &["--lib".into(), "racket-langserver".into()],
+                None
+            )
+            .unwrap()
+            .name,
+            "racket_langserver"
+        );
+
+        // Shared binary disambiguated by filetype
+        assert_eq!(
+            lookup_builtin_lsp_root(None, "ziggy", &[], Some("ziggy"))
+                .unwrap()
+                .name,
+            "ziggy"
+        );
+        assert_eq!(
+            lookup_builtin_lsp_root(None, "ziggy", &[], Some("ziggy_schema"))
+                .unwrap()
+                .name,
+            "ziggy_schema"
+        );
+
+        // Unknown binary must NOT inherit a language-specific builtin server
+        for lang in ["rust", "python", "lua", "typescript", "elixir", "odin"] {
+            assert_eq!(
+                lookup_builtin_lsp_root(None, "my-custom-lsp", &[], Some(lang)),
+                None,
+                "unknown binary should not guess builtin from lang `{lang}`"
+            );
+        }
     }
 
     #[test]
-    fn tiered_lua_ls_markers_prefer_luarc_over_deeper_stylua_and_parent_git() {
+    fn root_pattern_servers_follow_strict_sequential_priority() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // ols: `util.root_pattern('ols.json', '.git', '*.odin')`
+        // Top-level `ols.json` or `.git` must beat a closer `*.odin` in a subdirectory.
+        let odin_repo = root.join("odin_proj");
+        let odin_sub = odin_repo.join("src/pkg");
+        std::fs::create_dir_all(&odin_sub).unwrap();
+        std::fs::create_dir(odin_repo.join(".git")).unwrap();
+        std::fs::write(odin_sub.join("other.odin"), "").unwrap();
+        let odin_file = odin_sub.join("main.odin");
+        std::fs::write(&odin_file, "").unwrap();
+
+        let ols = lookup_builtin_lsp_root(Some("ols"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(ols, &odin_file, root),
+            Some(normalize_root_dir(&odin_repo))
+        );
+
+        // fsautocomplete: `*.sln` at repo root beats deeper `*.fsproj`
+        let fs_repo = root.join("fs_proj");
+        let fs_sub = fs_repo.join("src/App");
+        std::fs::create_dir_all(&fs_sub).unwrap();
+        std::fs::write(fs_repo.join("Solution.sln"), "").unwrap();
+        std::fs::write(fs_sub.join("App.fsproj"), "").unwrap();
+        let fs_file = fs_sub.join("Program.fs");
+        std::fs::write(&fs_file, "").unwrap();
+
+        let fsac = lookup_builtin_lsp_root(Some("fsautocomplete"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(fsac, &fs_file, root),
+            Some(normalize_root_dir(&fs_repo))
+        );
+    }
+
+    #[test]
+    fn tiered_markers_prefer_higher_priority_tier_over_closer_lower_tier() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join(".git")).unwrap();
 
-        let nvim_dir = root.join("configs/nvim");
-        let nvim_sub = nvim_dir.join("lua/plugins");
-        std::fs::create_dir_all(&nvim_sub).unwrap();
-        std::fs::write(nvim_dir.join(".luarc.json"), "{}").unwrap();
+        let proj_a = root.join("pkg_a");
+        let proj_a_sub = proj_a.join("src/nested");
+        std::fs::create_dir_all(&proj_a_sub).unwrap();
+        std::fs::write(proj_a.join(".luarc.json"), "{}").unwrap();
         // Deeper tier-2 marker must NOT shadow tier-1 `.luarc.json`
-        std::fs::write(nvim_sub.join(".stylua.toml"), "").unwrap();
-        let nvim_file = nvim_sub.join("lsp.lua");
-        std::fs::write(&nvim_file, "").unwrap();
+        std::fs::write(proj_a_sub.join(".stylua.toml"), "").unwrap();
+        let file_a = proj_a_sub.join("init.lua");
+        std::fs::write(&file_a, "").unwrap();
 
-        let wez_dir = root.join("configs/wezterm");
-        std::fs::create_dir_all(&wez_dir).unwrap();
-        std::fs::write(wez_dir.join(".luarc.json"), "{}").unwrap();
-        let wez_file = wez_dir.join("wezterm.lua");
-        std::fs::write(&wez_file, "").unwrap();
+        let proj_b = root.join("pkg_b");
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::write(proj_b.join(".luarc.json"), "{}").unwrap();
+        let file_b = proj_b.join("app.lua");
+        std::fs::write(&file_b, "").unwrap();
 
-        let plain_dir = root.join("misc");
-        std::fs::create_dir_all(&plain_dir).unwrap();
-        let plain_file = plain_dir.join("script.lua");
-        std::fs::write(&plain_file, "").unwrap();
+        let plain = root.join("misc/script.lua");
+        std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        std::fs::write(&plain, "").unwrap();
 
-        let spec = lookup_builtin_lsp_root(None, "lua-language-server", Some("lua")).unwrap();
-        let markers = spec.owned_markers();
-
+        let lua_ls = lookup_builtin_lsp_root(Some("lua_ls"), "", &[], None).unwrap();
         assert_eq!(
-            resolve_root_dir(&nvim_file, root, &markers, spec.strategy, false),
-            Some(normalize_root_dir(&nvim_dir))
+            resolve_builtin(lua_ls, &file_a, root),
+            Some(normalize_root_dir(&proj_a))
         );
         assert_eq!(
-            resolve_root_dir(&wez_file, root, &markers, spec.strategy, false),
-            Some(normalize_root_dir(&wez_dir))
+            resolve_builtin(lua_ls, &file_b, root),
+            Some(normalize_root_dir(&proj_b))
         );
         assert_eq!(
-            resolve_root_dir(&plain_file, root, &markers, spec.strategy, false),
+            resolve_builtin(lua_ls, &plain, root),
             Some(normalize_root_dir(root))
         );
     }
 
     #[test]
-    fn cargo_workspace_prefers_outermost_workspace_toml_and_standalone_uses_crate() {
+    fn outermost_markers_cover_cargo_workspace_elixir_umbrella_and_dbt() {
         let dir = tempdir().unwrap();
         let root = dir.path();
 
-        // Workspace repo with nested member crate
+        // 1. Cargo workspace vs standalone crate
         let ws = root.join("ws");
         let member_src = ws.join("crates/app/src");
         std::fs::create_dir_all(&member_src).unwrap();
@@ -835,52 +974,135 @@ mod tests {
         let member_rs = member_src.join("main.rs");
         std::fs::write(&member_rs, "fn main() {}\n").unwrap();
 
-        // Standalone sibling crate
         let solo = root.join("solo");
         std::fs::create_dir_all(solo.join("src")).unwrap();
         std::fs::write(solo.join("Cargo.toml"), "[package]\nname = \"solo\"\n").unwrap();
         let solo_rs = solo.join("src/lib.rs");
         std::fs::write(&solo_rs, "").unwrap();
 
-        let spec = lookup_builtin_lsp_root(None, "rust-analyzer", Some("rust")).unwrap();
-        let markers = spec.owned_markers();
+        let ra = lookup_builtin_lsp_root(Some("rust_analyzer"), "", &[], None).unwrap();
         assert_eq!(
-            resolve_root_dir(&member_rs, root, &markers, spec.strategy, false),
+            resolve_builtin(ra, &member_rs, root),
             Some(normalize_root_dir(&ws))
         );
         assert_eq!(
-            resolve_root_dir(&solo_rs, root, &markers, spec.strategy, false),
+            resolve_builtin(ra, &solo_rs, root),
             Some(normalize_root_dir(&solo))
+        );
+
+        // 2. Elixir umbrella (up to 2 mix.exs levels)
+        let umb = root.join("umb");
+        let umb_lib = umb.join("apps/web/lib");
+        std::fs::create_dir_all(&umb_lib).unwrap();
+        std::fs::write(umb.join("mix.exs"), "").unwrap();
+        std::fs::write(umb.join("apps/web/mix.exs"), "").unwrap();
+        let ex_file = umb_lib.join("web.ex");
+        std::fs::write(&ex_file, "").unwrap();
+
+        let elixir = lookup_builtin_lsp_root(Some("elixirls"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(elixir, &ex_file, root),
+            Some(normalize_root_dir(&umb))
+        );
+
+        // 3. dbt (unbounded outermost `dbt_project.yml`, required)
+        let dbt_top = root.join("analytics");
+        let dbt_mid = dbt_top.join("sub");
+        let dbt_leaf = dbt_mid.join("models/marts");
+        std::fs::create_dir_all(&dbt_leaf).unwrap();
+        std::fs::write(dbt_top.join("dbt_project.yml"), "name: top\n").unwrap();
+        std::fs::write(dbt_mid.join("dbt_project.yml"), "name: mid\n").unwrap();
+        std::fs::write(dbt_leaf.join("dbt_project.yml"), "name: leaf\n").unwrap();
+        let dbt_sql = dbt_leaf.join("orders.sql");
+        std::fs::write(&dbt_sql, "select 1").unwrap();
+
+        let dbt = lookup_builtin_lsp_root(Some("dbt"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(dbt, &dbt_sql, root),
+            Some(normalize_root_dir(&dbt_top))
+        );
+        let non_dbt = root.join("plain.sql");
+        std::fs::write(&non_dbt, "select 1").unwrap();
+        assert_eq!(resolve_builtin(dbt, &non_dbt, root), None);
+    }
+
+    #[test]
+    fn content_predicate_meson_and_ox_and_tailwind_rules() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. mesonlsp / vala_ls / muon: only `meson.build` starting with `project(`
+        let meson_root = root.join("meson_app");
+        let meson_sub = meson_root.join("src");
+        std::fs::create_dir_all(&meson_sub).unwrap();
+        std::fs::write(
+            meson_root.join("meson.build"),
+            "# license header\n\n  project('demo', 'vala')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            meson_sub.join("meson.build"),
+            "# subdir\nexecutable('demo', 'main.vala')\n",
+        )
+        .unwrap();
+        let vala_file = meson_sub.join("main.vala");
+        std::fs::write(&vala_file, "").unwrap();
+
+        for server in ["mesonlsp", "vala_ls", "muon"] {
+            let spec = lookup_builtin_lsp_root(Some(server), "", &[], None).unwrap();
+            assert_eq!(
+                resolve_builtin(spec, &vala_file, root),
+                Some(normalize_root_dir(&meson_root)),
+                "{server} should skip subproject meson.build without project("
+            );
+        }
+
+        // 2. oxlint / oxfmt via vite.config.ts (ContainsAll) and package.json5 (ContainsAny)
+        let vp_app = root.join("vp_app");
+        std::fs::create_dir_all(vp_app.join("src")).unwrap();
+        std::fs::write(
+            vp_app.join("vite.config.ts"),
+            "import { defineConfig } from 'vite-plus';\nexport default defineConfig({ lint: {}, fmt: {} });\n",
+        )
+        .unwrap();
+        let vp_ts = vp_app.join("src/index.ts");
+        std::fs::write(&vp_ts, "").unwrap();
+
+        let oxlint = lookup_builtin_lsp_root(Some("oxlint"), "", &[], None).unwrap();
+        let oxfmt = lookup_builtin_lsp_root(Some("oxfmt"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(oxlint, &vp_ts, root),
+            Some(normalize_root_dir(&vp_app))
+        );
+        assert_eq!(
+            resolve_builtin(oxfmt, &vp_ts, root),
+            Some(normalize_root_dir(&vp_app))
+        );
+
+        // 3. tailwindcss via package.json5
+        let tw_app = root.join("tw_app");
+        std::fs::create_dir_all(tw_app.join("src")).unwrap();
+        std::fs::write(
+            tw_app.join("package.json5"),
+            "{ dependencies: { tailwindcss: '^4' } }",
+        )
+        .unwrap();
+        let tw_css = tw_app.join("src/app.css");
+        std::fs::write(&tw_css, "").unwrap();
+
+        let tw = lookup_builtin_lsp_root(Some("tailwindcss"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(tw, &tw_css, root),
+            Some(normalize_root_dir(&tw_app))
         );
     }
 
     #[test]
-    fn elixir_umbrella_node_deno_biome_eslint_workflow_and_glob_strategies() {
+    fn exclusions_and_in_root_gates_cover_node_deno_biome_eslint_stylelint() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join(".git")).unwrap();
 
-        // 1. Elixir umbrella (2 mix.exs levels)
-        let umbrella = root.join("umb");
-        let child_lib = umbrella.join("apps/web/lib");
-        std::fs::create_dir_all(&child_lib).unwrap();
-        std::fs::write(umbrella.join("mix.exs"), "").unwrap();
-        std::fs::write(umbrella.join("apps/web/mix.exs"), "").unwrap();
-        let ex_file = child_lib.join("web.ex");
-        std::fs::write(&ex_file, "").unwrap();
-        let expert = lookup_builtin_lsp_root(None, "expert", Some("elixir")).unwrap();
-        assert_eq!(
-            resolve_root_dir(
-                &ex_file,
-                root,
-                &expert.owned_markers(),
-                expert.strategy,
-                false
-            ),
-            Some(normalize_root_dir(&umbrella))
-        );
-
-        // 2. Node subdir vs Deno subdir
         let node_app = root.join("apps/node_app");
         std::fs::create_dir_all(node_app.join("src")).unwrap();
         std::fs::write(node_app.join("package-lock.json"), "{}").unwrap();
@@ -893,75 +1115,182 @@ mod tests {
         let deno_ts = deno_app.join("main.ts");
         std::fs::write(&deno_ts, "").unwrap();
 
-        let tsc = lookup_builtin_lsp_root(None, "tsc", Some("typescript")).unwrap();
-        let deno = lookup_builtin_lsp_root(None, "deno", None).unwrap();
+        let ts_ls = lookup_builtin_lsp_root(Some("ts_ls"), "", &[], None).unwrap();
+        let deno = lookup_builtin_lsp_root(Some("denols"), "", &[], None).unwrap();
         assert_eq!(
-            resolve_root_dir(&node_ts, root, &tsc.owned_markers(), tsc.strategy, false),
+            resolve_builtin(ts_ls, &node_ts, root),
             Some(normalize_root_dir(&node_app))
         );
+        assert_eq!(resolve_builtin(deno, &node_ts, root), None);
+        assert_eq!(resolve_builtin(ts_ls, &deno_ts, root), None);
         assert_eq!(
-            resolve_root_dir(&node_ts, root, &deno.owned_markers(), deno.strategy, true),
-            None
-        );
-        assert_eq!(
-            resolve_root_dir(&deno_ts, root, &tsc.owned_markers(), tsc.strategy, false),
-            None
-        );
-        assert_eq!(
-            resolve_root_dir(&deno_ts, root, &deno.owned_markers(), deno.strategy, true),
+            resolve_builtin(deno, &deno_ts, root),
             Some(normalize_root_dir(&deno_app))
         );
 
-        // 3. Biome requires config file / package.json entry
-        let biome = lookup_builtin_lsp_root(None, "biome", None).unwrap();
+        // Biome checks `biomejs` in package.json / package.json5 or biome config files
+        let biome = lookup_builtin_lsp_root(Some("biome"), "", &[], None).unwrap();
+        assert_eq!(resolve_builtin(biome, &node_ts, root), None);
+        std::fs::write(
+            node_app.join("package.json5"),
+            "{ devDependencies: { '@biomejs/biome': '1.9' } }",
+        )
+        .unwrap();
         assert_eq!(
-            resolve_root_dir(&node_ts, root, &biome.owned_markers(), biome.strategy, true),
-            None
-        );
-        std::fs::write(node_app.join("biome.json"), "{}").unwrap();
-        assert_eq!(
-            resolve_root_dir(&node_ts, root, &biome.owned_markers(), biome.strategy, true),
+            resolve_builtin(biome, &node_ts, root),
             Some(normalize_root_dir(&node_app))
         );
 
-        // 4. GitHub Actions workflow dir gating
-        let gha = lookup_builtin_lsp_root(None, "gh-actions-language-server", None).unwrap();
-        let wf_dir = root.join(".github/workflows");
-        std::fs::create_dir_all(&wf_dir).unwrap();
-        let ci_yml = wf_dir.join("ci.yml");
-        std::fs::write(&ci_yml, "").unwrap();
-        let plain_yml = root.join("config.yml");
-        std::fs::write(&plain_yml, "").unwrap();
+        // Stylelint requires stylelint config (or stylelintConfig in package.json) and excludes Deno
+        let stylelint = lookup_builtin_lsp_root(Some("stylelint_lsp"), "", &[], None).unwrap();
+        assert_eq!(resolve_builtin(stylelint, &node_ts, root), None);
+        std::fs::write(node_app.join(".stylelintrc.json"), "{}").unwrap();
         assert_eq!(
-            resolve_root_dir(&ci_yml, root, &gha.owned_markers(), gha.strategy, true),
-            Some(normalize_root_dir(&wf_dir))
+            resolve_builtin(stylelint, &node_ts, root),
+            Some(normalize_root_dir(&node_app))
         );
-        assert_eq!(
-            resolve_root_dir(&plain_yml, root, &gha.owned_markers(), gha.strategy, true),
-            None
-        );
+        assert_eq!(resolve_builtin(stylelint, &deno_ts, root), None);
 
-        // 5. Glob marker (*.csproj / *.sln)
-        let cs_dir = root.join("dotnet_app");
-        std::fs::create_dir_all(&cs_dir).unwrap();
-        std::fs::write(cs_dir.join("MyApp.csproj"), "").unwrap();
-        let cs_file = cs_dir.join("Program.cs");
-        std::fs::write(&cs_file, "").unwrap();
-        let csharp = lookup_builtin_lsp_root(None, "csharp-ls", None).unwrap();
+        // ESLint requires config file unless user overrides `require_root_markers = false`
+        let eslint = lookup_builtin_lsp_root(Some("eslint"), "", &[], None).unwrap();
+        assert_eq!(resolve_builtin(eslint, &node_ts, root), None);
         assert_eq!(
-            resolve_root_dir(
-                &cs_file,
-                root,
-                &csharp.owned_markers(),
-                csharp.strategy,
-                false
-            ),
-            Some(normalize_root_dir(&cs_dir))
+            resolve_root_dir(&node_ts, root, &RootResolver::Builtin(eslint), false),
+            Some(normalize_root_dir(&node_app))
         );
     }
 
     #[test]
-    fn toml_parses_flat_and_tiered_root_markers_and_require_root_markers_override() {
+    fn path_gates_path_segments_post_process_and_fallbacks() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. gh_actions_ls & zizmor path gates + `.github/` directory marker
+        let wf_dir = root.join(".github/workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        let ci_yml = wf_dir.join("ci.yml");
+        std::fs::write(&ci_yml, "").unwrap();
+        let dependabot = root.join(".github/dependabot.yml");
+        std::fs::write(&dependabot, "").unwrap();
+        let plain_yml = root.join("config.yml");
+        std::fs::write(&plain_yml, "").unwrap();
+
+        let gha = lookup_builtin_lsp_root(Some("gh_actions_ls"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(gha, &ci_yml, root),
+            Some(normalize_root_dir(&wf_dir))
+        );
+        assert_eq!(resolve_builtin(gha, &plain_yml, root), None);
+
+        let zizmor = lookup_builtin_lsp_root(Some("zizmor"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(zizmor, &ci_yml, root),
+            Some(normalize_root_dir(root))
+        );
+        assert_eq!(
+            resolve_builtin(zizmor, &dependabot, root),
+            Some(normalize_root_dir(root))
+        );
+        assert_eq!(resolve_builtin(zizmor, &plain_yml, root), None);
+
+        // 2. elmls rejects unrelated .json files, accepts .elm and elm.json
+        let elm_app = root.join("elm_app");
+        std::fs::create_dir_all(elm_app.join("src")).unwrap();
+        std::fs::write(elm_app.join("elm.json"), "{}").unwrap();
+        let elm_file = elm_app.join("src/Main.elm");
+        let other_json = elm_app.join("other.json");
+        std::fs::write(&elm_file, "").unwrap();
+        std::fs::write(&other_json, "{}").unwrap();
+
+        let elmls = lookup_builtin_lsp_root(Some("elmls"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(elmls, &elm_file, root),
+            Some(normalize_root_dir(&elm_app))
+        );
+        assert_eq!(
+            resolve_builtin(elmls, &elm_app.join("elm.json"), root),
+            Some(normalize_root_dir(&elm_app))
+        );
+        assert_eq!(resolve_builtin(elmls, &other_json, root), None);
+
+        // 3. lean3ls PathSegment `/lean/library`
+        let lean_std = root.join("elan/lean/library/init");
+        std::fs::create_dir_all(&lean_std).unwrap();
+        let lean_file = lean_std.join("core.lean");
+        std::fs::write(&lean_file, "").unwrap();
+
+        let lean3 = lookup_builtin_lsp_root(Some("lean3ls"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(lean3, &lean_file, root),
+            Some(normalize_root_dir(&root.join("elan/lean/library")))
+        );
+
+        // 4. termux_language_server: anchor on PKGBUILD then expand to enclosing `.git`, reject plain git
+        let termux_repo = root.join("arch_pkgs");
+        let pkg_dir = termux_repo.join("my-pkg");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir(termux_repo.join(".git")).unwrap();
+        std::fs::write(pkg_dir.join("PKGBUILD"), "").unwrap();
+        let other_dir = termux_repo.join("docs");
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let termux =
+            lookup_builtin_lsp_root(Some("termux_language_server"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(termux, &pkg_dir.join("PKGBUILD"), root),
+            Some(normalize_root_dir(&termux_repo))
+        );
+        assert_eq!(
+            resolve_builtin(termux, &other_dir.join("note.sh"), root),
+            None
+        );
+
+        // 5. phan / phptools / smarty_ls: PreferWorkspaceIfDescendant
+        let php_sub = root.join("services/api");
+        std::fs::create_dir_all(&php_sub).unwrap();
+        std::fs::write(php_sub.join("composer.json"), "{}").unwrap();
+        let php_file = php_sub.join("index.php");
+        std::fs::write(&php_file, "<?php").unwrap();
+
+        let phan = lookup_builtin_lsp_root(Some("phan"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(phan, &php_file, root),
+            Some(normalize_root_dir(root))
+        );
+
+        // 6. FileDir fallback (`nushell`, `foam_ls`) when no `.git` exists
+        let isolated = tempdir().unwrap();
+        let nu_sub = isolated.path().join("scripts");
+        std::fs::create_dir_all(&nu_sub).unwrap();
+        let nu_file = nu_sub.join("run.nu");
+        std::fs::write(&nu_file, "").unwrap();
+
+        let nu = lookup_builtin_lsp_root(Some("nushell"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(nu, &nu_file, isolated.path()),
+            Some(normalize_root_dir(&nu_sub))
+        );
+
+        // 7. laravel_lsp / roslyn_ls require their markers; vectorcode_server resolves `.vectorcode`
+        let laravel = lookup_builtin_lsp_root(Some("laravel_lsp"), "", &[], None).unwrap();
+        assert_eq!(resolve_builtin(laravel, &php_file, root), None);
+        std::fs::write(php_sub.join("artisan"), "").unwrap();
+        assert_eq!(
+            resolve_builtin(laravel, &php_file, root),
+            Some(normalize_root_dir(&php_sub))
+        );
+
+        let vc_dir = root.join("vc_proj");
+        std::fs::create_dir_all(vc_dir.join(".vectorcode")).unwrap();
+        let vc = lookup_builtin_lsp_root(Some("vectorcode_server"), "", &[], None).unwrap();
+        assert_eq!(
+            resolve_builtin(vc, &vc_dir.join("main.py"), root),
+            Some(normalize_root_dir(&vc_dir))
+        );
+    }
+
+    #[test]
+    fn toml_parses_flat_tiered_and_unknown_server_defaults() {
         let toml_src = r#"
 [lsp.servers.lua]
 command = "lua-language-server"
@@ -972,32 +1301,46 @@ command = "my-custom-ls"
 filetypes = ["lua"]
 root_markers = ["my.toml", ".git"]
 require_root_markers = true
+
+[lsp.servers.unknown_py]
+command = "some-unknown-python-lsp"
+filetypes = ["python"]
 "#;
         let cfg = EditorConfig::from_toml_str(toml_src).unwrap();
-        let resolved = cfg
+        let resolved_lua = cfg
             .lsp
             .resolve_servers("lua", &crate::config::LanguagesConfig::default());
-        let lua = resolved
+        let lua = resolved_lua
             .iter()
             .find(|s| s.id == "lua-language-server")
             .unwrap();
         assert_eq!(
-            lua.root_markers,
-            vec![
+            lua.root_resolver,
+            RootResolver::Custom(vec![
                 RootMarkerEntry::group([".luarc.json", ".luarc.jsonc"]),
                 RootMarkerEntry::group([".git"]),
-            ]
+            ])
         );
         assert!(!lua.require_root_markers);
 
-        let custom = resolved.iter().find(|s| s.id == "custom").unwrap();
+        let custom = resolved_lua.iter().find(|s| s.id == "custom").unwrap();
         assert_eq!(
-            custom.root_markers,
-            vec![
+            custom.root_resolver,
+            RootResolver::Custom(vec![
                 RootMarkerEntry::single("my.toml"),
                 RootMarkerEntry::single(".git"),
-            ]
+            ])
         );
         assert!(custom.require_root_markers);
+
+        let resolved_py = cfg
+            .lsp
+            .resolve_servers("python", &crate::config::LanguagesConfig::default());
+        let unknown_py = resolved_py.iter().find(|s| s.id == "unknown_py").unwrap();
+        assert_eq!(
+            unknown_py.root_resolver,
+            RootResolver::Custom(vec![RootMarkerEntry::single(".git")])
+        );
+        assert!(!unknown_py.require_root_markers);
     }
 }

@@ -18,7 +18,9 @@ use vee_ui::{
 
 use crate::config::keymap::KeysConfig;
 pub use crate::config::lsp_roots::{
-    BuiltinLspRootSpec, RootMarkerEntry, RootStrategy, lookup_builtin_lsp_root, resolve_root_dir,
+    BuiltinLspRootSpec, FileContentCheck, InRootGate, PathGate, RootExclusion, RootFallback,
+    RootMarkerEntry, RootPostProcess, RootResolver, StaticMarker, lookup_builtin_lsp_root,
+    resolve_root_dir,
 };
 
 /// Quickfix list configuration (`[quickfix]` in `config.toml`),
@@ -946,8 +948,7 @@ impl SpellConfig {
             command: exe,
             display_name: "vee-spell".to_string(),
             args,
-            root_markers,
-            root_strategy: RootStrategy::Markers,
+            root_resolver: RootResolver::Custom(root_markers),
             // Attachment gating (including `always_enabled_filetypes`) is handled by
             // `SpellConfig::should_attach_to_buffer` before calling `resolve_root_dir`.
             require_root_markers: false,
@@ -1187,20 +1188,18 @@ pub struct ResolvedLspServer {
     /// Display name (configured `display_name`, or basename of the binary, e.g. `rust-analyzer`).
     pub display_name: String,
     pub args: Vec<String>,
-    pub root_markers: Vec<RootMarkerEntry>,
-    pub root_strategy: RootStrategy,
+    pub root_resolver: RootResolver,
     pub require_root_markers: bool,
 }
 
 impl ResolvedLspServer {
-    /// Resolves the project `root_dir` for `file_path` using this server's markers and strategy.
+    /// Resolves the project `root_dir` for `file_path` using this server's root resolver.
     /// Returns `None` if the server should not attach to `file_path`.
     pub fn resolve_root_dir(&self, file_path: &Path, workspace_root: &Path) -> Option<PathBuf> {
         resolve_root_dir(
             file_path,
             workspace_root,
-            &self.root_markers,
-            self.root_strategy,
+            &self.root_resolver,
             self.require_root_markers,
         )
     }
@@ -1380,14 +1379,18 @@ impl LspConfig {
             .or_else(|| named_key.map(str::to_string))
             .unwrap_or_else(|| binary_name.clone());
 
-        let builtin =
-            lookup_builtin_lsp_root(spec.name.as_deref().or(named_key), &binary_name, lang);
-        let (root_markers, root_strategy) = if !spec.root_markers.is_empty() {
-            (spec.root_markers.clone(), RootStrategy::Markers)
+        let builtin = lookup_builtin_lsp_root(
+            spec.name.as_deref().or(named_key),
+            &binary_name,
+            &spec.args,
+            lang,
+        );
+        let root_resolver = if !spec.root_markers.is_empty() {
+            RootResolver::Custom(spec.root_markers.clone())
         } else if let Some(b) = builtin {
-            (b.owned_markers(), b.strategy)
+            RootResolver::Builtin(b)
         } else {
-            (vec![RootMarkerEntry::single(".git")], RootStrategy::Markers)
+            RootResolver::Custom(vec![RootMarkerEntry::single(".git")])
         };
         let require_root_markers = spec
             .require_root_markers
@@ -1398,8 +1401,7 @@ impl LspConfig {
             command: resolved_cmd,
             display_name,
             args: spec.args.clone(),
-            root_markers,
-            root_strategy,
+            root_resolver,
             require_root_markers,
         }
     }
