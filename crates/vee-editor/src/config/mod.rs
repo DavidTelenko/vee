@@ -2,7 +2,9 @@ pub mod defaults;
 pub mod keyboard;
 pub mod keymap;
 pub mod lsp_roots;
-mod nvim_lsp_registry;
+mod nvim_lsp_registry {
+    include!(concat!(env!("OUT_DIR"), "/nvim_lsp_registry.rs"));
+}
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;

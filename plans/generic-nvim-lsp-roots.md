@@ -21,11 +21,12 @@ Decouple `crates/vee-editor/src/config/lsp_roots.rs` from personal Neovim config
   2. Executable basename + `arg_hint` (for runtime launchers like `dart`, `dotnet`, `java`, `python`, `perl`, `swipl`, `r`, `racket`, `julia`, `node`).
   3. Executable basename (enriched from `nvim-lspconfig` + Mason's `registry.json`), using `lang` solely to disambiguate shared binaries via `filetypes`.
 
-### 2. Reproducible Sync Script & 428-Server Registry (`scripts/sync-lsp-roots.py` -> `nvim_lsp_registry.rs`)
-- Parse all 428 `nvim-lspconfig/lsp/*.lua` definitions (plus optional Mason `registry.json` binary names).
+### 2. Vendored `nvim-lspconfig` & Build-Time Codegen (`vendor/nvim-lspconfig` + `crates/vee-editor/build.rs`)
+- Vendor `https://github.com/neovim/nvim-lspconfig.git` as a git submodule at `vendor/nvim-lspconfig` (mirroring `vendor/tree-sitter`).
+- Parse all vendored `vendor/nvim-lspconfig/lsp/*.lua` definitions at build time in a zero-dependency Rust `crates/vee-editor/build.rs` and include the generated `$OUT_DIR/nvim_lsp_registry.rs` directly in `crates/vee-editor/src/config/mod.rs`.
 - Fix `util.root_pattern(a, b, c)` priority bug across 24 servers (`[S(a), S(b), S(c)]` sequential priority instead of equal-priority `G(...)`).
-- Express all genuinely custom `root_dir` handlers (`biome`, `dbt`, `denols`, `elixirls`, `elmls`, `eslint`, `expert`, `foam_ls`, `gh_actions_ls`, `gopls`, `laravel_lsp`, `lean3ls`, `mesonlsp`, `muon`, `nushell`, `ols`, `oxfmt`, `oxlint`, `phan`, `phptools`, `r_language_server`, `rnix`, `roslyn_ls`, `rust_analyzer`, `rust_glancer`, `smarty_ls`, `stylelint_lsp`, `svelte`, `tailwindcss`, `termux_language_server`, `ts_ls`, `tsc`, `vala_ls`, `vtsls`, `zizmor`, `vectorcode_server`, etc.) declaratively with zero subprocess spawning.
-- Fail loudly if any `root_dir = function` server is unhandled or any binary collides unexpectedly.
+- Auto-detect standard Node-non-Deno `root_dir` handlers (including newly added upstream servers like `tsrs`) and express all remaining custom `root_dir` handlers declaratively with zero subprocess spawning.
+- Fail the build loudly if `vendor/nvim-lspconfig/lsp` is missing, any `root_dir = function` server is unhandled, or any binary collides unexpectedly.
 
 ### 3. Config Integration (`crates/vee-editor/src/config/mod.rs`)
 - Store `RootResolver` on `ResolvedLspServer` and pass `&spec.args` into `lookup_builtin_lsp_root`.

@@ -91,7 +91,7 @@ impl FileContentCheck {
     }
 }
 
-/// Static declarative marker tier used in [`BUILTIN_LSP_ROOTS`].
+/// Static declarative marker tier used in the built-in `nvim-lspconfig` root registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticMarker {
     /// Exact filename, relative subpath, trailing-`/` dir, or `*`/`?` glob; nearest ancestor wins.
@@ -698,8 +698,8 @@ mod tests {
     #[test]
     fn registry_invariants_hold_for_all_nvim_lspconfig_servers() {
         assert!(
-            BUILTIN_LSP_ROOTS.len() >= 428,
-            "expected all nvim-lspconfig servers, got {}",
+            BUILTIN_LSP_ROOTS.len() >= 435,
+            "expected all vendored nvim-lspconfig servers, got {}",
             BUILTIN_LSP_ROOTS.len()
         );
 
@@ -1116,13 +1116,19 @@ mod tests {
         std::fs::write(&deno_ts, "").unwrap();
 
         let ts_ls = lookup_builtin_lsp_root(Some("ts_ls"), "", &[], None).unwrap();
+        let tsrs = lookup_builtin_lsp_root(None, "tsrs", &[], None).unwrap();
         let deno = lookup_builtin_lsp_root(Some("denols"), "", &[], None).unwrap();
         assert_eq!(
             resolve_builtin(ts_ls, &node_ts, root),
             Some(normalize_root_dir(&node_app))
         );
+        assert_eq!(
+            resolve_builtin(tsrs, &node_ts, root),
+            Some(normalize_root_dir(&node_app))
+        );
         assert_eq!(resolve_builtin(deno, &node_ts, root), None);
         assert_eq!(resolve_builtin(ts_ls, &deno_ts, root), None);
+        assert_eq!(resolve_builtin(tsrs, &deno_ts, root), None);
         assert_eq!(
             resolve_builtin(deno, &deno_ts, root),
             Some(normalize_root_dir(&deno_app))
