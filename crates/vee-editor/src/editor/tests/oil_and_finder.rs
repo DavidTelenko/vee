@@ -1895,6 +1895,135 @@ async fn e2e_open_image_from_oil_and_finder_supported_and_unsupported_terminals(
 }
 
 #[tokio::test]
+async fn e2e_svg_preview_command_alt_o_i_live_reload_and_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let svg_path = dir.path().join("badge.svg");
+    std::fs::write(
+        &svg_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+            <rect width="40" height="20" fill="#ff5500"/>
+        </svg>"##,
+    )
+    .unwrap();
+    let txt_path = dir.path().join("notes.txt");
+    std::fs::write(&txt_path, "plain text\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.spell.enabled = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.set_image_capabilities(TerminalCapabilities {
+        protocol: vee_image::GraphicsProtocol::Kitty,
+        in_tmux: false,
+        unicode_placeholders: false,
+        terminal_name: Some("kitty".into()),
+    });
+
+    // 1. `:svg <Tab>` completes `preview`
+    ed.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
+        .await;
+    for ch in "svg ".chars() {
+        ed.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+            .await;
+    }
+    assert!(
+        ed.cmd_suggestions.iter().any(|s| s.label == "preview"),
+        "expected `preview` suggestion for `:svg `, got {:?}",
+        ed.cmd_suggestions
+    );
+    ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await;
+
+    // 2. Non-SVG buffer reports an error and does not switch buffers
+    let txt_id = ed.open_path(&txt_path).await.unwrap();
+    ed.execute_ex_command("svg preview").await;
+    assert_eq!(ed.active_buffer, txt_id);
+    assert!(
+        ed.status_message.contains("not an SVG"),
+        "got: {}",
+        ed.status_message
+    );
+
+    // 3. Open SVG file and run `:svg preview` -> temporary Image buffer with rendered PNG
+    let svg_id = ed.open_path(&svg_path).await.unwrap();
+    ed.execute_ex_command("svg preview").await;
+    let preview_id = ed.active_buffer;
+    assert_ne!(preview_id, svg_id);
+    let temp_png = match &ed.active().kind {
+        BufferKind::Image(p) => p.clone(),
+        other => panic!("expected BufferKind::Image, got {other:?}"),
+    };
+    assert!(temp_png.is_file(), "rendered temp PNG must exist on disk");
+    let info = ed.image_infos.get(&preview_id).expect("image info stored");
+    assert_eq!(info.format_name, "SVG");
+    assert_eq!(info.width, 512);
+    assert_eq!(info.height, 256);
+
+    // Render emits a Kitty placement for the rendered PNG and displays `[svg preview]`
+    let mut surface = Surface::new(100, 30);
+    ed.render(&mut surface);
+    assert_eq!(ed.image_placements().len(), 1);
+    assert_eq!(ed.image_placements()[0].path, temp_png);
+
+    // 4. Alt+o / Alt+i navigates normally between SVG source and temporary preview buffer
+    let alt_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT);
+    let alt_i = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT);
+    send_keys(&mut ed, &[alt_o]).await;
+    assert_eq!(ed.active_buffer, svg_id, "Alt+o must return to SVG source");
+    send_keys(&mut ed, &[alt_i]).await;
+    assert_eq!(
+        ed.active_buffer, preview_id,
+        "Alt+i must return to SVG preview buffer"
+    );
+
+    // 5. Unsaved in-memory edit to SVG source updates the preview on `r` reload (reusing buffer)
+    send_keys(&mut ed, &[alt_o]).await;
+    let updated_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30">
+        <circle cx="15" cy="15" r="10" fill="#00aa88"/>
+    </svg>"##;
+    let len = ed.active().rope.len_chars();
+    ed.apply_tx(
+        Transaction::from_changes(vec![Change::new(0, len, updated_svg)]),
+        "edit svg",
+        Assoc::Before,
+    );
+    send_keys(&mut ed, &[alt_i, key('r')]).await;
+    assert_eq!(ed.active_buffer, preview_id);
+    let updated_info = ed.image_infos.get(&preview_id).unwrap();
+    assert_eq!(updated_info.width, 512);
+    assert_eq!(updated_info.height, 512);
+
+    // 6. Deleting preview buffer (`:bd`) removes the temporary PNG file from disk
+    ed.execute_ex_command("bd").await;
+    assert!(
+        !temp_png.exists(),
+        "temp SVG preview PNG must be cleaned up on :bd"
+    );
+    assert!(!ed.svg_preview_sources.contains_key(&preview_id));
+
+    // 7. Explicit `:svg preview badge.svg` works directly from another buffer
+    ed.switch_buffer(txt_id);
+    ed.execute_ex_command("svg preview badge.svg").await;
+    assert!(matches!(ed.active().kind, BufferKind::Image(_)));
+    let preview2_png = match &ed.active().kind {
+        BufferKind::Image(p) => p.clone(),
+        _ => unreachable!(),
+    };
+    assert!(preview2_png.is_file());
+    // Dropping Editor cleans up remaining temp PNGs automatically
+    drop(ed);
+    assert!(
+        !preview2_png.exists(),
+        "temp SVG preview PNG must be cleaned up when Editor is dropped"
+    );
+}
+
+#[tokio::test]
 async fn alt_o_and_oil_parent_on_deleted_file_opens_pwd() {
     let dir = tempfile::tempdir().unwrap();
     let sub = dir.path().join("sub");

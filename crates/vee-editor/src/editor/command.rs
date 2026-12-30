@@ -1000,6 +1000,20 @@ impl Editor {
             "spell" => {
                 self.execute_spell_ex_command(arg);
             }
+            "svg" => {
+                let mut sub_parts = arg.splitn(2, char::is_whitespace);
+                let sub = sub_parts.next().unwrap_or("");
+                let sub_arg = sub_parts.next().unwrap_or("").trim();
+                match sub {
+                    "preview" => {
+                        if let Err(e) = self.preview_svg(sub_arg) {
+                            self.set_status_error(format!("SVG preview error: {e}"));
+                        }
+                    }
+                    "" => self.status_message = "Usage: :svg preview [path]".into(),
+                    other => self.status_message = format!("Unknown svg subcommand: {other}"),
+                }
+            }
             "lsp" => {
                 let mut lsp_parts = arg.split_whitespace();
                 let sub = lsp_parts.next().unwrap_or("");

@@ -1,5 +1,6 @@
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
@@ -9,6 +10,10 @@ use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader};
 /// Maximum pixel dimension (width or height) sent to the terminal.
 /// Larger images are downscaled proportionally to keep PTY transmission fast and responsive.
 pub const MAX_ENCODED_DIMENSION: u32 = 2048;
+
+/// Minimum target pixel dimension (longest side) when rasterizing small vector SVGs
+/// (such as 24×24 icons) so terminal previews remain crisp.
+pub const MIN_SVG_PREVIEW_DIMENSION: u32 = 512;
 
 /// Native PNG files at or below this byte size and within [`MAX_ENCODED_DIMENSION`]
 /// are transmitted directly without decoding or re-encoding.
@@ -46,6 +51,96 @@ pub fn is_image_path(path: &Path) -> bool {
     };
     let lower = ext.to_ascii_lowercase();
     SUPPORTED_IMAGE_EXTENSIONS.contains(&lower.as_str())
+}
+
+/// Returns `true` if `path` has an `.svg` or `.svgz` extension (case-insensitive).
+pub fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"))
+}
+
+/// Heuristic check for whether in-memory text looks like an SVG document.
+pub fn looks_like_svg(text: &str) -> bool {
+    let prefix: String = text.chars().take(2048).collect();
+    prefix.to_ascii_lowercase().contains("<svg")
+}
+
+fn shared_font_resolver() -> &'static resvg::usvg::FontdbResolver {
+    static FONT_RESOLVER: OnceLock<resvg::usvg::FontdbResolver> = OnceLock::new();
+    FONT_RESOLVER.get_or_init(resvg::usvg::FontdbResolver::system)
+}
+
+/// Rasterizes raw SVG (or SVGZ) bytes into a PNG [`PreparedImage`] using `resvg`.
+pub fn render_svg_to_png(svg_bytes: &[u8], resources_dir: Option<&Path>) -> Result<PreparedImage> {
+    let opt = resvg::usvg::Options {
+        resources_dir: resources_dir.map(Path::to_path_buf),
+        ..resvg::usvg::Options::default()
+    };
+    let resolvers = resvg::usvg::Resolvers {
+        font: shared_font_resolver(),
+        ..resvg::usvg::Resolvers::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opt, &resolvers)
+        .map_err(|e| anyhow::anyhow!("failed to parse SVG: {e}"))?;
+    let size = tree.size();
+    let src_w = size.width();
+    let src_h = size.height();
+    if src_w <= 0.0 || src_h <= 0.0 || !src_w.is_finite() || !src_h.is_finite() {
+        anyhow::bail!("SVG has invalid dimensions ({src_w}x{src_h})");
+    }
+
+    let max_side = src_w.max(src_h);
+    let scale = if max_side > MAX_ENCODED_DIMENSION as f32 {
+        MAX_ENCODED_DIMENSION as f32 / max_side
+    } else if max_side < MIN_SVG_PREVIEW_DIMENSION as f32 {
+        MIN_SVG_PREVIEW_DIMENSION as f32 / max_side
+    } else {
+        1.0
+    };
+    let px_w = (src_w * scale)
+        .round()
+        .clamp(1.0, MAX_ENCODED_DIMENSION as f32) as u32;
+    let px_h = (src_h * scale)
+        .round()
+        .clamp(1.0, MAX_ENCODED_DIMENSION as f32) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px_w, px_h)
+        .ok_or_else(|| anyhow::anyhow!("failed to allocate {px_w}x{px_h} pixmap for SVG"))?;
+    let transform =
+        resvg::tiny_skia::Transform::from_scale(px_w as f32 / src_w, px_h as f32 / src_h);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let png_bytes = pixmap
+        .encode_png()
+        .context("failed to encode rendered SVG as PNG")?;
+
+    Ok(PreparedImage {
+        info: ImageInfo {
+            width: px_w,
+            height: px_h,
+            format_name: "SVG",
+            file_size: svg_bytes.len() as u64,
+        },
+        png_bytes,
+        encoded_width: px_w,
+        encoded_height: px_h,
+    })
+}
+
+/// Rasterizes raw SVG bytes into a PNG file at `out_path` and returns its [`ImageInfo`].
+pub fn render_svg_to_png_file(
+    svg_bytes: &[u8],
+    resources_dir: Option<&Path>,
+    out_path: &Path,
+) -> Result<ImageInfo> {
+    let prepared = render_svg_to_png(svg_bytes, resources_dir)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create SVG preview dir '{}'", parent.display()))?;
+    }
+    std::fs::write(out_path, &prepared.png_bytes)
+        .with_context(|| format!("failed to write SVG preview '{}'", out_path.display()))?;
+    Ok(prepared.info)
 }
 
 /// Formats a byte count into a human-readable string (e.g. `12.4 KB`, `3.2 MB`).
@@ -310,5 +405,47 @@ mod tests {
         assert_eq!(format_file_size(512), "512 B");
         assert_eq!(format_file_size(2048), "2.0 KB");
         assert_eq!(format_file_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn renders_svg_to_png_with_upscaling_downscaling_and_error_reporting() {
+        assert!(is_svg_path(Path::new("icon.svg")));
+        assert!(is_svg_path(Path::new("LOGO.SVGZ")));
+        assert!(!is_svg_path(Path::new("photo.png")));
+        assert!(looks_like_svg(
+            "<?xml version=\"1.0\"?><svg width=\"10\" height=\"10\"/>"
+        ));
+        assert!(!looks_like_svg("fn main() {}"));
+
+        // Small 24x24 icon upscales to 512x512 crisp PNG
+        let small_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+            <rect x="2" y="2" width="20" height="20" fill="#ff5500"/>
+        </svg>"##;
+        let prepared = render_svg_to_png(small_svg, None).unwrap();
+        assert_eq!(prepared.info.format_name, "SVG");
+        assert_eq!(prepared.encoded_width, MIN_SVG_PREVIEW_DIMENSION);
+        assert_eq!(prepared.encoded_height, MIN_SVG_PREVIEW_DIMENSION);
+        assert!(prepared.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Large 4000x2000 SVG downscales proportionally to 2048x1024
+        let large_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="2000">
+            <circle cx="2000" cy="1000" r="800" fill="#00aa88"/>
+        </svg>"##;
+        let large = render_svg_to_png(large_svg, None).unwrap();
+        assert_eq!(large.encoded_width, MAX_ENCODED_DIMENSION);
+        assert_eq!(large.encoded_height, MAX_ENCODED_DIMENSION / 2);
+
+        // Render to PNG file and verify readable by probe_image_info
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("preview.png");
+        let info = render_svg_to_png_file(small_svg, None, &out).unwrap();
+        assert_eq!(info.format_name, "SVG");
+        assert_eq!(info.width, MIN_SVG_PREVIEW_DIMENSION);
+        let probed = probe_image_info(&out).unwrap();
+        assert_eq!(probed.width, MIN_SVG_PREVIEW_DIMENSION);
+        assert_eq!(probed.format_name, "PNG");
+
+        // Malformed SVG returns an error
+        assert!(render_svg_to_png(b"not an svg", None).is_err());
     }
 }

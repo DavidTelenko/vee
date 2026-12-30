@@ -19,7 +19,7 @@ pub(crate) use vee_format::{FormatterSpec, diff_to_transaction, run_external_for
 pub(crate) use vee_git::{GitHunk, GitStatusView, StatusLineInfo};
 pub(crate) use vee_image::{
     CellRect, ImageInfo, ImagePlacementRequest, TerminalCapabilities, clamp_zoom, format_file_size,
-    is_image_path, probe_image_info,
+    is_image_path, is_svg_path, looks_like_svg, probe_image_info, render_svg_to_png_file,
 };
 pub(crate) use vee_lsp::{LspClient, LspClientKey, LspEvent, PullDiagnosticsResult};
 pub(crate) use vee_oil::{EntryKind, FsOp, OilCache, OilView, execute_operations};
@@ -643,6 +643,7 @@ pub struct Editor {
     pub(crate) image_infos: HashMap<BufferId, ImageInfo>,
     pub(crate) image_placements: Vec<ImagePlacementRequest>,
     pub(crate) image_invalidations: Vec<PathBuf>,
+    pub(crate) svg_preview_sources: HashMap<BufferId, SvgPreviewSource>,
 
     // Optional zoxide CLI integration (auto-detected on PATH)
     pub(crate) zoxide_bin: Option<PathBuf>,
@@ -845,6 +846,7 @@ impl Editor {
             image_infos: HashMap::new(),
             image_placements: Vec::new(),
             image_invalidations: Vec::new(),
+            svg_preview_sources: HashMap::new(),
             zoxide_bin,
             recording_edit: false,
             current_edit_keys: Vec::new(),
@@ -1258,5 +1260,29 @@ impl Editor {
                 level: n.level,
             })
             .collect()
+    }
+}
+
+/// Origin metadata for a temporary SVG preview buffer (`:svg preview`).
+#[derive(Debug, Clone)]
+pub(crate) struct SvgPreviewSource {
+    pub temp_png_path: PathBuf,
+    pub display_name: String,
+    pub source_buffer: Option<BufferId>,
+    pub source_path: Option<PathBuf>,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        let mut parent_dir: Option<PathBuf> = None;
+        for src in self.svg_preview_sources.values() {
+            if parent_dir.is_none() {
+                parent_dir = src.temp_png_path.parent().map(PathBuf::from);
+            }
+            let _ = std::fs::remove_file(&src.temp_png_path);
+        }
+        if let Some(dir) = parent_dir {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }

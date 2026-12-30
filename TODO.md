@@ -32,7 +32,6 @@
 
 ## Editor
 
-- [!] feat(editor): implement svg preview via command `:svg preview`, which renders image and shows in temporary buffer (alt+o/i works normally).
 - [ ] feat(editor): markdown code blocks should be treated properly on the system level each code block is it's own context with folds, motions, lsp, formatter. This feature should be implemented with caution and not focus only on markdown there's a lot of situations where we can write language in language, so the recursion limit should be set to reasonable amount (for now 2 levels of nesting is definitely enough). Ensure something like `=` action or `vaf` works correctly within code blocks. Ensure folding `za` works in codeblocks as well.
 - [ ] fix(editor): ensure `x` action behaves similarly to `d` in terms of coping deleted character into the buffer.
 - [ ] fix(editor): `half_page_up/down` does not center on each scroll, emulate behavior of my neovim config, the idea is for it to scroll half a page and then center right away.

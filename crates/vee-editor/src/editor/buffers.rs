@@ -82,6 +82,12 @@ impl Editor {
         self.archive_views.remove(&id);
         self.image_zooms.remove(&id);
         self.image_infos.remove(&id);
+        if let Some(svg_src) = self.svg_preview_sources.remove(&id) {
+            let _ = std::fs::remove_file(&svg_src.temp_png_path);
+            if let Some(parent) = svg_src.temp_png_path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
         if let Some(BufferKind::Image(path)) = removed.as_ref().map(|b| &b.kind) {
             let still_open = self
                 .buffers
@@ -594,19 +600,215 @@ impl Editor {
         std::mem::take(&mut self.image_invalidations)
     }
 
-    pub(crate) fn format_image_status(path: &Path, info: &ImageInfo, zoom: f32) -> String {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
+    pub(crate) fn format_image_status_label(label: &str, info: &ImageInfo, zoom: f32) -> String {
         let pct = (clamp_zoom(zoom) * 100.0).round() as u32;
         format!(
-            "{name} — {} {}×{} ({}) · {pct}% [+/= zoom in, _ zoom out, 0 reset, r reload, gx open, q close]",
+            "{label} — {} {}×{} ({}) · {pct}% [+/= zoom in, _ zoom out, 0 reset, r reload, gx open, q close]",
             info.format_name,
             info.width,
             info.height,
             format_file_size(info.file_size),
         )
+    }
+
+    pub(crate) fn format_image_status(path: &Path, info: &ImageInfo, zoom: f32) -> String {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        Self::format_image_status_label(&name, info, zoom)
+    }
+
+    fn build_svg_preview_buffer_state(
+        &self,
+        display_name: &str,
+        info: &ImageInfo,
+        zoom: f32,
+    ) -> (String, String) {
+        let label = format!("{display_name} [svg preview]");
+        if self.image_capabilities.supports_images() {
+            let status = Self::format_image_status_label(&label, info, zoom);
+            (String::new(), status)
+        } else {
+            let mut lines = vec![
+                "SVG Preview".to_string(),
+                String::new(),
+                format!("Source: {display_name}"),
+                format!(
+                    "Format: {} · {}×{} · {}",
+                    info.format_name,
+                    info.width,
+                    info.height,
+                    format_file_size(info.file_size),
+                ),
+                String::new(),
+                "Terminal does not support image rendering (requires Kitty Graphics Protocol, e.g. Ghostty or Kitty)."
+                    .to_string(),
+            ];
+            if self.image_capabilities.in_tmux {
+                lines.push(
+                    "Hint: Inside tmux, enable `set -g allow-passthrough on` and restart vee."
+                        .to_string(),
+                );
+            }
+            lines.push(String::new());
+            lines.push("Press `r` to re-render, `<A-o>` to return, or `q` to close.".to_string());
+            (
+                lines.join("\n"),
+                "Image rendering is not supported in this terminal (requires Ghostty/Kitty)".into(),
+            )
+        }
+    }
+
+    fn alloc_svg_preview_temp_path(display_name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SVG_ID: AtomicU64 = AtomicU64::new(1);
+
+        let seq = NEXT_SVG_ID.fetch_add(1, Ordering::Relaxed);
+        let stem: String = Path::new(display_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("preview")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(40)
+            .collect();
+        let stem = if stem.is_empty() {
+            "preview".to_string()
+        } else {
+            stem
+        };
+        std::env::temp_dir()
+            .join(format!("vee-svg-preview-{}", std::process::id()))
+            .join(format!("{stem}-{seq}.svg.png"))
+    }
+
+    fn load_svg_source_bytes(
+        &self,
+        source_buffer: Option<BufferId>,
+        source_path: Option<&Path>,
+    ) -> Result<(Vec<u8>, Option<PathBuf>)> {
+        if let Some(bid) = source_buffer
+            && let Some(buf) = self.buffers.get(&bid)
+        {
+            let resources_dir = buf
+                .kind
+                .file_path()
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .or_else(|| source_path.and_then(|p| p.parent().map(PathBuf::from)));
+            return Ok((buf.text().into_bytes(), resources_dir));
+        }
+        if let Some(path) = source_path {
+            let bytes = std::fs::read(path)
+                .map_err(|e| anyhow::anyhow!("failed to read SVG '{}': {e}", path.display()))?;
+            let resources_dir = path.parent().map(PathBuf::from);
+            return Ok((bytes, resources_dir));
+        }
+        anyhow::bail!("SVG preview source buffer is no longer open")
+    }
+
+    /// Renders an SVG (from the active buffer or optional `path_arg`) into a temporary PNG
+    /// and shows it in a temporary `BufferKind::Image` buffer (`:svg preview [path]`).
+    /// Standard buffer history (`<A-o>` / `<A-i>`) works normally.
+    pub fn preview_svg(&mut self, path_arg: &str) -> Result<BufferId> {
+        let arg = path_arg.trim();
+        let (source_buffer, source_path, display_name) = if !arg.is_empty() {
+            let abs = self.resolve_user_path(Path::new(arg));
+            if !abs.is_file() {
+                anyhow::bail!("SVG file not found: {}", abs.display());
+            }
+            let open_bid = self
+                .buffers
+                .iter()
+                .find_map(|(&bid, b)| (b.kind.file_path() == Some(abs.as_path())).then_some(bid));
+            let name = abs
+                .strip_prefix(&self.workspace_root)
+                .ok()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    abs.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| abs.display().to_string())
+                });
+            (open_bid, Some(abs), name)
+        } else {
+            let active_id = self.active_buffer;
+            if self.svg_preview_sources.contains_key(&active_id) {
+                if self.reload_buffer(active_id, true) {
+                    return Ok(active_id);
+                }
+                anyhow::bail!("Failed to re-render SVG preview");
+            }
+            let active = self.active();
+            let file_path = active.kind.file_path().map(PathBuf::from);
+            let is_svg =
+                file_path.as_deref().is_some_and(is_svg_path) || looks_like_svg(&active.text());
+            if !is_svg {
+                anyhow::bail!(
+                    "Active buffer is not an SVG (open an .svg file or pass :svg preview <path>)"
+                );
+            }
+            let name = file_path
+                .as_deref()
+                .and_then(|p| p.strip_prefix(&self.workspace_root).ok())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| active.kind.display_name());
+            (Some(active_id), file_path, name)
+        };
+
+        let (svg_bytes, resources_dir) =
+            self.load_svg_source_bytes(source_buffer, source_path.as_deref())?;
+
+        // Reuse existing preview buffer for the same source if already open.
+        let existing_preview_id = self.svg_preview_sources.iter().find_map(|(&bid, src)| {
+            let same_buf = source_buffer.is_some() && src.source_buffer == source_buffer;
+            let same_path = source_path.is_some() && src.source_path == source_path;
+            (same_buf || same_path).then_some(bid)
+        });
+
+        if let Some(preview_id) = existing_preview_id
+            && self.buffers.contains_key(&preview_id)
+            && let Some(src) = self.svg_preview_sources.get(&preview_id).cloned()
+        {
+            let info =
+                render_svg_to_png_file(&svg_bytes, resources_dir.as_deref(), &src.temp_png_path)?;
+            let zoom = self.image_zooms.get(&preview_id).copied().unwrap_or(1.0);
+            let (text, status) =
+                self.build_svg_preview_buffer_state(&src.display_name, &info, zoom);
+            if let Some(b) = self.buffers.get_mut(&preview_id) {
+                b.set_virtual_content(&text);
+            }
+            self.image_infos.insert(preview_id, info);
+            self.image_invalidations.push(src.temp_png_path);
+            self.switch_buffer(preview_id);
+            self.status_message = status;
+            return Ok(preview_id);
+        }
+
+        let temp_png_path = Self::alloc_svg_preview_temp_path(&display_name);
+        let info = render_svg_to_png_file(&svg_bytes, resources_dir.as_deref(), &temp_png_path)?;
+        let (text, status) = self.build_svg_preview_buffer_state(&display_name, &info, 1.0);
+        let id = self.create_buffer(BufferKind::Image(temp_png_path.clone()), &text);
+        self.image_zooms.insert(id, 1.0);
+        self.image_infos.insert(id, info);
+        self.svg_preview_sources.insert(
+            id,
+            SvgPreviewSource {
+                temp_png_path,
+                display_name,
+                source_buffer,
+                source_path,
+            },
+        );
+        self.switch_buffer(id);
+        self.status_message = status;
+        Ok(id)
     }
 
     pub(crate) fn build_image_buffer_state(
@@ -726,7 +928,12 @@ impl Editor {
         if let Some(info) = self.image_infos.get(&id)
             && self.image_capabilities.supports_images()
         {
-            self.status_message = Self::format_image_status(&path, info, next);
+            self.status_message = if let Some(svg_src) = self.svg_preview_sources.get(&id) {
+                let label = format!("{} [svg preview]", svg_src.display_name);
+                Self::format_image_status_label(&label, info, next)
+            } else {
+                Self::format_image_status(&path, info, next)
+            };
         } else {
             let pct = (next * 100.0).round() as u32;
             self.status_message = format!("Image zoom: {pct}%");
@@ -763,6 +970,38 @@ impl Editor {
         }
         if let BufferKind::Image(path) = buf.kind.clone() {
             let zoom = self.image_zooms.get(&id).copied().unwrap_or(1.0);
+            if let Some(svg_src) = self.svg_preview_sources.get(&id).cloned() {
+                let res = self
+                    .load_svg_source_bytes(svg_src.source_buffer, svg_src.source_path.as_deref())
+                    .and_then(|(bytes, resources_dir)| {
+                        render_svg_to_png_file(
+                            &bytes,
+                            resources_dir.as_deref(),
+                            &svg_src.temp_png_path,
+                        )
+                    });
+                return match res {
+                    Ok(info) => {
+                        let (text, status) =
+                            self.build_svg_preview_buffer_state(&svg_src.display_name, &info, zoom);
+                        if let Some(b) = self.buffers.get_mut(&id) {
+                            b.set_virtual_content(&text);
+                        }
+                        self.image_infos.insert(id, info);
+                        self.image_invalidations.push(svg_src.temp_png_path);
+                        self.status_message = if self.image_capabilities.supports_images() {
+                            status
+                        } else {
+                            format!("Reloaded {} [svg preview]", svg_src.display_name)
+                        };
+                        true
+                    }
+                    Err(e) => {
+                        self.set_status_error(format!("SVG preview error: {e}"));
+                        false
+                    }
+                };
+            }
             let (text, info, status) = self.build_image_buffer_state(&path, zoom);
             if let Some(b) = self.buffers.get_mut(&id) {
                 b.set_virtual_content(&text);

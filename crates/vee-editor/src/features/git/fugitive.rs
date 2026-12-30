@@ -1109,6 +1109,34 @@ impl Editor {
                         }
                     }
                 }
+                "svg" => {
+                    let is_second_arg = (tokens.len() == 1 && ends_with_space) || tokens.len() >= 2;
+                    if is_second_arg && tokens[0] == "preview" {
+                        push_cmp_path_suggestions(
+                            &self.config.cmp,
+                            &self.workspace_root,
+                            partial,
+                            false,
+                            0,
+                            &mut suggestions,
+                        );
+                    } else if !is_second_arg {
+                        for &(sub, desc) in SVG_SUBCOMMANDS {
+                            if let Some(rank) =
+                                match_rank(&sub.to_ascii_lowercase(), &partial_lower)
+                            {
+                                suggestions.push((
+                                    u16::from(rank),
+                                    CmdSuggestion {
+                                        label: sub.to_string(),
+                                        kind: "sub".into(),
+                                        detail: Some(desc.to_string()),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
                 "quickfix" | "qf" => {
                     for &(sub, desc) in QUICKFIX_SUBCOMMANDS {
                         if let Some(rank) = match_rank(&sub.to_ascii_lowercase(), &partial_lower) {
@@ -4043,6 +4071,7 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
         "spell",
         "Manage CSpell dictionaries (install, uninstall, update)",
     ),
+    ("svg", "SVG commands (preview)"),
     ("lsp", "LSP control commands (info, restart, stop, start)"),
     (
         "quickfix",
@@ -4193,6 +4222,8 @@ const SPELL_SUBCOMMANDS: &[(&str, &str)] = &[
     ("uninstall", "Uninstall a CSpell dictionary"),
     ("update", "Refresh CSpell dictionary catalog"),
 ];
+
+const SVG_SUBCOMMANDS: &[(&str, &str)] = &[("preview", "Render SVG in temporary image buffer")];
 
 const QUICKFIX_SUBCOMMANDS: &[(&str, &str)] = &[
     ("open", "Open quickfix split"),

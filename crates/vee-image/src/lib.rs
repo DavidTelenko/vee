@@ -11,8 +11,9 @@ pub mod manager;
 pub mod terminal;
 
 pub use formats::{
-    ImageInfo, MAX_ENCODED_DIMENSION, MAX_PASSTHROUGH_PNG_BYTES, PreparedImage,
-    SUPPORTED_IMAGE_EXTENSIONS, format_file_size, is_image_path, prepare_image, probe_image_info,
+    ImageInfo, MAX_ENCODED_DIMENSION, MAX_PASSTHROUGH_PNG_BYTES, MIN_SVG_PREVIEW_DIMENSION,
+    PreparedImage, SUPPORTED_IMAGE_EXTENSIONS, format_file_size, is_image_path, is_svg_path,
+    looks_like_svg, prepare_image, probe_image_info, render_svg_to_png, render_svg_to_png_file,
 };
 pub use kitty::{
     KITTY_CHUNK_SIZE, MAX_PLACEHOLDER_DIM, write_delete_all, write_delete_image,

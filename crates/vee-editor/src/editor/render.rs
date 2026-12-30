@@ -301,32 +301,37 @@ impl Editor {
             })
             .unwrap_or_default();
 
-        let relative_path = match &self.active().kind {
-            BufferKind::File(path) | BufferKind::Image(path) => path
-                .strip_prefix(&self.workspace_root)
-                .ok()
-                .map(|p| p.display().to_string()),
-            BufferKind::Oil(dir) => dir.strip_prefix(&self.workspace_root).ok().map(|p| {
-                let s = p.display().to_string();
-                if s.is_empty() {
-                    "oil://.".to_string()
-                } else {
-                    format!("oil://{s}")
-                }
-            }),
-            BufferKind::Linked => self.linked_views.get(&self.active_buffer).map(|st| {
-                let cur_line = self
-                    .active()
-                    .cursor_line_col(self.active().cursors.primary().head)
-                    .0;
-                let count = st.sections.len();
-                let noun = if count == 1 { "file" } else { "files" };
-                match st.section_at_line(cur_line) {
-                    Some(sec) => format!("Linked ({count} {noun}) › {}", sec.display_path),
-                    None => format!("Linked ({count} {noun})"),
-                }
-            }),
-            _ => None,
+        let relative_path = if let Some(svg_src) = self.svg_preview_sources.get(&self.active_buffer)
+        {
+            Some(format!("{} [svg preview]", svg_src.display_name))
+        } else {
+            match &self.active().kind {
+                BufferKind::File(path) | BufferKind::Image(path) => path
+                    .strip_prefix(&self.workspace_root)
+                    .ok()
+                    .map(|p| p.display().to_string()),
+                BufferKind::Oil(dir) => dir.strip_prefix(&self.workspace_root).ok().map(|p| {
+                    let s = p.display().to_string();
+                    if s.is_empty() {
+                        "oil://.".to_string()
+                    } else {
+                        format!("oil://{s}")
+                    }
+                }),
+                BufferKind::Linked => self.linked_views.get(&self.active_buffer).map(|st| {
+                    let cur_line = self
+                        .active()
+                        .cursor_line_col(self.active().cursors.primary().head)
+                        .0;
+                    let count = st.sections.len();
+                    let noun = if count == 1 { "file" } else { "files" };
+                    match st.section_at_line(cur_line) {
+                        Some(sec) => format!("Linked ({count} {noun}) › {}", sec.display_path),
+                        None => format!("Linked ({count} {noun})"),
+                    }
+                }),
+                _ => None,
+            }
         };
         let resolved_active_servers = self.resolved_servers_for_buffer(self.active_buffer);
         let lsp_clients: Vec<String> = self
