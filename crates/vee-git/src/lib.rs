@@ -16,17 +16,18 @@ pub use highlight::{
     highlight_git_grep, highlight_git_log, highlight_git_rebase_todo,
 };
 pub use ops::{
-    CommitOptions, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
+    CommitOptions, DiffJumpTarget, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
     append_to_exclude, apply_patch, build_browse_url, build_commit_template, build_new_file_patch,
-    clean_commit_message, combine_file_hunk_patches, extract_blame_hash, extract_diff_hunk_at_line,
-    extract_diff_patch_for_range, git_blame, git_blame_at, git_checkout, git_commit,
-    git_commit_amend_no_edit, git_commit_fixup, git_commit_squash_no_edit, git_commit_with_options,
-    git_delete, git_delete_opts, git_diff, git_diff_against, git_diff_staged, git_dir,
-    git_exclude_path, git_grep, git_log, git_log_args, git_move, git_move_force, git_push,
-    git_read, git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
-    git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
-    git_stash_show, git_unstage_all, git_write, list_git_aliases, list_git_files, list_git_refs,
-    rebase_upstream_for_commit, resolve_fugitive_object, run_git_with_env, slice_hunk_patch,
+    clean_commit_message, combine_file_hunk_patches, compute_hunk_target_lines, extract_blame_hash,
+    extract_diff_hunk_at_line, extract_diff_patch_for_range, git_blame, git_blame_at, git_checkout,
+    git_commit, git_commit_amend_no_edit, git_commit_fixup, git_commit_squash_no_edit,
+    git_commit_with_options, git_delete, git_delete_opts, git_diff, git_diff_against,
+    git_diff_staged, git_dir, git_exclude_path, git_grep, git_log, git_log_args, git_move,
+    git_move_force, git_push, git_read, git_rebase_abort, git_rebase_autosquash,
+    git_rebase_continue, git_rebase_drop_commit, git_rebase_skip, git_revert, git_show,
+    git_stash_apply, git_stash_pop, git_stash_push, git_stash_show, git_unstage_all, git_write,
+    list_git_aliases, list_git_files, list_git_refs, rebase_upstream_for_commit,
+    resolve_diff_jump_target, resolve_fugitive_object, run_git_with_env, slice_hunk_patch,
 };
 pub use status::{
     CommitEntry, GitStatusView, InlineDiffHunk, StashEntry, StatusEntry, StatusLineInfo,

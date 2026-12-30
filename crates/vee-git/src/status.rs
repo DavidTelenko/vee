@@ -68,12 +68,16 @@ pub enum StatusLineInfo {
         entry: StatusEntry,
         hunk_index: usize,
         patch: String,
+        /// 0-based target line in the working-tree file.
+        target_line: usize,
     },
     DiffLine {
         entry: StatusEntry,
         hunk_index: usize,
         line_index: usize,
         patch: String,
+        /// 0-based target line in the working-tree file.
+        target_line: usize,
     },
     Commit(CommitEntry),
     Stash(StashEntry),
@@ -665,11 +669,16 @@ impl GitStatusView {
                 {
                     let hunks = self.load_inline_diff_hunks(entry);
                     for (h_idx, hunk) in hunks.into_iter().enumerate() {
+                        let body_refs: Vec<&str> = hunk.lines.iter().map(String::as_str).collect();
+                        let (header_target, body_targets) =
+                            crate::ops::compute_hunk_target_lines(&hunk.header, &body_refs)
+                                .unwrap_or_else(|| (0, vec![0; hunk.lines.len()]));
                         lines.push(hunk.header);
                         info.push(StatusLineInfo::DiffHunkHeader {
                             entry: entry.clone(),
                             hunk_index: h_idx,
                             patch: hunk.patch.clone(),
+                            target_line: header_target,
                         });
                         for (l_idx, dl) in hunk.lines.into_iter().enumerate() {
                             lines.push(dl);
@@ -678,6 +687,7 @@ impl GitStatusView {
                                 hunk_index: h_idx,
                                 line_index: l_idx,
                                 patch: hunk.patch.clone(),
+                                target_line: body_targets.get(l_idx).copied().unwrap_or(0),
                             });
                         }
                     }
@@ -1075,7 +1085,7 @@ pub fn section_first_item_line(
     None
 }
 
-fn unquote_git_path(s: &str) -> String {
+pub(crate) fn unquote_git_path(s: &str) -> String {
     let trimmed = s.trim();
     if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
         trimmed[1..trimmed.len() - 1]

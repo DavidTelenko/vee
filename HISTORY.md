@@ -169,6 +169,7 @@
 - [x] Add custom keybinding support for fugitive screen to run custom commands. Add templating system there, for example if I press `X` it should paste `Git reset <commit>^` into the command. Also implement the fugitive git command passthrough with auto-suggestions. I have custom aliases which I want to invoke from :Git, for example `:Git auto-commit` or `:Git stack`.
 - [x] Assign git icon to fugitive buffer
 - [x] Remove `G<commands>` commands, use only `Git <command>` commands.
+- [x] feat(fugitive): when I hit enter on a diff it should open file (if it still exists) and move the cursor to line under cursor.
 - [x] fugitive: `X` does not reset commit under cursor in fugitive view.
 - [x] fugitive: discard file on `X` does not work. I think it collides with reset mapping in config.toml.
 - [x] fix: If the buffer was closed, then git push of the file opened in buffer, git sign still lingers until I manually reload the buffer with `:w` or `:e`.

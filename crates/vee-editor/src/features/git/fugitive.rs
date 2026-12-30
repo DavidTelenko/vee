@@ -3,19 +3,20 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use vee_core::{Assoc, BufferId, BufferKind, Cursor, CursorSet, RegisterContent};
 use vee_git::{
-    CommitOptions, GitStatusView, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,
-    StatusLineInfo, StatusSection, append_to_exclude, apply_patch, build_browse_url,
-    build_new_file_patch, combine_file_hunk_patches, extract_blame_hash, extract_diff_hunk_at_line,
-    extract_diff_patch_for_range, git_blame_at, git_checkout, git_commit_amend_no_edit,
-    git_commit_fixup, git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged,
-    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_read, git_rebase_abort,
-    git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit, git_rebase_skip,
-    git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push, git_stash_show,
-    git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
+    CommitOptions, DiffJumpTarget, GitStatusView, PushOptions, ResolvedFugitiveObject,
+    STANDARD_GIT_SUBCOMMANDS, StatusLineInfo, StatusSection, append_to_exclude, apply_patch,
+    build_browse_url, build_new_file_patch, combine_file_hunk_patches, extract_blame_hash,
+    extract_diff_hunk_at_line, extract_diff_patch_for_range, git_blame_at, git_checkout,
+    git_commit_amend_no_edit, git_commit_fixup, git_commit_squash_no_edit, git_delete_opts,
+    git_diff, git_diff_staged, git_dir, git_exclude_path, git_grep, git_log_args, git_move_force,
+    git_read, git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
+    git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
+    git_stash_show, git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
     highlight_git_commit, highlight_git_diff, highlight_git_grep, highlight_git_log,
     highlight_git_rebase_todo, list_git_aliases, list_git_files, list_git_refs, next_file_line,
     next_item_line, next_section_line, prev_file_line, prev_item_line, prev_section_line,
-    rebase_upstream_for_commit, resolve_fugitive_object, run_git, section_first_item_line,
+    rebase_upstream_for_commit, resolve_diff_jump_target, resolve_fugitive_object, run_git,
+    section_first_item_line,
 };
 use vee_ui::CmdSuggestion;
 
@@ -317,7 +318,7 @@ impl Editor {
 
     fn move_cursor_to_line(&mut self, id: BufferId, line: usize) {
         if let Some(b) = self.buffers.get_mut(&id) {
-            let clamped = line.min(b.rope.len_lines().saturating_sub(1));
+            let clamped = line.min(b.line_count().saturating_sub(1));
             let ch = b.rope.line_to_char(clamped);
             b.cursors = CursorSet::single(Cursor::point(ch));
         }
@@ -1490,7 +1491,14 @@ impl Editor {
                     }
                 }
             }
-            F::OpenItem => self.fugitive_open_line_info(line_info).await,
+            F::OpenItem => {
+                if let BufferKind::GitDiff { title, repo_root } = &kind {
+                    self.fugitive_open_diff_buffer_location(repo_root, title, line)
+                        .await;
+                } else {
+                    self.fugitive_open_line_info(line_info).await;
+                }
+            }
             F::Refresh => {
                 if matches!(kind, BufferKind::GitDiff { .. }) {
                     let _ = self.reload_fugitive_buffer(id);
@@ -2285,6 +2293,13 @@ impl Editor {
                 }
             }
             F::LogOpenCommit => {
+                if let BufferKind::GitObject { repo_root, .. } = &kind {
+                    let diff_text = self.active().text();
+                    if let Some(target) = resolve_diff_jump_target(&diff_text, line, None) {
+                        self.open_diff_jump_target(repo_root, &target, false).await;
+                        return;
+                    }
+                }
                 if let BufferKind::GitLog { repo_root } | BufferKind::GitObject { repo_root, .. } =
                     kind
                     && let Some(hash) = commit_under_cursor
@@ -2535,6 +2550,7 @@ impl Editor {
                         entry,
                         hunk_index,
                         patch,
+                        ..
                     } => {
                         let key = (entry.section, entry.path.clone());
                         if !hunk_map.contains_key(&key) {
@@ -2553,6 +2569,7 @@ impl Editor {
                         hunk_index,
                         line_index,
                         patch,
+                        ..
                     } => {
                         let key = (entry.section, entry.path.clone());
                         if !hunk_map.contains_key(&key) {
@@ -3447,17 +3464,77 @@ impl Editor {
         }
     }
 
+    async fn open_diff_jump_target(
+        &mut self,
+        repo_root: &Path,
+        target: &DiffJumpTarget,
+        focus_below: bool,
+    ) {
+        let full_path = repo_root.join(&target.path);
+        if !full_path.is_file() {
+            self.status_message = format!("File no longer exists: {}", target.path);
+            return;
+        }
+        if focus_below {
+            self.focus_window_below_fugitive();
+        }
+        if let Ok(opened) = self.open_path(full_path).await {
+            self.move_cursor_to_line(opened, target.line);
+        }
+    }
+
+    async fn fugitive_open_diff_buffer_location(
+        &mut self,
+        repo_root: &Path,
+        title: &str,
+        cursor_line: usize,
+    ) {
+        let fallback_path = if title.is_empty() || title == "repo" {
+            None
+        } else if let Some((_, rhs)) = title.rsplit_once(" -- ") {
+            let trimmed = rhs.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        } else if !title.starts_with('-') {
+            Some(title)
+        } else {
+            None
+        };
+        let diff_text = self.active().text();
+        if let Some(target) = resolve_diff_jump_target(&diff_text, cursor_line, fallback_path) {
+            self.open_diff_jump_target(repo_root, &target, false).await;
+        }
+    }
+
     async fn fugitive_open_line_info(&mut self, line_info: Option<StatusLineInfo>) {
         let Some(li) = line_info else { return };
         let Ok(root) = self.resolve_git_root() else {
             return;
         };
         match li {
-            StatusLineInfo::File(e)
-            | StatusLineInfo::DiffHunkHeader { entry: e, .. }
-            | StatusLineInfo::DiffLine { entry: e, .. } => {
+            StatusLineInfo::File(e) => {
+                let full_path = root.join(&e.path);
+                if !full_path.is_file() {
+                    self.status_message = format!("File no longer exists: {}", e.path);
+                    return;
+                }
                 self.focus_window_below_fugitive();
-                let _ = self.open_path(root.join(&e.path)).await;
+                let _ = self.open_path(full_path).await;
+            }
+            StatusLineInfo::DiffHunkHeader {
+                entry: e,
+                target_line,
+                ..
+            }
+            | StatusLineInfo::DiffLine {
+                entry: e,
+                target_line,
+                ..
+            } => {
+                let target = DiffJumpTarget {
+                    path: e.path,
+                    line: target_line,
+                };
+                self.open_diff_jump_target(&root, &target, true).await;
             }
             StatusLineInfo::Commit(c) => {
                 if let Ok(out) = git_show(&root, &c.hash) {

@@ -1031,6 +1031,8 @@ struct ParsedDiffHunk<'a> {
 }
 
 struct ParsedDiffFile<'a> {
+    header_start_line: Option<usize>,
+    header_end_line: Option<usize>,
     headers: Vec<&'a str>,
     hunks: Vec<ParsedDiffHunk<'a>>,
 }
@@ -1056,16 +1058,20 @@ fn parse_unified_diff_files<'a>(diff_text: &'a str) -> Vec<ParsedDiffFile<'a>> {
     };
 
     for (line_idx, line) in diff_text.lines().enumerate() {
-        if line.starts_with("diff --git ") {
+        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
             flush_file(&mut files, &mut current_file, &mut current_hunk);
             current_file = Some(ParsedDiffFile {
+                header_start_line: Some(line_idx),
+                header_end_line: Some(line_idx),
                 headers: vec![line],
                 hunks: Vec::new(),
             });
-        } else if line.starts_with("@@ ") {
+        } else if line.starts_with("@@ ") || line.starts_with("@@@ ") {
             flush_hunk(&mut current_file, &mut current_hunk);
             if current_file.is_none() {
                 current_file = Some(ParsedDiffFile {
+                    header_start_line: None,
+                    header_end_line: None,
                     headers: Vec::new(),
                     hunks: Vec::new(),
                 });
@@ -1089,17 +1095,23 @@ fn parse_unified_diff_files<'a>(diff_text: &'a str) -> Vec<ParsedDiffFile<'a>> {
                 if is_file_diff_header_line(line)
                     && let Some(f) = current_file.as_mut()
                 {
+                    f.header_start_line.get_or_insert(line_idx);
+                    f.header_end_line = Some(line_idx);
                     f.headers.push(line);
                 }
             }
         } else if is_file_diff_header_line(line) {
             if current_file.is_none() {
                 current_file = Some(ParsedDiffFile {
+                    header_start_line: Some(line_idx),
+                    header_end_line: Some(line_idx),
                     headers: Vec::new(),
                     hunks: Vec::new(),
                 });
             }
             if let Some(f) = current_file.as_mut() {
+                f.header_start_line.get_or_insert(line_idx);
+                f.header_end_line = Some(line_idx);
                 f.headers.push(line);
             }
         }
@@ -1263,6 +1275,240 @@ pub fn combine_file_hunk_patches(
     Some(out)
 }
 
+/// Target file path (repo-relative) and 0-based line index resolved from a diff cursor position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffJumpTarget {
+    pub path: String,
+    pub line: usize,
+}
+
+/// Parses a standard (`@@ -a,b +c,d @@`) or combined (`@@@ -a,b -c,d +e,f @@@`) hunk header,
+/// returning `(new_start_1based, prefix_width)`.
+fn parse_hunk_new_start(header: &str) -> Option<(usize, usize)> {
+    if let Some((_, new_start, _)) = parse_hunk_header_starts(header) {
+        return Some((new_start, 1));
+    }
+    let at_count = header.bytes().take_while(|&b| b == b'@').count();
+    if at_count < 3 {
+        return None;
+    }
+    let prefix = &header[..at_count];
+    let rest = header[at_count..].strip_prefix(' ')?;
+    let close_pat = format!(" {prefix}");
+    let end_idx = rest.find(&close_pat)?;
+    let range_spec = &rest[..end_idx];
+    let new_part = range_spec
+        .split_whitespace()
+        .rev()
+        .find_map(|tok| tok.strip_prefix('+'))?;
+    let new_start = new_part
+        .split_once(',')
+        .map_or(new_part, |(s, _)| s)
+        .parse::<usize>()
+        .ok()?;
+    Some((new_start, at_count - 1))
+}
+
+/// Computes the 0-based destination line in the new/working-tree file for a hunk header and
+/// every line in its `body`.
+///
+/// - Context (` `) and added (`+`) lines map to their exact line in the new file.
+/// - Deleted (`-`) lines map to the corresponding line position in the new file where the
+///   deletion occurred.
+pub fn compute_hunk_target_lines(header: &str, body: &[&str]) -> Option<(usize, Vec<usize>)> {
+    let (new_start, prefix_width) = parse_hunk_new_start(header)?;
+    let header_target = new_start.max(1).saturating_sub(1);
+    let mut cur_new_line = new_start.max(1);
+    let mut targets = Vec::with_capacity(body.len());
+
+    for &line in body {
+        if line.starts_with('\\') {
+            targets.push(cur_new_line.saturating_sub(1));
+            continue;
+        }
+        let is_deleted = if prefix_width == 1 {
+            line.starts_with('-')
+        } else {
+            line.as_bytes()
+                .iter()
+                .take(prefix_width)
+                .any(|&b| b == b'-')
+        };
+        targets.push(cur_new_line.saturating_sub(1));
+        if !is_deleted {
+            cur_new_line += 1;
+        }
+    }
+
+    Some((header_target, targets))
+}
+
+fn has_git_diff_prefix(s: &str, allowed: &[u8]) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && allowed.contains(&b[0]) && b[1] == b'/'
+}
+
+fn strip_diff_header_path(
+    raw: &str,
+    allowed_prefixes: &[u8],
+    strip_prefix: bool,
+) -> Option<String> {
+    let trimmed = raw.split('\t').next().unwrap_or(raw).trim();
+    if trimmed.is_empty() || trimmed == "/dev/null" {
+        return None;
+    }
+    let unquoted = crate::status::unquote_git_path(trimmed);
+    let cleaned = if strip_prefix && has_git_diff_prefix(&unquoted, allowed_prefixes) {
+        unquoted[2..].to_string()
+    } else {
+        unquoted
+    };
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn extract_diff_file_path(headers: &[&str], fallback_path: Option<&str>) -> Option<String> {
+    const OLD_PREFIXES: &[u8] = b"aico1";
+    const NEW_PREFIXES: &[u8] = b"bwico2";
+
+    // Detect whether git emitted single-letter path prefixes (`a/`/`b/`, or `diff.mnemonicPrefix`
+    // pairs like `i/`/`w/`, `c/`/`i/`, `c/`/`w/`, `c/`/`o/`, `1/`/`2/`). With `diff.noprefix=true`
+    // both sides lack these distinct single-letter prefixes.
+    let old_raw = headers
+        .iter()
+        .find_map(|h| h.strip_prefix("--- "))
+        .map(|s| crate::status::unquote_git_path(s.split('\t').next().unwrap_or(s)));
+    let new_raw = headers
+        .iter()
+        .find_map(|h| h.strip_prefix("+++ "))
+        .map(|s| crate::status::unquote_git_path(s.split('\t').next().unwrap_or(s)));
+
+    let strip_prefix = match (old_raw.as_deref(), new_raw.as_deref()) {
+        (Some(o), Some(n)) if o != "/dev/null" && n != "/dev/null" => {
+            has_git_diff_prefix(o, OLD_PREFIXES)
+                && has_git_diff_prefix(n, NEW_PREFIXES)
+                && o.as_bytes()[0] != n.as_bytes()[0]
+        }
+        (Some("/dev/null"), Some(n)) => has_git_diff_prefix(n, NEW_PREFIXES),
+        (Some(o), Some("/dev/null")) => has_git_diff_prefix(o, OLD_PREFIXES),
+        _ => headers.iter().any(|h| {
+            h.strip_prefix("diff --git ").is_some_and(|rest| {
+                let first =
+                    crate::status::unquote_git_path(rest.split_whitespace().next().unwrap_or(""));
+                has_git_diff_prefix(&first, OLD_PREFIXES)
+            })
+        }),
+    };
+
+    for &h in headers {
+        if let Some(rest) = h.strip_prefix("+++ ")
+            && let Some(p) = strip_diff_header_path(rest, NEW_PREFIXES, strip_prefix)
+        {
+            return Some(p);
+        }
+    }
+    for &h in headers {
+        if let Some(rest) = h.strip_prefix("rename to ") {
+            let p = crate::status::unquote_git_path(rest);
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+    }
+    for &h in headers {
+        if let Some(rest) = h.strip_prefix("diff --cc ") {
+            let p = crate::status::unquote_git_path(rest);
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        if let Some(rest) = h.strip_prefix("diff --git ")
+            && let Some((_, rhs)) = rest.rsplit_once(' ')
+            && let Some(p) = strip_diff_header_path(rhs, NEW_PREFIXES, strip_prefix)
+        {
+            return Some(p);
+        }
+    }
+    // Deleted file (`+++ /dev/null`) -> recover path from `--- ...` so caller can report missing file.
+    for &h in headers {
+        if let Some(rest) = h.strip_prefix("--- ")
+            && let Some(p) = strip_diff_header_path(rest, OLD_PREFIXES, strip_prefix)
+        {
+            return Some(p);
+        }
+    }
+
+    fallback_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Resolves the target repo-relative file path and 0-based line number for `cursor_line`
+/// inside a unified diff buffer (`GitDiff`, `GitObject` commit/stash diff, etc.).
+pub fn resolve_diff_jump_target(
+    diff_text: &str,
+    cursor_line: usize,
+    fallback_path: Option<&str>,
+) -> Option<DiffJumpTarget> {
+    let files = parse_unified_diff_files(diff_text);
+    for file in &files {
+        for hunk in &file.hunks {
+            let hunk_end = if hunk.body.is_empty() {
+                hunk.header_line
+            } else {
+                hunk.body_start + hunk.body.len() - 1
+            };
+            if cursor_line >= hunk.header_line && cursor_line <= hunk_end {
+                let path = extract_diff_file_path(&file.headers, fallback_path)?;
+                let (header_line, body_lines) = compute_hunk_target_lines(hunk.header, &hunk.body)?;
+                let line = if cursor_line == hunk.header_line {
+                    header_line
+                } else {
+                    body_lines[cursor_line - hunk.body_start]
+                };
+                return Some(DiffJumpTarget { path, line });
+            }
+        }
+        if let (Some(h_start), Some(h_end)) = (file.header_start_line, file.header_end_line)
+            && cursor_line >= h_start
+            && cursor_line <= h_end
+        {
+            let path = extract_diff_file_path(&file.headers, fallback_path)?;
+            let line = file
+                .hunks
+                .first()
+                .and_then(|h| compute_hunk_target_lines(h.header, &h.body).map(|(l, _)| l))
+                .unwrap_or(0);
+            return Some(DiffJumpTarget { path, line });
+        }
+    }
+
+    // Untracked file diff fallback: raw `+line` preview without `diff --git` / `@@` headers.
+    if files.is_empty()
+        && let Some(path) = fallback_path.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let lines: Vec<&str> = diff_text.lines().collect();
+        if let Some(cur) = lines.get(cursor_line)
+            && cur.starts_with('+')
+        {
+            let target_line = lines[..cursor_line]
+                .iter()
+                .filter(|l| !l.starts_with('-') && !l.starts_with('\\'))
+                .count();
+            return Some(DiffJumpTarget {
+                path: path.to_string(),
+                line: target_line,
+            });
+        }
+    }
+
+    None
+}
+
 /// Builds a new-file unified diff patch from selected `+...` lines of an untracked file.
 pub fn build_new_file_patch(rel_path: &str, selected_added_lines: &[&str]) -> Option<String> {
     let additions: Vec<&str> = selected_added_lines
@@ -1399,5 +1645,174 @@ mod diff_slice_tests {
         let mut set = BTreeSet::new();
         set.insert(3usize);
         assert!(slice_hunk_patch(&unstaged, &set, false).is_some());
+    }
+
+    #[test]
+    fn resolve_diff_jump_target_maps_hunk_headers_context_add_delete_and_multifile() {
+        let diff = "\
+commit deadbeef12345678
+Author: Test <test@vee.dev>
+
+diff --git a/src/a.rs b/src/a.rs
+index 1111111..2222222 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -10,5 +12,6 @@ fn demo() {
+ context_before
+-removed_one
++added_one
++added_two
+ context_after
+diff --git a/src/deleted.rs b/src/deleted.rs
+deleted file mode 100644
+--- a/src/deleted.rs
++++ /dev/null
+@@ -1,2 +0,0 @@
+-gone_1
+-gone_2
+";
+        let lines: Vec<&str> = diff.lines().collect();
+        let at_commit = 0;
+        assert!(resolve_diff_jump_target(diff, at_commit, None).is_none());
+
+        let hdr_a = lines
+            .iter()
+            .position(|l| l.starts_with("@@ -10,5"))
+            .unwrap();
+        let ctx_before = lines.iter().position(|l| *l == " context_before").unwrap();
+        let removed = lines.iter().position(|l| *l == "-removed_one").unwrap();
+        let added_1 = lines.iter().position(|l| *l == "+added_one").unwrap();
+        let added_2 = lines.iter().position(|l| *l == "+added_two").unwrap();
+        let ctx_after = lines.iter().position(|l| *l == " context_after").unwrap();
+        let file_hdr = lines
+            .iter()
+            .position(|l| l.starts_with("diff --git a/src/a.rs"))
+            .unwrap();
+        let deleted_line = lines.iter().position(|l| *l == "-gone_1").unwrap();
+
+        assert_eq!(
+            resolve_diff_jump_target(diff, file_hdr, None),
+            Some(DiffJumpTarget {
+                path: "src/a.rs".into(),
+                line: 11,
+            })
+        );
+        assert_eq!(
+            resolve_diff_jump_target(diff, hdr_a, None),
+            Some(DiffJumpTarget {
+                path: "src/a.rs".into(),
+                line: 11,
+            })
+        );
+        assert_eq!(
+            resolve_diff_jump_target(diff, ctx_before, None),
+            Some(DiffJumpTarget {
+                path: "src/a.rs".into(),
+                line: 11,
+            })
+        );
+        assert_eq!(
+            resolve_diff_jump_target(diff, removed, None),
+            Some(DiffJumpTarget {
+                path: "src/a.rs".into(),
+                line: 12,
+            })
+        );
+        assert_eq!(
+            resolve_diff_jump_target(diff, added_1, None),
+            Some(DiffJumpTarget {
+                path: "src/a.rs".into(),
+                line: 12,
+            })
+        );
+        assert_eq!(
+            resolve_diff_jump_target(diff, added_2, None),
+            Some(DiffJumpTarget {
+                path: "src/a.rs".into(),
+                line: 13,
+            })
+        );
+        assert_eq!(
+            resolve_diff_jump_target(diff, ctx_after, None),
+            Some(DiffJumpTarget {
+                path: "src/a.rs".into(),
+                line: 14,
+            })
+        );
+        assert_eq!(
+            resolve_diff_jump_target(diff, deleted_line, None),
+            Some(DiffJumpTarget {
+                path: "src/deleted.rs".into(),
+                line: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_diff_jump_target_supports_combined_conflict_diff_and_untracked_fallback() {
+        let combined = "\
+diff --cc conflict.txt
+index 111,222..333
+--- a/conflict.txt
++++ b/conflict.txt
+@@@ -4,3 -4,3 +5,4 @@@
+  keep
+--old_both
+++new_both
+ +from_branch
+";
+        let lines: Vec<&str> = combined.lines().collect();
+        let from_branch = lines.iter().position(|l| *l == " +from_branch").unwrap();
+        assert_eq!(
+            resolve_diff_jump_target(combined, from_branch, None),
+            Some(DiffJumpTarget {
+                path: "conflict.txt".into(),
+                line: 6, // line 5=keep, line 6=new_both, line 7=from_branch -> 0-based 6
+            })
+        );
+
+        let untracked = "+first\n+second\n+third\n";
+        assert_eq!(
+            resolve_diff_jump_target(untracked, 2, Some("new_file.txt")),
+            Some(DiffJumpTarget {
+                path: "new_file.txt".into(),
+                line: 2,
+            })
+        );
+
+        // diff.mnemonicPrefix=true (i/ and w/)
+        let mnemonic = "\
+diff --git i/src/main.rs w/src/main.rs
+index 111..222 100644
+--- i/src/main.rs
++++ w/src/main.rs
+@@ -3,2 +3,3 @@
+ keep
++added
+";
+        assert_eq!(
+            resolve_diff_jump_target(mnemonic, 6, None),
+            Some(DiffJumpTarget {
+                path: "src/main.rs".into(),
+                line: 3,
+            })
+        );
+
+        // diff.noprefix=true (no a/b prefix, even when file lives in a folder named `a/`)
+        let noprefix = "\
+diff --git a/file.rs a/file.rs
+--- a/file.rs
++++ a/file.rs
+@@ -1,1 +1,2 @@
+ first
++second
+";
+        assert_eq!(
+            resolve_diff_jump_target(noprefix, 5, None),
+            Some(DiffJumpTarget {
+                path: "a/file.rs".into(),
+                line: 1,
+            })
+        );
     }
 }

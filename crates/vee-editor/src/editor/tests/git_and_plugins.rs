@@ -2006,3 +2006,158 @@ async fn surround_dsf_deletes_surrounding_function_call() {
     send_keys(&mut ed, &[key('d'), key('s'), key('f')]).await;
     assert_eq!(ed.active().text(), "let y = a + b;\n");
 }
+
+#[tokio::test]
+async fn e2e_fugitive_enter_on_diff_jumps_to_file_line_and_skips_deleted_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    vee_git::run_git(root, &["init", "-b", "main"]).unwrap();
+    vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+    vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+    let file_a = root.join("alpha.txt");
+    let orig: String = (1..=20).map(|i| format!("row_{i}\n")).collect();
+    std::fs::write(&file_a, &orig).unwrap();
+    let gone_file = root.join("gone.txt");
+    std::fs::write(&gone_file, "bye1\nbye2\n").unwrap();
+    vee_git::run_git(root, &["add", "alpha.txt", "gone.txt"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "init"]).unwrap();
+
+    // Commit 2: modify alpha.txt around line 12 and delete gone.txt
+    let modified = orig.replace("row_12\n", "row_12_replaced\nrow_12_extra\n");
+    std::fs::write(&file_a, &modified).unwrap();
+    std::fs::remove_file(&gone_file).unwrap();
+    vee_git::run_git(root, &["add", "-A"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "update alpha and delete gone"]).unwrap();
+    let commit_hash = vee_git::run_git(root, &["rev-parse", "--short", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Now make an unstaged edit at line 16 (row_15 in original became line 16 after inserting row_12_extra)
+    let working = modified.replace("row_16\n", "row_16_new_a\nrow_16_new_b\n");
+    std::fs::write(&file_a, &working).unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+
+    // 1. Inline diff in :Git status -> pressing <CR> on `+row_16_new_b` opens alpha.txt at exact line
+    ed.execute_ex_command("git").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+    let file_line = ed
+        .git_status_views
+        .get(&ed.active_buffer)
+        .unwrap()
+        .1
+        .iter()
+        .position(|li| li.file_entry().is_some_and(|e| e.path == "alpha.txt"))
+        .expect("expected unstaged alpha.txt");
+    let ch = ed.active().rope.line_to_char(file_line);
+    ed.active_mut().cursors = CursorSet::single(Cursor::point(ch));
+    // Expand inline diff (`=`)
+    ed.handle_key(key('=')).await;
+
+    let added_b_line = ed
+        .active()
+        .text()
+        .lines()
+        .position(|l| l == "+row_16_new_b")
+        .expect("expected +row_16_new_b in inline diff");
+    let ch_b = ed.active().rope.line_to_char(added_b_line);
+    ed.active_mut().cursors = CursorSet::single(Cursor::point(ch_b));
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+
+    assert!(
+        matches!(&ed.active().kind, BufferKind::File(p) if p.ends_with("alpha.txt")),
+        "expected alpha.txt to open, got {:?}",
+        ed.active().kind
+    );
+    let expected_line = working
+        .lines()
+        .position(|l| l == "row_16_new_b")
+        .expect("row_16_new_b line");
+    let cur_line = ed
+        .active()
+        .cursor_line_col(ed.active().cursors.primary().head)
+        .0;
+    assert_eq!(cur_line, expected_line);
+
+    // 2. Standalone GitDiff buffer (`:git diff`) -> pressing <CR> on `+row_16_new_a` jumps to exact line
+    ed.execute_ex_command("git diff").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
+    let added_a_line = ed
+        .active()
+        .text()
+        .lines()
+        .position(|l| l == "+row_16_new_a")
+        .expect("expected +row_16_new_a in git diff");
+    let ch_a = ed.active().rope.line_to_char(added_a_line);
+    ed.active_mut().cursors = CursorSet::single(Cursor::point(ch_a));
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+
+    assert!(matches!(&ed.active().kind, BufferKind::File(p) if p.ends_with("alpha.txt")));
+    let expected_a = working
+        .lines()
+        .position(|l| l == "row_16_new_a")
+        .expect("row_16_new_a line");
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        expected_a
+    );
+
+    // 3. Commit diff in GitObject (`:git show <hash>`) ->
+    //    (a) Enter on `+row_12_extra` opens alpha.txt at its exact line
+    //    (b) Enter on deleted `gone.txt` diff line does NOT open a buffer and reports missing file
+    ed.execute_ex_command(&format!("git show {commit_hash}"))
+        .await;
+    assert!(matches!(ed.active().kind, BufferKind::GitObject { .. }));
+    let show_buf = ed.active_buffer;
+
+    let deleted_line = ed
+        .active()
+        .text()
+        .lines()
+        .position(|l| l == "-bye1")
+        .expect("expected -bye1 in commit diff");
+    let ch_del = ed.active().rope.line_to_char(deleted_line);
+    ed.active_mut().cursors = CursorSet::single(Cursor::point(ch_del));
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        ed.active_buffer, show_buf,
+        "must stay in commit diff when target file no longer exists"
+    );
+    assert!(
+        ed.status_message.contains("File no longer exists")
+            && ed.status_message.contains("gone.txt"),
+        "expected missing-file status, got {:?}",
+        ed.status_message
+    );
+
+    let extra_line = ed
+        .active()
+        .text()
+        .lines()
+        .position(|l| l == "+row_12_extra")
+        .expect("expected +row_12_extra in commit diff");
+    let ch_extra = ed.active().rope.line_to_char(extra_line);
+    ed.active_mut().cursors = CursorSet::single(Cursor::point(ch_extra));
+    ed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    assert!(matches!(&ed.active().kind, BufferKind::File(p) if p.ends_with("alpha.txt")));
+    let expected_extra = working
+        .lines()
+        .position(|l| l == "row_12_extra")
+        .expect("row_12_extra line");
+    assert_eq!(
+        ed.active()
+            .cursor_line_col(ed.active().cursors.primary().head)
+            .0,
+        expected_extra
+    );
+}

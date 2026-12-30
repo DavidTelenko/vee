@@ -633,6 +633,10 @@ X = "fugitive_visual_discard"
 "<" = "fugitive_visual_inline_diff_collapse"
 
 [keys.fugitive_diff]
+"<CR>" = "fugitive_open_item"
+o = "fugitive_open_item"
+O = "fugitive_open_item"
+gO = "fugitive_open_item"
 s = "fugitive_stage"
 u = "fugitive_unstage"
 "-" = "fugitive_toggle_stage"

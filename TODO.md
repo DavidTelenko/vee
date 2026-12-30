@@ -1,59 +1,49 @@
 # TODO
 
-## High
-
-### Spell
+## Spell
 
 - [ ] feat(spell): implement full parity with cspell native config `https://raw.githubusercontent.com/streetsidesoftware/cspell/main/cspell.schema.json`. The idea is to be able to use vee-spell as a drop in replacement with same behavior. Ensure comments like `cspell:ignore` are also fully supported.
 
-### Platform
+## Platform
 
 - [ ] feat: All `info` popups from commands should be able to receive vim motions, and should follow wrap settings.
 
-### LSP
+## LSP
 
 - [ ] fix(lsp): emmet language server does not seem to work as expected, it should expand the tag, instead it just prints it.
+- [!] feat(lsp): implement inline color preview via virtual text, handle `textDocument/documentColor` lsp feature. Make it toml configurable.
 
-### Fuzzy finder
+## Fuzzy finder
 
-### Treesitter
+## Treesitter
 
 - [ ] feat(editor/treesitter): add special file handling, files with special names should receive highlighting of specified languages. For example `.env` file should receive same highlighting as `sh` files.
 
 - [ ] fix(treesitter): ensure colors from treesitter match neovim's colors. Sometimes colors are different sometimes they are completely missing (e.g python module import). This probably happens due to incorrect interpretation of treesitter query or color palette mapping.
 
-### Git integration
+- [ ] feat(treesitter): ensure that treesitter buffer highlighting works on all buffers where applicable. grill-me
 
-### Oil
+## Git integration
 
-## Medium
+## Oil
 
-### Platform health
+## Platform health
 
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.
 
-### Editor
+## Editor
 
+- [!] feat(editor): implement svg preview via command `:svg preview`, which renders image and shows in temporary buffer (alt+o/i works normally).
 - [ ] feat(editor): markdown code blocks should be treated properly on the system level each code block is it's own context with folds, motions, lsp, formatter. This feature should be implemented with caution and not focus only on markdown there's a lot of situations where we can write language in language, so the recursion limit should be set to reasonable amount (for now 2 levels of nesting is definitely enough). Ensure something like `=` action or `vaf` works correctly within code blocks. Ensure folding `za` works in codeblocks as well.
 - [ ] fix(editor): ensure `x` action behaves similarly to `d` in terms of coping deleted character into the buffer.
 - [ ] fix(editor): `half_page_up/down` does not center on each scroll, emulate behavior of my neovim config, the idea is for it to scroll half a page and then center right away.
 - [ ] feat(editor): add option to center the screen on each `]` / `[` motion and on `}` / `{`.
 - [ ] feat(editor): add `half_page_up/down` keybindings for buffers that are one giant wrapped line.
 
-## Low / Needs triage
+- [ ] fix(editor): ensure no virtual text bleeds into real buffer values, I got some weird bug once when the text of an error ended up in the file itself. grill-me
+- [ ] fix(editor): ensure the history of the buffer never gets mangled.
 
-### Oil
-
-### Core
+## Core
 
 - [ ] feat(core): Add CLI arguments, version (with semver + latest commit hash on alpha) grill-me.
 - [ ] feat(core): implement meta schema for configurations, each configuration should be self documented via the schema and user should get lsp errors in case they type wrong key or value.
-
-### Treesitter
-
-- [ ] feat(treesitter): ensure that treesitter buffer highlighting works on all buffers where applicable. grill-me
-
-### Editor
-
-- [ ] fix(editor): ensure no virtual text bleeds into real buffer values, I got some weird bug once when the text of an error ended up in the file itself. grill-me
-- [ ] fix(editor): ensure the history of the buffer never gets mangled.
