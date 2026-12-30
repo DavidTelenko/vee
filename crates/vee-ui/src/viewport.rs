@@ -559,6 +559,13 @@ pub enum DocumentColorStyle {
     Foreground,
 }
 
+/// Default Nerd Font swatch (`\u{f0c8} `, FontAwesome rounded square) matching
+/// Neovim's `vim.lsp.document_color` virtual style.
+pub const DEFAULT_DOCUMENT_COLOR_SYMBOL: &str = "\u{f0c8} ";
+
+/// Fallback Unicode swatch used when `nerd_font = false` and the default Nerd Font symbol is active.
+pub const FALLBACK_DOCUMENT_COLOR_SYMBOL: &str = "■ ";
+
 /// Configuration for LSP `textDocument/documentColor` previews.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentColorOptions {
@@ -575,25 +582,9 @@ impl Default for DocumentColorOptions {
         Self {
             enabled: true,
             style: DocumentColorStyle::Virtual,
-            symbol: "■ ".to_string(),
+            symbol: DEFAULT_DOCUMENT_COLOR_SYMBOL.to_string(),
         }
     }
-}
-
-#[inline]
-fn blend_document_color(c: &vee_core::DocumentColor, base_bg: Color) -> (u8, u8, u8) {
-    if c.a == 255 {
-        return (c.r, c.g, c.b);
-    }
-    let (br, bg, bb) = match base_bg {
-        Color::Rgb { r, g, b } => (r, g, b),
-        _ => (0, 0, 0),
-    };
-    let a = u16::from(c.a);
-    let inv = 255 - a;
-    let mix =
-        |fg: u8, bg: u8| -> u8 { ((u16::from(fg) * a + u16::from(bg) * inv + 127) / 255) as u8 };
-    (mix(c.r, br), mix(c.g, bg), mix(c.b, bb))
 }
 
 #[inline]
@@ -988,6 +979,12 @@ pub fn render_buffer_in_rect(
     let show_doc_colors = opts.document_color.enabled && !buf.document_colors.is_empty();
     let doc_color_is_virtual =
         show_doc_colors && opts.document_color.style == DocumentColorStyle::Virtual;
+    let doc_color_symbol: &str =
+        if !opts.nerd_font && opts.document_color.symbol == DEFAULT_DOCUMENT_COLOR_SYMBOL {
+            FALLBACK_DOCUMENT_COLOR_SYMBOL
+        } else {
+            opts.document_color.symbol.as_str()
+        };
     let mut doc_color_idx = 0usize;
     let mut screen_row = 0usize;
     let mut line_idx = buf.scroll_line;
@@ -1360,7 +1357,7 @@ pub fn render_buffer_in_rect(
             &[]
         };
         let has_virtual_colors_on_line = doc_color_is_virtual
-            && !opts.document_color.symbol.is_empty()
+            && !doc_color_symbol.is_empty()
             && !wrap_layout.is_virtual()
             && line_colors.iter().any(|c| c.line == line_idx);
 
@@ -1618,7 +1615,7 @@ pub fn render_buffer_in_rect(
                     && line_colors[virtual_color_idx].col == char_offset
                 {
                     let dc = &line_colors[virtual_color_idx];
-                    let (r, g, b) = blend_document_color(dc, theme.normal.bg);
+                    let (r, g, b) = (dc.r, dc.g, dc.b);
                     let mut swatch_style = Style {
                         fg: Color::Rgb { r, g, b },
                         bg: if line_visual_selected {
@@ -1631,7 +1628,7 @@ pub fn render_buffer_in_rect(
                     if hop_dimmed {
                         swatch_style.fg = theme.hop_unmatched.fg;
                     }
-                    for vch in opts.document_color.symbol.chars() {
+                    for vch in doc_color_symbol.chars() {
                         let cw = UnicodeWidthChar::width(vch).unwrap_or(0);
                         if cw == 0 {
                             continue;
@@ -1764,7 +1761,7 @@ pub fn render_buffer_in_rect(
                         char_offset >= start && char_offset < end
                     })
                 {
-                    let (r, g, b) = blend_document_color(dc, theme.normal.bg);
+                    let (r, g, b) = (dc.r, dc.g, dc.b);
                     match opts.document_color.style {
                         DocumentColorStyle::Background => {
                             style.bg = Color::Rgb { r, g, b };
@@ -6077,7 +6074,8 @@ mod tests {
                 .collect::<String>()
         };
 
-        // 1. Default Virtual style renders `■ ` right before `#ff0000` and shifts cursor onto `#`
+        // 1. Default Virtual style renders `\u{f0c8} ` (` `, rounded Nerd Font square) right
+        //    before `#ff0000` and shifts cursor onto `#`
         let mut s_virt = Surface::new(60, 5);
         let mut opts_virt = ViewportOptions::default();
         opts_virt.list_chars.enabled = false;
@@ -6085,17 +6083,25 @@ mod tests {
             .expect("primary cursor should be visible");
         let r0 = row_text(&s_virt, 0);
         let r1 = row_text(&s_virt, 1);
-        assert!(r0.contains("color: ■ #ff0000;"), "row0: {r0:?}");
-        assert!(r1.contains("bg: ■ #00ff00;"), "row1: {r1:?}");
+        assert!(r0.contains("color: \u{f0c8} #ff0000;"), "row0: {r0:?}");
+        assert!(r1.contains("bg: \u{f0c8} #00ff00;"), "row1: {r1:?}");
 
-        let swatch_x = r0.chars().position(|c| c == '■').unwrap() as u16;
+        let swatch_x = r0.chars().position(|c| c == '\u{f0c8}').unwrap() as u16;
         assert_eq!(
             s_virt.cell_at(swatch_x, 0).unwrap().style.fg,
             Color::Rgb { r: 255, g: 0, b: 0 }
         );
-        // Hardware cursor lands directly on '#' (2 cells after '■')
+        // Hardware cursor lands directly on '#' (2 cells after swatch)
         assert_eq!(cursor_pos, (swatch_x + 2, 0));
         assert_eq!(s_virt.cell_at(cursor_pos.0, 0).unwrap().ch, '#');
+
+        // 1b. Non-Nerd-Font fallback uses `■ `
+        let mut s_fb = Surface::new(60, 5);
+        let mut opts_fb = ViewportOptions::default();
+        opts_fb.list_chars.enabled = false;
+        opts_fb.nerd_font = false;
+        render_buffer(&mut s_fb, &buf, &theme, &opts_fb);
+        assert!(row_text(&s_fb, 0).contains("color: ■ #ff0000;"));
 
         // 2. Background style paints `#ff0000` cells without shifting text
         let mut s_bg = Surface::new(60, 5);
@@ -6105,7 +6111,7 @@ mod tests {
         let bg_cursor = render_buffer(&mut s_bg, &buf, &theme, &opts_bg).unwrap();
         let bg_r0 = row_text(&s_bg, 0);
         assert!(bg_r0.contains("color: #ff0000;"), "row0: {bg_r0:?}");
-        assert!(!bg_r0.contains('■'));
+        assert!(!bg_r0.contains('\u{f0c8}'));
         assert_eq!(
             s_bg.cell_at(bg_cursor.0, 0).unwrap().style.bg,
             Color::Rgb { r: 255, g: 0, b: 0 }
@@ -6128,7 +6134,7 @@ mod tests {
         let mut opts_off = ViewportOptions::default();
         opts_off.document_color.enabled = false;
         render_buffer(&mut s_off, &buf, &theme, &opts_off);
-        assert!(!row_text(&s_off, 0).contains('■'));
+        assert!(!row_text(&s_off, 0).contains('\u{f0c8}'));
 
         // Buffer rope text is never mutated by virtual swatches
         assert_eq!(buf.text(), "color: #ff0000;\nbg: #00ff00;\n");

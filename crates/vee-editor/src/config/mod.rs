@@ -1306,7 +1306,7 @@ impl Default for DocumentColorConfig {
         Self {
             enabled: true,
             style: DocumentColorStyleConfig::Virtual,
-            symbol: "■ ".to_string(),
+            symbol: vee_ui::DEFAULT_DOCUMENT_COLOR_SYMBOL.to_string(),
         }
     }
 }

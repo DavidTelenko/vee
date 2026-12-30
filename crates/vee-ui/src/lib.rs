@@ -14,13 +14,14 @@ pub use surface::{
 };
 pub use theme::{Style, Theme};
 pub use viewport::{
-    CmdSuggestion, CompletionKind, CompletionOverlayItem, DocumentColorOptions, DocumentColorStyle,
-    FinderLayout, FinderResultItem, GrappleItem, GrepResultInfo, HopHint, IndentGuidesOptions,
-    IndentScope, LinkedHeaderRow, LinkedViewportData, ListCharsOptions, NotificationLevel,
-    NotificationToast, Overlay, PreviewPosition, PromptPosition, QuickfixGutterRow,
-    QuickfixViewportData, Rect, ResultsOrder, SubstitutePreview, ViewportOptions,
-    VirtualTextOptions, VirtualTextSource, WhichKeyItem, WhichKeyPopup, WhichKeyPreset,
-    cursor_popup_rect, detect_indent_scope, finder_preview_inner_rect, render_buffer,
-    render_buffer_in_rect, render_cmdline_suggestions, render_cursor_popup, render_notifications,
-    render_overlay, render_split_separator, render_statusline_and_cmdline, render_which_key,
+    CmdSuggestion, CompletionKind, CompletionOverlayItem, DEFAULT_DOCUMENT_COLOR_SYMBOL,
+    DocumentColorOptions, DocumentColorStyle, FALLBACK_DOCUMENT_COLOR_SYMBOL, FinderLayout,
+    FinderResultItem, GrappleItem, GrepResultInfo, HopHint, IndentGuidesOptions, IndentScope,
+    LinkedHeaderRow, LinkedViewportData, ListCharsOptions, NotificationLevel, NotificationToast,
+    Overlay, PreviewPosition, PromptPosition, QuickfixGutterRow, QuickfixViewportData, Rect,
+    ResultsOrder, SubstitutePreview, ViewportOptions, VirtualTextOptions, VirtualTextSource,
+    WhichKeyItem, WhichKeyPopup, WhichKeyPreset, cursor_popup_rect, detect_indent_scope,
+    finder_preview_inner_rect, render_buffer, render_buffer_in_rect, render_cmdline_suggestions,
+    render_cursor_popup, render_notifications, render_overlay, render_split_separator,
+    render_statusline_and_cmdline, render_which_key,
 };
