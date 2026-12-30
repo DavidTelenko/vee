@@ -2104,3 +2104,488 @@ fn lsp_hot_reloads_on_cspell_save_and_imported_watched_file_change() {
     drop(client_to_srv);
     srv_thread.join().unwrap();
 }
+
+#[test]
+fn discovers_and_evaluates_js_cjs_mjs_and_ts_cspell_configs() {
+    let cases: &[(&str, Option<&str>, &str, &str)] = &[
+        (
+            "cspell.config.js",
+            None,
+            "console.log('noisy stdout');\nmodule.exports = { version: '0.2', words: ['jsconfigword'] };\n",
+            "jsconfigword",
+        ),
+        (
+            ".cspell.config.js",
+            None,
+            "exports.words = ['dotjsword'];\n",
+            "dotjsword",
+        ),
+        (
+            "cspell.config.cjs",
+            Some(r#"{ "name": "esm-pkg", "type": "module" }"#),
+            "module.exports = { words: ['cjsinmodule'] };\n",
+            "cjsinmodule",
+        ),
+        (
+            "cspell.config.mjs",
+            None,
+            "export default { words: ['mjsdefaultword'] };\n",
+            "mjsdefaultword",
+        ),
+        (
+            ".config/cspell.config.mjs",
+            None,
+            "export const words = ['mjsnamedexport'];\n",
+            "mjsnamedexport",
+        ),
+        (
+            "cspell.config.js",
+            Some(r#"{ "name": "esm-pkg", "type": "module" }"#),
+            "export default async () => ({ words: ['esmfactoryword'] });\n",
+            "esmfactoryword",
+        ),
+        (
+            ".config/.cspell.config.cjs",
+            None,
+            "exports.__esModule = true; exports.default = { words: ['transpiledword'] };\n",
+            "transpiledword",
+        ),
+    ];
+
+    for (rel_path, pkg_json, contents, expected_word) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(pkg) = pkg_json {
+            std::fs::write(dir.path().join("package.json"), pkg).unwrap();
+        }
+        let file = dir.path().join(rel_path);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&file, contents).unwrap();
+
+        let cfg = CspellProjectConfig::discover(dir.path());
+        assert_eq!(
+            cfg.path.as_deref(),
+            Some(file.as_path()),
+            "failed to discover JS config flavour {rel_path}"
+        );
+        assert!(
+            cfg.words.contains(*expected_word),
+            "expected '{expected_word}' in words for {rel_path}, got: {:?}",
+            cfg.words
+        );
+        assert!(
+            cfg.is_readonly_config(),
+            "JS/TS config {rel_path} must be marked read-only"
+        );
+    }
+
+    // Also verify TypeScript config loading when a TS-capable runtime (Node >=22.6 / Bun / Deno)
+    // is available on PATH.
+    let ts_dir = tempfile::tempdir().unwrap();
+    let ts_file = ts_dir.path().join("cspell.config.ts");
+    std::fs::write(
+        &ts_file,
+        "interface LocalCfg { version: string; words: string[]; }\n\
+         const cfg: LocalCfg = { version: '0.2', words: ['tsconfigword'] };\n\
+         export default cfg;\n",
+    )
+    .unwrap();
+    if let Ok(ts_cfg) = CspellProjectConfig::load_from_file(&ts_file) {
+        assert!(ts_cfg.words.contains("tsconfigword"));
+        assert!(ts_cfg.is_readonly_config());
+    }
+}
+
+#[test]
+fn js_cspell_config_supports_regexes_sets_globdefs_imports_and_readonly_safety() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\nconst\n").unwrap();
+
+    // Shared JSON config imported by `cspell.config.js`.
+    std::fs::write(
+        ws.path().join("base.cspell.json"),
+        r#"{ "version": "0.2", "words": ["frombasejson"], "flagWords": ["forbiddenjs"] }"#,
+    )
+    .unwrap();
+
+    // Local JS helper `require()`d by `cspell.config.js`.
+    std::fs::write(
+        ws.path().join("extra-words.js"),
+        "module.exports = ['fromhelperjs'];\n",
+    )
+    .unwrap();
+
+    // Custom `addWords: true` dictionary referenced by `cspell.config.js`.
+    let custom_dict = ws.path().join(".cspell/custom.txt");
+    std::fs::create_dir_all(custom_dict.parent().unwrap()).unwrap();
+    std::fs::write(&custom_dict, "dictterm\n").unwrap();
+
+    let js_cfg_path = ws.path().join("cspell.config.js");
+    let js_contents = r#"
+const extra = require('./extra-words.js');
+module.exports = {
+  version: '0.2',
+  import: './base.cspell.json',
+  words: new Set([...extra, 'jsliteralword']),
+  ignoreRegExpList: [/MYTOK_[A-Z0-9]+/gi, 'NamedJsPat'],
+  patterns: [
+    { name: 'NamedJsPat', pattern: /https?:\/\/internal\.example\/\w+/g },
+  ],
+  ignorePaths: [
+    'generated/**',
+    { glob: 'scoped/*.ts', root: '.' },
+  ],
+  dictionaries: ['custom-js-dict'],
+  dictionaryDefinitions: [
+    { name: 'custom-js-dict', path: './.cspell/custom.txt', addWords: true },
+  ],
+};
+"#;
+    std::fs::write(&js_cfg_path, js_contents).unwrap();
+
+    let engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(ws.path().to_path_buf()),
+    );
+
+    assert_eq!(
+        engine.project_config.path.as_deref(),
+        Some(js_cfg_path.as_path())
+    );
+    assert!(engine.project_config_is_readonly());
+    assert!(
+        engine.is_watched_config_path(&ws.path().join("extra-words.js")),
+        "local require()d helper module must be watched for reload"
+    );
+
+    // Words from base JSON import, require()d JS helper, Set, custom dictionary,
+    // RegExp literal, and named RegExp pattern all pass; flagWords & real typos fail.
+    let doc = "const frombasejson fromhelperjs jsliteralword dictterm MYTOK_XYZ99 \
+               https://internal.example/zzzzbad forbiddenjs realtypo";
+    let issues =
+        engine.check_document(doc, Some("typescript"), Some(&ws.path().join("src/app.ts")));
+    assert_eq!(
+        issues.len(),
+        2,
+        "expected only forbiddenjs and realtypo: {issues:?}"
+    );
+    assert_eq!(issues[0].word, "forbiddenjs");
+    assert!(issues[0].is_forbidden);
+    assert_eq!(issues[1].word, "realtypo");
+    assert!(!issues[1].is_forbidden);
+
+    // Both string `ignorePaths` and `GlobDef` object entries skip matching files.
+    assert!(
+        engine
+            .check_document(
+                "unknownword",
+                Some("typescript"),
+                Some(&ws.path().join("generated/api.ts")),
+            )
+            .is_empty()
+    );
+    assert!(
+        engine
+            .check_document(
+                "unknownword",
+                Some("typescript"),
+                Some(&ws.path().join("scoped/skip.ts")),
+            )
+            .is_empty()
+    );
+
+    // `cspell.config.js` itself must never emit spell diagnostics.
+    assert!(
+        engine
+            .check_document(js_contents, Some("javascript"), Some(&js_cfg_path))
+            .is_empty()
+    );
+
+    // `add_word_to_project_config` MUST refuse to overwrite `cspell.config.js`!
+    let err = add_word_to_project_config(Some(&js_cfg_path), ws.path(), "newword")
+        .expect_err("add_word_to_project_config must not overwrite JS configs");
+    assert!(
+        err.to_string().contains("JS/TS"),
+        "expected descriptive JS/TS error, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&js_cfg_path).unwrap(),
+        js_contents,
+        "cspell.config.js must remain completely untouched"
+    );
+
+    // JSON config importing a JS config works in the reverse direction too.
+    let sub_dir = ws.path().join("packages/sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub_json = sub_dir.join(".cspell.json");
+    std::fs::write(
+        &sub_json,
+        r#"{ "version": "0.2", "import": "../../cspell.config.js", "words": ["subpkgword"] }"#,
+    )
+    .unwrap();
+    let sub_cfg = CspellProjectConfig::discover(&sub_dir);
+    assert!(sub_cfg.words.contains("subpkgword"));
+    assert!(sub_cfg.words.contains("jsliteralword"));
+    assert!(sub_cfg.words.contains("fromhelperjs"));
+    assert!(sub_cfg.words.contains("frombasejson"));
+    assert!(
+        !sub_cfg.is_readonly_config(),
+        "local .cspell.json importing a JS config stays writable"
+    );
+}
+
+#[test]
+fn lsp_respects_cspell_config_js_code_actions_and_hot_reload() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\nconst\n").unwrap();
+
+    let custom_dict = ws.path().join(".cspell/words.txt");
+    std::fs::create_dir_all(custom_dict.parent().unwrap()).unwrap();
+    std::fs::write(&custom_dict, "existingterm\n").unwrap();
+
+    let helper_js = ws.path().join("shared-words.js");
+    std::fs::write(&helper_js, "module.exports = ['initialhelper'];\n").unwrap();
+
+    let cfg_js = ws.path().join("cspell.config.js");
+    std::fs::write(
+        &cfg_js,
+        r#"
+const shared = require('./shared-words.js');
+module.exports = {
+  version: '0.2',
+  words: [...shared, 'initialjs'],
+  dictionaries: ['proj-words'],
+  dictionaryDefinitions: [
+    { name: 'proj-words', path: './.cspell/words.txt', addWords: true },
+  ],
+};
+"#,
+    )
+    .unwrap();
+
+    let app_file = ws.path().join("app.ts");
+    let app_text = "const initialjs initialhelper existingterm laterhelper laterjs";
+    std::fs::write(&app_file, app_text).unwrap();
+
+    let root_uri = url::Url::from_directory_path(ws.path())
+        .unwrap()
+        .to_string();
+    let app_uri = url::Url::from_file_path(&app_file).unwrap().to_string();
+    let helper_uri = url::Url::from_file_path(&helper_js).unwrap().to_string();
+    let cfg_uri = url::Url::from_file_path(&cfg_js).unwrap().to_string();
+
+    let (srv_read, mut client_to_srv) = std::io::pipe().unwrap();
+    let (mut srv_to_client, srv_write) = std::io::pipe().unwrap();
+    let options = SpellOptions {
+        dict_dirs: vec![dict_dir.path().to_path_buf()],
+        ensure_installed: Vec::new(),
+        min_word_length: 4,
+        severity: SpellSeverity::Hint,
+        user_dict_path: None,
+    };
+    let srv_thread = std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(srv_read);
+        let writer = std::io::BufWriter::new(srv_write);
+        run_server_io(reader, writer, options).unwrap();
+    });
+    let mut reader = std::io::BufReader::new(&mut srv_to_client);
+
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "rootUri": root_uri } }),
+    )
+    .unwrap();
+    let _init = read_lsp_message(&mut reader).unwrap().unwrap();
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    )
+    .unwrap();
+
+    // Open app.ts -> only `laterhelper` and `laterjs` should be flagged.
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": app_uri,
+                    "languageId": "typescript",
+                    "version": 1,
+                    "text": app_text
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let d1 = read_lsp_message(&mut reader).unwrap().unwrap();
+    let diags1 = d1["params"]["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        diags1.len(),
+        2,
+        "expected laterhelper & laterjs: {diags1:?}"
+    );
+
+    // Request code actions on `laterjs` -> offers `proj-words` and user dict,
+    // and does NOT offer `Add ... to project cspell.config.js`.
+    let laterjs_col = app_text.find("laterjs").unwrap();
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": app_uri },
+                "range": {
+                    "start": { "line": 0, "character": laterjs_col },
+                    "end": { "line": 0, "character": laterjs_col }
+                },
+                "context": { "diagnostics": [] }
+            }
+        }),
+    )
+    .unwrap();
+    let ca = read_lsp_message(&mut reader).unwrap().unwrap();
+    let titles: Vec<&str> = ca["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.get("title").and_then(Value::as_str))
+        .collect();
+    assert!(
+        titles.contains(&"Add \"laterjs\" to dictionary \"proj-words\""),
+        "expected addWords dictionary action: {titles:?}"
+    );
+    assert!(
+        titles.contains(&"Add \"laterjs\" to user dictionary"),
+        "expected user dictionary action: {titles:?}"
+    );
+    assert!(
+        !titles.iter().any(|t| t.contains("cspell.config.js")),
+        "must not offer rewriting read-only cspell.config.js: {titles:?}"
+    );
+
+    // Updating the require()d `shared-words.js` and sending `didSave` hot-reloads!
+    std::fs::write(
+        &helper_js,
+        "module.exports = ['initialhelper', 'laterhelper'];\n",
+    )
+    .unwrap();
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": { "textDocument": { "uri": helper_uri } }
+        }),
+    )
+    .unwrap();
+    let d2 = read_lsp_message(&mut reader).unwrap().unwrap();
+    let diags2 = d2["params"]["diagnostics"].as_array().unwrap();
+    assert_eq!(diags2.len(), 1, "only laterjs should remain: {diags2:?}");
+    assert!(diags2[0]["message"].as_str().unwrap().contains("laterjs"));
+
+    // Updating `cspell.config.js` and sending `didSave` clears the final diagnostic!
+    std::fs::write(
+        &cfg_js,
+        r#"
+const shared = require('./shared-words.js');
+module.exports = {
+  version: '0.2',
+  words: [...shared, 'initialjs', 'laterjs'],
+  dictionaries: ['proj-words'],
+  dictionaryDefinitions: [
+    { name: 'proj-words', path: './.cspell/words.txt', addWords: true },
+  ],
+};
+"#,
+    )
+    .unwrap();
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": { "textDocument": { "uri": cfg_uri } }
+        }),
+    )
+    .unwrap();
+    let d3 = read_lsp_message(&mut reader).unwrap().unwrap();
+    assert!(
+        d3["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "saving cspell.config.js must hot-reload and clear all diagnostics"
+    );
+
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown", "params": null }),
+    )
+    .unwrap();
+    let _shut = read_lsp_message(&mut reader).unwrap().unwrap();
+    write_lsp_message(
+        &mut client_to_srv,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    )
+    .unwrap();
+    drop(client_to_srv);
+    srv_thread.join().unwrap();
+}
+
+#[test]
+fn broken_js_config_degrades_gracefully_and_recovers_on_fix() {
+    let ws = tempfile::tempdir().unwrap();
+    let dict_dir = tempfile::tempdir().unwrap();
+    let en_dir = dict_dir.path().join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\n").unwrap();
+
+    let cfg_js = ws.path().join("cspell.config.js");
+    std::fs::write(&cfg_js, "module.exports = { words: [ ;;; broken syntax\n").unwrap();
+
+    let mut engine = SpellEngine::load(
+        SpellOptions {
+            dict_dirs: vec![dict_dir.path().to_path_buf()],
+            ..SpellOptions::default()
+        },
+        Some(ws.path().to_path_buf()),
+    );
+    assert!(engine.project_config.path.is_none());
+    assert!(
+        engine.is_watched_config_path(&cfg_js),
+        "broken cspell.config.js must remain watched"
+    );
+    assert!(
+        !engine.reload_if_stale(),
+        "unchanged broken cspell.config.js must not trigger repeated reloads"
+    );
+
+    // Fix the syntax error (advance mtime slightly so coarse filesystems observe the change).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&cfg_js, "module.exports = { words: ['recoveredword'] };\n").unwrap();
+    assert!(engine.reload_if_stale());
+    assert_eq!(
+        engine.project_config.path.as_deref(),
+        Some(cfg_js.as_path())
+    );
+    assert!(
+        engine
+            .check_document(
+                "hello recoveredword",
+                Some("plaintext"),
+                Some(&ws.path().join("a.txt"))
+            )
+            .is_empty()
+    );
+}

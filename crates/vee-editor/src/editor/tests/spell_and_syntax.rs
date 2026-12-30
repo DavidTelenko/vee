@@ -1473,6 +1473,82 @@ dictionaryDefinitions:
 }
 
 #[tokio::test]
+async fn spell_z_equal_respects_cspell_config_js_as_readonly_and_loads_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let dict_dir = dir.path().join("dicts");
+    let en_dir = dict_dir.join("en_US");
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("en.txt"), "hello\nworld\n").unwrap();
+
+    let proj_dict = dir.path().join(".cspell/project-words.txt");
+    std::fs::write(
+        dir.path().join("cspell.config.js"),
+        r#"module.exports = {
+  version: '0.2',
+  words: ['allowedfromjs'],
+  dictionaries: ['project-words'],
+  dictionaryDefinitions: [
+    { name: 'project-words', path: './.cspell/project-words.txt', addWords: true },
+  ],
+};
+"#,
+    )
+    .unwrap();
+
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, "allowedfromjs quuxjsword\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.spell.dict_dir = Some(dict_dir);
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&path).await.unwrap();
+
+    // `allowedfromjs` is accepted from `cspell.config.js`: `z=` offers no "Add" actions.
+    send_keys(&mut ed, &[key('z'), key('=')]).await;
+    if let Some(menu) = &ed.code_action_menu {
+        assert!(
+            !menu
+                .items
+                .iter()
+                .any(|(_, it)| it.title.contains("Add \"allowedfromjs\"")),
+            "word from cspell.config.js must be recognized as valid: {:?}",
+            menu.items.iter().map(|(_, i)| &i.title).collect::<Vec<_>>()
+        );
+        send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    }
+
+    // Move to `quuxjsword` -> `z=` offers `project-words` + user dict, NOT `cspell.config.js`.
+    send_keys(&mut ed, &[key('w'), key('z'), key('=')]).await;
+    let menu = ed
+        .code_action_menu
+        .as_ref()
+        .expect("z= should open menu for unknown word");
+    let titles: Vec<&str> = menu.items.iter().map(|(_, it)| it.title.as_str()).collect();
+    assert!(
+        titles.contains(&"Add \"quuxjsword\" to dictionary \"project-words\""),
+        "expected addWords dict from cspell.config.js, got: {titles:?}"
+    );
+    assert!(
+        !titles.iter().any(|t| t.contains("cspell.config.js")),
+        "must not offer rewriting cspell.config.js, got: {titles:?}"
+    );
+
+    let add_idx = titles
+        .iter()
+        .position(|t| *t == "Add \"quuxjsword\" to dictionary \"project-words\"")
+        .unwrap();
+    let digit = char::from(b'1' + (add_idx as u8));
+    send_keys(&mut ed, &[key(digit)]).await;
+    assert_eq!(std::fs::read_to_string(&proj_dict).unwrap(), "quuxjsword\n");
+}
+
+#[tokio::test]
 async fn folds_preserve_treesitter_highlights_and_smooth_vertical_scrolling() {
     let dir = tempfile::tempdir().unwrap();
     let rs_path = dir.path().join("folded.rs");

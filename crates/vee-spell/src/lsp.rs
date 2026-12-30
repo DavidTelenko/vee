@@ -640,7 +640,7 @@ fn push_add_word_actions(
         }
     }));
 
-    if engine.workspace_root.is_some() {
+    if engine.workspace_root.is_some() && !engine.project_config_is_readonly() {
         let cfg_name = engine.project_config_display_name();
         actions.push(json!({
             "title": format!("Add \"{}\" to project {}", word, cfg_name),

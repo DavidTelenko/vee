@@ -1,9 +1,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,11 +41,23 @@ pub const CSPELL_CONFIG_SEARCH_PLACES: &[&str] = &[
     ".cspell.config.yaml",
     ".cspell.config.yml",
     ".cspell.config.toml",
+    ".cspell.config.js",
+    ".cspell.config.cjs",
+    ".cspell.config.mjs",
+    ".cspell.config.ts",
+    ".cspell.config.cts",
+    ".cspell.config.mts",
     "cspell.config.json",
     "cspell.config.jsonc",
     "cspell.config.yaml",
     "cspell.config.yml",
     "cspell.config.toml",
+    "cspell.config.js",
+    "cspell.config.cjs",
+    "cspell.config.mjs",
+    "cspell.config.ts",
+    "cspell.config.cts",
+    "cspell.config.mts",
     // Root YAML / YML / TOML shorthand locations
     ".cspell.yaml",
     ".cspell.yml",
@@ -66,11 +81,23 @@ pub const CSPELL_CONFIG_SEARCH_PLACES: &[&str] = &[
     ".config/cspell.config.yaml",
     ".config/cspell.config.yml",
     ".config/cspell.config.toml",
+    ".config/cspell.config.js",
+    ".config/cspell.config.cjs",
+    ".config/cspell.config.mjs",
+    ".config/cspell.config.ts",
+    ".config/cspell.config.cts",
+    ".config/cspell.config.mts",
     ".config/.cspell.config.json",
     ".config/.cspell.config.jsonc",
     ".config/.cspell.config.yaml",
     ".config/.cspell.config.yml",
     ".config/.cspell.config.toml",
+    ".config/.cspell.config.js",
+    ".config/.cspell.config.cjs",
+    ".config/.cspell.config.mjs",
+    ".config/.cspell.config.ts",
+    ".config/.cspell.config.cts",
+    ".config/.cspell.config.mts",
     ".config/cspell.yaml",
     ".config/cspell.yml",
     ".config/.cspell.yaml",
@@ -169,6 +196,7 @@ enum CspellConfigFormat {
     Yaml,
     Toml,
     PackageJson,
+    Script,
 }
 
 impl CspellConfigFormat {
@@ -190,6 +218,7 @@ impl CspellConfigFormat {
         {
             "yaml" | "yml" => Self::Yaml,
             "toml" => Self::Toml,
+            "js" | "cjs" | "mjs" | "ts" | "cts" | "mts" => Self::Script,
             _ => Self::Json,
         }
     }
@@ -443,6 +472,17 @@ struct RawOverrideConfig {
     language_settings: Vec<RawLanguageSetting>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum RawIgnorePathEntry {
+    Pattern(String),
+    GlobDef {
+        glob: String,
+        #[serde(default)]
+        root: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawCspellConfig {
@@ -467,7 +507,7 @@ struct RawCspellConfig {
     #[serde(default)]
     custom_dictionaries: HashMap<String, RawCustomDictEntry>,
     #[serde(default)]
-    ignore_paths: Vec<String>,
+    ignore_paths: Vec<RawIgnorePathEntry>,
     #[serde(default)]
     ignore_reg_exp_list: Vec<String>,
     #[serde(default)]
@@ -625,13 +665,17 @@ impl CspellLanguageSettingConfig {
     }
 }
 
-/// Parsed workspace CSpell configuration (supports JSON/JSONC, YAML/YML, TOML, `package.json`,
-/// recursive `"import"` inheritance, and per-file `"overrides"`).
+/// Parsed workspace CSpell configuration (supports JSON/JSONC, YAML/YML, TOML, JS/TS,
+/// `package.json`, recursive `"import"` inheritance, and per-file `"overrides"`).
 #[derive(Debug, Clone, Default)]
 pub struct CspellProjectConfig {
     pub path: Option<PathBuf>,
     /// All config files contributing to this resolved config (primary file + imported files).
     pub source_paths: Vec<PathBuf>,
+    /// Additional files watched for live reload (e.g. local modules `require()`d by a JS config
+    /// or a config file that failed to load so editing it triggers a retry) without suppressing
+    /// spell-checking on those files.
+    pub watched_paths: Vec<PathBuf>,
     pub enabled: Option<bool>,
     pub language_id_override: Option<String>,
     pub words: HashSet<String>,
@@ -657,10 +701,32 @@ pub struct CspellProjectConfig {
 }
 
 impl CspellProjectConfig {
+    /// Returns the first CSpell config file discovered from `root` (walking parent directories)
+    /// without parsing or executing JS/TS configs.
+    pub fn find_config_path(root: &Path) -> Option<PathBuf> {
+        let mut dir = Some(root);
+        while let Some(d) = dir {
+            for rel_name in CSPELL_CONFIG_SEARCH_PLACES {
+                let candidate = d.join(rel_name);
+                if !candidate.is_file() {
+                    continue;
+                }
+                if *rel_name == "package.json" && !package_json_has_cspell_config(&candidate) {
+                    continue;
+                }
+                return Some(clean_lexical_path(&candidate));
+            }
+            dir = d.parent();
+        }
+        None
+    }
+
     /// Searches `root` (and parent directories up to filesystem root) for any supported CSpell
-    /// configuration file (`cspell.json`, `.cspell.yaml`, `cspell.config.yml`, `.config/cspell.*`,
-    /// `.vscode/cspell.json`, `cspell.config.toml`, `package.json` with `"cspell"`, etc.).
+    /// configuration file (`cspell.json`, `.cspell.yaml`, `cspell.config.js`, `cspell.config.mjs`,
+    /// `cspell.config.cjs`, `cspell.config.ts`, `.config/cspell.*`, `.vscode/cspell.json`,
+    /// `cspell.config.toml`, `package.json` with `"cspell"`, etc.).
     pub fn discover(root: &Path) -> Self {
+        let mut failed_paths: Vec<PathBuf> = Vec::new();
         let mut dir = Some(root);
         while let Some(d) = dir {
             for rel_name in CSPELL_CONFIG_SEARCH_PLACES {
@@ -670,30 +736,55 @@ impl CspellProjectConfig {
                 }
                 if *rel_name == "package.json" {
                     match Self::try_load_from_package_json(&candidate, Some(root)) {
-                        Ok(Some(cfg)) => return cfg,
+                        Ok(Some(mut cfg)) => {
+                            for fp in failed_paths {
+                                if !cfg.watched_paths.contains(&fp) {
+                                    cfg.watched_paths.push(fp);
+                                }
+                            }
+                            return cfg;
+                        }
                         Ok(None) => continue,
                         Err(err) => {
                             crate::log::log_warn(format!(
                                 "failed to load cspell section from {}: {err:#}",
                                 candidate.display()
                             ));
+                            failed_paths.push(clean_lexical_path(&candidate));
                             continue;
                         }
                     }
                 }
                 match Self::load_from_file_with_workspace(&candidate, Some(root)) {
-                    Ok(cfg) => return cfg,
+                    Ok(mut cfg) => {
+                        for fp in failed_paths {
+                            if !cfg.watched_paths.contains(&fp) {
+                                cfg.watched_paths.push(fp);
+                            }
+                        }
+                        return cfg;
+                    }
                     Err(err) => {
                         crate::log::log_warn(format!(
                             "failed to load project cspell config {}: {err:#}",
                             candidate.display()
                         ));
+                        failed_paths.push(clean_lexical_path(&candidate));
                     }
                 }
             }
             dir = d.parent();
         }
-        Self::default()
+        Self {
+            watched_paths: failed_paths,
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when the active config file is a JS/TS script that cannot be automatically
+    /// rewritten by `add_word_to_project_config`.
+    pub fn is_readonly_config(&self) -> bool {
+        self.path.as_deref().is_some_and(is_script_config_path)
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self> {
@@ -807,6 +898,23 @@ impl CspellProjectConfig {
                     visited,
                 )))
             }
+            CspellConfigFormat::Script => {
+                if !visited.insert(canonical_key(&clean_path)) {
+                    return Ok(None);
+                }
+                let (parsed, deps) = load_script_cspell_config(&clean_path, workspace_root)?;
+                let mut cfg =
+                    Self::from_raw_with_imports(&clean_path, workspace_root, parsed, visited);
+                for dep in deps {
+                    let norm_dep = clean_lexical_path(&dep);
+                    if !cfg.source_paths.contains(&norm_dep)
+                        && !cfg.watched_paths.contains(&norm_dep)
+                    {
+                        cfg.watched_paths.push(norm_dep);
+                    }
+                }
+                Ok(Some(cfg))
+            }
         }
     }
 
@@ -837,14 +945,6 @@ impl CspellProjectConfig {
                 ));
                 continue;
             };
-            if is_script_config_path(&resolved) {
-                crate::log::log_warn(format!(
-                    "skipping unsupported JS/TS cspell import {} referenced from {}",
-                    resolved.display(),
-                    path.display()
-                ));
-                continue;
-            }
             match Self::load_from_file_recursive(&resolved, workspace_root, visited) {
                 Ok(Some(imported_cfg)) => match &mut acc {
                     Some(existing) => existing.merge_overlay(imported_cfg),
@@ -878,6 +978,11 @@ impl CspellProjectConfig {
         for sp in overlay.source_paths {
             if !self.source_paths.contains(&sp) {
                 self.source_paths.push(sp);
+            }
+        }
+        for wp in overlay.watched_paths {
+            if !self.watched_paths.contains(&wp) {
+                self.watched_paths.push(wp);
             }
         }
         if overlay.enabled.is_some() {
@@ -1018,10 +1123,28 @@ impl CspellProjectConfig {
         let ignore_paths: Vec<AnchoredIgnorePath> = parsed
             .ignore_paths
             .into_iter()
-            .filter(|p| !p.trim().is_empty())
-            .map(|pattern| AnchoredIgnorePath {
-                pattern,
-                base_dir: config_dir.to_path_buf(),
+            .filter_map(|entry| match entry {
+                RawIgnorePathEntry::Pattern(pattern) => {
+                    (!pattern.trim().is_empty()).then(|| AnchoredIgnorePath {
+                        pattern,
+                        base_dir: config_dir.to_path_buf(),
+                    })
+                }
+                RawIgnorePathEntry::GlobDef { glob, root } => {
+                    if glob.trim().is_empty() {
+                        return None;
+                    }
+                    let base_dir = root
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|r| normalize_config_path(&resolve_dict_path(r, config_dir, ws_root)))
+                        .unwrap_or_else(|| config_dir.to_path_buf());
+                    Some(AnchoredIgnorePath {
+                        pattern: glob,
+                        base_dir,
+                    })
+                }
             })
             .collect();
 
@@ -1105,6 +1228,7 @@ impl CspellProjectConfig {
         Self {
             path: Some(path.to_path_buf()),
             source_paths: vec![path.to_path_buf()],
+            watched_paths: Vec::new(),
             enabled: parsed.enabled,
             language_id_override: None,
             words,
@@ -1527,6 +1651,317 @@ fn is_script_config_path(path: &Path) -> bool {
     )
 }
 
+fn is_ts_config_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "ts" | "cts" | "mts"
+    )
+}
+
+const JS_CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
+const JS_CONFIG_MARKER: &str = "__VEE_CSPELL_CONFIG_JSON__:";
+
+const JS_CONFIG_LOADER_SCRIPT: &str = r#"
+import { writeSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+
+const configPath = process.env.VEE_CSPELL_CONFIG_PATH;
+const marker = process.env.VEE_CSPELL_MARKER;
+process.stdout.write = process.stderr.write.bind(process.stderr);
+
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isRegExp = (v) => v instanceof RegExp || Object.prototype.toString.call(v) === '[object RegExp]';
+const isSet = (v) => v instanceof Set || Object.prototype.toString.call(v) === '[object Set]';
+
+try {
+  const mod = await import(pathToFileURL(configPath).href);
+  let cfg = mod && Object.prototype.hasOwnProperty.call(mod, 'default')
+    ? mod.default
+    : { ...mod };
+  cfg = await cfg;
+  if (isObj(cfg) && Object.prototype.hasOwnProperty.call(cfg, 'default') && cfg.default != null) {
+    cfg = await cfg.default;
+  }
+  if (typeof cfg === 'function') {
+    cfg = await cfg();
+  }
+  if (!isObj(cfg)) {
+    throw new Error('CSpell JS/TS config must export a configuration object');
+  }
+  const deps = [];
+  try {
+    const req = createRequire(configPath);
+    for (const key of Object.keys(req.cache || {})) {
+      if (key && !key.includes('node_modules')) {
+        deps.push(key);
+      }
+    }
+  } catch {}
+  const payload = JSON.stringify({ config: cfg, deps }, (_, v) => {
+    if (isRegExp(v)) return v.toString();
+    if (isSet(v)) return Array.from(v);
+    if (v instanceof URL) return v.href;
+    return v;
+  });
+  writeSync(1, '\n' + marker + payload + '\n');
+} catch (err) {
+  process.stderr.write(String(err && err.stack ? err.stack : err) + '\n');
+  process.exitCode = 1;
+}
+"#;
+
+#[derive(Debug, Deserialize)]
+struct ScriptPayload {
+    config: RawCspellConfig,
+    #[serde(default)]
+    deps: Vec<String>,
+}
+
+enum ScriptRunOutcome {
+    Success(String),
+    NotFound,
+    Failed(String),
+}
+
+fn load_script_cspell_config(
+    path: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<(RawCspellConfig, Vec<PathBuf>)> {
+    let abs_path = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|d| clean_lexical_path(&d.join(path)))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let config_dir = abs_path
+        .parent()
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| Path::new("."));
+    let cwd = workspace_root.filter(|p| p.is_dir()).unwrap_or(config_dir);
+
+    let json_payload = evaluate_script_with_runtimes(&abs_path, cwd)?;
+    let payload: ScriptPayload = serde_json::from_str(&json_payload).with_context(|| {
+        format!(
+            "failed to deserialize evaluated JS/TS cspell config {}",
+            path.display()
+        )
+    })?;
+    let deps = payload.deps.into_iter().map(PathBuf::from).collect();
+    Ok((payload.config, deps))
+}
+
+fn evaluate_script_with_runtimes(abs_path: &Path, cwd: &Path) -> Result<String> {
+    let is_ts = is_ts_config_path(abs_path);
+    let mut last_err: Option<String> = None;
+
+    // 1. Primary runtime: Node.js (native ESM + CJS; Node 23.6+ also strips TS types natively).
+    match run_script_loader(
+        "node",
+        &["--input-type=module", "-e", JS_CONFIG_LOADER_SCRIPT],
+        abs_path,
+        cwd,
+    ) {
+        ScriptRunOutcome::Success(json) => return Ok(json),
+        ScriptRunOutcome::NotFound => {}
+        ScriptRunOutcome::Failed(err) => {
+            if !is_ts {
+                return Err(anyhow!(
+                    "failed to evaluate JS cspell config {}: {err}",
+                    abs_path.display()
+                ));
+            }
+            last_err = Some(err);
+            // Node 22.6..23.5 requires `--experimental-strip-types` for `.ts`/`.cts`/`.mts`.
+            match run_script_loader(
+                "node",
+                &[
+                    "--experimental-strip-types",
+                    "--no-warnings",
+                    "--input-type=module",
+                    "-e",
+                    JS_CONFIG_LOADER_SCRIPT,
+                ],
+                abs_path,
+                cwd,
+            ) {
+                ScriptRunOutcome::Success(json) => return Ok(json),
+                ScriptRunOutcome::NotFound => {}
+                ScriptRunOutcome::Failed(err2) => {
+                    if !looks_like_missing_ts_support(&err2) {
+                        return Err(anyhow!(
+                            "failed to evaluate TS cspell config {}: {err2}",
+                            abs_path.display()
+                        ));
+                    }
+                    last_err = Some(err2);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback runtime: Bun (handles JS and TS natively).
+    match run_script_loader("bun", &["-e", JS_CONFIG_LOADER_SCRIPT], abs_path, cwd) {
+        ScriptRunOutcome::Success(json) => return Ok(json),
+        ScriptRunOutcome::NotFound => {}
+        ScriptRunOutcome::Failed(err) => {
+            if !is_ts {
+                return Err(anyhow!(
+                    "failed to evaluate JS cspell config {} with bun: {err}",
+                    abs_path.display()
+                ));
+            }
+            last_err = Some(err);
+        }
+    }
+
+    // 3. Fallback runtime: Deno (handles JS and TS natively).
+    match run_script_loader(
+        "deno",
+        &["eval", "--ext=mts", JS_CONFIG_LOADER_SCRIPT],
+        abs_path,
+        cwd,
+    ) {
+        ScriptRunOutcome::Success(json) => return Ok(json),
+        ScriptRunOutcome::NotFound => {}
+        ScriptRunOutcome::Failed(err) => {
+            last_err = Some(err);
+        }
+    }
+
+    if let Some(err) = last_err {
+        Err(anyhow!(
+            "failed to evaluate cspell script config {}: {err}",
+            abs_path.display()
+        ))
+    } else {
+        Err(anyhow!(
+            "no JS/TS runtime (node, bun, deno) found on PATH to evaluate {}",
+            abs_path.display()
+        ))
+    }
+}
+
+fn looks_like_missing_ts_support(err: &str) -> bool {
+    err.contains("ERR_UNKNOWN_FILE_EXTENSION")
+        || err.contains("experimental-strip-types")
+        || err.contains("ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING")
+        || err.contains("Type stripping")
+}
+
+fn run_script_loader(
+    program: &str,
+    args: &[&str],
+    abs_path: &Path,
+    cwd: &Path,
+) -> ScriptRunOutcome {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("VEE_CSPELL_CONFIG_PATH", abs_path)
+        .env("VEE_CSPELL_MARKER", JS_CONFIG_MARKER)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ScriptRunOutcome::NotFound;
+        }
+        Err(err) => {
+            return ScriptRunOutcome::Failed(format!("failed to spawn {program}: {err}"));
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    std::thread::scope(|scope| {
+        let stdout_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + JS_CONFIG_TIMEOUT;
+        let mut poll_ms = 2u64;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!(
+                            "{program} timed out after {}s while evaluating {}",
+                            JS_CONFIG_TIMEOUT.as_secs(),
+                            abs_path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = (poll_ms * 2).min(15);
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("failed waiting for {program}: {err}"));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        let status = match status {
+            Ok(st) => st,
+            Err(msg) => return ScriptRunOutcome::Failed(msg),
+        };
+
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+
+        if !status.success() {
+            let detail = stderr.trim();
+            return ScriptRunOutcome::Failed(if detail.is_empty() {
+                format!("{program} exited with status {status}")
+            } else {
+                format!("{program} failed: {detail}")
+            });
+        }
+
+        if let Some(pos) = stdout.rfind(JS_CONFIG_MARKER) {
+            let rest = &stdout[pos + JS_CONFIG_MARKER.len()..];
+            let json_line = rest.lines().next().unwrap_or("").trim();
+            if !json_line.is_empty() {
+                return ScriptRunOutcome::Success(json_line.to_string());
+            }
+        }
+
+        ScriptRunOutcome::Failed(format!(
+            "{program} did not produce a cspell config payload (stderr: {})",
+            stderr.trim()
+        ))
+    })
+}
+
 fn resolve_import_path(raw: &str, config_dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
     let candidate = resolve_dict_path(raw, config_dir, workspace_root);
     if candidate.is_file() {
@@ -1883,6 +2318,12 @@ pub fn add_word_to_project_config(
                 formatted.push('\n');
             }
             fs::write(&target, formatted)?;
+        }
+        CspellConfigFormat::Script => {
+            return Err(anyhow!(
+                "cannot automatically modify JS/TS cspell config {}; add words to an addWords dictionary or edit the file directly",
+                target.display()
+            ));
         }
     }
 

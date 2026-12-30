@@ -232,7 +232,8 @@ impl SpellEngine {
         if !stale
             && self.project_config.path.is_none()
             && let Some(root) = self.workspace_root.as_deref()
-            && CspellProjectConfig::discover(root).path.is_some()
+            && let Some(found) = CspellProjectConfig::find_config_path(root)
+            && !self.config_mtimes.contains_key(&found)
         {
             stale = true;
         }
@@ -333,6 +334,11 @@ impl SpellEngine {
     /// Returns the display filename of the active project CSpell config (defaulting to `"cspell.json"`).
     pub fn project_config_display_name(&self) -> String {
         self.project_config.display_name()
+    }
+
+    /// Returns `true` when the active project CSpell config is a read-only JS/TS script.
+    pub fn project_config_is_readonly(&self) -> bool {
+        self.project_config.is_readonly_config()
     }
 
     fn dict_overrides_for_config(
@@ -898,6 +904,9 @@ fn snapshot_watched_mtimes(
 ) -> HashMap<PathBuf, Option<SystemTime>> {
     let mut map = HashMap::new();
     for p in &cfg.source_paths {
+        map.insert(p.clone(), file_mtime(p));
+    }
+    for p in &cfg.watched_paths {
         map.insert(p.clone(), file_mtime(p));
     }
     if let Some(p) = options.user_dict_path.as_deref() {

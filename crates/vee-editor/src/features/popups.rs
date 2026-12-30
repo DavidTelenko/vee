@@ -294,7 +294,9 @@ impl Editor {
             self.status_message = "Spell: select a single-line word".into();
             return;
         }
-        if self.local_spell_engine.is_none() {
+        if let Some(eng) = self.local_spell_engine.as_mut() {
+            eng.reload_if_stale();
+        } else {
             let options = vee_spell::SpellOptions {
                 dict_dirs: self.config.spell.effective_search_dirs(),
                 ensure_installed: self.config.spell.ensure_installed.clone(),
@@ -389,23 +391,25 @@ impl Editor {
                     raw: serde_json::Value::Null,
                 },
             ));
-            let cfg_name = engine.project_config_display_name();
-            collected.push((
-                local_spell_key.clone(),
-                vee_lsp::CodeActionItem {
-                    title: format!("Add \"{}\" to project {}", span.word, cfg_name),
-                    kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
-                    is_preferred: false,
-                    is_command: false,
-                    disabled: None,
-                    edit: None,
-                    command: Some((
-                        vee_spell::CMD_ADD_PROJECT_WORD.to_string(),
-                        vec![serde_json::Value::String(span.word.clone())],
-                    )),
-                    raw: serde_json::Value::Null,
-                },
-            ));
+            if !engine.project_config_is_readonly() {
+                let cfg_name = engine.project_config_display_name();
+                collected.push((
+                    local_spell_key.clone(),
+                    vee_lsp::CodeActionItem {
+                        title: format!("Add \"{}\" to project {}", span.word, cfg_name),
+                        kind: Some(vee_spell::CODE_ACTION_KIND_SPELL.to_string()),
+                        is_preferred: false,
+                        is_command: false,
+                        disabled: None,
+                        edit: None,
+                        command: Some((
+                            vee_spell::CMD_ADD_PROJECT_WORD.to_string(),
+                            vec![serde_json::Value::String(span.word.clone())],
+                        )),
+                        raw: serde_json::Value::Null,
+                    },
+                ));
+            }
         }
 
         if collected.is_empty() {
