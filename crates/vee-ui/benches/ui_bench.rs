@@ -1,6 +1,9 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
-use vee_core::{Buffer, BufferId, BufferKind, Cursor, CursorSet, GitSignKind, HighlightSpan};
+use vee_core::{
+    Buffer, BufferId, BufferKind, Cursor, CursorSet, DiffEmphasisSpan, DiffLineKind, GitSignKind,
+    HighlightSpan,
+};
 use vee_ui::{Surface, Theme, ViewportOptions, render_buffer};
 
 fn generate_rust_source(lines: usize) -> String {
@@ -116,6 +119,96 @@ fn bench_viewport_render(c: &mut Criterion) {
         b.iter(|| {
             surface.clear(theme.normal);
             let pos = render_buffer(&mut surface, &giant_buf, &theme, &nowrap_opts);
+            out.clear();
+            surface.flush(&mut out).unwrap();
+            black_box((pos, out.len()))
+        });
+    });
+
+    // GitHub-style diff viewport (syntax highlights + full-line alpha bg + intraline emphasis)
+    let mut diff_src = String::with_capacity(1000 * 64);
+    for i in 0..250 {
+        diff_src.push_str(&format!("@@ -{0},4 +{0},4 @@ fn compute_{i}\n", i * 4 + 1));
+        diff_src.push_str(&format!(" pub fn compute_{i}(x: usize) -> usize {{\n"));
+        diff_src.push_str(&format!("-    let val = x + {i};\n"));
+        diff_src.push_str(&format!("+    let val = x * {};\n", i + 1));
+    }
+    let mut diff_buf = Buffer::new(
+        BufferId(3),
+        BufferKind::GitDiff {
+            title: "bench.rs".into(),
+            repo_root: std::path::PathBuf::from("."),
+        },
+        &diff_src,
+    );
+    let mut diff_spans = Vec::with_capacity(4_000);
+    let mut diff_emph = Vec::with_capacity(500);
+    for line in 0..diff_buf.line_count() {
+        let lb = diff_buf.rope.line_to_byte(line);
+        match line % 4 {
+            0 => {
+                diff_buf.diff_lines.insert(line, DiffLineKind::HunkHeader);
+                diff_spans.push(HighlightSpan {
+                    start_byte: lb,
+                    end_byte: lb + 15,
+                    capture: "diff.hunk".into(),
+                });
+            }
+            2 => {
+                diff_buf.diff_lines.insert(line, DiffLineKind::Deleted);
+                diff_spans.push(HighlightSpan {
+                    start_byte: lb,
+                    end_byte: lb + 1,
+                    capture: "diff.minus".into(),
+                });
+                diff_spans.push(HighlightSpan {
+                    start_byte: lb + 5,
+                    end_byte: lb + 8,
+                    capture: "keyword".into(),
+                });
+                diff_emph.push(DiffEmphasisSpan {
+                    start_byte: lb + 17,
+                    end_byte: lb + 18,
+                    kind: DiffLineKind::Deleted,
+                });
+            }
+            3 => {
+                diff_buf.diff_lines.insert(line, DiffLineKind::Added);
+                diff_spans.push(HighlightSpan {
+                    start_byte: lb,
+                    end_byte: lb + 1,
+                    capture: "diff.plus".into(),
+                });
+                diff_spans.push(HighlightSpan {
+                    start_byte: lb + 5,
+                    end_byte: lb + 8,
+                    capture: "keyword".into(),
+                });
+                diff_emph.push(DiffEmphasisSpan {
+                    start_byte: lb + 17,
+                    end_byte: lb + 18,
+                    kind: DiffLineKind::Added,
+                });
+            }
+            _ => {
+                diff_spans.push(HighlightSpan {
+                    start_byte: lb + 1,
+                    end_byte: lb + 4,
+                    capture: "keyword".into(),
+                });
+            }
+        }
+    }
+    diff_buf.highlights = diff_spans;
+    diff_buf.diff_emphasis = diff_emph;
+    diff_buf.scroll_line = 200;
+
+    group.bench_function("render_120x40_github_diff_with_syntax_and_emphasis", |b| {
+        let mut surface = Surface::new(120, 40);
+        let mut out = Vec::with_capacity(64 * 1024);
+        b.iter(|| {
+            surface.clear(theme.normal);
+            let pos = render_buffer(&mut surface, &diff_buf, &theme, &opts);
             out.clear();
             surface.flush(&mut out).unwrap();
             black_box((pos, out.len()))

@@ -53,6 +53,11 @@
 "diff.plus" = { fg = "bright_green" }
 "diff.delta" = { fg = "bright_aqua" }
 "diff.minus" = { fg = "bright_red" }
+"ui.diff.add" = { bg = "#12291a" }
+"ui.diff.add.emphasis" = { bg = "#214a2c" }
+"ui.diff.delete" = { bg = "#2b1315" }
+"ui.diff.delete.emphasis" = { bg = "#4e1f22" }
+"ui.diff.hunk" = { bg = "#11222e" }
 
 "diagnostic.error" = { fg = "bright_red", modifiers = ["bold"] }
 "diagnostic.warning" = { fg = "bright_yellow", modifiers = ["bold"] }

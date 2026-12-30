@@ -2161,3 +2161,146 @@ async fn e2e_fugitive_enter_on_diff_jumps_to_file_line_and_skips_deleted_files()
         expected_extra
     );
 }
+
+#[tokio::test]
+async fn e2e_github_style_diff_rendering_across_git_views_and_hunk_preview() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    vee_git::run_git(root, &["init"]).unwrap();
+    vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+    vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+    let file = root.join("app.rs");
+    std::fs::write(&file, "fn main() {\n    let msg = \"hello\";\n}\n").unwrap();
+    vee_git::run_git(root, &["add", "app.rs"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "init"]).unwrap();
+
+    std::fs::write(&file, "fn main() {\n    let msg = \"world\";\n}\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+    ed.open_path(&file).await.unwrap();
+    let rust_installed = ed.syntax_registry.is_parser_installed("rust");
+
+    // 1. `:git diff` populates diff_lines, diff_emphasis, + / - marker spans, and renders alpha bg
+    ed.execute_ex_command("git diff").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
+    let diff_buf = ed.active();
+    let diff_text = diff_buf.text();
+    let hunk_line = diff_text
+        .lines()
+        .position(|l| l.starts_with("@@ "))
+        .expect("hunk header");
+    let del_line = diff_text
+        .lines()
+        .position(|l| l.starts_with("-    let msg"))
+        .expect("deleted line");
+    let add_line = diff_text
+        .lines()
+        .position(|l| l.starts_with("+    let msg"))
+        .expect("added line");
+    assert_eq!(
+        diff_buf.diff_lines.get(&hunk_line),
+        Some(&vee_core::DiffLineKind::HunkHeader)
+    );
+    assert_eq!(
+        diff_buf.diff_lines.get(&del_line),
+        Some(&vee_core::DiffLineKind::Deleted)
+    );
+    assert_eq!(
+        diff_buf.diff_lines.get(&add_line),
+        Some(&vee_core::DiffLineKind::Added)
+    );
+    assert!(
+        !diff_buf.diff_emphasis.is_empty(),
+        "expected intraline emphasis on hello -> world"
+    );
+    if rust_installed {
+        assert!(
+            diff_buf
+                .highlights
+                .iter()
+                .any(|h| h.capture.starts_with("keyword") || h.capture.starts_with("string")),
+            "expected Tree-sitter Rust syntax spans inside git diff"
+        );
+    }
+
+    // Render to Surface and confirm full-width alpha bg on deleted/added rows
+    let mut surface = Surface::new(80, 24);
+    ed.render(&mut surface);
+    assert_eq!(
+        surface.cell_at(79, del_line as u16).unwrap().style.bg,
+        ed.theme.diff_delete_bg
+    );
+    assert_eq!(
+        surface.cell_at(79, add_line as u16).unwrap().style.bg,
+        ed.theme.diff_add_bg
+    );
+
+    // 2. `:git status` inline diff (`=`) populates diff_lines & diff_emphasis
+    ed.execute_ex_command("git").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+    send_keys(&mut ed, &[key('g'), key('U')]).await;
+    send_keys(&mut ed, &[key('=')]).await;
+    assert!(
+        ed.active()
+            .diff_lines
+            .values()
+            .any(|&k| k == vee_core::DiffLineKind::Added)
+    );
+    assert!(
+        ed.active()
+            .diff_lines
+            .values()
+            .any(|&k| k == vee_core::DiffLineKind::Deleted)
+    );
+    assert!(!ed.active().diff_emphasis.is_empty());
+
+    // 3. `:git show HEAD` populates diff_lines
+    ed.execute_ex_command("git show HEAD").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitObject { .. }));
+    assert!(
+        ed.active()
+            .diff_lines
+            .values()
+            .any(|&k| k == vee_core::DiffLineKind::Added)
+    );
+
+    // 4. Floating Git Hunk Preview (`git_preview_current_hunk`) populates diff_lines & diff_emphasis
+    ed.open_path(&file).await.unwrap();
+    let line1_char = ed.active().rope.line_to_char(1);
+    ed.active_mut().cursors = CursorSet::single(Cursor::point(line1_char));
+    ed.git_preview_current_hunk();
+    let popup_buf_id = ed
+        .cursor_popup
+        .as_ref()
+        .expect("hunk preview popup should open")
+        .buffer_id;
+    let pbuf = &ed.buffers[&popup_buf_id];
+    assert!(
+        pbuf.diff_lines
+            .values()
+            .any(|&k| k == vee_core::DiffLineKind::Added)
+    );
+    assert!(
+        pbuf.diff_lines
+            .values()
+            .any(|&k| k == vee_core::DiffLineKind::Deleted)
+    );
+    assert!(!pbuf.diff_emphasis.is_empty());
+
+    // 5. Standalone `.diff` file opens with full GitHub-style diff metadata
+    let patch_file = root.join("change.diff");
+    std::fs::write(&patch_file, &diff_text).unwrap();
+    ed.open_path(&patch_file).await.unwrap();
+    assert_eq!(ed.active().language.as_deref(), Some("diff"));
+    assert_eq!(
+        ed.active().diff_lines.get(&del_line),
+        Some(&vee_core::DiffLineKind::Deleted)
+    );
+    assert_eq!(
+        ed.active().diff_lines.get(&add_line),
+        Some(&vee_core::DiffLineKind::Added)
+    );
+}

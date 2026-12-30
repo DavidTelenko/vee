@@ -12,8 +12,10 @@ use similar::{DiffOp, TextDiff};
 use vee_core::GitSignKind;
 
 pub use highlight::{
-    highlight_fugitive_status, highlight_git_blame, highlight_git_commit, highlight_git_diff,
-    highlight_git_grep, highlight_git_log, highlight_git_rebase_todo,
+    DiffHighlightResult, highlight_fugitive_status, highlight_fugitive_status_with_syntax,
+    highlight_git_blame, highlight_git_commit, highlight_git_commit_with_syntax,
+    highlight_git_diff, highlight_git_diff_with_syntax, highlight_git_grep, highlight_git_log,
+    highlight_git_log_with_syntax, highlight_git_rebase_todo,
 };
 pub use ops::{
     CommitOptions, DiffJumpTarget, PushOptions, ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS,

@@ -1,22 +1,26 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use vee_core::{Assoc, BufferId, BufferKind, Cursor, CursorSet, RegisterContent};
+use vee_core::{
+    Assoc, Buffer, BufferId, BufferKind, Cursor, CursorSet, RegisterContent,
+    detect_language_from_path,
+};
 use vee_git::{
-    CommitOptions, DiffJumpTarget, GitStatusView, PushOptions, ResolvedFugitiveObject,
-    STANDARD_GIT_SUBCOMMANDS, StatusLineInfo, StatusSection, append_to_exclude, apply_patch,
-    build_browse_url, build_new_file_patch, combine_file_hunk_patches, extract_blame_hash,
-    extract_diff_hunk_at_line, extract_diff_patch_for_range, git_blame_at, git_checkout,
-    git_commit_amend_no_edit, git_commit_fixup, git_commit_squash_no_edit, git_delete_opts,
-    git_diff, git_diff_staged, git_dir, git_exclude_path, git_grep, git_log_args, git_move_force,
-    git_read, git_rebase_abort, git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit,
-    git_rebase_skip, git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push,
-    git_stash_show, git_unstage_all, git_write, highlight_fugitive_status, highlight_git_blame,
-    highlight_git_commit, highlight_git_diff, highlight_git_grep, highlight_git_log,
-    highlight_git_rebase_todo, list_git_aliases, list_git_files, list_git_refs, next_file_line,
-    next_item_line, next_section_line, prev_file_line, prev_item_line, prev_section_line,
-    rebase_upstream_for_commit, resolve_diff_jump_target, resolve_fugitive_object, run_git,
-    section_first_item_line,
+    CommitOptions, DiffHighlightResult, DiffJumpTarget, GitStatusView, PushOptions,
+    ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS, StatusLineInfo, StatusSection,
+    append_to_exclude, apply_patch, build_browse_url, build_new_file_patch,
+    combine_file_hunk_patches, extract_blame_hash, extract_diff_hunk_at_line,
+    extract_diff_patch_for_range, git_blame_at, git_checkout, git_commit_amend_no_edit,
+    git_commit_fixup, git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged,
+    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_read, git_rebase_abort,
+    git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit, git_rebase_skip,
+    git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push, git_stash_show,
+    git_unstage_all, git_write, highlight_fugitive_status_with_syntax, highlight_git_blame,
+    highlight_git_commit_with_syntax, highlight_git_diff_with_syntax, highlight_git_grep,
+    highlight_git_log_with_syntax, highlight_git_rebase_todo, list_git_aliases, list_git_files,
+    list_git_refs, next_file_line, next_item_line, next_section_line, prev_file_line,
+    prev_item_line, prev_section_line, rebase_upstream_for_commit, resolve_diff_jump_target,
+    resolve_fugitive_object, run_git, section_first_item_line,
 };
 use vee_ui::CmdSuggestion;
 
@@ -28,7 +32,37 @@ use crate::editor::{CmdKind, Editor, Mode};
 /// Default height ratio for the top Git Fugitive status split (48% of screen).
 const FUGITIVE_SPLIT_RATIO: f32 = 0.48;
 
+pub(crate) fn apply_diff_highlights(buf: &mut Buffer, res: DiffHighlightResult) {
+    buf.highlights = res.spans;
+    buf.diff_lines = res.diff_lines;
+    buf.diff_emphasis = res.diff_emphasis;
+}
+
 impl Editor {
+    pub(crate) fn highlight_git_diff_syntax(
+        &self,
+        text: &str,
+        default_lang: Option<&str>,
+    ) -> DiffHighlightResult {
+        let reg = &self.syntax_registry;
+        highlight_git_diff_with_syntax(text, default_lang, |lang, src| reg.highlight_str(lang, src))
+    }
+
+    pub(crate) fn highlight_fugitive_status_syntax(&self, text: &str) -> DiffHighlightResult {
+        let reg = &self.syntax_registry;
+        highlight_fugitive_status_with_syntax(text, |lang, src| reg.highlight_str(lang, src))
+    }
+
+    pub(crate) fn highlight_git_commit_syntax(&self, text: &str) -> DiffHighlightResult {
+        let reg = &self.syntax_registry;
+        highlight_git_commit_with_syntax(text, |lang, src| reg.highlight_str(lang, src))
+    }
+
+    pub(crate) fn highlight_git_log_syntax(&self, text: &str) -> DiffHighlightResult {
+        let reg = &self.syntax_registry;
+        highlight_git_log_with_syntax(text, |lang, src| reg.highlight_str(lang, src))
+    }
+
     pub(crate) fn resolve_git_root(&mut self) -> Result<PathBuf> {
         let from_active = self
             .active()
@@ -58,14 +92,20 @@ impl Editor {
         });
 
         if let Some(id) = existing_id {
-            if let Some((view, line_info)) = self.git_status_views.get_mut(&id) {
+            let refreshed_text = if let Some((view, line_info)) = self.git_status_views.get_mut(&id)
+            {
                 view.refresh()?;
                 let (text, new_info) = view.render();
                 *line_info = new_info;
-                let hl = highlight_fugitive_status(&text);
+                Some(text)
+            } else {
+                None
+            };
+            if let Some(text) = refreshed_text {
+                let hl = self.highlight_fugitive_status_syntax(&text);
                 if let Some(b) = self.buffers.get_mut(&id) {
                     b.set_virtual_content(&text);
-                    b.highlights = hl;
+                    apply_diff_highlights(b, hl);
                 }
             }
             if let Some(existing_win) = self.windows.find_window(|w| w.buffer == id) {
@@ -85,11 +125,11 @@ impl Editor {
 
         let view = GitStatusView::load(&root)?;
         let (text, line_info) = view.render();
-        let hl = highlight_fugitive_status(&text);
+        let hl = self.highlight_fugitive_status_syntax(&text);
         let id = self.create_buffer(BufferKind::GitStatus(root), &text);
         if let Some(b) = self.buffers.get_mut(&id) {
             b.readonly = true;
-            b.highlights = hl;
+            apply_diff_highlights(b, hl);
             // Position cursor on first actionable item (Untracked / Unstaged / Staged / Unpushed)
             if let Some(first_line) = line_info.iter().position(|i| i.is_navigable_item()) {
                 let ch = b
@@ -121,15 +161,20 @@ impl Editor {
             .map(|b| b.cursor_line_col(b.cursors.primary().head).0)
             .unwrap_or(0);
         let mut refreshed_root = None;
-        if let Some((view, info)) = self.git_status_views.get_mut(&id) {
+        let refreshed_text = if let Some((view, info)) = self.git_status_views.get_mut(&id) {
             view.refresh()?;
             refreshed_root = Some(view.repo_root.clone());
             let (txt, new_info) = view.render();
-            let hl = highlight_fugitive_status(&txt);
             *info = new_info;
+            Some(txt)
+        } else {
+            None
+        };
+        if let Some(txt) = refreshed_text {
+            let hl = self.highlight_fugitive_status_syntax(&txt);
             if let Some(b) = self.buffers.get_mut(&id) {
                 b.set_virtual_content(&txt);
-                b.highlights = hl;
+                apply_diff_highlights(b, hl);
                 let target_line = cur_line.min(b.rope.len_lines().saturating_sub(1));
                 let ch = b.rope.line_to_char(target_line);
                 b.cursors = CursorSet::single(Cursor::point(ch));
@@ -155,6 +200,26 @@ impl Editor {
         if let Some(b) = self.buffers.get_mut(&id) {
             b.set_virtual_content(text);
             b.highlights = highlights;
+            let target_line = cur_line.min(b.rope.len_lines().saturating_sub(1));
+            let ch = b.rope.line_to_char(target_line);
+            b.cursors = CursorSet::single(Cursor::point(ch));
+        }
+    }
+
+    fn update_virtual_diff_buffer_preserving_line(
+        &mut self,
+        id: BufferId,
+        text: &str,
+        highlights: DiffHighlightResult,
+    ) {
+        let cur_line = self
+            .buffers
+            .get(&id)
+            .map(|b| b.cursor_line_col(b.cursors.primary().head).0)
+            .unwrap_or(0);
+        if let Some(b) = self.buffers.get_mut(&id) {
+            b.set_virtual_content(text);
+            apply_diff_highlights(b, highlights);
             let target_line = cur_line.min(b.rope.len_lines().saturating_sub(1));
             let ch = b.rope.line_to_char(target_line);
             b.cursors = CursorSet::single(Cursor::point(ch));
@@ -194,8 +259,8 @@ impl Editor {
             },
             BufferKind::GitLog { repo_root } => match git_log_args(&repo_root, &[]) {
                 Ok(out) => {
-                    let hl = highlight_git_log(&out);
-                    self.update_virtual_buffer_preserving_line(id, &out, hl);
+                    let hl = self.highlight_git_log_syntax(&out);
+                    self.update_virtual_diff_buffer_preserving_line(id, &out, hl);
                     self.status_message = "Refreshed git log".into();
                     Some(true)
                 }
@@ -239,8 +304,9 @@ impl Editor {
                         } else {
                             out
                         };
-                        let hl = highlight_git_diff(&text);
-                        self.update_virtual_buffer_preserving_line(id, &text, hl);
+                        let default_lang = detect_language_from_path(Path::new(&title));
+                        let hl = self.highlight_git_diff_syntax(&text, default_lang);
+                        self.update_virtual_diff_buffer_preserving_line(id, &text, hl);
                         self.status_message = "Refreshed git diff".into();
                         Some(true)
                     }
@@ -277,11 +343,11 @@ impl Editor {
                 match res {
                     Ok((content, is_diff)) => {
                         let hl = if is_diff {
-                            highlight_git_diff(&content)
+                            self.highlight_git_diff_syntax(&content, None)
                         } else {
-                            Vec::new()
+                            DiffHighlightResult::default()
                         };
-                        self.update_virtual_buffer_preserving_line(id, &content, hl);
+                        self.update_virtual_diff_buffer_preserving_line(id, &content, hl);
                         self.status_message = "Refreshed git object".into();
                         Some(true)
                     }
@@ -302,13 +368,18 @@ impl Editor {
                 .map(|b| b.cursor_line_col(b.cursors.primary().head).0)
                 .unwrap_or(0)
         });
-        if let Some((view, info)) = self.git_status_views.get_mut(&id) {
+        let rendered_text = if let Some((view, info)) = self.git_status_views.get_mut(&id) {
             let (txt, new_info) = view.render();
-            let hl = highlight_fugitive_status(&txt);
             *info = new_info;
+            Some(txt)
+        } else {
+            None
+        };
+        if let Some(txt) = rendered_text {
+            let hl = self.highlight_fugitive_status_syntax(&txt);
             if let Some(b) = self.buffers.get_mut(&id) {
                 b.set_virtual_content(&txt);
-                b.highlights = hl;
+                apply_diff_highlights(b, hl);
                 let clamped = cur_line.min(b.rope.len_lines().saturating_sub(1));
                 let ch = b.rope.line_to_char(clamped);
                 b.cursors = CursorSet::single(Cursor::point(ch));
@@ -373,11 +444,12 @@ impl Editor {
         } else {
             diff_text.to_string()
         };
-        let hl = highlight_git_diff(&text);
+        let default_lang = detect_language_from_path(Path::new(&title));
+        let hl = self.highlight_git_diff_syntax(&text, default_lang);
         let id = self.create_buffer(BufferKind::GitDiff { title, repo_root }, &text);
         if let Some(b) = self.buffers.get_mut(&id) {
             b.readonly = true;
-            b.highlights = hl;
+            apply_diff_highlights(b, hl);
         }
         self.switch_buffer(id);
     }
@@ -390,14 +462,14 @@ impl Editor {
         highlight_as_diff: bool,
     ) {
         let hl = if highlight_as_diff {
-            highlight_git_diff(content)
+            self.highlight_git_diff_syntax(content, None)
         } else {
-            Vec::new()
+            DiffHighlightResult::default()
         };
         let id = self.create_buffer(BufferKind::GitObject { spec, repo_root }, content);
         if let Some(b) = self.buffers.get_mut(&id) {
             b.readonly = true;
-            b.highlights = hl;
+            apply_diff_highlights(b, hl);
         }
         self.switch_buffer(id);
     }
@@ -464,9 +536,9 @@ impl Editor {
                 ..
             }) => {
                 let hl = if is_diff_or_commit {
-                    highlight_git_diff(&content)
+                    self.highlight_git_diff_syntax(&content, None)
                 } else {
-                    Vec::new()
+                    DiffHighlightResult::default()
                 };
                 let id = self.create_buffer(
                     BufferKind::GitObject {
@@ -477,7 +549,7 @@ impl Editor {
                 );
                 if let Some(b) = self.buffers.get_mut(&id) {
                     b.readonly = true;
-                    b.highlights = hl;
+                    apply_diff_highlights(b, hl);
                 }
                 if let Some((dir, place)) = split {
                     self.window_split(dir, place, Some(id));
@@ -492,11 +564,11 @@ impl Editor {
     pub(crate) fn open_git_log_buffer(&mut self, repo_root: PathBuf, args: &[&str]) {
         match git_log_args(&repo_root, args) {
             Ok(out) => {
-                let hl = highlight_git_log(&out);
+                let hl = self.highlight_git_log_syntax(&out);
                 let id = self.create_buffer(BufferKind::GitLog { repo_root }, &out);
                 if let Some(b) = self.buffers.get_mut(&id) {
                     b.readonly = true;
-                    b.highlights = hl;
+                    apply_diff_highlights(b, hl);
                 }
                 self.switch_buffer(id);
             }
@@ -1413,21 +1485,47 @@ impl Editor {
         true
     }
 
-    /// Re-highlights non-Tree-sitter git buffers (like `COMMIT_EDITMSG` or `git-rebase-todo`) lazily.
+    /// Re-highlights non-Tree-sitter git buffers (like `COMMIT_EDITMSG`, `git-rebase-todo`,
+    /// and `.diff`/`.patch` files) lazily.
     pub(crate) fn refresh_git_buffer_highlights(&mut self, id: BufferId) {
-        let Some(buf) = self.buffers.get_mut(&id) else {
+        let Some((mode, text)) = self.buffers.get(&id).and_then(|buf| {
+            if let BufferKind::File(p) = &buf.kind
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && (name == "git-rebase-todo" || name == "COMMIT_EDITMSG" || name == "TAG_EDITMSG")
+            {
+                let mode = if name == "git-rebase-todo" { 0u8 } else { 1u8 };
+                return Some((mode, buf.text()));
+            }
+            if buf.language.as_deref() == Some("diff") {
+                return Some((2u8, buf.text()));
+            }
+            None
+        }) else {
             return;
         };
-        if let BufferKind::File(p) = &buf.kind
-            && let Some(name) = p.file_name().and_then(|n| n.to_str())
-            && (name == "git-rebase-todo" || name == "COMMIT_EDITMSG" || name == "TAG_EDITMSG")
-        {
-            let text = buf.text();
-            if name == "git-rebase-todo" {
-                buf.highlights = highlight_git_rebase_todo(&text);
-            } else {
-                buf.highlights = highlight_git_commit(&text);
+
+        match mode {
+            0 => {
+                let hl = highlight_git_rebase_todo(&text);
+                if let Some(buf) = self.buffers.get_mut(&id) {
+                    buf.highlights = hl;
+                    buf.diff_lines.clear();
+                    buf.diff_emphasis.clear();
+                }
             }
+            1 => {
+                let hl = self.highlight_git_commit_syntax(&text);
+                if let Some(buf) = self.buffers.get_mut(&id) {
+                    apply_diff_highlights(buf, hl);
+                }
+            }
+            2 => {
+                let hl = self.highlight_git_diff_syntax(&text, None);
+                if let Some(buf) = self.buffers.get_mut(&id) {
+                    apply_diff_highlights(buf, hl);
+                }
+            }
+            _ => {}
         }
     }
 

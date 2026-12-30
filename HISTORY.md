@@ -181,6 +181,7 @@
 - [x] fugitive: After COMMIT_EDITMSG is closed and commit is successful delete this buffer.
 - [x] fix: don't show gitsigns in gitignored directories/files.
 - [x] feat(fugitive): when I peruse git diff (unstaged changes), I want to be able to visually select and stage the hunk.
+- [x] feat(git,ui): render git diffs in GitHub style with target-language Tree-sitter syntax highlighting, `+`/`-` sign markers, full-width alpha-tinted addition/deletion/hunk backgrounds (`ui.diff.*` with automatic alpha-blending fallback), and intraline word-diff emphasis across `:git diff`, `:git status` inline hunks, `:git show`, `:git log -p`, `COMMIT_EDITMSG -v`, floating Git Hunk Preview, and `.diff`/`.patch` files.
 
 ## Oil
 

@@ -287,6 +287,27 @@ pub struct HighlightSpan {
     pub capture: Cow<'static, str>,
 }
 
+/// Full-line diff background classification for GitHub-style diff rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    /// Added line (`+...`): subtle green alpha-tinted full-line background.
+    Added,
+    /// Deleted line (`-...`): subtle red alpha-tinted full-line background.
+    Deleted,
+    /// Hunk header line (`@@ ... @@`): subtle blue/aqua alpha-tinted full-line background.
+    HunkHeader,
+}
+
+/// Intraline byte range carrying stronger diff emphasis background tint
+/// (changed words/substrings inside paired `-` / `+` diff lines) while
+/// preserving Tree-sitter syntax foreground colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffEmphasisSpan {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub kind: DiffLineKind,
+}
+
 /// A resolved color span from LSP `textDocument/documentColor` (0-based char columns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DocumentColor {
@@ -316,6 +337,10 @@ pub struct Buffer {
     pub document_colors: Vec<DocumentColor>,
     pub git_signs: HashMap<usize, GitSignKind>,
     pub highlights: Vec<HighlightSpan>,
+    /// Per-line full-width diff background tint (0-based line index -> `DiffLineKind`).
+    pub diff_lines: HashMap<usize, DiffLineKind>,
+    /// Sorted, non-overlapping byte ranges for stronger intraline diff emphasis.
+    pub diff_emphasis: Vec<DiffEmphasisSpan>,
     pub scroll_line: usize,
     pub scroll_sub_row: usize,
     pub scroll_col: usize,
@@ -345,6 +370,8 @@ impl Buffer {
             document_colors: Vec::new(),
             git_signs: HashMap::new(),
             highlights: Vec::new(),
+            diff_lines: HashMap::new(),
+            diff_emphasis: Vec::new(),
             scroll_line: 0,
             scroll_sub_row: 0,
             scroll_col: 0,
@@ -525,6 +552,8 @@ impl Buffer {
     pub fn set_virtual_content(&mut self, text: &str) {
         self.rope = Rope::from_str(text);
         self.cursors.clamp_all(self.rope.len_chars());
+        self.diff_lines.clear();
+        self.diff_emphasis.clear();
         self.version += 1;
         self.dirty = false;
     }

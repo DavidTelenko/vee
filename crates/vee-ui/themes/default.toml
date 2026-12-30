@@ -30,6 +30,11 @@
 "diff.plus" = { fg = "green" }
 "diff.delta" = { fg = "orange" }
 "diff.minus" = { fg = "red" }
+"ui.diff.add" = { bg = "#1b2d23" }
+"ui.diff.add.emphasis" = { bg = "#264935" }
+"ui.diff.delete" = { bg = "#311c23" }
+"ui.diff.delete.emphasis" = { bg = "#522734" }
+"ui.diff.hunk" = { bg = "#1a2538" }
 
 "diagnostic.error" = { fg = "red", modifiers = ["bold"] }
 "diagnostic.warning" = { fg = "orange", modifiers = ["bold"] }

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crossterm::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use vee_core::{Buffer, BufferKind, DiagnosticSeverity, GitSignKind, HighlightSpan};
+use vee_core::{Buffer, BufferKind, DiagnosticSeverity, DiffLineKind, GitSignKind, HighlightSpan};
 
 use crate::icons;
 use crate::lualine::{LualineOptions, render_lualine};
@@ -803,6 +803,24 @@ impl Rect {
     }
 }
 
+#[inline]
+fn diff_line_bg_for(kind: DiffLineKind, theme: &Theme) -> Color {
+    match kind {
+        DiffLineKind::Added => theme.diff_add_bg,
+        DiffLineKind::Deleted => theme.diff_delete_bg,
+        DiffLineKind::HunkHeader => theme.diff_hunk_bg,
+    }
+}
+
+#[inline]
+fn diff_emphasis_bg_for(kind: DiffLineKind, theme: &Theme) -> Color {
+    match kind {
+        DiffLineKind::Added => theme.diff_add_emphasis_bg,
+        DiffLineKind::Deleted => theme.diff_delete_emphasis_bg,
+        DiffLineKind::HunkHeader => theme.diff_hunk_bg,
+    }
+}
+
 /// Renders a 1-cell vertical (`│`) or horizontal (`─`) separator between split panes.
 pub fn render_split_separator(
     surface: &mut Surface,
@@ -943,6 +961,9 @@ pub fn render_buffer_in_rect(
 
     let highlights = &buf.highlights;
     let mut span_idx = highlights.partition_point(|s| s.end_byte <= first_vis_byte);
+    let has_diff_lines = !buf.diff_lines.is_empty();
+    let diff_emphasis = &buf.diff_emphasis;
+    let mut diff_emph_idx = diff_emphasis.partition_point(|s| s.end_byte <= first_vis_byte);
 
     let cursors = buf.cursors.cursors();
     let primary_idx = buf.cursors.primary_index();
@@ -1384,6 +1405,12 @@ pub fn render_buffer_in_rect(
         if span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
             span_idx += highlights[span_idx..].partition_point(|s| s.end_byte <= byte_offset);
         }
+        if diff_emph_idx < diff_emphasis.len()
+            && diff_emphasis[diff_emph_idx].end_byte <= byte_offset
+        {
+            diff_emph_idx +=
+                diff_emphasis[diff_emph_idx..].partition_point(|s| s.end_byte <= byte_offset);
+        }
         // Defensive fallback: if a cursor sits inside a concealed oil ID prefix,
         // snap its visual indicator onto the first visible cell of the line.
         let mut concealed_cursor_is_primary: Option<bool> = None;
@@ -1395,6 +1422,30 @@ pub fn render_buffer_in_rect(
                 let el = buf.rope.char_to_line(e.min(buf.rope.len_chars()));
                 line_idx >= sl && line_idx <= el
             });
+
+        let line_diff_bg: Option<Color> = if has_diff_lines {
+            buf.diff_lines
+                .get(&line_idx)
+                .map(|&k| diff_line_bg_for(k, theme))
+        } else {
+            None
+        };
+        let fill_diff_row = |surface: &mut Surface, row_y: u16| {
+            if let Some(bg) = line_diff_bg {
+                let fill_st = Style {
+                    bg: if line_visual_selected {
+                        theme.selection.bg
+                    } else {
+                        bg
+                    },
+                    ..theme.normal
+                };
+                for fx in (ox + gutter_w)..max_x {
+                    surface.set(fx, row_y, ' ', fill_st);
+                }
+            }
+        };
+        fill_diff_row(surface, y);
 
         let mut line_clipped_bottom = false;
         let show_invis = opts.list_chars.enabled && !is_oil && !is_qf;
@@ -1602,6 +1653,7 @@ pub fn render_buffer_in_rect(
                 }
                 y = oy + screen_row as u16;
                 x = gutter_w;
+                fill_diff_row(surface, y);
             }
             if has_virtual_colors_on_line {
                 while virtual_color_idx < line_colors.len()
@@ -1746,6 +1798,28 @@ pub fn render_buffer_in_rect(
                     } else {
                         theme.normal
                     };
+
+                // GitHub-style full-line diff alpha tint + intraline word emphasis background
+                // (preserving syntax foreground colors; visual selection/search/cursor override below).
+                if let Some(base_diff_bg) = line_diff_bg {
+                    let mut cell_diff_bg = base_diff_bg;
+                    if !diff_emphasis.is_empty() {
+                        while diff_emph_idx < diff_emphasis.len()
+                            && diff_emphasis[diff_emph_idx].end_byte <= byte_offset
+                        {
+                            diff_emph_idx += 1;
+                        }
+                        if diff_emph_idx < diff_emphasis.len()
+                            && byte_offset >= diff_emphasis[diff_emph_idx].start_byte
+                        {
+                            cell_diff_bg =
+                                diff_emphasis_bg_for(diff_emphasis[diff_emph_idx].kind, theme);
+                        }
+                    }
+                    if style.bg == theme.normal.bg {
+                        style.bg = cell_diff_bg;
+                    }
+                }
 
                 // LSP documentColor background / foreground highlight styles
                 if show_doc_colors
@@ -2086,7 +2160,11 @@ pub fn render_buffer_in_rect(
             if let Some(fold_end) = buf.fold_end_at(line_idx) {
                 let hidden = fold_end.saturating_sub(line_idx);
                 let badge = format!(" \u{22ef} (+{hidden} lines)");
-                surface.put_str(ox + x, y, &badge, theme.line_nr, max_x);
+                let badge_st = Style {
+                    bg: line_diff_bg.unwrap_or(theme.line_nr.bg),
+                    ..theme.line_nr
+                };
+                surface.put_str(ox + x, y, &badge, badge_st, max_x);
             }
 
             // Inline virtual diagnostic text at end of line
@@ -4249,6 +4327,9 @@ pub fn render_cursor_popup(
     let highlights = &buf.highlights;
     let first_vis_byte = buf.rope.line_to_byte(scroll_line);
     let mut span_idx = highlights.partition_point(|s| s.end_byte <= first_vis_byte);
+    let has_diff_lines = !buf.diff_lines.is_empty();
+    let diff_emphasis = &buf.diff_emphasis;
+    let mut diff_emph_idx = diff_emphasis.partition_point(|s| s.end_byte <= first_vis_byte);
 
     let mut cursor_screen = None;
     let (cur_line, cur_col) = buf.cursor_line_col(primary.head);
@@ -4263,6 +4344,23 @@ pub fn render_cursor_popup(
         let line_slice = buf.rope.line(line_idx);
         let mut byte_offset = buf.rope.line_to_byte(line_idx);
 
+        let line_diff_bg = if has_diff_lines {
+            buf.diff_lines
+                .get(&line_idx)
+                .map(|&k| diff_line_bg_for(k, theme))
+        } else {
+            None
+        };
+        if let Some(bg) = line_diff_bg {
+            let fill_st = Style {
+                bg,
+                ..theme.float_bg
+            };
+            for fx in inner_x..(inner_x + inner_w as u16) {
+                surface.set(fx, y, ' ', fill_st);
+            }
+        }
+
         let mut drawn_x = 0usize;
         for (col, ch) in line_slice.chars().enumerate() {
             if ch == '\n' || ch == '\r' {
@@ -4272,20 +4370,39 @@ pub fn render_cursor_popup(
             while span_idx < highlights.len() && highlights[span_idx].end_byte <= byte_offset {
                 span_idx += 1;
             }
+            if !diff_emphasis.is_empty() {
+                while diff_emph_idx < diff_emphasis.len()
+                    && diff_emphasis[diff_emph_idx].end_byte <= byte_offset
+                {
+                    diff_emph_idx += 1;
+                }
+            }
 
             if col >= scroll_col && drawn_x < inner_w {
                 let abs_char = line_char_start + col;
+                let cell_bg = if let Some(base_diff_bg) = line_diff_bg {
+                    if diff_emph_idx < diff_emphasis.len()
+                        && byte_offset >= diff_emphasis[diff_emph_idx].start_byte
+                        && byte_offset < diff_emphasis[diff_emph_idx].end_byte
+                    {
+                        diff_emphasis_bg_for(diff_emphasis[diff_emph_idx].kind, theme)
+                    } else {
+                        base_diff_bg
+                    }
+                } else {
+                    theme.float_bg.bg
+                };
                 let mut st = if span_idx < highlights.len()
                     && byte_offset >= highlights[span_idx].start_byte
                     && byte_offset < highlights[span_idx].end_byte
                 {
                     let hl = theme.style_for_capture(&highlights[span_idx].capture);
-                    Style {
-                        bg: theme.float_bg.bg,
-                        ..hl
-                    }
+                    Style { bg: cell_bg, ..hl }
                 } else {
-                    theme.float_bg
+                    Style {
+                        bg: cell_bg,
+                        ..theme.float_bg
+                    }
                 };
 
                 if let Some((sa, sb)) = sel_range
@@ -6435,5 +6552,196 @@ mod tests {
             .map(|x| s_nowrap.cell_at(x, 0).map_or(' ', |c| c.ch))
             .collect();
         assert_eq!(row_nw, &text[5000..5040]);
+    }
+
+    #[test]
+    fn diff_lines_render_full_width_alpha_bg_with_syntax_fg_emphasis_and_selection() {
+        let theme = Theme::gruvbox();
+        let text = "@@ -1,2 +1,2 @@ fn main()\n-let x = \"old\";\n+let x = \"new\";\n context\n";
+        let mut buf = Buffer::new(
+            vee_core::BufferId(1),
+            BufferKind::Scratch("diff".into()),
+            text,
+        );
+        let l1 = buf.rope.line_to_byte(1);
+        let l2 = buf.rope.line_to_byte(2);
+        buf.diff_lines.insert(0, DiffLineKind::HunkHeader);
+        buf.diff_lines.insert(1, DiffLineKind::Deleted);
+        buf.diff_lines.insert(2, DiffLineKind::Added);
+        buf.highlights = vec![
+            HighlightSpan {
+                start_byte: 0,
+                end_byte: 15,
+                capture: Cow::Borrowed("diff.hunk"),
+            },
+            HighlightSpan {
+                start_byte: l1,
+                end_byte: l1 + 1,
+                capture: Cow::Borrowed("diff.minus"),
+            },
+            HighlightSpan {
+                start_byte: l1 + 1,
+                end_byte: l1 + 4,
+                capture: Cow::Borrowed("keyword"),
+            },
+            HighlightSpan {
+                start_byte: l1 + 9,
+                end_byte: l1 + 14,
+                capture: Cow::Borrowed("string"),
+            },
+            HighlightSpan {
+                start_byte: l2,
+                end_byte: l2 + 1,
+                capture: Cow::Borrowed("diff.plus"),
+            },
+            HighlightSpan {
+                start_byte: l2 + 1,
+                end_byte: l2 + 4,
+                capture: Cow::Borrowed("keyword"),
+            },
+            HighlightSpan {
+                start_byte: l2 + 9,
+                end_byte: l2 + 14,
+                capture: Cow::Borrowed("string"),
+            },
+        ];
+        buf.diff_emphasis = vec![
+            vee_core::DiffEmphasisSpan {
+                start_byte: l1 + 10,
+                end_byte: l1 + 13,
+                kind: DiffLineKind::Deleted,
+            },
+            vee_core::DiffEmphasisSpan {
+                start_byte: l2 + 10,
+                end_byte: l2 + 13,
+                kind: DiffLineKind::Added,
+            },
+        ];
+
+        let mut opts = ViewportOptions::default();
+        opts.show_signcolumn = false;
+        opts.show_line_numbers = false;
+        opts.list_chars.enabled = false;
+
+        let mut s = Surface::new(40, 8);
+        render_buffer(&mut s, &buf, &theme, &opts);
+
+        // Row 0 (`@@ ... @@`): hunk header alpha bg across full width (including trailing cells)
+        assert_eq!(s.cell_at(0, 0).unwrap().style.bg, theme.diff_hunk_bg);
+        assert_eq!(s.cell_at(39, 0).unwrap().style.bg, theme.diff_hunk_bg);
+
+        // Row 1 (`-let x = "old";`): `-` has diff.minus fg on diff_delete_bg, `let` keeps keyword fg
+        // on diff_delete_bg, `old` gets diff_delete_emphasis_bg + string fg, trailing cols get diff_delete_bg
+        let c_minus = s.cell_at(0, 1).unwrap();
+        assert_eq!(c_minus.ch, '-');
+        assert_eq!(c_minus.style.fg, theme.style_for_capture("diff.minus").fg);
+        assert_eq!(c_minus.style.bg, theme.diff_delete_bg);
+
+        let c_del_kw = s.cell_at(1, 1).unwrap();
+        assert_eq!(c_del_kw.ch, 'l');
+        assert_eq!(c_del_kw.style.fg, theme.style_for_capture("keyword").fg);
+        assert_eq!(c_del_kw.style.bg, theme.diff_delete_bg);
+
+        let c_del_emph = s.cell_at(10, 1).unwrap();
+        assert_eq!(c_del_emph.ch, 'o');
+        assert_eq!(c_del_emph.style.fg, theme.style_for_capture("string").fg);
+        assert_eq!(c_del_emph.style.bg, theme.diff_delete_emphasis_bg);
+        assert_eq!(s.cell_at(39, 1).unwrap().style.bg, theme.diff_delete_bg);
+
+        // Row 2 (`+let x = "new";`): `+` has diff.plus fg on diff_add_bg, `let` keeps keyword fg,
+        // `new` gets diff_add_emphasis_bg + string fg, trailing cols get diff_add_bg
+        let c_plus = s.cell_at(0, 2).unwrap();
+        assert_eq!(c_plus.ch, '+');
+        assert_eq!(c_plus.style.fg, theme.style_for_capture("diff.plus").fg);
+        assert_eq!(c_plus.style.bg, theme.diff_add_bg);
+
+        let c_add_kw = s.cell_at(1, 2).unwrap();
+        assert_eq!(c_add_kw.style.fg, theme.style_for_capture("keyword").fg);
+        assert_eq!(c_add_kw.style.bg, theme.diff_add_bg);
+
+        let c_add_emph = s.cell_at(10, 2).unwrap();
+        assert_eq!(c_add_emph.ch, 'n');
+        assert_eq!(c_add_emph.style.fg, theme.style_for_capture("string").fg);
+        assert_eq!(c_add_emph.style.bg, theme.diff_add_emphasis_bg);
+        assert_eq!(s.cell_at(39, 2).unwrap().style.bg, theme.diff_add_bg);
+
+        // Row 3 (context line): keeps normal background
+        assert_eq!(s.cell_at(0, 3).unwrap().style.bg, theme.normal.bg);
+        assert_eq!(s.cell_at(39, 3).unwrap().style.bg, theme.normal.bg);
+
+        // Visual-Line selection overrides diff alpha background (including trailing fill)
+        opts.is_visual_line = true;
+        opts.visual_selections = Some(vec![(
+            buf.rope.line_to_char(2),
+            buf.rope.line_to_char(2) + 5,
+        )]);
+        let mut s_sel = Surface::new(40, 8);
+        render_buffer(&mut s_sel, &buf, &theme, &opts);
+        assert_eq!(s_sel.cell_at(0, 2).unwrap().style.bg, theme.selection.bg);
+        assert_eq!(s_sel.cell_at(10, 2).unwrap().style.bg, theme.selection.bg);
+        assert_eq!(s_sel.cell_at(39, 2).unwrap().style.bg, theme.selection.bg);
+
+        // Cursor popup (GitHunkPreview) also renders full-width diff alpha bg + emphasis + syntax fg
+        let mut s_pop = Surface::new(44, 12);
+        let _ = render_cursor_popup(
+            &mut s_pop,
+            &buf,
+            "Git Hunk Preview",
+            2,
+            0,
+            false,
+            BorderStyle::Rounded,
+            &theme,
+            2,
+        );
+        // Popup anchors below y=0 -> box starts at y=1, inner text starts at y=2 (row 0=hunk, 1=del, 2=add)
+        let inner_y = 2u16;
+        let inner_x = 3u16;
+        assert_eq!(
+            s_pop.cell_at(inner_x, inner_y).unwrap().style.bg,
+            theme.diff_hunk_bg
+        );
+        assert_eq!(
+            s_pop.cell_at(inner_x + 1, inner_y + 1).unwrap().style.bg,
+            theme.diff_delete_bg
+        );
+        assert_eq!(
+            s_pop.cell_at(inner_x + 1, inner_y + 1).unwrap().style.fg,
+            theme.style_for_capture("keyword").fg
+        );
+        assert_eq!(
+            s_pop.cell_at(inner_x + 10, inner_y + 1).unwrap().style.bg,
+            theme.diff_delete_emphasis_bg
+        );
+        assert_eq!(
+            s_pop.cell_at(inner_x + 10, inner_y + 2).unwrap().style.bg,
+            theme.diff_add_emphasis_bg
+        );
+    }
+
+    #[test]
+    fn wrapped_diff_line_paints_alpha_bg_across_all_continuation_rows() {
+        let theme = Theme::gruvbox();
+        let text = "+alpha beta gamma delta epsilon\n";
+        let mut buf = Buffer::new(
+            vee_core::BufferId(1),
+            BufferKind::Scratch("wrap_diff".into()),
+            text,
+        );
+        buf.diff_lines.insert(0, DiffLineKind::Added);
+
+        let mut opts = ViewportOptions::default();
+        opts.show_signcolumn = false;
+        opts.show_line_numbers = false;
+        opts.list_chars.enabled = false;
+        opts.wrap = true;
+
+        let mut s = Surface::new(15, 6);
+        render_buffer(&mut s, &buf, &theme, &opts);
+        // Line wraps across multiple rows; both row 0 and wrapped continuation rows are fully tinted
+        for row in 0..3 {
+            assert_eq!(s.cell_at(0, row).unwrap().style.bg, theme.diff_add_bg);
+            assert_eq!(s.cell_at(14, row).unwrap().style.bg, theme.diff_add_bg);
+        }
     }
 }

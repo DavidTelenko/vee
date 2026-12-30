@@ -185,6 +185,16 @@ pub struct Theme {
     pub git_add: Style,
     pub git_change: Style,
     pub git_delete: Style,
+    /// Full-line subtle alpha-tinted background for added (`+`) diff lines.
+    pub diff_add_bg: Color,
+    /// Stronger alpha-tinted background for intraline added words/tokens.
+    pub diff_add_emphasis_bg: Color,
+    /// Full-line subtle alpha-tinted background for deleted (`-`) diff lines.
+    pub diff_delete_bg: Color,
+    /// Stronger alpha-tinted background for intraline deleted words/tokens.
+    pub diff_delete_emphasis_bg: Color,
+    /// Full-line subtle alpha-tinted background for diff hunk header (`@@ ... @@`) lines.
+    pub diff_hunk_bg: Color,
     pub diag_error: Style,
     pub diag_warn: Style,
     pub diag_info: Style,
@@ -458,6 +468,43 @@ fn parse_style_value(val: &toml::Value, palette: &HashMap<String, Color>) -> Opt
     }
 }
 
+fn color_to_rgb(c: Color) -> Option<(u8, u8, u8)> {
+    match c {
+        Color::Rgb { r, g, b } => Some((r, g, b)),
+        Color::Black => Some((0, 0, 0)),
+        Color::DarkRed => Some((180, 40, 40)),
+        Color::Red => Some((248, 81, 73)),
+        Color::DarkGreen => Some((40, 140, 60)),
+        Color::Green => Some((46, 160, 67)),
+        Color::DarkYellow => Some((180, 140, 40)),
+        Color::Yellow => Some((230, 190, 70)),
+        Color::DarkBlue => Some((50, 90, 160)),
+        Color::Blue => Some((88, 166, 255)),
+        Color::DarkMagenta => Some((160, 70, 160)),
+        Color::Magenta => Some((210, 120, 210)),
+        Color::DarkCyan => Some((50, 140, 150)),
+        Color::Cyan => Some((90, 190, 200)),
+        Color::Grey | Color::DarkGrey => Some((130, 130, 130)),
+        Color::White => Some((235, 235, 235)),
+        _ => None,
+    }
+}
+
+/// Alpha-blends `tint` over `base` (`alpha` in `0.0..=1.0`) to produce a subtle terminal
+/// "alpha" background color. When `base` is `Color::Reset` (transparent theme), blends over
+/// pure dark `#000000`.
+pub fn alpha_blend_bg(tint: Color, base: Color, alpha: f32) -> Color {
+    let (tr, tg, tb) = color_to_rgb(tint).unwrap_or((128, 128, 128));
+    let (br, bg, bb) = color_to_rgb(base).unwrap_or((0, 0, 0));
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    Color::Rgb {
+        r: (f32::from(tr) * a + f32::from(br) * inv).round() as u8,
+        g: (f32::from(tg) * a + f32::from(bg) * inv).round() as u8,
+        b: (f32::from(tb) * a + f32::from(bb) * inv).round() as u8,
+    }
+}
+
 fn parse_color(s: &str, palette: &HashMap<String, Color>) -> Option<Color> {
     let trimmed = s.trim();
     if let Some(&c) = palette.get(trimmed) {
@@ -599,6 +646,37 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let git_add = resolve_on_normal(&["diff.plus"], normal);
     let git_change = resolve_on_normal(&["diff.delta"], normal);
     let git_delete = resolve_on_normal(&["diff.minus"], normal);
+    let resolve_diff_bg = |keys: &[&str], fallback: Color| -> Color {
+        for k in keys {
+            if let Some(ps) = entries.get(*k)
+                && let Some(bg) = ps.bg
+                && bg != Color::Reset
+            {
+                return bg;
+            }
+        }
+        fallback
+    };
+    let diff_add_bg = resolve_diff_bg(
+        &["ui.diff.add", "diff.plus.bg"],
+        alpha_blend_bg(git_add.fg, normal.bg, 0.16),
+    );
+    let diff_add_emphasis_bg = resolve_diff_bg(
+        &["ui.diff.add.emphasis", "diff.plus.emphasis"],
+        alpha_blend_bg(git_add.fg, normal.bg, 0.34),
+    );
+    let diff_delete_bg = resolve_diff_bg(
+        &["ui.diff.delete", "diff.minus.bg"],
+        alpha_blend_bg(git_delete.fg, normal.bg, 0.16),
+    );
+    let diff_delete_emphasis_bg = resolve_diff_bg(
+        &["ui.diff.delete.emphasis", "diff.minus.emphasis"],
+        alpha_blend_bg(git_delete.fg, normal.bg, 0.34),
+    );
+    let diff_hunk_bg = resolve_diff_bg(
+        &["ui.diff.hunk", "diff.hunk.bg"],
+        alpha_blend_bg(git_change.fg, normal.bg, 0.14),
+    );
     let directory = resolve_on_normal(&["directory", "ui.directory"], git_add.bold());
     let hidden = if entries.contains_key("ui.hidden") {
         resolve_on_normal(&["ui.hidden"], normal)
@@ -811,6 +889,11 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         git_add,
         git_change,
         git_delete,
+        diff_add_bg,
+        diff_add_emphasis_bg,
+        diff_delete_bg,
+        diff_delete_emphasis_bg,
+        diff_hunk_bg,
         diag_error,
         diag_warn,
         diag_info,
@@ -940,5 +1023,40 @@ custom_pink = "#ff00ff"
         );
         assert!(kw.bold);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_alpha_backgrounds_resolved_and_inherited_in_transparent_theme() {
+        let gruv = Theme::gruvbox();
+        assert_ne!(gruv.diff_add_bg, gruv.normal.bg);
+        assert_ne!(gruv.diff_delete_bg, gruv.normal.bg);
+        assert_ne!(gruv.diff_hunk_bg, gruv.normal.bg);
+        assert_ne!(gruv.diff_add_emphasis_bg, gruv.diff_add_bg);
+        assert_ne!(gruv.diff_delete_emphasis_bg, gruv.diff_delete_bg);
+
+        // Transparent theme inherits explicit tinted diff backgrounds while normal.bg stays Reset
+        let trans = Theme::gruvbox_transparent();
+        assert_eq!(trans.normal.bg, Color::Reset);
+        assert_eq!(trans.diff_add_bg, gruv.diff_add_bg);
+        assert_eq!(trans.diff_delete_bg, gruv.diff_delete_bg);
+        assert_eq!(trans.diff_hunk_bg, gruv.diff_hunk_bg);
+
+        // Custom theme without ui.diff.* keys gets automatic alpha-blended fallbacks
+        let custom = Theme::from_toml(
+            "minimal",
+            r##"
+"ui.background" = { bg = "#101010" }
+"ui.text" = { fg = "#eeeeee" }
+"diff.plus" = { fg = "#00ff00" }
+"diff.minus" = { fg = "#ff0000" }
+"diff.delta" = { fg = "#0088ff" }
+"##,
+            None,
+        )
+        .unwrap();
+        assert_ne!(custom.diff_add_bg, custom.normal.bg);
+        assert_ne!(custom.diff_delete_bg, custom.normal.bg);
+        assert_ne!(custom.diff_add_emphasis_bg, custom.diff_add_bg);
+        assert_ne!(custom.diff_delete_emphasis_bg, custom.diff_delete_bg);
     }
 }

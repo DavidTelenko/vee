@@ -9,6 +9,8 @@ impl Editor {
         self.highlight_cache.remove(&id);
         if let Some(buf) = self.buffers.get_mut(&id) {
             buf.highlights.clear();
+            buf.diff_lines.clear();
+            buf.diff_emphasis.clear();
         }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -34,6 +36,11 @@ impl Editor {
         let Some(lang) = buf.language.clone() else {
             return;
         };
+        if lang == "diff" {
+            self.refresh_git_buffer_highlights(id);
+            self.highlight_cache.remove(&id);
+            return;
+        }
         // Synchronous parse for small/medium files (<= 2,000 lines);
         // non-blocking background parse for huge files so first-frame startup stays instant!
         if buf.line_count() <= 2_000 {

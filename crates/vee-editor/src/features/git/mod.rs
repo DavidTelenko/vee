@@ -528,13 +528,23 @@ impl Editor {
         }
         if let Some(hunk) = self.current_hunk() {
             let text = hunk.unified_preview().join("\n");
-            let highlights = vee_git::highlight_git_diff(&text);
+            let lang = self.active().language.clone();
+            let diff_hl = self.highlight_git_diff_syntax(&text, lang.as_deref());
+            let spans = diff_hl.spans;
+            let diff_lines = diff_hl.diff_lines;
+            let diff_emphasis = diff_hl.diff_emphasis;
             self.open_cursor_popup(
                 CursorPopupKind::GitHunkPreview,
                 "Git Hunk Preview".into(),
                 text,
-                highlights,
+                spans,
             );
+            if let Some(popup) = &self.cursor_popup
+                && let Some(pbuf) = self.buffers.get_mut(&popup.buffer_id)
+            {
+                pbuf.diff_lines = diff_lines;
+                pbuf.diff_emphasis = diff_emphasis;
+            }
         }
     }
 
