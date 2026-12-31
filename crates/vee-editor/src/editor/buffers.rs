@@ -129,6 +129,7 @@ impl Editor {
         self.hover_cache.retain(|entry| entry.buffer_id != id);
         self.lsp_diagnostics.retain(|(bid, _), _| *bid != id);
         self.lsp_document_colors.retain(|(bid, _), _| *bid != id);
+        self.invalidate_lsp_buffer_cache_for(id);
 
         if let Some(buf) = removed
             && let BufferKind::File(path) = buf.kind
@@ -1063,16 +1064,19 @@ impl Editor {
 
     /// Checks whether the active file buffer was modified externally on disk.
     /// If clean, auto-reloads it; if dirty, warns the user to run `:e!`.
-    pub fn check_external_modifications(&mut self, force_check: bool) {
+    /// Returns `true` if any visible editor state changed.
+    pub fn check_external_modifications(&mut self, force_check: bool) -> bool {
         if !force_check && self.last_mtime_check.elapsed() < std::time::Duration::from_secs(1) {
-            return;
+            return false;
         }
         self.last_mtime_check = std::time::Instant::now();
-        self.check_git_index_changed();
-        self.check_external_oil_modifications(force_check);
+        let mut changed = self.check_git_index_changed();
+        if self.check_external_oil_modifications(force_check) {
+            changed = true;
+        }
         let id = self.active_buffer;
         let Some(buf) = self.buffers.get(&id) else {
-            return;
+            return changed;
         };
         if let BufferKind::Image(path) = buf.kind.clone() {
             if let Ok(meta) = std::fs::metadata(&path)
@@ -1082,19 +1086,20 @@ impl Editor {
                     .get(&id)
                     .copied()
                     .is_some_and(|m| m != disk_mtime)
+                && self.reload_buffer(id, true)
             {
-                self.reload_buffer(id, true);
+                changed = true;
             }
-            return;
+            return changed;
         }
         let BufferKind::File(path) = buf.kind.clone() else {
-            return;
+            return changed;
         };
         let Ok(meta) = std::fs::metadata(&path) else {
-            return;
+            return changed;
         };
         let Ok(disk_mtime) = meta.modified() else {
-            return;
+            return changed;
         };
         let prev_mtime = self.buffer_mtimes.get(&id).copied();
         if prev_mtime.is_some_and(|m| m != disk_mtime) {
@@ -1106,6 +1111,7 @@ impl Editor {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string())
                     );
+                    changed = true;
                 }
             } else if self.buffer_w12_mtimes.get(&id).copied() != Some(disk_mtime)
                 && self.can_open_prompt()
@@ -1114,10 +1120,12 @@ impl Editor {
                 // separately from `buffer_mtimes` so `:w` still warns if the user picks `[O]K`.
                 self.buffer_w12_mtimes.insert(id, disk_mtime);
                 self.open_prompt(PromptKind::FileChanged { buffer: id });
+                changed = true;
             }
         } else if prev_mtime.is_none() {
             self.buffer_mtimes.insert(id, disk_mtime);
         }
+        changed
     }
 
     /// Whether a file buffer's file has a different mtime on disk than when it was last read/written.
@@ -1131,14 +1139,15 @@ impl Editor {
 
     /// Re-reads git index bases (and signs) of every open file buffer when the git index file
     /// changed on disk since the last check. One `stat` per call; no subprocess unless changed.
-    pub(crate) fn check_git_index_changed(&mut self) {
+    /// Returns `true` if the git index changed.
+    pub(crate) fn check_git_index_changed(&mut self) -> bool {
         let Some(root) = self.git_root.clone() else {
-            return;
+            return false;
         };
         let stamp = read_git_index_stamp(&root);
         let prev = self.git_index_stamp.replace(stamp);
         if prev.is_none_or(|p| p == stamp) {
-            return;
+            return false;
         }
         let ids: Vec<BufferId> = self.git_base_cache.keys().copied().collect();
         for id in ids {
@@ -1148,6 +1157,7 @@ impl Editor {
                 self.git_base_cache.remove(&id);
             }
         }
+        true
     }
 
     /// Updates the editor's workspace root directory (and refreshes git/fff context).
@@ -1411,9 +1421,9 @@ impl Editor {
         }
     }
 
-    pub(crate) fn poll_autosave(&mut self) {
+    pub(crate) fn poll_autosave(&mut self) -> bool {
         if self.config.auto_save.mode != crate::config::AutoSaveMode::AfterDelay {
-            return;
+            return false;
         }
         let delay = std::time::Duration::from_millis(self.config.auto_save.delay_ms);
         let now = std::time::Instant::now();
@@ -1422,11 +1432,15 @@ impl Editor {
             .iter()
             .filter_map(|(&id, &at)| (now.duration_since(at) >= delay).then_some(id))
             .collect();
+        let mut saved_any = false;
         for id in ready {
-            if !self.auto_save_buffer(id) {
+            if self.auto_save_buffer(id) {
+                saved_any = true;
+            } else {
                 self.last_edit_at.remove(&id);
             }
         }
+        saved_any
     }
 
     /// Reinitializes all config-dependent subsystems in-place (theme, keymaps, zen mode,
@@ -1481,6 +1495,7 @@ impl Editor {
         self.lsp_diagnostics.clear();
         self.lsp_document_colors.clear();
         self.lsp_server_display_names.clear();
+        self.invalidate_lsp_buffer_cache();
         self.hover_cache.clear();
         self.hover_in_flight = None;
         self.local_spell_engine = None;

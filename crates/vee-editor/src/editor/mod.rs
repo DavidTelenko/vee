@@ -482,6 +482,7 @@ pub struct Editor {
     pub(crate) cmd_suggestion_base: String,
     /// Earliest instant at which `cmd_suggestions` should be rendered (debounce delay).
     pub cmd_suggestions_ready_at: Option<std::time::Instant>,
+    pub(crate) cmd_suggestions_rendered: bool,
     pub last_search: String,
     pub last_search_forward: bool,
     pub last_find_char: Option<(char, bool, bool)>,
@@ -497,6 +498,8 @@ pub struct Editor {
     pub(crate) pending_custom_keys: Vec<(KeyCombo, KeyEvent)>,
     pub(super) last_action_trigger: Option<KeyEvent>,
     pub(crate) pending_since: Option<std::time::Instant>,
+    pub(crate) which_key_rendered: bool,
+    pub(crate) last_git_spinner_frame: Option<usize>,
     pub overlay: Option<Overlay>,
     pub cursor_popup: Option<CursorPopupState>,
     pub(crate) code_action_menu: Option<CodeActionMenuState>,
@@ -619,6 +622,14 @@ pub struct Editor {
         HashMap<(BufferId, LspClientKey), (Option<i64>, Vec<vee_lsp::LspDiagnostic>)>,
     pub(crate) lsp_document_colors: HashMap<(BufferId, LspClientKey), Vec<vee_core::DocumentColor>>,
     pub(crate) lsp_server_display_names: HashMap<String, String>,
+    /// Cached per-buffer resolved LSP server bindings + normalized directory to avoid
+    /// repeating filesystem root walks / `canonicalize()` / dictionary discovery on hot paths.
+    pub(crate) lsp_buffer_cache:
+        std::cell::RefCell<HashMap<BufferId, crate::features::lsp::CachedBufferLsp>>,
+    /// Cached result of `vee_spell::has_any_installed_dictionary` for the active config.
+    pub(crate) spell_has_dicts_cache: std::cell::Cell<Option<bool>>,
+    /// Cached resolved path of the current `vee` executable (used for `--spell-lsp`).
+    pub(crate) resolved_exe_path: PathBuf,
     pub lsp_events_tx: mpsc::UnboundedSender<LspEvent>,
     pub lsp_events_rx: mpsc::UnboundedReceiver<LspEvent>,
     /// Active inline `nvim-cmp` completion popup state.
@@ -723,6 +734,7 @@ impl Editor {
             cmd_suggestion_idx: None,
             cmd_suggestion_base: String::new(),
             cmd_suggestions_ready_at: None,
+            cmd_suggestions_rendered: false,
             last_search: String::new(),
             last_search_forward: true,
             last_find_char: None,
@@ -737,6 +749,8 @@ impl Editor {
             pending_custom_keys: Vec::new(),
             last_action_trigger: None,
             pending_since: None,
+            which_key_rendered: false,
+            last_git_spinner_frame: None,
             overlay: None,
             cursor_popup: None,
             code_action_menu: None,
@@ -828,6 +842,11 @@ impl Editor {
             lsp_diagnostics: HashMap::new(),
             lsp_document_colors: HashMap::new(),
             lsp_server_display_names: HashMap::new(),
+            lsp_buffer_cache: std::cell::RefCell::new(HashMap::new()),
+            spell_has_dicts_cache: std::cell::Cell::new(None),
+            resolved_exe_path: resolve_restart_exe(
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vee")),
+            ),
             lsp_events_tx,
             lsp_events_rx,
             cmp: None,
@@ -1244,10 +1263,45 @@ impl Editor {
         }
     }
 
-    pub fn prune_expired_notifications(&mut self) {
+    /// Returns `true` when any time-based UI element (yank highlight expiry, which-key delay,
+    /// command-line suggestion debounce, or git job spinner tick) is due for a redraw.
+    pub fn has_due_render_timer(&self) -> bool {
+        let now = std::time::Instant::now();
+        if self
+            .yank_highlight
+            .as_ref()
+            .is_some_and(|(_, _, exp)| now >= *exp)
+        {
+            return true;
+        }
+        if !self.which_key_rendered
+            && self.config.which_key.enabled
+            && self.pending_since.is_some_and(|since| {
+                since.elapsed().as_millis() >= u128::from(self.config.which_key.delay_ms)
+            })
+        {
+            return true;
+        }
+        if !self.cmd_suggestions_rendered && self.cmdline_suggestions_visible() {
+            return true;
+        }
+        if let Some(state) = self.git_active_jobs.values().next() {
+            let frame = ((state.started_at.elapsed().as_millis() / 80) as usize) % 10;
+            if self.last_git_spinner_frame != Some(frame) {
+                return true;
+            }
+        } else if self.last_git_spinner_frame.is_some() {
+            return true;
+        }
+        false
+    }
+
+    pub fn prune_expired_notifications(&mut self) -> bool {
+        let before = self.notifications.len();
         let now = std::time::Instant::now();
         self.notifications
             .retain(|n| n.expires_at.is_none_or(|exp| exp > now));
+        self.notifications.len() != before
     }
 
     pub fn active_notification_toasts(&self) -> Vec<NotificationToast> {

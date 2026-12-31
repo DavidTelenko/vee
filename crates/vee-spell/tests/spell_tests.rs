@@ -2589,3 +2589,37 @@ fn broken_js_config_degrades_gracefully_and_recovers_on_fix() {
             .is_empty()
     );
 }
+
+#[test]
+fn has_any_installed_dictionary_short_circuits_and_matches_discovery() {
+    let missing = tempfile::tempdir().unwrap();
+    let nonexistent = missing.path().join("does-not-exist");
+    assert!(!vee_spell::has_any_installed_dictionary(&[
+        nonexistent.clone(),
+        missing.path().to_path_buf(),
+    ]));
+
+    // Empty / non-dictionary subdirectory does not count as an installed dictionary.
+    std::fs::create_dir_all(missing.path().join("empty-dir")).unwrap();
+    std::fs::write(missing.path().join("notes.md"), "not a dict").unwrap();
+    assert!(!vee_spell::has_any_installed_dictionary(&[missing
+        .path()
+        .to_path_buf()]));
+
+    // Valid Mason `dict-<name>` directory counts.
+    let mason_dir = tempfile::tempdir().unwrap();
+    let dict_sub = mason_dir.path().join("dict-rust");
+    std::fs::create_dir_all(&dict_sub).unwrap();
+    std::fs::write(dict_sub.join("rust.txt"), "fn\nstruct\n").unwrap();
+    assert!(vee_spell::has_any_installed_dictionary(&[
+        missing.path().to_path_buf(),
+        mason_dir.path().to_path_buf(),
+    ]));
+
+    // Standalone `.txt` file also counts.
+    let flat_dir = tempfile::tempdir().unwrap();
+    std::fs::write(flat_dir.path().join("custom.txt"), "alpha\nbeta\n").unwrap();
+    assert!(vee_spell::has_any_installed_dictionary(&[flat_dir
+        .path()
+        .to_path_buf()]));
+}

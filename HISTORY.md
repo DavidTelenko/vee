@@ -15,6 +15,7 @@
 - [x] refactor: clean repository code across all workspace crates — eliminate duplication (`merge_toml_tables`), dead code (`set_status_warn`, stale `crates/vee-oil/PLAN.md`), fix cross-platform Windows drive path resolution in `quickfix.rs`, introduce `IncompleteSequence` and type aliases, and resolve all Clippy warnings (`cargo clippy --workspace --all-targets -- -D warnings`).
 - [x] docs: add `README.md` (with GitHub Actions CI status badge) and MIT `LICENSE`.
 - [x] chore: remove all hardcoded personal paths and user Neovim/Mason directory probes from tests, benchmarks, rustdoc comments, and `scripts/format.sh`, pinning the invariant with a workspace regression test.
+- [x] perf(windows,ui,lsp): optimize input latency on Windows (WezTerm/ConPTY) by caching per-buffer LSP/spell server resolution and short-circuiting dictionary presence checks (`has_any_installed_dictionary`), batch-buffering `Surface` frames into a single atomic direct-ANSI `write_all` + `flush`, draining/batching queued Win32 console events while skipping `KeyEventKind::Release` and idle renders, zero-allocating `cmp` buffer word scanning, and avoiding redundant `buf.text()`/`serde_json::Value` allocations in `didChange` (Criterion 5k-line insert+render: 30.86 ms -> 589 µs, 52.3x faster; Windows ConPTY single-keystroke echo: 83–135 ms -> 15.3 ms, 40-char burst: >5s timeout -> 205 ms; 3.5x faster startup than Helix on 10k/50k files).
 
 ## Core
 

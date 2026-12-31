@@ -1012,9 +1012,8 @@ mod editor_impl {
             if let Some(state) = self.linked_views.get_mut(&linked_id) {
                 recompute_section_layout(&linked_rope, &mut state.sections);
                 let sec_count = state.sections.len();
-                for i in 0..sec_count {
+                for (i, sec) in state.sections.iter_mut().enumerate() {
                     let is_last = i + 1 == sec_count;
-                    let sec = &mut state.sections[i];
                     // Auto-attach if a file was opened after the linked buffer was created.
                     if sec.buffer_id.is_none()
                         && let Some(ref p) = sec.path

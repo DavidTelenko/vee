@@ -2242,6 +2242,7 @@ async fn zoxide_auto_detect_registers_leader_sz_and_changes_cwd() {
     let dir = tempdir().unwrap();
     let proj_a = dir.path().join("alpha_project");
     let proj_b = dir.path().join("beta_workspace");
+    #[cfg(unix)]
     let missing_dir = dir.path().join("deleted_old_dir");
     std::fs::create_dir_all(proj_a.join("src")).unwrap();
     std::fs::write(proj_a.join("Cargo.toml"), "[package]\n").unwrap();

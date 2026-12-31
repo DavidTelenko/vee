@@ -333,19 +333,22 @@ impl Editor {
                 _ => None,
             }
         };
-        let resolved_active_servers = self.resolved_servers_for_buffer(self.active_buffer);
-        let lsp_clients: Vec<String> = self
-            .clients_for_buffer(self.active_buffer)
-            .into_iter()
-            .map(|(key, _)| {
-                resolved_active_servers
-                    .iter()
-                    .find(|b| b.server.id == key.server_id)
-                    .map(|b| b.server.display_name.clone())
-                    .or_else(|| self.lsp_server_display_names.get(&key.server_id).cloned())
-                    .unwrap_or(key.server_id)
-            })
-            .collect();
+        let lsp_clients: Vec<String> = if self.lsp_clients.is_empty() {
+            Vec::new()
+        } else {
+            let resolved_active_servers = self.resolved_servers_for_buffer(self.active_buffer);
+            self.clients_for_buffer(self.active_buffer)
+                .into_iter()
+                .map(|(key, _)| {
+                    resolved_active_servers
+                        .iter()
+                        .find(|b| b.server.id == key.server_id)
+                        .map(|b| b.server.display_name.clone())
+                        .or_else(|| self.lsp_server_display_names.get(&key.server_id).cloned())
+                        .unwrap_or(key.server_id)
+                })
+                .collect()
+        };
 
         let mut highlight_ranges = Vec::new();
         if let Some((bid, ranges, expires_at)) = &self.yank_highlight {
@@ -370,6 +373,11 @@ impl Editor {
         }
 
         let push_indicator = self.git_push_indicator();
+        self.last_git_spinner_frame = self
+            .git_active_jobs
+            .values()
+            .next()
+            .map(|state| ((state.started_at.elapsed().as_millis() / 80) as usize) % 10);
         let display_git_branch = match (&self.git_branch, &push_indicator) {
             (Some(b), Some(ind)) => Some(format!("{b} {ind}")),
             (None, Some(ind)) => Some(ind.clone()),
@@ -643,11 +651,15 @@ impl Editor {
             }
         }
 
-        if let Some(wk) = self.active_which_key() {
+        let wk = self.active_which_key();
+        self.which_key_rendered = wk.is_some();
+        if let Some(wk) = wk {
             render_which_key(surface, &wk, &self.theme, bottom_chrome);
         }
 
-        if self.cmdline_suggestions_visible() {
+        let cmd_sugg_vis = self.cmdline_suggestions_visible();
+        self.cmd_suggestions_rendered = cmd_sugg_vis;
+        if cmd_sugg_vis {
             render_cmdline_suggestions(
                 surface,
                 &self.cmd_suggestions,

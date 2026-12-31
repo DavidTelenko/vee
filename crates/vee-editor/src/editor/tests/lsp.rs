@@ -2524,3 +2524,58 @@ async fn e2e_lsp_ts_optional_chaining_completion_tab_cycle_abort_and_additional_
         ed.active().text()
     );
 }
+
+#[tokio::test]
+async fn lsp_buffer_cache_reuses_and_invalidates_and_idle_poll_skips_redraw() {
+    let dir = tempdir().unwrap();
+    let rs = dir.path().join("main.rs");
+    std::fs::write(&rs, "fn main() {}\n").unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg.clone(),
+        LanguagesConfig::default(),
+        false,
+    );
+    let bid = ed.open_path(&rs).await.unwrap();
+
+    // First resolution populates cache; repeated lookups reuse it without changing entries.
+    let first = ed.resolved_servers_for_buffer(bid);
+    assert!(ed.lsp_buffer_cache.borrow().contains_key(&bid));
+    let second = ed.resolved_servers_for_buffer(bid);
+    assert_eq!(first, second);
+
+    // Changing filetype invalidates/recomputes the cache key for the buffer.
+    ed.set_active_filetype("python");
+    let third = ed.resolved_servers_for_buffer(bid);
+    assert_ne!(first, third);
+    assert_eq!(
+        ed.lsp_buffer_cache
+            .borrow()
+            .get(&bid)
+            .and_then(|c| c.language.as_deref()),
+        Some("python")
+    );
+
+    // apply_config clears the cache cleanly.
+    ed.apply_config(cfg, LanguagesConfig::default());
+    assert!(ed.lsp_buffer_cache.borrow().is_empty());
+
+    // Idle poll returns false and no timer is due once rendered.
+    let mut surface = Surface::new(80, 24);
+    let _ = ed.render(&mut surface);
+    assert!(!ed.poll_lsp_events());
+    assert!(!ed.has_due_render_timer());
+
+    // Expired yank highlight marks a render timer as due until render clears it.
+    ed.yank_highlight = Some((
+        bid,
+        vec![(0, 2)],
+        std::time::Instant::now() - std::time::Duration::from_millis(10),
+    ));
+    assert!(ed.has_due_render_timer());
+    let _ = ed.render(&mut surface);
+    assert!(!ed.has_due_render_timer());
+}

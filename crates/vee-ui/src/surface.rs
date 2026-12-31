@@ -1,15 +1,155 @@
 use std::io::Write;
 
 use anyhow::Result;
-use crossterm::{
-    cursor, queue,
-    style::{
-        Attribute, Color, SetAttribute, SetBackgroundColor, SetForegroundColor, SetUnderlineColor,
-    },
-};
+use crossterm::{cursor, style::Color};
 use unicode_width::UnicodeWidthChar;
 
 use crate::theme::Style;
+
+#[inline]
+fn push_u8_ascii(buf: &mut Vec<u8>, n: u8) {
+    if n >= 100 {
+        buf.push(b'0' + (n / 100));
+        buf.push(b'0' + ((n / 10) % 10));
+        buf.push(b'0' + (n % 10));
+    } else if n >= 10 {
+        buf.push(b'0' + (n / 10));
+        buf.push(b'0' + (n % 10));
+    } else {
+        buf.push(b'0' + n);
+    }
+}
+
+#[inline]
+fn push_u16_ascii(buf: &mut Vec<u8>, mut n: u16) {
+    if n < 10 {
+        buf.push(b'0' + n as u8);
+        return;
+    }
+    let mut digits = [0u8; 5];
+    let mut len = 0usize;
+    while n > 0 {
+        digits[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    for i in (0..len).rev() {
+        buf.push(digits[i]);
+    }
+}
+
+#[inline]
+fn push_char_utf8(buf: &mut Vec<u8>, ch: char) {
+    if ch.is_ascii() {
+        buf.push(ch as u8);
+    } else {
+        let mut tmp = [0u8; 4];
+        buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+    }
+}
+
+#[inline]
+fn push_move_to(buf: &mut Vec<u8>, x: u16, y: u16) {
+    buf.extend_from_slice(b"\x1b[");
+    push_u16_ascii(buf, y.saturating_add(1));
+    buf.push(b';');
+    push_u16_ascii(buf, x.saturating_add(1));
+    buf.push(b'H');
+}
+
+#[inline]
+fn push_cursor_style(buf: &mut Vec<u8>, shape: cursor::SetCursorStyle) {
+    let seq: &[u8] = match shape {
+        cursor::SetCursorStyle::DefaultUserShape => b"\x1b[0 q",
+        cursor::SetCursorStyle::BlinkingBlock => b"\x1b[1 q",
+        cursor::SetCursorStyle::SteadyBlock => b"\x1b[2 q",
+        cursor::SetCursorStyle::BlinkingUnderScore => b"\x1b[3 q",
+        cursor::SetCursorStyle::SteadyUnderScore => b"\x1b[4 q",
+        cursor::SetCursorStyle::BlinkingBar => b"\x1b[5 q",
+        cursor::SetCursorStyle::SteadyBar => b"\x1b[6 q",
+    };
+    buf.extend_from_slice(seq);
+}
+
+#[inline]
+fn push_sgr_color(buf: &mut Vec<u8>, color: Color, fg: bool) {
+    match color {
+        Color::Reset => buf.extend_from_slice(if fg { b"39" } else { b"49" }),
+        Color::Black => buf.extend_from_slice(if fg { b"30" } else { b"40" }),
+        Color::DarkRed => buf.extend_from_slice(if fg { b"31" } else { b"41" }),
+        Color::DarkGreen => buf.extend_from_slice(if fg { b"32" } else { b"42" }),
+        Color::DarkYellow => buf.extend_from_slice(if fg { b"33" } else { b"43" }),
+        Color::DarkBlue => buf.extend_from_slice(if fg { b"34" } else { b"44" }),
+        Color::DarkMagenta => buf.extend_from_slice(if fg { b"35" } else { b"45" }),
+        Color::DarkCyan => buf.extend_from_slice(if fg { b"36" } else { b"46" }),
+        Color::Grey => buf.extend_from_slice(if fg { b"37" } else { b"47" }),
+        Color::DarkGrey => buf.extend_from_slice(if fg { b"90" } else { b"100" }),
+        Color::Red => buf.extend_from_slice(if fg { b"91" } else { b"101" }),
+        Color::Green => buf.extend_from_slice(if fg { b"92" } else { b"102" }),
+        Color::Yellow => buf.extend_from_slice(if fg { b"93" } else { b"103" }),
+        Color::Blue => buf.extend_from_slice(if fg { b"94" } else { b"104" }),
+        Color::Magenta => buf.extend_from_slice(if fg { b"95" } else { b"105" }),
+        Color::Cyan => buf.extend_from_slice(if fg { b"96" } else { b"106" }),
+        Color::White => buf.extend_from_slice(if fg { b"97" } else { b"107" }),
+        Color::AnsiValue(n) => {
+            buf.extend_from_slice(if fg { b"38;5;" } else { b"48;5;" });
+            push_u8_ascii(buf, n);
+        }
+        Color::Rgb { r, g, b } => {
+            buf.extend_from_slice(if fg { b"38;2;" } else { b"48;2;" });
+            push_u8_ascii(buf, r);
+            buf.push(b';');
+            push_u8_ascii(buf, g);
+            buf.push(b';');
+            push_u8_ascii(buf, b);
+        }
+    }
+}
+
+#[inline]
+fn push_underline_color(buf: &mut Vec<u8>, color: Color) {
+    match color {
+        Color::Reset => buf.extend_from_slice(b"\x1b[59m"),
+        Color::AnsiValue(n) => {
+            buf.extend_from_slice(b"\x1b[58;5;");
+            push_u8_ascii(buf, n);
+            buf.push(b'm');
+        }
+        Color::Rgb { r, g, b } => {
+            buf.extend_from_slice(b"\x1b[58;2;");
+            push_u8_ascii(buf, r);
+            buf.push(b';');
+            push_u8_ascii(buf, g);
+            buf.push(b';');
+            push_u8_ascii(buf, b);
+            buf.push(b'm');
+        }
+        named => {
+            let ansi_idx = match named {
+                Color::Black => 0,
+                Color::DarkRed => 1,
+                Color::DarkGreen => 2,
+                Color::DarkYellow => 3,
+                Color::DarkBlue => 4,
+                Color::DarkMagenta => 5,
+                Color::DarkCyan => 6,
+                Color::Grey => 7,
+                Color::DarkGrey => 8,
+                Color::Red => 9,
+                Color::Green => 10,
+                Color::Yellow => 11,
+                Color::Blue => 12,
+                Color::Magenta => 13,
+                Color::Cyan => 14,
+                Color::White => 15,
+                _ => return,
+            };
+            buf.extend_from_slice(b"\x1b[58;5;");
+            push_u8_ascii(buf, ansi_idx);
+            buf.push(b'm');
+        }
+    }
+}
 
 /// Kitty Graphics Protocol Unicode Placeholder character (`U+10EEEE`).
 pub const KITTY_PLACEHOLDER_CHAR: char = '\u{10EEEE}';
@@ -114,6 +254,9 @@ pub struct Surface {
     /// text-only rendering so normal editing has zero memory or branch overhead).
     current_placeholders: Option<Vec<Option<ImagePlaceholderCell>>>,
     previous_placeholders: Option<Vec<Option<ImagePlaceholderCell>>>,
+    /// Reusable per-frame ANSI output buffer so every flush performs a single atomic `write_all`
+    /// instead of thousands of unbuffered writes / Win32 ConPTY flushes.
+    frame_buf: Vec<u8>,
 }
 
 impl Surface {
@@ -132,6 +275,7 @@ impl Surface {
             ],
             current_placeholders: None,
             previous_placeholders: None,
+            frame_buf: Vec::with_capacity(8192),
         }
     }
 
@@ -337,49 +481,42 @@ impl Surface {
         }
     }
 
-    /// Writes changed cells to `out`, opening a DEC 2026 synchronized update (`?2026h`)
+    /// Writes changed cells into `buf`, opening a DEC 2026 synchronized update (`?2026h`)
     /// (unless `sync_already_open` is `true`) and hiding the hardware cursor on the first diff.
-    /// Caller is responsible for closing `?2026l` and calling `out.flush()` when `true` is returned.
-    fn write_diff_cells<W: Write>(&mut self, out: &mut W, sync_already_open: bool) -> Result<bool> {
+    /// Caller is responsible for closing `?2026l` and writing `buf` to the output stream.
+    fn write_diff_cells(&mut self, buf: &mut Vec<u8>, sync_already_open: bool) -> bool {
         if self.current_placeholders.is_none() && self.previous_placeholders.is_none() {
-            return self.write_diff_cells_fast(out, sync_already_open);
+            return self.write_diff_cells_fast(buf, sync_already_open);
         }
-        self.write_diff_cells_with_placeholders(out, sync_already_open)
+        self.write_diff_cells_with_placeholders(buf, sync_already_open)
     }
 
-    fn write_cell_style<W: Write>(out: &mut W, style: Style) -> Result<()> {
-        queue!(
-            out,
-            SetAttribute(Attribute::Reset),
-            SetForegroundColor(style.fg),
-            SetBackgroundColor(style.bg)
-        )?;
+    #[inline]
+    fn write_cell_style(buf: &mut Vec<u8>, style: Style) {
+        buf.extend_from_slice(b"\x1b[0;");
+        push_sgr_color(buf, style.fg, true);
+        buf.push(b';');
+        push_sgr_color(buf, style.bg, false);
         if style.bold {
-            queue!(out, SetAttribute(Attribute::Bold))?;
+            buf.extend_from_slice(b";1");
         }
         if style.italic {
-            queue!(out, SetAttribute(Attribute::Italic))?;
+            buf.extend_from_slice(b";3");
         }
-        if let Some(uc) = style.undercurl_color {
-            queue!(
-                out,
-                SetAttribute(Attribute::Undercurled),
-                SetUnderlineColor(uc)
-            )?;
-        } else if style.underline {
-            queue!(out, SetAttribute(Attribute::Underlined))?;
+        if style.undercurl_color.is_none() && style.underline {
+            buf.extend_from_slice(b";4");
         }
         if style.reverse {
-            queue!(out, SetAttribute(Attribute::Reverse))?;
+            buf.extend_from_slice(b";7");
         }
-        Ok(())
+        buf.push(b'm');
+        if let Some(uc) = style.undercurl_color {
+            buf.extend_from_slice(b"\x1b[4:3m");
+            push_underline_color(buf, uc);
+        }
     }
 
-    fn write_diff_cells_fast<W: Write>(
-        &mut self,
-        out: &mut W,
-        sync_already_open: bool,
-    ) -> Result<bool> {
+    fn write_diff_cells_fast(&mut self, buf: &mut Vec<u8>, sync_already_open: bool) -> bool {
         let mut last_style: Option<Style> = None;
         let mut last_pos: Option<(u16, u16)> = None;
         let mut any_changed = false;
@@ -397,8 +534,7 @@ impl Surface {
                 if !any_changed {
                     if !sync_already_open {
                         // Begin Synchronized Update (DEC 2026) + hide cursor during diff flush
-                        out.write_all(b"\x1b[?2026h")?;
-                        queue!(out, cursor::Hide)?;
+                        buf.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
                     }
                     any_changed = true;
                 }
@@ -423,13 +559,13 @@ impl Surface {
                     None => true,
                 };
                 if need_move {
-                    queue!(out, cursor::MoveTo(x, y))?;
+                    push_move_to(buf, x, y);
                 }
                 if last_style != Some(cell.style) {
-                    Self::write_cell_style(out, cell.style)?;
+                    Self::write_cell_style(buf, cell.style);
                     last_style = Some(cell.style);
                 }
-                write!(out, "{}", cell.ch)?;
+                push_char_utf8(buf, cell.ch);
                 self.previous[idx] = cell;
                 // Only elide MoveTo on the next column after printable ASCII not in the
                 // rightmost column; non-ASCII glyphs (Nerd Font / wide / ambiguous / combining)
@@ -441,14 +577,14 @@ impl Surface {
                 }
             }
         }
-        Ok(any_changed)
+        any_changed
     }
 
-    fn write_diff_cells_with_placeholders<W: Write>(
+    fn write_diff_cells_with_placeholders(
         &mut self,
-        out: &mut W,
+        buf: &mut Vec<u8>,
         sync_already_open: bool,
-    ) -> Result<bool> {
+    ) -> bool {
         let len = (self.width as usize) * (self.height as usize);
         let cp = self
             .current_placeholders
@@ -480,8 +616,7 @@ impl Surface {
                 }
                 if !any_changed {
                     if !sync_already_open {
-                        out.write_all(b"\x1b[?2026h")?;
-                        queue!(out, cursor::Hide)?;
+                        buf.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
                     }
                     any_changed = true;
                 }
@@ -491,28 +626,40 @@ impl Surface {
                         None => true,
                     };
                     if need_move {
-                        queue!(out, cursor::MoveTo(x, y))?;
+                        push_move_to(buf, x, y);
                     }
                     let ph_style = (ph.kitty_id, ph.placement_id, cell.style.bg);
                     if last_ph_style != Some(ph_style) {
-                        queue!(
-                            out,
-                            SetAttribute(Attribute::Reset),
-                            SetBackgroundColor(cell.style.bg)
-                        )?;
+                        buf.extend_from_slice(b"\x1b[0;");
+                        push_sgr_color(buf, cell.style.bg, false);
+                        buf.push(b'm');
                         let fr = ((ph.kitty_id >> 16) & 0xFF) as u8;
                         let fg = ((ph.kitty_id >> 8) & 0xFF) as u8;
                         let fb = (ph.kitty_id & 0xFF) as u8;
                         let pr = ((ph.placement_id >> 16) & 0xFF) as u8;
                         let pg = ((ph.placement_id >> 8) & 0xFF) as u8;
                         let pb = (ph.placement_id & 0xFF) as u8;
-                        write!(out, "\x1b[38;2;{fr};{fg};{fb}m\x1b[58:2::{pr}:{pg}:{pb}m")?;
+                        buf.extend_from_slice(b"\x1b[38;2;");
+                        push_u8_ascii(buf, fr);
+                        buf.push(b';');
+                        push_u8_ascii(buf, fg);
+                        buf.push(b';');
+                        push_u8_ascii(buf, fb);
+                        buf.extend_from_slice(b"m\x1b[58:2::");
+                        push_u8_ascii(buf, pr);
+                        buf.push(b':');
+                        push_u8_ascii(buf, pg);
+                        buf.push(b':');
+                        push_u8_ascii(buf, pb);
+                        buf.push(b'm');
                         last_style = None;
                         last_ph_style = Some(ph_style);
                     }
                     let row_d = KITTY_DIACRITICS[ph.row as usize];
                     let col_d = KITTY_DIACRITICS[ph.col as usize];
-                    write!(out, "{KITTY_PLACEHOLDER_CHAR}{row_d}{col_d}")?;
+                    push_char_utf8(buf, KITTY_PLACEHOLDER_CHAR);
+                    push_char_utf8(buf, row_d);
+                    push_char_utf8(buf, col_d);
                     self.previous[idx] = cell;
                     pp[idx] = cur_ph;
                     last_pos = if x + 1 < self.width {
@@ -543,18 +690,18 @@ impl Surface {
                     None => true,
                 };
                 if need_move {
-                    queue!(out, cursor::MoveTo(x, y))?;
+                    push_move_to(buf, x, y);
                 }
                 if last_ph_style.is_some() {
-                    out.write_all(b"\x1b[59m")?;
+                    buf.extend_from_slice(b"\x1b[59m");
                     last_ph_style = None;
                     last_style = None;
                 }
                 if last_style != Some(cell.style) {
-                    Self::write_cell_style(out, cell.style)?;
+                    Self::write_cell_style(buf, cell.style);
                     last_style = Some(cell.style);
                 }
-                write!(out, "{}", cell.ch)?;
+                push_char_utf8(buf, cell.ch);
                 self.previous[idx] = cell;
                 pp[idx] = None;
                 if cell.ch.is_ascii() && !cell.ch.is_ascii_control() && x + 1 < self.width {
@@ -565,31 +712,37 @@ impl Surface {
             }
         }
         if last_ph_style.is_some() {
-            out.write_all(b"\x1b[0;59m")?;
+            buf.extend_from_slice(b"\x1b[0;59m");
         }
         if !any_ph_remaining {
             self.current_placeholders = None;
             self.previous_placeholders = None;
         }
-        Ok(any_changed)
+        any_changed
     }
 
-    /// Flushes only changed cells to `out` and swaps buffers.
+    /// Flushes only changed cells to `out` in a single buffered write and swaps buffers.
     /// Elides redundant `MoveTo` escapes for contiguous runs on the same row,
     /// wraps non-empty updates in DEC synchronized output (`?2026h`/`?2026l`),
     /// and returns `true` if any cell changed.
     pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<bool> {
-        let any_changed = self.write_diff_cells(out, false)?;
+        let mut buf = std::mem::take(&mut self.frame_buf);
+        buf.clear();
+        let any_changed = self.write_diff_cells(&mut buf, false);
         if any_changed {
-            out.write_all(b"\x1b[?2026l")?;
-            out.flush()?;
+            buf.extend_from_slice(b"\x1b[?2026l");
+            let res = out.write_all(&buf).and_then(|()| out.flush());
+            self.frame_buf = buf;
+            res?;
+        } else {
+            self.frame_buf = buf;
         }
         Ok(any_changed)
     }
 
     /// Flushes pre-cell graphics protocol sequences (e.g. Kitty image transmission and
     /// `U=1` virtual placement registration), followed by changed terminal cells (including
-    /// `U+10EEEE` Unicode placeholders) and hardware cursor restoration.
+    /// `U+10EEEE` Unicode placeholders) and hardware cursor restoration in a single write.
     ///
     /// When `sync_graphics` is `true` (direct terminals like Ghostty/Kitty), `pre_gfx`,
     /// cell diffs, and cursor restoration share a single DEC 2026 synchronized frame.
@@ -605,74 +758,87 @@ impl Surface {
         sync_graphics: bool,
         pre_gfx: &[u8],
     ) -> Result<bool> {
+        let mut buf = std::mem::take(&mut self.frame_buf);
+        buf.clear();
         let has_pre_gfx = !pre_gfx.is_empty();
-        if sync_graphics {
+        let wrote = if sync_graphics {
             if has_pre_gfx {
-                out.write_all(b"\x1b[?2026h")?;
-                queue!(out, cursor::Hide)?;
-                out.write_all(pre_gfx)?;
-                let _ = self.write_diff_cells(out, true)?;
+                buf.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
+                buf.extend_from_slice(pre_gfx);
+                let _ = self.write_diff_cells(&mut buf, true);
                 if let Some(shape) = cursor_shape {
-                    queue!(out, shape)?;
+                    push_cursor_style(&mut buf, shape);
                 }
                 if let Some((cx, cy)) = cursor_pos {
-                    queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+                    push_move_to(&mut buf, cx, cy);
+                    buf.extend_from_slice(b"\x1b[?25h");
                 }
-                out.write_all(b"\x1b[?2026l")?;
-                out.flush()?;
-                return Ok(true);
-            }
-            let any_changed = self.write_diff_cells(out, false)?;
-            if !any_changed && cursor_shape.is_none() && !update_cursor_pos {
-                return Ok(false);
-            }
-            if !any_changed {
-                out.write_all(b"\x1b[?2026h")?;
-            }
-            if let Some(shape) = cursor_shape {
-                queue!(out, shape)?;
-            }
-            if any_changed || update_cursor_pos {
-                if let Some((cx, cy)) = cursor_pos {
-                    queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
-                } else if !any_changed {
-                    queue!(out, cursor::Hide)?;
+                buf.extend_from_slice(b"\x1b[?2026l");
+                true
+            } else {
+                let any_changed = self.write_diff_cells(&mut buf, false);
+                if !any_changed && cursor_shape.is_none() && !update_cursor_pos {
+                    false
+                } else {
+                    if !any_changed {
+                        buf.extend_from_slice(b"\x1b[?2026h");
+                    }
+                    if let Some(shape) = cursor_shape {
+                        push_cursor_style(&mut buf, shape);
+                    }
+                    if any_changed || update_cursor_pos {
+                        if let Some((cx, cy)) = cursor_pos {
+                            push_move_to(&mut buf, cx, cy);
+                            buf.extend_from_slice(b"\x1b[?25h");
+                        } else if !any_changed {
+                            buf.extend_from_slice(b"\x1b[?25l");
+                        }
+                    }
+                    buf.extend_from_slice(b"\x1b[?2026l");
+                    true
                 }
             }
-            out.write_all(b"\x1b[?2026l")?;
-            out.flush()?;
-            return Ok(true);
-        }
-
-        // Unsynced mode (tmux): write DCS passthrough graphics BEFORE cell diffs so the
-        // outer terminal has registered the virtual placement when U+10EEEE cells arrive.
-        if has_pre_gfx {
-            out.write_all(pre_gfx)?;
-        }
-        let any_changed = self.write_diff_cells(out, false)?;
-        if !has_pre_gfx && !any_changed && cursor_shape.is_none() && !update_cursor_pos {
-            return Ok(false);
-        }
-        if let Some(shape) = cursor_shape {
-            queue!(out, shape)?;
-        }
-        if any_changed || update_cursor_pos {
-            if let Some((cx, cy)) = cursor_pos {
-                queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
-            } else if !any_changed {
-                queue!(out, cursor::Hide)?;
+        } else {
+            // Unsynced mode (tmux): write DCS passthrough graphics BEFORE cell diffs so the
+            // outer terminal has registered the virtual placement when U+10EEEE cells arrive.
+            if has_pre_gfx {
+                buf.extend_from_slice(pre_gfx);
             }
-        }
-        if any_changed {
-            out.write_all(b"\x1b[?2026l")?;
-        }
-        out.flush()?;
-        Ok(true)
+            let any_changed = self.write_diff_cells(&mut buf, false);
+            if !has_pre_gfx && !any_changed && cursor_shape.is_none() && !update_cursor_pos {
+                false
+            } else {
+                if let Some(shape) = cursor_shape {
+                    push_cursor_style(&mut buf, shape);
+                }
+                if any_changed || update_cursor_pos {
+                    if let Some((cx, cy)) = cursor_pos {
+                        push_move_to(&mut buf, cx, cy);
+                        buf.extend_from_slice(b"\x1b[?25h");
+                    } else if !any_changed {
+                        buf.extend_from_slice(b"\x1b[?25l");
+                    }
+                }
+                if any_changed {
+                    buf.extend_from_slice(b"\x1b[?2026l");
+                }
+                true
+            }
+        };
+        let res = if wrote {
+            out.write_all(&buf).and_then(|()| out.flush())
+        } else {
+            Ok(())
+        };
+        self.frame_buf = buf;
+        res?;
+        Ok(wrote)
     }
 
     /// Flushes changed cells together with hardware cursor shape, position, and visibility
-    /// inside a single DEC 2026 synchronized update (`?2026h`..`?2026l`) and a single `flush()`.
-    /// Prevents intermediate cursor-hidden frames on terminals like `foot`.
+    /// inside a single DEC 2026 synchronized update (`?2026h`..`?2026l`) and a single `write_all` + `flush()`.
+    /// Prevents intermediate cursor-hidden frames on terminals like `foot` and avoids fragmented
+    /// ConPTY flushes on Windows.
     /// Returns `true` if any output was written.
     pub fn flush_with_cursor<W: Write>(
         &mut self,
@@ -712,51 +878,65 @@ impl Surface {
         W: Write,
         F: FnOnce(&mut Vec<u8>, bool) -> Result<bool>,
     {
-        let any_changed = self.write_diff_cells(out, false)?;
+        let mut buf = std::mem::take(&mut self.frame_buf);
+        buf.clear();
+        let any_changed = self.write_diff_cells(&mut buf, false);
         let mut gfx_buf = Vec::new();
-        let gfx_changed = render_graphics(&mut gfx_buf, any_changed)?;
+        let gfx_res = render_graphics(&mut gfx_buf, any_changed);
+        let gfx_changed = match gfx_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.frame_buf = buf;
+                return Err(e);
+            }
+        };
         if !any_changed && !gfx_changed && cursor_shape.is_none() && !update_cursor_pos {
+            self.frame_buf = buf;
             return Ok(false);
         }
         if sync_graphics {
             if !any_changed {
-                out.write_all(b"\x1b[?2026h")?;
+                buf.extend_from_slice(b"\x1b[?2026h");
             }
             if gfx_changed && !gfx_buf.is_empty() {
-                out.write_all(&gfx_buf)?;
+                buf.extend_from_slice(&gfx_buf);
             }
             if let Some(shape) = cursor_shape {
-                queue!(out, shape)?;
+                push_cursor_style(&mut buf, shape);
             }
             if any_changed || gfx_changed || update_cursor_pos {
                 if let Some((cx, cy)) = cursor_pos {
-                    queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+                    push_move_to(&mut buf, cx, cy);
+                    buf.extend_from_slice(b"\x1b[?25h");
                 } else if !any_changed {
-                    queue!(out, cursor::Hide)?;
+                    buf.extend_from_slice(b"\x1b[?25l");
                 }
             }
-            out.write_all(b"\x1b[?2026l")?;
+            buf.extend_from_slice(b"\x1b[?2026l");
         } else {
             // Commit buffered cell updates first so multiplexers (tmux) flush text cells
             // before emitting DCS passthrough graphics sequences.
             if any_changed {
-                out.write_all(b"\x1b[?2026l")?;
+                buf.extend_from_slice(b"\x1b[?2026l");
             }
             if gfx_changed && !gfx_buf.is_empty() {
-                out.write_all(&gfx_buf)?;
+                buf.extend_from_slice(&gfx_buf);
             }
             if let Some(shape) = cursor_shape {
-                queue!(out, shape)?;
+                push_cursor_style(&mut buf, shape);
             }
             if any_changed || gfx_changed || update_cursor_pos {
                 if let Some((cx, cy)) = cursor_pos {
-                    queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+                    push_move_to(&mut buf, cx, cy);
+                    buf.extend_from_slice(b"\x1b[?25h");
                 } else {
-                    queue!(out, cursor::Hide)?;
+                    buf.extend_from_slice(b"\x1b[?25l");
                 }
             }
         }
-        out.flush()?;
+        let res = out.write_all(&buf).and_then(|()| out.flush());
+        self.frame_buf = buf;
+        res?;
         Ok(true)
     }
 
@@ -1064,5 +1244,91 @@ mod tests {
         );
         assert!(s.current_placeholders.is_none());
         assert!(s.previous_placeholders.is_none());
+    }
+
+    #[test]
+    fn flush_with_cursor_emits_single_atomic_write_per_frame() {
+        struct CountingWriter {
+            buf: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut s = Surface::new(80, 24);
+        let st_a = Style::default()
+            .fg(Color::Rgb {
+                r: 235,
+                g: 219,
+                b: 178,
+            })
+            .bg(Color::Rgb {
+                r: 40,
+                g: 40,
+                b: 40,
+            })
+            .bold();
+        let st_b = Style::default()
+            .fg(Color::Rgb {
+                r: 251,
+                g: 73,
+                b: 52,
+            })
+            .bg(Color::Rgb {
+                r: 40,
+                g: 40,
+                b: 40,
+            })
+            .italic();
+        s.clear(st_a);
+        for row in 0..24 {
+            s.put_str(0, row, "fn main() { println!(\"hello\"); }", st_a, 80);
+            s.put_str(35, row, "// comment", st_b, 80);
+        }
+
+        let mut w = CountingWriter {
+            buf: Vec::new(),
+            writes: 0,
+            flushes: 0,
+        };
+        assert!(
+            s.flush_with_cursor(
+                &mut w,
+                Some((5, 3)),
+                Some(cursor::SetCursorStyle::SteadyBar),
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            w.writes, 1,
+            "entire frame must be written in one atomic write_all"
+        );
+        assert_eq!(w.flushes, 1, "entire frame must flush once");
+        let ansi = String::from_utf8_lossy(&w.buf);
+        assert!(ansi.starts_with("\x1b[?2026h"));
+        assert!(ansi.ends_with("\x1b[?2026l"));
+        assert!(ansi.contains("\x1b[6 q"));
+        assert!(ansi.contains("\x1b[4;6H\x1b[?25h"));
+
+        // Unchanged second frame writes zero bytes and calls write/flush zero times.
+        w.writes = 0;
+        w.flushes = 0;
+        assert!(
+            !s.flush_with_cursor(&mut w, Some((5, 3)), None, false)
+                .unwrap()
+        );
+        assert_eq!(w.writes, 0);
+        assert_eq!(w.flushes, 0);
     }
 }

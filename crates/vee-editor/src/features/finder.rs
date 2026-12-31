@@ -795,13 +795,16 @@ impl Editor {
 
     /// Dispatches due debounced `FindFiles` / `LiveGrep` searches on a background thread
     /// and applies completed non-stale results to the overlay.
-    pub fn poll_finder_search(&mut self) {
+    /// Returns `true` if visible finder state changed.
+    pub fn poll_finder_search(&mut self) -> bool {
         let Some(session) = &mut self.finder else {
-            return;
+            return false;
         };
         if !matches!(session.kind, PickerKind::FindFiles | PickerKind::LiveGrep) {
-            return;
+            return false;
         }
+
+        let mut changed = false;
 
         // 1. Apply any completed background search result matching the current generation.
         let mut received = None;
@@ -824,25 +827,26 @@ impl Editor {
                 session.filtered = res.items;
                 session.grep_regex_error = res.grep_regex_error;
                 self.apply_finder_results();
+                changed = true;
             }
         }
 
         // 2. Dispatch a new background search once the debounce deadline has elapsed.
         let Some(session) = &mut self.finder else {
-            return;
+            return changed;
         };
         let due = session
             .search_debounce_deadline
             .is_some_and(|d| std::time::Instant::now() >= d);
         if !due {
-            return;
+            return changed;
         }
         session.search_debounce_deadline = None;
         let Some(fff) = self.fff.as_ref().map(std::sync::Arc::clone) else {
             session.filtered.clear();
             session.grep_regex_error = None;
             self.apply_finder_results();
-            return;
+            return true;
         };
 
         let generation = session.search_generation;
@@ -871,23 +875,24 @@ impl Editor {
                 grep_regex_error,
             });
         });
+        changed
     }
 
     /// Refreshes an open `FindFiles`/`LiveGrep` finder while `fff-search` is scanning a large
     /// directory and once immediately upon scan completion.
-    pub(crate) fn poll_fff_scan_progress(&mut self) {
+    pub(crate) fn poll_fff_scan_progress(&mut self) -> bool {
         let finder_uses_fff = self
             .finder
             .as_ref()
             .is_some_and(|s| matches!(s.kind, PickerKind::FindFiles | PickerKind::LiveGrep));
         let Some(fff) = &self.fff else {
             self.fff_was_scanning = false;
-            return;
+            return false;
         };
         let (is_scanning, _) = fff.scan_progress();
         if !finder_uses_fff {
             self.fff_was_scanning = is_scanning;
-            return;
+            return false;
         }
         let now = std::time::Instant::now();
         let finished = self.fff_was_scanning && !is_scanning;
@@ -904,7 +909,9 @@ impl Editor {
             if let Some(s) = &mut self.finder {
                 s.search_debounce_deadline = Some(now);
             }
+            return true;
         }
+        false
     }
 
     pub(crate) async fn handle_finder_key(&mut self, key: KeyEvent) {

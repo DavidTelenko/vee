@@ -13,36 +13,75 @@ impl BufferLspServer {
     }
 }
 
+/// Cached per-buffer LSP resolution snapshot (self-validating on path/language/workspace_root).
+#[derive(Debug, Clone)]
+pub(crate) struct CachedBufferLsp {
+    pub file_path: PathBuf,
+    pub language: Option<String>,
+    pub workspace_root: PathBuf,
+    pub normalized_buf_dir: PathBuf,
+    pub servers: Vec<BufferLspServer>,
+}
+
 impl Editor {
-    /// Returns all configured LSP servers that apply to buffer `id` (including multi-server, `"*"`,
-    /// and `vee-spell`), each bound to its resolved project `root_dir`.
-    /// Servers whose root markers are required and absent for this buffer are omitted.
-    pub(crate) fn resolved_servers_for_buffer(&self, id: BufferId) -> Vec<BufferLspServer> {
-        let Some(buf) = self.buffers.get(&id) else {
-            return Vec::new();
+    /// Clears all cached per-buffer LSP resolutions and spell-dictionary presence.
+    pub(crate) fn invalidate_lsp_buffer_cache(&self) {
+        self.lsp_buffer_cache.borrow_mut().clear();
+        self.spell_has_dicts_cache.set(None);
+    }
+
+    /// Invalidates cached LSP resolution for a single buffer `id`.
+    pub(crate) fn invalidate_lsp_buffer_cache_for(&self, id: BufferId) {
+        self.lsp_buffer_cache.borrow_mut().remove(&id);
+    }
+
+    /// Returns (and lazily caches) the resolved LSP bindings and normalized parent directory for `id`.
+    pub(crate) fn cached_buffer_lsp(&self, id: BufferId) -> Option<CachedBufferLsp> {
+        let buf = self.buffers.get(&id)?;
+        let file_path = buf.kind.file_path()?;
+
+        if let Some(entry) = self.lsp_buffer_cache.borrow().get(&id)
+            && entry.file_path == file_path
+            && entry.language == buf.language
+            && entry.workspace_root == self.workspace_root
+        {
+            return Some(entry.clone());
+        }
+
+        let abs_file = if file_path.is_absolute() {
+            file_path.to_path_buf()
+        } else {
+            self.workspace_root.join(file_path)
         };
-        let Some(file_path) = buf.kind.file_path() else {
-            return Vec::new();
-        };
-        let mut out: Vec<BufferLspServer> = Vec::new();
-        let servers = self
+        let normalized_buf_dir =
+            vee_lsp::normalize_root_dir(abs_file.parent().unwrap_or(&self.workspace_root));
+
+        let mut servers: Vec<BufferLspServer> = Vec::new();
+        let resolved = self
             .config
             .lsp
             .resolve_servers_for_buffer(buf.language.as_deref(), &self.languages);
-        for server in servers {
+        for server in resolved {
             if let Some(root_dir) = server.resolve_root_dir(file_path, &self.workspace_root) {
-                out.push(BufferLspServer { server, root_dir });
+                servers.push(BufferLspServer { server, root_dir });
             }
         }
 
-        let spell_exe =
-            resolve_restart_exe(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vee")));
         if self.config.spell.should_attach_to_buffer(
             file_path,
             buf.language.as_deref(),
             &self.workspace_root,
-        ) && let Some(mut spell_srv) = self.config.spell.resolved_lsp_server(spell_exe)
-            && !out.iter().any(|b| b.server.id == spell_srv.id)
+        ) && let Some(mut spell_srv) = self.config.spell.resolved_lsp_server_with_has_dicts(
+            self.resolved_exe_path.clone(),
+            |dirs| match self.spell_has_dicts_cache.get() {
+                Some(cached) => cached,
+                None => {
+                    let has = vee_spell::has_any_installed_dictionary(dirs);
+                    self.spell_has_dicts_cache.set(Some(has));
+                    has
+                }
+            },
+        ) && !servers.iter().any(|b| b.server.id == spell_srv.id)
         {
             spell_srv.args.push("--log-level".to_string());
             spell_srv
@@ -51,36 +90,51 @@ impl Editor {
             let root_dir = spell_srv
                 .resolve_root_dir(file_path, &self.workspace_root)
                 .unwrap_or_else(|| vee_lsp::normalize_root_dir(&self.workspace_root));
-            out.push(BufferLspServer {
+            servers.push(BufferLspServer {
                 server: spell_srv,
                 root_dir,
             });
         }
-        out
+
+        let entry = CachedBufferLsp {
+            file_path: file_path.to_path_buf(),
+            language: buf.language.clone(),
+            workspace_root: self.workspace_root.clone(),
+            normalized_buf_dir,
+            servers,
+        };
+        self.lsp_buffer_cache.borrow_mut().insert(id, entry.clone());
+        Some(entry)
+    }
+
+    /// Returns all configured LSP servers that apply to buffer `id` (including multi-server, `"*"`,
+    /// and `vee-spell`), each bound to its resolved project `root_dir`.
+    /// Servers whose root markers are required and absent for this buffer are omitted.
+    pub(crate) fn resolved_servers_for_buffer(&self, id: BufferId) -> Vec<BufferLspServer> {
+        self.cached_buffer_lsp(id)
+            .map(|c| c.servers)
+            .unwrap_or_default()
     }
 
     /// Returns all active LSP clients attached to buffer `id`, in deterministic order.
     pub(crate) fn clients_for_buffer(&self, id: BufferId) -> Vec<(LspClientKey, Arc<LspClient>)> {
+        if self.lsp_clients.is_empty() {
+            return Vec::new();
+        }
         let Some(buf) = self.buffers.get(&id) else {
             return Vec::new();
         };
-        let Some(file_path) = buf.kind.file_path() else {
+        let Some(cached) = self.cached_buffer_lsp(id) else {
             return Vec::new();
         };
-        let abs_file = if file_path.is_absolute() {
-            file_path.to_path_buf()
-        } else {
-            self.workspace_root.join(file_path)
-        };
-        let buf_dir =
-            vee_lsp::normalize_root_dir(abs_file.parent().unwrap_or(&self.workspace_root));
+        let buf_dir = &cached.normalized_buf_dir;
 
         let mut out: Vec<(LspClientKey, Arc<LspClient>)> = Vec::new();
         let mut seen: std::collections::HashSet<LspClientKey> = std::collections::HashSet::new();
         let mut configured_server_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
 
-        for binding in self.resolved_servers_for_buffer(id) {
+        for binding in cached.servers {
             configured_server_ids.insert(binding.server.id.clone());
             let key = binding.key();
             if let Some(client) = self.lsp_clients.get(&key)
@@ -349,6 +403,7 @@ impl Editor {
         if !self.config.enable_lsp || !self.config.lsp.enabled {
             return;
         }
+        self.invalidate_lsp_buffer_cache_for(id);
         let servers = self.resolved_servers_for_buffer(id);
         for binding in servers {
             if self.lsp_manually_stopped.contains(&binding.key()) {
@@ -389,26 +444,32 @@ impl Editor {
     }
 
     /// Drains any pending async LSP and background Tree-sitter / Git events.
-    pub fn poll_lsp_events(&mut self) {
-        self.check_external_modifications(false);
-        self.poll_autosave();
-        self.poll_treesitter_events();
-        self.poll_spell_events();
-        self.poll_fff_scan_progress();
-        self.poll_finder_search();
-        self.prune_expired_notifications();
+    /// Returns `true` if any state changed and requires a redraw.
+    pub fn poll_lsp_events(&mut self) -> bool {
+        let mut changed = false;
+        changed |= self.check_external_modifications(false);
+        changed |= self.poll_autosave();
+        changed |= self.poll_treesitter_events();
+        changed |= self.poll_spell_events();
+        changed |= self.poll_fff_scan_progress();
+        changed |= self.poll_finder_search();
+        changed |= self.prune_expired_notifications();
         while let Ok(req) = self.git_shim_rx.try_recv() {
             self.handle_git_shim_request(req);
+            changed = true;
         }
         while let Ok(ev) = self.git_job_rx.try_recv() {
             self.handle_git_job_event(ev);
+            changed = true;
         }
         while let Ok(ready) = self.format_ready_rx.try_recv() {
             self.handle_format_ready(ready);
+            changed = true;
         }
         if let Some((bid, ver, line, col, manual, mut rx)) = self.cmp_lsp_pending.take() {
             match rx.try_recv() {
                 Ok((lsp_items, spell_items)) => {
+                    changed = true;
                     if self.mode == Mode::Insert
                         && self.active_buffer == bid
                         && self.active().version == ver
@@ -456,6 +517,7 @@ impl Editor {
             }
         }
         while let Ok(ready) = self.hover_ready_rx.try_recv() {
+            changed = true;
             if self.hover_in_flight == Some(ready.seq) {
                 self.hover_in_flight = None;
             }
@@ -491,8 +553,10 @@ impl Editor {
         while let Ok((id, state)) = self.syntax_ready_rx.try_recv() {
             self.syntax_states.insert(id, state);
             self.highlight_cache.remove(&id);
+            changed = true;
         }
         while let Ok(ev) = self.lsp_events_rx.try_recv() {
+            changed = true;
             match ev {
                 LspEvent::Diagnostics {
                     server,
@@ -689,6 +753,7 @@ impl Editor {
                 }
             }
         }
+        changed
     }
 
     /// Converts an LSP UTF-16 column offset on `line` into a Rope char offset.
@@ -1459,13 +1524,20 @@ impl Editor {
     }
 
     pub(crate) fn notify_lsp_did_change(&self, id: BufferId) {
+        if self.lsp_clients.is_empty() {
+            return;
+        }
+        let clients = self.clients_for_buffer(id);
+        if clients.is_empty() {
+            return;
+        }
         if let Some(buf) = self.buffers.get(&id)
             && let Some(path) = buf.kind.file_path()
         {
             let ver = buf.version as i32;
             let ver_i64 = buf.version as i64;
             let text = buf.text();
-            for (client_key, client) in self.clients_for_buffer(id) {
+            for (client_key, client) in clients {
                 if let Err(e) = client.did_change(path, ver, &text) {
                     tracing::warn!(target: "vee_editor::lsp", server = %client_key.server_id, root = %client_key.root_dir.display(), path = %path.display(), error = %e, "LSP didChange failed");
                 }
@@ -1499,6 +1571,7 @@ impl Editor {
     /// Displays active and configured LSP servers in a centered floating popup (`:LspInfo` / `:lsp info`)
     /// and updates `status_message` with a one-line summary.
     pub(crate) fn show_lsp_info(&mut self) {
+        self.invalidate_lsp_buffer_cache_for(self.active_buffer);
         let resolved = self.resolved_servers_for_buffer(self.active_buffer);
         let norm_ws = vee_lsp::normalize_root_dir(&self.workspace_root);
         let mut server_id_counts: HashMap<&str, usize> = HashMap::new();
@@ -1757,6 +1830,7 @@ impl Editor {
             return;
         }
         let id = self.active_buffer;
+        self.invalidate_lsp_buffer_cache_for(id);
         let resolved = self.resolved_servers_for_buffer(id);
         let matched: Vec<BufferLspServer> = resolved
             .into_iter()
@@ -1796,6 +1870,7 @@ impl Editor {
 
     pub(crate) fn restart_lsp_for_active_buffer(&mut self, target: Option<&str>) {
         let id = self.active_buffer;
+        self.invalidate_lsp_buffer_cache_for(id);
         let resolved = self.resolved_servers_for_buffer(id);
         let active_keys: Vec<LspClientKey> = self
             .clients_for_buffer(id)

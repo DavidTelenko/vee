@@ -476,6 +476,32 @@ pub fn discover_installed_dictionaries(search_dirs: &[PathBuf]) -> Vec<Installed
     found
 }
 
+/// Fast short-circuit check returning `true` as soon as at least one valid installed dictionary
+/// is found in `search_dirs` (avoids scanning and parsing dozens of `@cspell/dict-*` directories
+/// when callers only need a boolean existence check).
+pub fn has_any_installed_dictionary(search_dirs: &[PathBuf]) -> bool {
+    for dir in search_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let canonical = dir_name.strip_prefix("dict-").unwrap_or(dir_name);
+                if parse_installed_dir(&path, canonical).is_some() {
+                    return true;
+                }
+            } else if path.is_file() && is_dictionary_file(&path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Checks if a specific dictionary `name` is installed in any of `search_dirs`.
 pub fn find_installed_dictionary(
     name: &str,

@@ -418,8 +418,10 @@ impl Editor {
         parsed_count
     }
 
-    pub(crate) fn poll_treesitter_events(&mut self) {
+    pub(crate) fn poll_treesitter_events(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(ev) = self.ts_event_rx.try_recv() {
+            changed = true;
             match ev {
                 TreeSitterAsyncEvent::CatalogLoaded {
                     specs,
@@ -503,6 +505,7 @@ impl Editor {
                 }
             }
         }
+        changed
     }
 
     // ========================================================================
@@ -806,6 +809,7 @@ impl Editor {
     pub(crate) fn restart_spell_lsp(&mut self) {
         let sid = "vee-spell";
         self.local_spell_engine = None;
+        self.invalidate_lsp_buffer_cache();
         self.lsp_clients.retain(|k, _| k.server_id != sid);
         self.lsp_spawning.retain(|k| k.server_id != sid);
         self.lsp_spawn_errors.retain(|k, _| k.server_id != sid);
@@ -822,8 +826,10 @@ impl Editor {
         }
     }
 
-    pub(crate) fn poll_spell_events(&mut self) {
+    pub(crate) fn poll_spell_events(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(ev) = self.spell_event_rx.try_recv() {
+            changed = true;
             match ev {
                 SpellAsyncEvent::CatalogLoaded {
                     specs,
@@ -915,6 +921,7 @@ impl Editor {
                 }
             }
         }
+        changed
     }
 
     // ========================================================================

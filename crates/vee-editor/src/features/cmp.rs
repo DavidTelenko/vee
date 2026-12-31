@@ -301,18 +301,20 @@ pub fn match_score(prefix: &str, candidate: &str) -> Option<i64> {
         let len_penalty = (candidate.len().saturating_sub(prefix.len())).min(60) as i64;
         return Some(800 - len_penalty);
     }
-    let p_low = prefix.to_ascii_lowercase();
-    let c_low = candidate.to_ascii_lowercase();
-    if c_low.starts_with(&p_low) {
+    if candidate.len() >= prefix.len()
+        && candidate.is_char_boundary(prefix.len())
+        && candidate[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
         let len_penalty = (candidate.len().saturating_sub(prefix.len())).min(60) as i64;
         return Some(650 - len_penalty);
     }
-    // Subsequence fuzzy match with word-boundary bonus
-    let mut p_chars = p_low.chars().peekable();
+    // Subsequence fuzzy match with word-boundary bonus (zero heap allocations)
+    let mut p_chars = prefix.chars().map(|c| c.to_ascii_lowercase()).peekable();
     let mut score: i64 = 200;
     let mut prev_matched = false;
     let mut prev_ch = '\0';
-    for (i, ch) in c_low.chars().enumerate() {
+    for (i, raw_ch) in candidate.chars().enumerate() {
+        let ch = raw_ch.to_ascii_lowercase();
         if p_chars.peek() == Some(&ch) {
             p_chars.next();
             if prev_matched {
@@ -747,6 +749,21 @@ fn collect_path_source(
     )
 }
 
+#[inline]
+fn ascii_subseq_matches(prefix_low: &[u8], word: &[u8]) -> bool {
+    let mut pi = 0usize;
+    let plen = prefix_low.len();
+    for &b in word {
+        if b.to_ascii_lowercase() == prefix_low[pi] {
+            pi += 1;
+            if pi == plen {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collect_buffer_source(
     rope: &Rope,
     cursor_line: usize,
@@ -760,11 +777,66 @@ fn collect_buffer_source(
     let start_line = cursor_line.saturating_sub(half_window);
     let end_line = (cursor_line + half_window).min(total);
 
-    let mut words: HashMap<String, usize> = HashMap::new(); // word -> min line distance
+    let prefix_is_ascii = word_prefix.is_ascii() && !word_prefix.is_empty();
+    let prefix_low_bytes: Vec<u8> = if prefix_is_ascii {
+        word_prefix
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut words: HashMap<String, (usize, i64)> = HashMap::new(); // word -> (min_dist, match_score)
+    let mut cur = String::with_capacity(64);
+
+    let mut consider_word =
+        |word: &str, line_idx: usize, tok_start: usize, tok_end: usize, dist: usize| {
+            if word.len() < 2 || word == word_prefix {
+                return;
+            }
+            if prefix_is_ascii && !ascii_subseq_matches(&prefix_low_bytes, word.as_bytes()) {
+                return;
+            }
+            if line_idx == cursor_line && cursor_col >= tok_start && cursor_col <= tok_end {
+                return;
+            }
+            if let Some((min_dist, _)) = words.get_mut(word) {
+                if dist < *min_dist {
+                    *min_dist = dist;
+                }
+                return;
+            }
+            if let Some(ms) = match_score(word_prefix, word) {
+                words.insert(word.to_string(), (dist, ms));
+            }
+        };
+
     for line_idx in start_line..end_line {
         let dist = line_idx.abs_diff(cursor_line);
         let slice = rope.line(line_idx);
-        let mut cur = String::new();
+        // Fast path: single contiguous ASCII chunk (covers nearly all source lines)
+        if let Some(line_str) = slice.as_str()
+            && line_str.is_ascii()
+        {
+            let bytes = line_str.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    consider_word(&line_str[start..i], line_idx, start, i, dist);
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        cur.clear();
         let mut tok_start: usize = 0;
         for (col, ch) in slice.chars().enumerate() {
             if is_word_char(ch) {
@@ -773,37 +845,20 @@ fn collect_buffer_source(
                 }
                 cur.push(ch);
             } else if !cur.is_empty() {
-                let is_cursor_token =
-                    line_idx == cursor_line && cursor_col >= tok_start && cursor_col <= col;
-                if !is_cursor_token && cur.len() >= 2 && cur != word_prefix {
-                    words
-                        .entry(std::mem::take(&mut cur))
-                        .and_modify(|d| *d = (*d).min(dist))
-                        .or_insert(dist);
-                } else {
-                    cur.clear();
-                }
+                consider_word(&cur, line_idx, tok_start, col, dist);
+                cur.clear();
             }
         }
         if !cur.is_empty() {
             let line_len = slice.len_chars();
-            let is_cursor_token =
-                line_idx == cursor_line && cursor_col >= tok_start && cursor_col <= line_len;
-            if !is_cursor_token && cur.len() >= 2 && cur != word_prefix {
-                words
-                    .entry(cur)
-                    .and_modify(|d| *d = (*d).min(dist))
-                    .or_insert(dist);
-            }
+            consider_word(&cur, line_idx, tok_start, line_len, dist);
+            cur.clear();
         }
     }
 
     let replace_len = word_prefix.chars().count();
-    let mut out = Vec::new();
-    for (word, dist) in words {
-        let Some(ms) = match_score(word_prefix, &word) else {
-            continue;
-        };
+    let mut out = Vec::with_capacity(words.len());
+    for (word, (dist, ms)) in words {
         // Proximity bonus: closer words rank higher (up to +100)
         let prox_bonus = 100_i64.saturating_sub(dist.min(100) as i64);
         out.push(CompletionItem {

@@ -921,9 +921,34 @@ impl SpellConfig {
             return None;
         }
         let search_dirs = self.effective_search_dirs();
-        if vee_spell::discover_installed_dictionaries(&search_dirs).is_empty() {
+        if !vee_spell::has_any_installed_dictionary(&search_dirs) {
             return None;
         }
+        self.build_resolved_lsp_server(exe, search_dirs)
+    }
+
+    /// Like [`Self::resolved_lsp_server`], using a caller-provided cached check for whether any
+    /// dictionary is installed in `effective_search_dirs()`.
+    pub fn resolved_lsp_server_with_has_dicts(
+        &self,
+        exe: PathBuf,
+        has_dicts: impl FnOnce(&[PathBuf]) -> bool,
+    ) -> Option<ResolvedLspServer> {
+        if !self.enabled {
+            return None;
+        }
+        let search_dirs = self.effective_search_dirs();
+        if !has_dicts(&search_dirs) {
+            return None;
+        }
+        self.build_resolved_lsp_server(exe, search_dirs)
+    }
+
+    fn build_resolved_lsp_server(
+        &self,
+        exe: PathBuf,
+        search_dirs: Vec<PathBuf>,
+    ) -> Option<ResolvedLspServer> {
         let mut args = vec!["--spell-lsp".to_string()];
         for dir in search_dirs {
             args.push("--dict-dir".to_string());

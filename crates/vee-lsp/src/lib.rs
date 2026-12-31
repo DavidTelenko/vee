@@ -1322,14 +1322,40 @@ impl LspClient {
     }
 
     pub fn did_change(&self, path: &Path, version: i32, text: &str) -> Result<()> {
-        let uri = path_to_uri(path)?;
-        self.notify(
-            "textDocument/didChange",
-            json!({
-                "textDocument": { "uri": uri, "version": version },
-                "contentChanges": [{ "text": text }]
-            }),
-        )
+        #[derive(Serialize)]
+        struct DocId<'a> {
+            uri: &'a str,
+            version: i32,
+        }
+        #[derive(Serialize)]
+        struct TextChange<'a> {
+            text: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Params<'a> {
+            #[serde(rename = "textDocument")]
+            text_document: DocId<'a>,
+            #[serde(rename = "contentChanges")]
+            content_changes: [TextChange<'a>; 1],
+        }
+        #[derive(Serialize)]
+        struct RpcNotif<'a> {
+            jsonrpc: &'static str,
+            method: &'static str,
+            params: Params<'a>,
+        }
+        let uri = self.cached_uri(path)?;
+        let payload = serde_json::to_string(&RpcNotif {
+            jsonrpc: "2.0",
+            method: "textDocument/didChange",
+            params: Params {
+                text_document: DocId { uri: &uri, version },
+                content_changes: [TextChange { text }],
+            },
+        })?;
+        self.outbound_tx
+            .send(payload)
+            .map_err(|_| anyhow!("LSP writer channel closed"))
     }
 
     pub fn did_save(&self, path: &Path, text: Option<&str>) -> Result<()> {

@@ -156,7 +156,7 @@ impl Editor {
     /// On periodic ticks (`force_check == false`), uses one `stat` per open oil buffer;
     /// on explicit checks (`FocusGained` / `:checktime`), also re-checks the active clean
     /// oil buffer to catch changes within the same filesystem mtime tick.
-    pub(crate) fn check_external_oil_modifications(&mut self, force_check: bool) {
+    pub(crate) fn check_external_oil_modifications(&mut self, force_check: bool) -> bool {
         let candidates: Vec<(BufferId, PathBuf)> = self
             .oil_views
             .iter()
@@ -169,18 +169,22 @@ impl Editor {
             })
             .collect();
 
+        let mut changed = false;
         for (id, dir) in candidates {
             let disk_mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
             let prev_mtime = self.buffer_mtimes.get(&id).copied();
             let mtime_changed = matches!((prev_mtime, disk_mtime), (Some(p), Some(d)) if p != d);
             if mtime_changed || (force_check && id == self.active_buffer) {
-                let _ = self.refresh_oil_buffer(id);
+                if self.refresh_oil_buffer(id).unwrap_or(false) {
+                    changed = true;
+                }
             } else if prev_mtime.is_none()
                 && let Some(disk) = disk_mtime
             {
                 self.buffer_mtimes.insert(id, disk);
             }
         }
+        changed
     }
 
     /// Refreshes any open clean Oil buffer showing the parent directory of `path`.

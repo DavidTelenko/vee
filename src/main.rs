@@ -16,9 +16,12 @@ use vee_editor::config::keyboard::{TerminalEvent, parse_next_terminal_event};
 use vee_editor::config::{EditorConfig, LanguagesConfig, try_load_config};
 use vee_editor::editor::{Editor, resolve_restart_exe};
 use vee_image::{
-    ImageManager, ProbeOutcome, TerminalCapabilities, TmuxInfo, detect_from_env,
-    detect_tmux_capabilities, kitty_graphics_query_bytes, parse_kitty_graphics_probe,
-    query_terminal_cell_size_with_tmux, query_tmux_info, resolve_capabilities,
+    ImageManager, TerminalCapabilities, TmuxInfo, detect_from_env, detect_tmux_capabilities,
+    query_terminal_cell_size_with_tmux, query_tmux_info,
+};
+#[cfg(unix)]
+use vee_image::{
+    ProbeOutcome, kitty_graphics_query_bytes, parse_kitty_graphics_probe, resolve_capabilities,
 };
 use vee_ui::Surface;
 
@@ -290,6 +293,67 @@ fn poll_stdin_bytes(buf: &mut Vec<u8>, timeout_ms: i32) -> Result<bool> {
     Ok(false)
 }
 
+/// Returns the number of unread Win32 console input records currently queued in `STD_INPUT_HANDLE`.
+/// Used on Windows so draining queued crossterm events does not stop early on ignored modifier-only
+/// records (e.g. `VK_SHIFT`) when real keystrokes are already queued behind them.
+#[cfg(windows)]
+fn pending_win32_console_events() -> u32 {
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetNumberOfConsoleInputEvents(
+            h_console_input: isize,
+            lpc_number_of_events: *mut u32,
+        ) -> i32;
+    }
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        if handle == 0 || handle == -1 {
+            return 0;
+        }
+        let mut count: u32 = 0;
+        if GetNumberOfConsoleInputEvents(handle, &mut count) != 0 {
+            count
+        } else {
+            0
+        }
+    }
+}
+
+/// Non-blocking check for another already-queued crossterm event so bursts of input
+/// (key repeat, fast typing, ConPTY paste, or press+release pairs) are drained before rendering.
+fn poll_next_queued_crossterm_event() -> Result<bool> {
+    #[cfg(windows)]
+    {
+        for _ in 0..32 {
+            if event::poll(Duration::ZERO)? {
+                return Ok(true);
+            }
+            if pending_win32_console_events() == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(event::poll(Duration::ZERO)?)
+    }
+}
+
+/// Maximum number of queued terminal events processed in a single batch before flushing a frame.
+const MAX_EVENT_BATCH: usize = 128;
+
+/// Returns `true` if a crossterm event should be processed (filtering out Windows ConPTY key
+/// releases and unhandled mouse noise so they never trigger redundant editor renders).
+fn is_actionable_crossterm_event(ev: &Event) -> bool {
+    match ev {
+        Event::Key(key) => key.kind != event::KeyEventKind::Release,
+        Event::Paste(_) | Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => true,
+        _ => false,
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
     paths: Vec<PathBuf>,
@@ -524,63 +588,74 @@ async fn main() -> Result<()> {
         let mut out = stdout();
         let mut last_cursor_shape = None;
         let mut last_cursor_pos: Option<Option<(u16, u16)>> = None;
+        let mut needs_render = true;
 
         loop {
-            editor.poll_lsp_events();
+            if editor.poll_lsp_events() {
+                needs_render = true;
+            }
             for stale_img in editor.take_image_invalidations() {
                 image_session.0.invalidate_path(&stale_img);
                 images_dirty = true;
+                needs_render = true;
             }
-            let cursor_pos = editor.render(&mut surface);
-            let desired_shape = editor.desired_cursor_shape();
-            let shape_update =
-                (last_cursor_shape != Some(desired_shape)).then(|| desired_shape.to_crossterm());
-            let pos_changed = last_cursor_pos != Some(cursor_pos);
-            let placements = editor.image_placements();
-            if image_session.0.uses_unicode_placeholders() {
-                let mut pre_gfx = Vec::new();
-                let _ = image_session
-                    .0
-                    .sync_frame(&mut pre_gfx, placements, images_dirty)?;
-                images_dirty = false;
-                for ph in image_session.0.active_placeholders() {
-                    surface.set_image_placeholder_rect(
-                        ph.rect.x,
-                        ph.rect.y,
-                        ph.rect.width,
-                        ph.rect.height,
-                        ph.kitty_id,
-                        ph.placement_id,
-                    );
+            if images_dirty || editor.has_due_render_timer() {
+                needs_render = true;
+            }
+
+            if needs_render {
+                let cursor_pos = editor.render(&mut surface);
+                let desired_shape = editor.desired_cursor_shape();
+                let shape_update = (last_cursor_shape != Some(desired_shape))
+                    .then(|| desired_shape.to_crossterm());
+                let pos_changed = last_cursor_pos != Some(cursor_pos);
+                let placements = editor.image_placements();
+                if image_session.0.uses_unicode_placeholders() {
+                    let mut pre_gfx = Vec::new();
+                    let _ = image_session
+                        .0
+                        .sync_frame(&mut pre_gfx, placements, images_dirty)?;
+                    images_dirty = false;
+                    for ph in image_session.0.active_placeholders() {
+                        surface.set_image_placeholder_rect(
+                            ph.rect.x,
+                            ph.rect.y,
+                            ph.rect.width,
+                            ph.rect.height,
+                            ph.kitty_id,
+                            ph.placement_id,
+                        );
+                    }
+                    surface.flush_with_cursor_and_pre_graphics(
+                        &mut out,
+                        cursor_pos,
+                        shape_update,
+                        pos_changed,
+                        sync_graphics,
+                        &pre_gfx,
+                    )?;
+                } else {
+                    surface.flush_with_cursor_and_graphics(
+                        &mut out,
+                        cursor_pos,
+                        shape_update,
+                        pos_changed,
+                        sync_graphics,
+                        |gfx_buf, cells_changed| {
+                            let wrote = image_session.0.sync_frame(
+                                gfx_buf,
+                                placements,
+                                cells_changed || images_dirty,
+                            )?;
+                            images_dirty = false;
+                            Ok(wrote)
+                        },
+                    )?;
                 }
-                surface.flush_with_cursor_and_pre_graphics(
-                    &mut out,
-                    cursor_pos,
-                    shape_update,
-                    pos_changed,
-                    sync_graphics,
-                    &pre_gfx,
-                )?;
-            } else {
-                surface.flush_with_cursor_and_graphics(
-                    &mut out,
-                    cursor_pos,
-                    shape_update,
-                    pos_changed,
-                    sync_graphics,
-                    |gfx_buf, cells_changed| {
-                        let wrote = image_session.0.sync_frame(
-                            gfx_buf,
-                            placements,
-                            cells_changed || images_dirty,
-                        )?;
-                        images_dirty = false;
-                        Ok(wrote)
-                    },
-                )?;
+                last_cursor_shape = Some(desired_shape);
+                last_cursor_pos = Some(cursor_pos);
+                needs_render = false;
             }
-            last_cursor_shape = Some(desired_shape);
-            last_cursor_pos = Some(cursor_pos);
 
             if editor.should_quit {
                 break;
@@ -599,6 +674,7 @@ async fn main() -> Result<()> {
                     surface.resize(nw, nh);
                     image_session.on_resize(guard.image_caps.in_tmux, &mut tmux_info);
                     images_dirty = true;
+                    needs_render = true;
                 }
                 if stdin_buf.is_empty() {
                     let _ = poll_stdin_bytes(&mut stdin_buf, poll_ms as i32)?;
@@ -607,15 +683,18 @@ async fn main() -> Result<()> {
                     match parse_next_terminal_event(&mut stdin_buf) {
                         Ok(Some(TerminalEvent::Key(key_input))) => {
                             editor.handle_key_input(key_input).await;
+                            needs_render = true;
                             if editor.should_quit {
                                 break;
                             }
                         }
                         Ok(Some(TerminalEvent::Paste(text))) => {
                             editor.handle_paste(text);
+                            needs_render = true;
                         }
                         Ok(Some(TerminalEvent::FocusGained)) => {
                             editor.set_terminal_focused(true);
+                            needs_render = true;
                             if image_session
                                 .on_focus_gained(guard.image_caps.in_tmux, &mut tmux_info)
                             {
@@ -624,6 +703,7 @@ async fn main() -> Result<()> {
                         }
                         Ok(Some(TerminalEvent::FocusLost)) => {
                             editor.set_terminal_focused(false);
+                            needs_render = true;
                             image_session.on_focus_lost(&mut out);
                         }
                         Ok(None) => {}
@@ -646,37 +726,56 @@ async fn main() -> Result<()> {
                 continue;
             }
             if event::poll(Duration::from_millis(poll_ms))? {
-                match event::read()? {
-                    Event::Key(key) => {
-                        // Windows ConPTY emits both Press and Release events for every keystroke;
-                        // ignore Release so keys are never processed twice.
-                        if key.kind == event::KeyEventKind::Release {
-                            continue;
+                let mut processed = 0usize;
+                let mut pending_resize: Option<(u16, u16)> = None;
+                let mut has_event = true;
+                while has_event && processed < MAX_EVENT_BATCH {
+                    let ev = event::read()?;
+                    if is_actionable_crossterm_event(&ev) {
+                        match ev {
+                            Event::Key(key) => {
+                                editor.handle_key_input(KeyInput::from(key)).await;
+                                needs_render = true;
+                                if editor.should_quit {
+                                    break;
+                                }
+                            }
+                            Event::Paste(text) => {
+                                editor.handle_paste(text);
+                                needs_render = true;
+                            }
+                            Event::Resize(nw, nh) => {
+                                pending_resize = Some((nw, nh));
+                                needs_render = true;
+                            }
+                            Event::FocusGained => {
+                                editor.set_terminal_focused(true);
+                                needs_render = true;
+                                if image_session
+                                    .on_focus_gained(guard.image_caps.in_tmux, &mut tmux_info)
+                                {
+                                    images_dirty = true;
+                                }
+                            }
+                            Event::FocusLost => {
+                                editor.set_terminal_focused(false);
+                                needs_render = true;
+                                image_session.on_focus_lost(&mut out);
+                            }
+                            _ => {}
                         }
-                        editor.handle_key_input(KeyInput::from(key)).await;
-                        if editor.should_quit {
-                            break;
-                        }
                     }
-                    Event::Paste(text) => {
-                        editor.handle_paste(text);
-                    }
-                    Event::Resize(nw, nh) => {
-                        surface.resize(nw, nh);
-                        image_session.on_resize(guard.image_caps.in_tmux, &mut tmux_info);
-                        images_dirty = true;
-                    }
-                    Event::FocusGained => {
-                        editor.set_terminal_focused(true);
-                        if image_session.on_focus_gained(guard.image_caps.in_tmux, &mut tmux_info) {
-                            images_dirty = true;
-                        }
-                    }
-                    Event::FocusLost => {
-                        editor.set_terminal_focused(false);
-                        image_session.on_focus_lost(&mut out);
-                    }
-                    _ => {}
+                    processed += 1;
+                    has_event = poll_next_queued_crossterm_event()?;
+                }
+                if let Some((nw, nh)) = pending_resize {
+                    surface.resize(nw, nh);
+                    image_session.on_resize(guard.image_caps.in_tmux, &mut tmux_info);
+                    images_dirty = true;
+                    needs_render = true;
+                }
+                if editor.should_quit {
+                    break;
                 }
             }
         }
@@ -770,5 +869,39 @@ mod tests {
         assert_eq!(with_log.log_level, Some(LogLevel::Debug));
         assert!(!with_log.read_stdin);
         assert_eq!(with_log.paths, vec![PathBuf::from("-literal.txt")]);
+    }
+
+    #[test]
+    fn actionable_crossterm_events_ignore_windows_key_releases_and_mouse() {
+        let press = Event::Key(event::KeyEvent::new_with_kind(
+            event::KeyCode::Char('a'),
+            event::KeyModifiers::NONE,
+            event::KeyEventKind::Press,
+        ));
+        let repeat = Event::Key(event::KeyEvent::new_with_kind(
+            event::KeyCode::Char('a'),
+            event::KeyModifiers::NONE,
+            event::KeyEventKind::Repeat,
+        ));
+        let release = Event::Key(event::KeyEvent::new_with_kind(
+            event::KeyCode::Char('a'),
+            event::KeyModifiers::NONE,
+            event::KeyEventKind::Release,
+        ));
+        assert!(is_actionable_crossterm_event(&press));
+        assert!(is_actionable_crossterm_event(&repeat));
+        assert!(!is_actionable_crossterm_event(&release));
+        assert!(is_actionable_crossterm_event(&Event::Resize(120, 40)));
+        assert!(is_actionable_crossterm_event(&Event::FocusGained));
+        assert!(is_actionable_crossterm_event(&Event::FocusLost));
+        assert!(is_actionable_crossterm_event(&Event::Paste("hi".into())));
+        assert!(!is_actionable_crossterm_event(&Event::Mouse(
+            event::MouseEvent {
+                kind: event::MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: event::KeyModifiers::NONE,
+            }
+        )));
     }
 }
