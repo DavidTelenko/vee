@@ -22,6 +22,8 @@
 
 ## Git integration
 
+- [ ] feat(fugitive): ensure git conflict "staged" "unstaded" works properly, similarly to vim fugitive.
+
 ## Oil
 
 ## Platform health
