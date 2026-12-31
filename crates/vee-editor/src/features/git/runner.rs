@@ -85,11 +85,11 @@ fn handle_shim_connection(mut stream: TcpStream, req_tx: UnboundedSender<EditorS
 /// and blocks until the user closes that buffer, returning the exit code (`0` or `1`).
 pub fn run_editor_shim_client(addr: &str, path: &Path) -> i32 {
     let abs = if path.is_absolute() {
-        path.to_path_buf()
+        vee_core::path::normalize_path(path)
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
+        vee_core::path::current_dir()
+            .map(|cwd| vee_core::path::join_path(&cwd, path))
+            .unwrap_or_else(|_| vee_core::path::normalize_path(path))
     };
     let mut stream = match TcpStream::connect(addr) {
         Ok(s) => s,
@@ -129,7 +129,7 @@ pub fn run_editor_shim_cli(args: &[String]) -> i32 {
 /// with `--editor-shim <addr>`. Uses forward slashes and single quotes so it
 /// works identically under Unix `sh` and Git for Windows' MSYS2 `sh.exe`.
 pub fn format_git_editor_command(exe: &Path, addr: SocketAddr) -> String {
-    let fwd = exe.to_string_lossy().replace('\\', "/");
+    let fwd = vee_core::path::display_path(exe);
     let escaped = fwd.replace('\'', "'\\''");
     format!("'{escaped}' --editor-shim {addr}")
 }
@@ -229,7 +229,7 @@ pub fn spawn_git_job(job_id: u64, spec: GitJobSpec, event_tx: UnboundedSender<Gi
     std::thread::spawn(move || {
         let mut cmd = Command::new("git");
         cmd.args(&spec.args)
-            .current_dir(&spec.repo_root)
+            .current_dir(vee_core::path::to_os_path(&spec.repo_root))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -609,51 +609,6 @@ impl Editor {
     }
 }
 
-/// Lexically normalizes `.` and `..` path components without requiring the path to exist on disk.
-pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(s) = path.to_str()
-            && let Some(rest) = s.strip_prefix(r"\\?\")
-        {
-            let bytes = rest.as_bytes();
-            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                return PathBuf::from(rest);
-            }
-        }
-    }
-    path.to_path_buf()
-}
-
-pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let stripped = strip_windows_verbatim_prefix(path);
-    let mut out = PathBuf::new();
-    for comp in stripped.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Returns true if two paths refer to the same file (fast equality check with canonicalize fallback).
-pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => normalize_lexical_path(a) == normalize_lexical_path(b),
-    }
-}
-
 pub(crate) fn is_gf_path_char(c: char) -> bool {
     c.is_alphanumeric()
         || matches!(
@@ -864,13 +819,13 @@ pub(crate) fn resolve_existing_gf_path(
 ) -> Option<PathBuf> {
     let try_one = |p: &Path| -> Option<PathBuf> {
         if p.is_absolute() {
-            p.exists().then(|| p.to_path_buf())
+            p.exists().then(|| vee_core::path::normalize_path(p))
         } else {
-            let rel_base = base.join(p);
+            let rel_base = vee_core::path::join_path(base, p);
             if rel_base.exists() {
                 return Some(rel_base);
             }
-            let rel_root = workspace_root.join(p);
+            let rel_root = vee_core::path::join_path(workspace_root, p);
             if rel_root.exists() {
                 return Some(rel_root);
             }
@@ -901,19 +856,17 @@ pub(crate) fn gf_fff_query(
     workspace_root: &Path,
 ) -> Option<String> {
     if expanded_path.is_absolute() {
-        let norm_exp = normalize_lexical_path(expanded_path);
-        let norm_root = normalize_lexical_path(workspace_root);
-        let rel = norm_exp.strip_prefix(&norm_root).ok().or_else(|| {
-            std::fs::canonicalize(workspace_root)
-                .ok()
-                .and_then(|canon_root| norm_exp.strip_prefix(&canon_root).ok())
-        });
+        let rel =
+            vee_core::path::strip_prefix_normalized(expanded_path, workspace_root).or_else(|| {
+                let canon_root = vee_core::path::canonicalize_path(workspace_root);
+                vee_core::path::strip_prefix_normalized(expanded_path, &canon_root)
+            });
         return rel.and_then(|r| {
-            let s = r.to_string_lossy().replace('\\', "/");
+            let s = vee_core::path::display_path(&r);
             if s.is_empty() { None } else { Some(s) }
         });
     }
-    let s = expanded_path.to_string_lossy().replace('\\', "/");
+    let s = vee_core::path::display_path(expanded_path);
     if s.is_empty() || s.contains('%') || s.contains('$') {
         None
     } else {
@@ -926,14 +879,14 @@ pub(crate) fn gf_fff_query(
 pub(crate) fn os_open_command(target: &str) -> (&'static str, Vec<String>) {
     #[cfg(target_os = "windows")]
     {
+        let os_target = if target.contains("://") || target.starts_with("mailto:") {
+            target.to_string()
+        } else {
+            vee_core::path::to_os_path_string(target)
+        };
         (
             "cmd",
-            vec![
-                "/C".into(),
-                "start".into(),
-                String::new(),
-                target.to_string(),
-            ],
+            vec!["/C".into(), "start".into(), String::new(), os_target],
         )
     }
     #[cfg(target_os = "macos")]

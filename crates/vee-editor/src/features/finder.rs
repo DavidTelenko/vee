@@ -247,11 +247,9 @@ impl Editor {
                         return None;
                     }
                     let display = match &b.kind {
-                        BufferKind::File(p) | BufferKind::Image(p) => p
-                            .strip_prefix(&self.workspace_root)
-                            .unwrap_or(p)
-                            .to_string_lossy()
-                            .replace('\\', "/"),
+                        BufferKind::File(p) | BufferKind::Image(p) => {
+                            vee_core::path::relative_display_path(p, &self.workspace_root)
+                        }
                         _ => b.kind.display_name(),
                     };
                     Some(PickerItem {

@@ -306,18 +306,20 @@ impl Editor {
             Some(format!("{} [svg preview]", svg_src.display_name))
         } else {
             match &self.active().kind {
-                BufferKind::File(path) | BufferKind::Image(path) => path
-                    .strip_prefix(&self.workspace_root)
-                    .ok()
-                    .map(|p| p.display().to_string()),
-                BufferKind::Oil(dir) => dir.strip_prefix(&self.workspace_root).ok().map(|p| {
-                    let s = p.display().to_string();
-                    if s.is_empty() {
-                        "oil://.".to_string()
-                    } else {
-                        format!("oil://{s}")
-                    }
-                }),
+                BufferKind::File(path) | BufferKind::Image(path) => {
+                    vee_core::path::strip_prefix_normalized(path, &self.workspace_root)
+                        .map(|p| vee_core::path::display_path(&p))
+                }
+                BufferKind::Oil(dir) => {
+                    vee_core::path::strip_prefix_normalized(dir, &self.workspace_root).map(|p| {
+                        let s = vee_core::path::display_path(&p);
+                        if s.is_empty() {
+                            "oil://.".to_string()
+                        } else {
+                            format!("oil://{s}")
+                        }
+                    })
+                }
                 BufferKind::Linked => self.linked_views.get(&self.active_buffer).map(|st| {
                     let cur_line = self
                         .active()

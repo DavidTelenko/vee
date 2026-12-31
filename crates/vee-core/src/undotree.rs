@@ -479,7 +479,7 @@ fn now_secs() -> u64 {
 
 /// Computes a deterministic flat undo-file path inside `undo_dir` for `file_path`.
 pub fn undo_file_path_for(undo_dir: &Path, file_path: &Path) -> PathBuf {
-    let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let canonical = crate::path::canonicalize_path(file_path);
     let path_str = canonical.to_string_lossy();
     let hash = fnv1a_128(path_str.as_bytes());
     let base = canonical
@@ -497,7 +497,7 @@ pub fn undo_file_path_for(undo_dir: &Path, file_path: &Path) -> PathBuf {
             }
         })
         .collect();
-    undo_dir.join(format!("{hash:032x}-{safe_base}.veeundo.gz"))
+    crate::path::join_path(undo_dir, format!("{hash:032x}-{safe_base}.veeundo.gz"))
 }
 
 fn fnv1a_128(bytes: &[u8]) -> u128 {

@@ -1198,7 +1198,8 @@ async fn e2e_gf_path_expansion_visual_location_and_open_path() {
         ed.switch_buffer(index_id);
         send_keys(&mut ed, &[key('9'), key('G'), key('0'), key('g'), key('f')]).await;
         assert_eq!(ed.active_buffer, index_id);
-        let expected_missing = home.join("nonexistent_vee_gf_test_92831.txt");
+        let expected_missing =
+            vee_core::path::join_path(&home, "nonexistent_vee_gf_test_92831.txt");
         assert!(
             ed.status_message
                 .contains(&expected_missing.display().to_string()),

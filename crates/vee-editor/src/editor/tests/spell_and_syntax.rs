@@ -819,7 +819,7 @@ async fn spell_picker_config_dir_override_and_uninstall() {
     assert!(
         resolved
             .args
-            .contains(&dict_dir.path().to_string_lossy().into_owned())
+            .contains(&vee_core::path::display_path(dict_dir.path()))
     );
 
     let mut ed = Editor::new(

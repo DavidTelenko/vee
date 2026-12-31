@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -714,7 +714,7 @@ impl CspellProjectConfig {
                 if *rel_name == "package.json" && !package_json_has_cspell_config(&candidate) {
                     continue;
                 }
-                return Some(clean_lexical_path(&candidate));
+                return Some(vee_core::path::normalize_path(&candidate));
             }
             dir = d.parent();
         }
@@ -750,7 +750,7 @@ impl CspellProjectConfig {
                                 "failed to load cspell section from {}: {err:#}",
                                 candidate.display()
                             ));
-                            failed_paths.push(clean_lexical_path(&candidate));
+                            failed_paths.push(vee_core::path::normalize_path(&candidate));
                             continue;
                         }
                     }
@@ -769,7 +769,7 @@ impl CspellProjectConfig {
                             "failed to load project cspell config {}: {err:#}",
                             candidate.display()
                         ));
-                        failed_paths.push(clean_lexical_path(&candidate));
+                        failed_paths.push(vee_core::path::normalize_path(&candidate));
                     }
                 }
             }
@@ -804,7 +804,7 @@ impl CspellProjectConfig {
         workspace_root: Option<&Path>,
         visited: &mut HashSet<PathBuf>,
     ) -> Result<Option<Self>> {
-        let clean_path = clean_lexical_path(path);
+        let clean_path = vee_core::path::normalize_path(path);
         let canon = canonical_key(&clean_path);
         if !visited.insert(canon) {
             return Ok(None);
@@ -839,7 +839,7 @@ impl CspellProjectConfig {
         workspace_root: Option<&Path>,
         visited: &mut HashSet<PathBuf>,
     ) -> Result<Option<Self>> {
-        let clean_path = clean_lexical_path(path);
+        let clean_path = vee_core::path::normalize_path(path);
         match CspellConfigFormat::from_path(&clean_path) {
             CspellConfigFormat::PackageJson => {
                 Self::try_load_from_package_json_recursive(&clean_path, workspace_root, visited)
@@ -906,7 +906,7 @@ impl CspellProjectConfig {
                 let mut cfg =
                     Self::from_raw_with_imports(&clean_path, workspace_root, parsed, visited);
                 for dep in deps {
-                    let norm_dep = clean_lexical_path(&dep);
+                    let norm_dep = vee_core::path::normalize_path(&dep);
                     if !cfg.source_paths.contains(&norm_dep)
                         && !cfg.watched_paths.contains(&norm_dep)
                     {
@@ -1617,27 +1617,11 @@ fn convert_language_settings(raw: Vec<RawLanguageSetting>) -> Vec<CspellLanguage
 }
 
 fn canonical_key(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| clean_lexical_path(path))
+    vee_core::path::canonicalize_path(path)
 }
 
 fn normalize_config_path(path: &Path) -> PathBuf {
-    clean_lexical_path(path)
-}
-
-fn clean_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    vee_core::path::normalize_path(path)
 }
 
 fn is_script_config_path(path: &Path) -> bool {
@@ -1733,13 +1717,13 @@ fn load_script_cspell_config(
     path: &Path,
     workspace_root: Option<&Path>,
 ) -> Result<(RawCspellConfig, Vec<PathBuf>)> {
-    let abs_path = fs::canonicalize(path).unwrap_or_else(|_| {
+    let abs_path = vee_core::path::try_canonicalize_path(path).unwrap_or_else(|_| {
         if path.is_absolute() {
-            path.to_path_buf()
+            vee_core::path::normalize_path(path)
         } else {
-            std::env::current_dir()
-                .map(|d| clean_lexical_path(&d.join(path)))
-                .unwrap_or_else(|_| path.to_path_buf())
+            vee_core::path::current_dir()
+                .map(|d| vee_core::path::join_path(&d, path))
+                .unwrap_or_else(|_| vee_core::path::normalize_path(path))
         }
     });
     let config_dir = abs_path
@@ -1755,7 +1739,11 @@ fn load_script_cspell_config(
             path.display()
         )
     })?;
-    let deps = payload.deps.into_iter().map(PathBuf::from).collect();
+    let deps = payload
+        .deps
+        .into_iter()
+        .map(vee_core::path::normalize_path)
+        .collect();
     Ok((payload.config, deps))
 }
 
@@ -1865,8 +1853,11 @@ fn run_script_loader(
 ) -> ScriptRunOutcome {
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .current_dir(cwd)
-        .env("VEE_CSPELL_CONFIG_PATH", abs_path)
+        .current_dir(vee_core::path::to_os_path(cwd))
+        .env(
+            "VEE_CSPELL_CONFIG_PATH",
+            vee_core::path::to_os_path(abs_path),
+        )
         .env("VEE_CSPELL_MARKER", JS_CONFIG_MARKER)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2421,8 +2412,5 @@ fn resolve_dict_path(raw: &str, config_dir: &Path, workspace_root: &Path) -> Pat
 }
 
 fn home_dir_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+    vee_core::path::home_dir()
 }

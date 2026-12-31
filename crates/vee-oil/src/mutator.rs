@@ -270,7 +270,7 @@ pub fn parse_buffer(
             if let Some((parent_dir, _)) = parsed.name.rsplit_once('/')
                 && !parent_dir.is_empty()
             {
-                let parent_path = view.dir.join(parent_dir);
+                let parent_path = vee_core::path::join_path(&view.dir, parent_dir);
                 if !parent_path.is_dir() {
                     diffs.push(OilDiff::New {
                         name: parent_dir.to_string(),
@@ -386,7 +386,7 @@ pub fn create_actions_from_diffs(
                     id: Some(id),
                     ..
                 } => {
-                    let dest = dir.join(name);
+                    let dest = vee_core::path::join_path(dir, name);
                     diff_by_id
                         .entry(*id)
                         .or_default()
@@ -405,14 +405,14 @@ pub fn create_actions_from_diffs(
                     for (i, piece) in pieces.iter().enumerate() {
                         let is_last = i + 1 == pieces.len();
                         if !is_last {
-                            cur_dir = cur_dir.join(piece);
+                            cur_dir = vee_core::path::join_path(&cur_dir, piece);
                             if !cur_dir.is_dir() && seen_creates.insert(cur_dir.clone()) {
                                 implicit_parent_dirs.insert(cur_dir.clone());
                                 raw_ops.push(FsOp::CreateDir(cur_dir.clone()));
                             }
                         } else if let Some(expanded) = expand_brace_alternation(piece) {
                             for alt in expanded {
-                                let dest = cur_dir.join(alt);
+                                let dest = vee_core::path::join_path(&cur_dir, alt);
                                 if seen_creates.insert(dest.clone()) {
                                     raw_ops.push(make_create_op(
                                         dest,
@@ -422,7 +422,7 @@ pub fn create_actions_from_diffs(
                                 }
                             }
                         } else {
-                            let dest = cur_dir.join(piece);
+                            let dest = vee_core::path::join_path(&cur_dir, piece);
                             if seen_creates.insert(dest.clone()) {
                                 raw_ops.push(make_create_op(dest, *kind, link_target.as_deref()));
                             }
@@ -443,7 +443,7 @@ pub fn create_actions_from_diffs(
         let Some(parent_dir) = cache.get_parent_dir(id) else {
             anyhow::bail!("oil: entry {id} missing parent directory");
         };
-        let src = parent_dir.join(&entry.name);
+        let src = vee_core::path::join_path(parent_dir, &entry.name);
 
         if bucket.has_delete {
             if bucket.creates.is_empty() {

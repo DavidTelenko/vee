@@ -185,7 +185,7 @@ async fn e2e_oil_rename_updates_open_file_buffer_path() {
     ed.execute_ex_command("w").await;
     ed.handle_key(key('y')).await;
 
-    let expected = dir.path().join("renamed.rs").canonicalize().unwrap();
+    let expected = vee_core::path::canonicalize_path(dir.path().join("renamed.rs"));
     assert_eq!(ed.buffers[&file_buf].kind, BufferKind::File(expected));
 }
 
@@ -601,7 +601,7 @@ async fn e2e_oil_tilde_sets_workspace_root() {
         &[KeyEvent::new(KeyCode::Char('~'), KeyModifiers::SHIFT)],
     )
     .await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
+    assert_eq!(ed.workspace_root, vee_core::path::canonicalize_path(&sub));
     assert!(!ed.active().dirty);
     assert!(ed.status_message.starts_with("root: "));
 }
@@ -1691,7 +1691,7 @@ async fn ex_new_save_relative_path_allows_returning_to_oil_parent() {
     ed.active_mut().dirty = true;
     ed.execute_ex_command("w created.txt").await;
 
-    let expected_path = normalize_lexical_path(&dir.path().join("created.txt"));
+    let expected_path = normalize_lexical_path(dir.path().join("created.txt"));
     assert!(expected_path.exists());
     assert_eq!(ed.active().kind, BufferKind::File(expected_path));
 
@@ -1821,7 +1821,7 @@ async fn e2e_open_image_from_oil_and_finder_supported_and_unsupported_terminals(
     assert_eq!(ed.take_image_invalidations(), vec![img_path.clone()]);
     assert_eq!(
         ed.resolve_gx_target(None).as_deref(),
-        Some(img_path.to_string_lossy().as_ref())
+        Some(vee_core::path::display_path(&img_path).as_str())
     );
 
     // Modal popup suppresses underlying image placements so text overlays are never occluded
@@ -2050,7 +2050,7 @@ async fn alt_o_and_oil_parent_on_deleted_file_opens_pwd() {
     // Pressing Alt+o (`jump_back`) must exit the dead buffer into pwd (`workspace_root`).
     let alt_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT);
     send_keys(&mut ed, &[alt_o]).await;
-    let canon_root = dir.path().canonicalize().unwrap();
+    let canon_root = vee_core::path::canonicalize_path(dir.path());
     assert_eq!(
         ed.active().kind,
         BufferKind::Oil(canon_root.clone()),
@@ -2102,7 +2102,7 @@ async fn alt_o_on_moved_file_opens_new_parent_directory() {
     // with `moved.txt` selected.
     let alt_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT);
     send_keys(&mut ed, &[alt_o]).await;
-    let canon_b = dir_b.canonicalize().unwrap();
+    let canon_b = vee_core::path::canonicalize_path(&dir_b);
     assert_eq!(
         ed.active().kind,
         BufferKind::Oil(canon_b),
@@ -2233,7 +2233,7 @@ async fn finder_find_files_debounces_and_runs_async_search() {
     assert!(ed.finder.is_none());
     assert_eq!(
         ed.active().kind,
-        BufferKind::File(f2.canonicalize().unwrap())
+        BufferKind::File(vee_core::path::canonicalize_path(&f2))
     );
 }
 
@@ -2344,7 +2344,10 @@ async fn zoxide_auto_detect_registers_leader_sz_and_changes_cwd() {
         )
         .await;
         assert!(ed.finder.is_none());
-        assert_eq!(ed.workspace_root, proj_b.canonicalize().unwrap());
+        assert_eq!(
+            ed.workspace_root,
+            vee_core::path::canonicalize_path(&proj_b)
+        );
         assert!(ed.status_message.contains("Directory changed to"));
 
         // Selecting a stale/deleted zoxide directory must NOT change workspace_root.
@@ -2598,4 +2601,130 @@ async fn e2e_finder_cursor_only_move_does_not_schedule_debounced_search() {
     assert_eq!(sess.search_generation, gen0);
     assert!(sess.search_debounce_deadline.is_none());
     assert_eq!(sess.prompt_cursor, 11);
+}
+
+#[tokio::test]
+async fn e2e_oil_and_editor_paths_use_forward_slashes_and_display_cwd_as_oil_dot() {
+    let parent_dir = tempdir().unwrap();
+    let ws = parent_dir.path().join("workspace");
+    let nested = ws.join("crates").join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    let file = nested.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    // Pass the raw OS path (with `\` on Windows, non-canonicalized) to Editor::new.
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.hide_cmdline = false;
+    let mut ed = Editor::new(ws.clone(), cfg, LanguagesConfig::default(), false);
+
+    // Helper: read the rendered lualine row text from a Surface.
+    let render_lualine = |ed: &mut Editor| -> String {
+        let mut surface = Surface::new(120, 20);
+        ed.render(&mut surface);
+        let status_y = 18u16; // height - 2 when cmdline is shown
+        (0..120u16)
+            .filter_map(|x| surface.cell_at(x, status_y).map(|c| c.ch))
+            .collect()
+    };
+
+    // 1. Oil at current working directory displays `oil://.` (never `oil://\\?\...` or `\`).
+    ed.open_oil(&ws, true).unwrap();
+    let cwd_line = render_lualine(&mut ed);
+    assert!(
+        cwd_line.contains("oil://."),
+        "expected `oil://.` in lualine for cwd, got: {cwd_line:?}"
+    );
+    assert!(
+        !cwd_line.contains(r"\\?\"),
+        "lualine leaked Windows verbatim prefix: {cwd_line:?}"
+    );
+    #[cfg(windows)]
+    assert!(
+        !cwd_line.contains('\\'),
+        "lualine leaked backslash on Windows: {cwd_line:?}"
+    );
+
+    // 2. Oil in a nested subdirectory displays `oil://crates/sub` with forward slashes.
+    ed.open_oil(&nested, true).unwrap();
+    let sub_line = render_lualine(&mut ed);
+    assert!(
+        sub_line.contains("oil://crates/sub"),
+        "expected `oil://crates/sub` in lualine, got: {sub_line:?}"
+    );
+    #[cfg(windows)]
+    assert!(
+        !sub_line.contains('\\'),
+        "nested oil lualine leaked backslash on Windows: {sub_line:?}"
+    );
+
+    // 3. Oil outside workspace root displays normalized absolute forward-slash path (no `\\?\` or `\`).
+    ed.open_oil(parent_dir.path(), true).unwrap();
+    let outside_line = render_lualine(&mut ed);
+    assert!(
+        outside_line.contains("oil://"),
+        "expected `oil://` in lualine outside workspace, got: {outside_line:?}"
+    );
+    assert!(
+        !outside_line.contains(r"\\?\"),
+        "outside oil lualine leaked verbatim prefix: {outside_line:?}"
+    );
+    #[cfg(windows)]
+    assert!(
+        !outside_line.contains('\\'),
+        "outside oil lualine leaked backslash on Windows: {outside_line:?}"
+    );
+
+    // 4. Nested file buffer stores normalized `/` path, renders `crates/sub/main.rs` in lualine,
+    //    yanks `crates/sub/main.rs`, and displays `crates/sub/main.rs` in Buffers picker.
+    ed.open_path(&file).await.unwrap();
+    let stored = ed.active().kind.file_path().unwrap().to_string_lossy();
+    assert!(
+        !stored.starts_with(r"\\?\"),
+        "buffer file path leaked verbatim prefix: {stored}"
+    );
+    #[cfg(windows)]
+    assert!(
+        !stored.contains('\\'),
+        "buffer file path leaked backslash on Windows: {stored}"
+    );
+
+    let file_line = render_lualine(&mut ed);
+    assert!(
+        file_line.contains("crates/sub/main.rs"),
+        "expected `crates/sub/main.rs` in lualine, got: {file_line:?}"
+    );
+
+    ed.yank_relative_path();
+    assert!(
+        ed.status_message.contains("crates/sub/main.rs"),
+        "expected forward-slash relative path yank, got: {}",
+        ed.status_message
+    );
+
+    ed.open_finder(PickerKind::Buffers);
+    let has_fwd_file = ed
+        .finder
+        .as_ref()
+        .unwrap()
+        .filtered
+        .iter()
+        .any(|it| it.display == "crates/sub/main.rs");
+    assert!(
+        has_fwd_file,
+        "expected `crates/sub/main.rs` in Buffers picker"
+    );
+    ed.close_finder();
+
+    // 5. OS opener output boundary converts local `/` paths to `\` on Windows while preserving URLs.
+    let (_prog, url_args) = os_open_command("https://example.com/a/b");
+    assert!(url_args.iter().any(|a| a == "https://example.com/a/b"));
+    let (_prog, path_args) = os_open_command("C:/Users/dev/file.txt");
+    #[cfg(windows)]
+    assert!(
+        path_args.iter().any(|a| a == r"C:\Users\dev\file.txt"),
+        "expected native Windows path for cmd start, got: {path_args:?}"
+    );
+    #[cfg(not(windows))]
+    assert!(path_args.iter().any(|a| a == "C:/Users/dev/file.txt"));
 }

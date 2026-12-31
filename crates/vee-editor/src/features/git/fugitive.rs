@@ -3275,15 +3275,18 @@ impl Editor {
                             let title = path
                                 .as_deref()
                                 .map(|p| {
-                                    let canon_root = std::fs::canonicalize(&root)
-                                        .unwrap_or_else(|_| root.clone());
-                                    let canon_p = std::fs::canonicalize(p)
-                                        .unwrap_or_else(|_| p.to_path_buf());
-                                    canon_p
-                                        .strip_prefix(&canon_root)
-                                        .or_else(|_| p.strip_prefix(&root))
-                                        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                                        .unwrap_or_else(|_| {
+                                    vee_core::path::strip_prefix_normalized(p, &root)
+                                        .or_else(|| {
+                                            let canon_root =
+                                                vee_core::path::canonicalize_path(&root);
+                                            let canon_p = vee_core::path::canonicalize_path(p);
+                                            vee_core::path::strip_prefix_normalized(
+                                                &canon_p,
+                                                &canon_root,
+                                            )
+                                        })
+                                        .map(|rel| vee_core::path::display_path(&rel))
+                                        .unwrap_or_else(|| {
                                             p.file_name()
                                                 .map(|n| n.to_string_lossy().into_owned())
                                                 .unwrap_or_else(|| "repo".into())

@@ -35,8 +35,7 @@ pub struct ResolvedGrappleScope {
 
 /// Resolves the active Grapple scope (`git_branch` | `git` | `cwd` | `global`).
 pub fn resolve_scope(scope_name: &str, workspace_root: &Path) -> ResolvedGrappleScope {
-    let canonical_ws =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_ws = vee_core::path::canonicalize_path(workspace_root);
     match scope_name {
         "global" => ResolvedGrappleScope {
             id: "global".to_string(),
@@ -57,7 +56,7 @@ pub fn resolve_scope(scope_name: &str, workspace_root: &Path) -> ResolvedGrapple
         }
         "git" => {
             if let Some(root) = vee_git::find_repo_root(&canonical_ws) {
-                let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+                let canon_root = vee_core::path::canonicalize_path(&root);
                 let label = canon_root
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -75,7 +74,7 @@ pub fn resolve_scope(scope_name: &str, workspace_root: &Path) -> ResolvedGrapple
         // Default: "git_branch" (matches grapple.nvim)
         _ => {
             if let Some(root) = vee_git::find_repo_root(&canonical_ws) {
-                let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+                let canon_root = vee_core::path::canonicalize_path(&root);
                 if let Some(branch) = vee_git::current_branch(&canon_root) {
                     let id = format!("{}:{}", canon_root.to_string_lossy(), branch);
                     return ResolvedGrappleScope {
@@ -206,7 +205,7 @@ impl GrappleStore {
     }
 
     fn normalize(path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        vee_core::path::canonicalize_path(path)
     }
 
     pub fn find_index(&self, path: &Path) -> Option<usize> {
@@ -347,11 +346,7 @@ impl GrappleStore {
 
     /// Formats a tag's path relative to `self.scope.base_dir`.
     pub fn display_path(&self, tag: &GrappleTag) -> String {
-        tag.path
-            .strip_prefix(&self.scope.base_dir)
-            .unwrap_or(&tag.path)
-            .to_string_lossy()
-            .into_owned()
+        vee_core::path::relative_display_path(&tag.path, &self.scope.base_dir)
     }
 }
 
@@ -802,20 +797,20 @@ mod tests {
         // Cycle wraps around
         assert_eq!(
             store.cycle(true, Some(&a)).unwrap().path,
-            std::fs::canonicalize(&b).unwrap()
+            vee_core::path::canonicalize_path(&b)
         );
         assert_eq!(
             store.cycle(true, Some(&b)).unwrap().path,
-            std::fs::canonicalize(&a).unwrap()
+            vee_core::path::canonicalize_path(&a)
         );
         assert_eq!(
             store.cycle(false, Some(&a)).unwrap().path,
-            std::fs::canonicalize(&b).unwrap()
+            vee_core::path::canonicalize_path(&b)
         );
 
         // Reorder b above a
         assert_eq!(store.move_tag(1, -1), Some(0));
-        assert_eq!(store.tags[0].path, std::fs::canonicalize(&b).unwrap());
+        assert_eq!(store.tags[0].path, vee_core::path::canonicalize_path(&b));
 
         // Switch to a new branch `feature` -> isolated empty quick list!
         git(&["checkout", "-b", "feature"]);
@@ -835,11 +830,11 @@ mod tests {
         assert_eq!(reloaded_main.tags.len(), 2);
         assert_eq!(
             reloaded_main.tags[0].path,
-            std::fs::canonicalize(&b).unwrap()
+            vee_core::path::canonicalize_path(&b)
         );
         assert_eq!(
             reloaded_main.tags[1].path,
-            std::fs::canonicalize(&a).unwrap()
+            vee_core::path::canonicalize_path(&a)
         );
     }
 }

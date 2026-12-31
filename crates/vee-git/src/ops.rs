@@ -9,7 +9,8 @@ use crate::run_git;
 /// Runs git with extra environment variables (e.g. `GIT_SEQUENCE_EDITOR=true`).
 pub fn run_git_with_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
     let mut cmd = Command::new("git");
-    cmd.current_dir(repo_root).args(args);
+    cmd.current_dir(vee_core::path::to_os_path(repo_root))
+        .args(args);
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -54,7 +55,7 @@ pub fn apply_patch(repo_root: &Path, patch: &str, cached: bool, reverse: bool) -
     args.push("-");
 
     let mut child = Command::new("git")
-        .current_dir(repo_root)
+        .current_dir(vee_core::path::to_os_path(repo_root))
         .args(&args)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -476,8 +477,8 @@ pub fn git_move(repo_root: &Path, from: &Path, to: &Path) -> Result<String> {
 
 pub fn git_move_force(repo_root: &Path, from: &Path, to: &Path, force: bool) -> Result<String> {
     let f =
-        crate::repo_rel_path(repo_root, from).unwrap_or_else(|| crate::path_to_git_slashes(from));
-    let t = crate::repo_rel_path(repo_root, to).unwrap_or_else(|| crate::path_to_git_slashes(to));
+        crate::repo_rel_path(repo_root, from).unwrap_or_else(|| vee_core::path::display_path(from));
+    let t = crate::repo_rel_path(repo_root, to).unwrap_or_else(|| vee_core::path::display_path(to));
     if force {
         run_git(repo_root, &["mv", "-f", &f, &t])
     } else {
@@ -522,7 +523,7 @@ pub fn git_blame_at(
     extra_flags: &[&str],
 ) -> Result<String> {
     let rel_s = crate::repo_rel_path(repo_root, file_path)
-        .unwrap_or_else(|| crate::path_to_git_slashes(file_path));
+        .unwrap_or_else(|| vee_core::path::display_path(file_path));
     let mut args: Vec<&str> = vec!["blame"];
     args.extend_from_slice(extra_flags);
     if let Some(r) = rev

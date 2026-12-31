@@ -369,9 +369,9 @@ impl Editor {
         let active_id = self.active_buffer;
         let active_file_abs = match &self.active().kind {
             BufferKind::File(p) | BufferKind::Image(p) => Some(if p.is_absolute() {
-                p.clone()
+                vee_core::path::normalize_path(p)
             } else {
-                normalize_lexical_path(&self.workspace_root.join(p))
+                vee_core::path::join_path(&self.workspace_root, p)
             }),
             _ => None,
         };
@@ -472,11 +472,11 @@ impl Editor {
             std::borrow::Cow::Owned(crate::config::expand_path_vars(raw_path))
         };
         let path = expanded.as_ref();
-        normalize_lexical_path(&if path.is_absolute() {
-            path.to_path_buf()
+        if path.is_absolute() {
+            vee_core::path::normalize_path(path)
         } else {
-            self.workspace_root.join(path)
-        })
+            vee_core::path::join_path(&self.workspace_root, path)
+        }
     }
 
     /// Expands leading `~` and environment variables (`%VAR%`, `$VAR`, `${VAR}`).
@@ -728,14 +728,12 @@ impl Editor {
                 .buffers
                 .iter()
                 .find_map(|(&bid, b)| (b.kind.file_path() == Some(abs.as_path())).then_some(bid));
-            let name = abs
-                .strip_prefix(&self.workspace_root)
-                .ok()
-                .map(|p| p.display().to_string())
+            let name = vee_core::path::strip_prefix_normalized(&abs, &self.workspace_root)
+                .map(|p| vee_core::path::display_path(&p))
                 .unwrap_or_else(|| {
                     abs.file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| abs.display().to_string())
+                        .unwrap_or_else(|| vee_core::path::display_path(&abs))
                 });
             (open_bid, Some(abs), name)
         } else {
@@ -757,8 +755,8 @@ impl Editor {
             }
             let name = file_path
                 .as_deref()
-                .and_then(|p| p.strip_prefix(&self.workspace_root).ok())
-                .map(|p| p.display().to_string())
+                .and_then(|p| vee_core::path::strip_prefix_normalized(p, &self.workspace_root))
+                .map(|p| vee_core::path::display_path(&p))
                 .unwrap_or_else(|| active.kind.display_name());
             (Some(active_id), file_path, name)
         };
@@ -1162,9 +1160,8 @@ impl Editor {
 
     /// Updates the editor's workspace root directory (and refreshes git/fff context).
     pub fn set_workspace_root(&mut self, dir: PathBuf) {
-        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-        let prev_canonical = std::fs::canonicalize(&self.workspace_root)
-            .unwrap_or_else(|_| self.workspace_root.clone());
+        let canonical = vee_core::path::canonicalize_path(&dir);
+        let prev_canonical = vee_core::path::canonicalize_path(&self.workspace_root);
         if canonical != prev_canonical {
             self.previous_workspace_root = Some(prev_canonical);
         }
@@ -1221,7 +1218,9 @@ impl Editor {
         self.set_workspace_root(dir);
         #[cfg(not(test))]
         {
-            if let Err(e) = std::env::set_current_dir(&self.workspace_root) {
+            if let Err(e) =
+                std::env::set_current_dir(vee_core::path::to_os_path(&self.workspace_root))
+            {
                 tracing::warn!(
                     target: "vee_editor::cwd",
                     dir = %self.workspace_root.display(),
@@ -2174,11 +2173,7 @@ impl Editor {
 
     pub(crate) fn yank_relative_path(&mut self) {
         let rel = match self.active().kind.file_path() {
-            Some(p) => p
-                .strip_prefix(&self.workspace_root)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .into_owned(),
+            Some(p) => vee_core::path::relative_display_path(p, &self.workspace_root),
             None => self.active().kind.display_name(),
         };
         let content = RegisterContent::charwise(rel.clone());

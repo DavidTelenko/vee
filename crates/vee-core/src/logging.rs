@@ -103,14 +103,14 @@ pub fn vee_data_dir_from(
     is_windows: bool,
 ) -> Option<PathBuf> {
     if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("vee"));
+        return Some(crate::path::join_path(Path::new(xdg), "vee"));
     }
     if is_windows && let Some(local) = local_app_data.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(local).join("vee"));
+        return Some(crate::path::join_path(Path::new(local), "vee"));
     }
     home.filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .map(|h| h.join(".local").join("share").join("vee"))
+        .map(Path::new)
+        .map(|h| crate::path::join_path(h, ".local/share/vee"))
 }
 
 /// Standard OS data directory for `vee`:
@@ -134,7 +134,7 @@ pub fn vee_data_dir() -> Option<PathBuf> {
 /// - Linux/macOS: `$XDG_DATA_HOME/vee/vee.log` (default `~/.local/share/vee/vee.log`)
 /// - Windows: `%LOCALAPPDATA%\vee\vee.log`
 pub fn default_log_path() -> Option<PathBuf> {
-    vee_data_dir().map(|d| d.join("vee.log"))
+    vee_data_dir().map(|d| crate::path::join_path(d, "vee.log"))
 }
 
 /// Reads an optional environment override (`VEE_LOG` or `VEE_LOG_LEVEL`).

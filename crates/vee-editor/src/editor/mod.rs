@@ -79,8 +79,10 @@ pub(crate) use command::{
 };
 #[cfg(test)]
 use navigation::{extract_gf_candidates, os_open_command, split_path_and_location};
-pub(crate) use navigation::{normalize_lexical_path, paths_match};
 pub use prompt::PromptKind;
+pub(crate) use vee_core::path::{
+    normalize_path as normalize_lexical_path, paths_equal as paths_match,
+};
 
 #[cfg(test)]
 mod tests;
@@ -673,6 +675,7 @@ impl Editor {
         languages: LanguagesConfig,
         init_fff: bool,
     ) -> Self {
+        let workspace_root = vee_core::path::canonicalize_path(&workspace_root);
         let (lsp_events_tx, lsp_events_rx) = mpsc::unbounded_channel();
         let (hover_ready_tx, hover_ready_rx) = mpsc::unbounded_channel();
         let (format_ready_tx, format_ready_rx) = mpsc::unbounded_channel();

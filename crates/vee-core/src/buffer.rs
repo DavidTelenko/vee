@@ -213,13 +213,13 @@ impl BufferKind {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.to_string_lossy().into_owned()),
-            BufferKind::Oil(p) => format!("oil://{}", p.display()),
+            BufferKind::Oil(p) => format!("oil://{}", crate::path::display_path(p)),
             BufferKind::GitStatus(_) => "fugitive://status".to_string(),
             BufferKind::GitDiff { title, .. } => format!("fugitive://diff/{title}"),
             BufferKind::GitOutput { title, .. } => format!("fugitive://output/{title}"),
             BufferKind::GitBlame { path, rev, .. } => match rev {
-                Some(r) => format!("fugitive://blame/{r}:{}", path.display()),
-                None => format!("fugitive://blame/{}", path.display()),
+                Some(r) => format!("fugitive://blame/{r}:{}", crate::path::display_path(path)),
+                None => format!("fugitive://blame/{}", crate::path::display_path(path)),
             },
             BufferKind::GitLog { .. } => "fugitive://log".to_string(),
             BufferKind::GitObject { spec, .. } => format!("fugitive://{spec}"),

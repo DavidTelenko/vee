@@ -452,8 +452,7 @@ pub fn parse_concealed_id(line: &str) -> Option<(usize, usize)> {
 
 /// Shortens `path` relative to `root` (normalized to forward slashes).
 pub fn shorten_display_path(path: &Path, root: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    rel.to_string_lossy().replace('\\', "/")
+    vee_core::path::relative_display_path(path, root)
 }
 
 /// Left-truncates `path` with `".."` when its display width exceeds `max_width`.
@@ -518,7 +517,7 @@ fn parse_import_line(line: &str, root: &Path) -> Option<QuickfixImportItem> {
 }
 
 fn resolve_import_path(raw: &str, root: &Path) -> PathBuf {
-    let p = PathBuf::from(raw);
+    let p = vee_core::path::normalize_path(raw);
     let is_windows_drive = {
         let b = raw.as_bytes();
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
@@ -526,7 +525,7 @@ fn resolve_import_path(raw: &str, root: &Path) -> PathBuf {
     if p.is_absolute() || is_windows_drive {
         p
     } else {
-        root.join(p)
+        vee_core::path::join_path(root, &p)
     }
 }
 

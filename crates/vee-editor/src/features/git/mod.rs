@@ -248,7 +248,7 @@ impl Editor {
     }
 
     pub(crate) fn handle_git_shim_request(&mut self, req: EditorShimRequest) {
-        let abs = req.path.canonicalize().unwrap_or(req.path);
+        let abs = vee_core::path::canonicalize_path(&req.path);
         let text = std::fs::read_to_string(&abs).unwrap_or_default();
         // Open as a regular BufferKind::File (reusing if already open, reloading from disk)
         let id = if let Some((&existing_id, _)) = self

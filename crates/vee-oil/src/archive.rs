@@ -345,7 +345,7 @@ pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<PathBuf> {
     let kind = detect_archive(archive_path)
         .ok_or_else(|| anyhow!("unsupported archive format: {}", archive_path.display()))?;
     let stem = archive_stem(archive_path);
-    let out_dir = dest_dir.join(&stem);
+    let out_dir = vee_core::path::join_path(dest_dir, &stem);
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("creating unpack directory {}", out_dir.display()))?;
 
@@ -388,7 +388,7 @@ pub fn create_archive(source_path: &Path, format: ArchiveKind) -> Result<PathBuf
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("invalid file name: {}", source_path.display()))?;
 
-    let out_path = parent.join(format!("{name}.{}", format.extension()));
+    let out_path = vee_core::path::join_path(parent, format!("{name}.{}", format.extension()));
     if out_path.symlink_metadata().is_ok() {
         bail!("archive '{}' already exists", out_path.display());
     }
@@ -425,7 +425,7 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+        cmd.current_dir(vee_core::path::to_os_path(dir));
     }
     let output = cmd.output().map_err(|e| {
         tracing::error!(

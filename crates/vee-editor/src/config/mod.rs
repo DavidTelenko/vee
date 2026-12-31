@@ -984,10 +984,7 @@ fn default_true() -> bool {
 
 /// Returns the user's home directory (`$HOME`, falling back to `%USERPROFILE%` on Windows).
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+    vee_core::path::home_dir()
 }
 
 /// Expands a leading `~`, `~/`, or `~\` to the user's home directory.
@@ -1002,9 +999,9 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
         && let Some(home) = home_dir()
     {
-        return home.join(rest);
+        return vee_core::path::join_path(&home, rest);
     }
-    path.to_path_buf()
+    vee_core::path::normalize_path(path)
 }
 
 /// Looks up an environment variable by exact name, falling back to ASCII
@@ -1095,7 +1092,7 @@ fn expand_env_vars(s: &str) -> String {
 }
 
 /// Expands leading `~` and environment variables (`%VAR%`, `$VAR`, `${VAR}`),
-/// normalizing `/` separators to `\` on Windows.
+/// returning a normalized forward-slash path.
 pub fn expand_path_vars(path: &Path) -> PathBuf {
     let tilde_expanded = expand_tilde(path);
     let Some(s) = tilde_expanded.to_str() else {
@@ -1107,18 +1104,7 @@ pub fn expand_path_vars(path: &Path) -> PathBuf {
     } else {
         PathBuf::from(expanded)
     };
-    #[cfg(windows)]
-    {
-        if let Some(es) = expanded_path.to_str() {
-            PathBuf::from(es.replace('/', "\\"))
-        } else {
-            expanded_path
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        expanded_path
-    }
+    vee_core::path::normalize_path(&expanded_path)
 }
 
 fn resolve_binary_in_dirs(command: &str, bin_dirs: &[PathBuf]) -> PathBuf {
@@ -1135,13 +1121,14 @@ fn resolve_binary_in_dirs(command: &str, bin_dirs: &[PathBuf]) -> PathBuf {
         #[cfg(windows)]
         if Path::new(command).extension().is_none() {
             for ext in ["exe", "cmd", "bat"] {
-                let win_candidate = base_dir.join(format!("{command}.{ext}"));
+                let win_candidate =
+                    vee_core::path::join_path(&base_dir, format!("{command}.{ext}"));
                 if win_candidate.is_file() {
                     return win_candidate;
                 }
             }
         }
-        let candidate = base_dir.join(command);
+        let candidate = vee_core::path::join_path(&base_dir, command);
         if candidate.is_file() {
             return candidate;
         }
@@ -2530,7 +2517,7 @@ fn load_toml_table_with_imports(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
 ) -> anyhow::Result<toml::Table> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon = vee_core::path::canonicalize_path(path);
     if !visited.insert(canon) {
         tracing::warn!(
             target: "vee_editor::config",
@@ -2594,33 +2581,26 @@ fn config_dir_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Opt
 }
 
 pub fn config_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("vee"));
+    if let Some(xdg) = vee_core::path::env_path("XDG_CONFIG_HOME") {
+        return Some(vee_core::path::join_path(xdg, "vee"));
     }
     #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA")
-        && !appdata.is_empty()
-    {
-        return Some(PathBuf::from(appdata).join("vee"));
+    if let Some(appdata) = vee_core::path::env_path("APPDATA") {
+        return Some(vee_core::path::join_path(appdata, "vee"));
     }
     config_dir_from(None, home_dir().as_deref().map(Path::as_os_str))
+        .map(vee_core::path::normalize_path)
 }
 
 pub fn state_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("vee"));
+    if let Some(xdg) = vee_core::path::env_path("XDG_STATE_HOME") {
+        return Some(vee_core::path::join_path(xdg, "vee"));
     }
     #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA")
-        && !local.is_empty()
-    {
-        return Some(PathBuf::from(local).join("vee").join("state"));
+    if let Some(local) = vee_core::path::env_path("LOCALAPPDATA") {
+        return Some(vee_core::path::join_path(local, "vee/state"));
     }
-    home_dir().map(|h| h.join(".local/state/vee"))
+    home_dir().map(|h| vee_core::path::join_path(h, ".local/state/vee"))
 }
 
 pub fn data_dir() -> Option<PathBuf> {
@@ -3323,9 +3303,14 @@ display_name = "spell"
         let resolved = fmt.resolve_binary("stylua");
         assert_eq!(resolved, fake_cmd);
         assert!(
-            !resolved.to_string_lossy().contains('/'),
-            "expected normalized Windows separators, got {}",
+            !resolved.to_string_lossy().contains('\\'),
+            "expected normalized forward-slash internal path, got {}",
             resolved.display()
+        );
+        assert!(
+            !vee_core::path::to_os_path_string(&resolved).contains('/'),
+            "expected native Windows separators at OS output boundary, got {}",
+            vee_core::path::to_os_path_string(&resolved)
         );
     }
 

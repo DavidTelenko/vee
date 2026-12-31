@@ -165,14 +165,8 @@ fn trim_filename_to_width(name: &str, max_width: u16) -> String {
     }
 
     // Prefer keeping as many trailing path segments as fit with `…/` prefix.
-    if let Some(sep) = if name.contains('/') {
-        Some('/')
-    } else if name.contains('\\') {
-        Some('\\')
-    } else {
-        None
-    } {
-        let parts: Vec<&str> = name.split(sep).filter(|p| !p.is_empty()).collect();
+    if name.contains('/') {
+        let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
         if !parts.is_empty() {
             let mut kept: Vec<&str> = Vec::new();
             let mut used = ELLIPSIS_W; // leading `…`
@@ -191,7 +185,7 @@ fn trim_filename_to_width(name: &str, max_width: u16) -> String {
                 let mut out = String::with_capacity(used + 2);
                 out.push_str(ELLIPSIS);
                 for p in kept {
-                    out.push(sep);
+                    out.push('/');
                     out.push_str(p);
                 }
                 return out;
@@ -323,17 +317,17 @@ fn build_component(
                     0 => path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string()),
-                    2 => path.display().to_string(),
+                        .unwrap_or_else(|| vee_core::path::display_path(path)),
+                    2 => vee_core::path::display_path(path),
                     _ => opts
                         .relative_path
                         .clone()
-                        .unwrap_or_else(|| path.display().to_string()),
+                        .unwrap_or_else(|| vee_core::path::display_path(path)),
                 },
                 BufferKind::Oil(dir) => opts
                     .relative_path
                     .clone()
-                    .unwrap_or_else(|| format!("oil://{}", dir.display())),
+                    .unwrap_or_else(|| format!("oil://{}", vee_core::path::display_path(dir))),
                 BufferKind::Linked => opts
                     .relative_path
                     .clone()

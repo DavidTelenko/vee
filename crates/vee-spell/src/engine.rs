@@ -249,14 +249,11 @@ impl SpellEngine {
         if is_cspell_config_file(path) {
             return true;
         }
-        let canon = fs::canonicalize(path).ok();
-        let matches = |p: &Path| {
-            p == path
-                || canon
-                    .as_deref()
-                    .is_some_and(|c| fs::canonicalize(p).ok().as_deref() == Some(c))
-        };
-        if self.config_mtimes.keys().any(|p| matches(p)) {
+        if self
+            .config_mtimes
+            .keys()
+            .any(|p| vee_core::path::paths_equal(p, path))
+        {
             return true;
         }
         path.file_name()

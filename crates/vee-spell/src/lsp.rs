@@ -381,7 +381,11 @@ fn republish_all_diagnostics<W: Write>(
 }
 
 fn uri_to_file_path(uri: &str) -> Option<PathBuf> {
-    Url::parse(uri).ok()?.to_file_path().ok()
+    Url::parse(uri)
+        .ok()?
+        .to_file_path()
+        .ok()
+        .map(vee_core::path::normalize_path)
 }
 
 fn extract_root_path(params: Option<&Value>) -> Option<PathBuf> {
@@ -390,10 +394,10 @@ fn extract_root_path(params: Option<&Value>) -> Option<PathBuf> {
         && let Ok(url) = Url::parse(uri)
         && let Ok(path) = url.to_file_path()
     {
-        return Some(path);
+        return Some(vee_core::path::normalize_path(path));
     }
     if let Some(p) = params.get("rootPath").and_then(Value::as_str) {
-        return Some(PathBuf::from(p));
+        return Some(vee_core::path::normalize_path(p));
     }
     None
 }

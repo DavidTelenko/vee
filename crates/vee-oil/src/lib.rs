@@ -165,10 +165,7 @@ impl OilCache {
     /// Opens or refreshes a directory view from disk, preserving existing entry IDs for
     /// unchanged names in `dir` and removing IDs for entries that no longer exist in `dir`.
     pub fn open_view(&mut self, dir: impl AsRef<Path>, show_hidden: bool) -> Result<OilView> {
-        let dir = dir
-            .as_ref()
-            .canonicalize()
-            .unwrap_or_else(|_| dir.as_ref().to_path_buf());
+        let dir = vee_core::path::canonicalize_path(dir.as_ref());
 
         let mut raw = Vec::new();
         for entry in fs::read_dir(&dir).with_context(|| format!("reading dir {}", dir.display()))? {
@@ -179,7 +176,7 @@ impl OilCache {
                 let entry_path = entry.path();
                 let target = fs::read_link(&entry_path)
                     .ok()
-                    .map(|p| p.to_string_lossy().into_owned());
+                    .map(|p| vee_core::path::display_path(&p));
                 let target_is_dir = fs::metadata(&entry_path).is_ok_and(|m| m.is_dir());
                 (EntryKind::Symlink, target, target_is_dir)
             } else if meta.is_dir() {
@@ -332,7 +329,7 @@ impl OilView {
             let parent = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
             return Some((parent, EntryKind::Dir));
         }
-        let path = self.dir.join(clean);
+        let path = vee_core::path::join_path(&self.dir, clean);
         let kind = if path.is_dir() || is_dir_syntax {
             EntryKind::Dir
         } else {
@@ -583,6 +580,7 @@ fn create_symlink(target: &Path, path: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
+        let os_target = vee_core::path::to_os_path(target);
         let resolved = if target.is_relative() {
             path.parent()
                 .map(|p| p.join(target))
@@ -591,9 +589,9 @@ fn create_symlink(target: &Path, path: &Path) -> std::io::Result<()> {
             target.to_path_buf()
         };
         if resolved.is_dir() {
-            std::os::windows::fs::symlink_dir(target, path)
+            std::os::windows::fs::symlink_dir(&os_target, path)
         } else {
-            std::os::windows::fs::symlink_file(target, path)
+            std::os::windows::fs::symlink_file(&os_target, path)
         }
     }
 }
@@ -677,7 +675,7 @@ nested/fresh.rs
         // Selecting line 0 (`../`) resolves to the canonicalized parent directory
         let (target, kind) = view.path_at_line(&text, 0).unwrap();
         assert_eq!(kind, EntryKind::Dir);
-        assert_eq!(target, parent.path().canonicalize().unwrap());
+        assert_eq!(target, vee_core::path::canonicalize_path(parent.path()));
 
         // Planning operations with `../` present or removed produces zero ops
         assert!(view.plan_operations(&text).is_empty());
@@ -730,11 +728,17 @@ nested/fresh.rs
         // Navigation (<CR>): dir_link resolves to Dir, file_link resolves to File
         let (dir_target, dir_kind) = view.path_at_line(&text, 1).unwrap();
         assert_eq!(dir_kind, EntryKind::Dir);
-        assert_eq!(dir_target, root.canonicalize().unwrap().join("dir_link"));
+        assert_eq!(
+            dir_target,
+            vee_core::path::join_path(vee_core::path::canonicalize_path(root), "dir_link")
+        );
 
         let (file_target, file_kind) = view.path_at_line(&text, 4).unwrap();
         assert_eq!(file_kind, EntryKind::File);
-        assert_eq!(file_target, root.canonicalize().unwrap().join("file_link"));
+        assert_eq!(
+            file_target,
+            vee_core::path::join_path(vee_core::path::canonicalize_path(root), "file_link")
+        );
 
         // Mutate:
         // - Delete dir_link (must unlink symlink, NOT delete real_dir!)

@@ -54,7 +54,7 @@ pub async fn run_external_formatter_for_path(
     file_path: Option<&Path>,
 ) -> Result<String> {
     let args = spec.expanded_args(file_path);
-    let mut cmd = Command::new(&spec.command);
+    let mut cmd = Command::new(vee_core::path::to_os_path(&spec.command));
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -63,7 +63,7 @@ pub async fn run_external_formatter_for_path(
     if let Some(cwd) = &spec.cwd
         && cwd.is_dir()
     {
-        cmd.current_dir(cwd);
+        cmd.current_dir(vee_core::path::to_os_path(cwd));
     }
 
     let mut child = cmd.spawn().map_err(|e| {

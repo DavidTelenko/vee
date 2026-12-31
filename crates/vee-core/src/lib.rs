@@ -2,6 +2,7 @@ pub mod buffer;
 pub mod language;
 pub mod logging;
 pub mod motion;
+pub mod path;
 pub mod registers;
 pub mod selection;
 pub mod surround;

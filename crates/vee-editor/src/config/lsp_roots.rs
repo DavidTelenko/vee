@@ -183,7 +183,7 @@ impl StaticMarker {
                 found
             }
             Self::PathSegment(segment) => {
-                let normalized = abs_file.to_string_lossy().replace('\\', "/");
+                let normalized = vee_core::path::display_path(abs_file);
                 let idx = normalized.find(segment)?;
                 let prefix = &normalized[..idx + segment.len()];
                 Some(normalize_root_dir(Path::new(prefix)))
@@ -209,8 +209,8 @@ pub enum PathGate {
 
 impl PathGate {
     fn matches(self, abs_file: &Path, start_dir: &Path) -> bool {
-        let norm_parent = start_dir.to_string_lossy().replace('\\', "/");
-        let norm_file = abs_file.to_string_lossy().replace('\\', "/");
+        let norm_parent = vee_core::path::display_path(start_dir);
+        let norm_file = vee_core::path::display_path(abs_file);
         match self {
             Self::ParentSuffix(suffixes) => suffixes.iter().any(|s| norm_parent.ends_with(s)),
             Self::ParentOrPathSuffix {

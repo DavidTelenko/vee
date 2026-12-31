@@ -40,7 +40,7 @@ pub use status::{
 /// Runs a git command in `repo_root` and returns stdout (or stderr if stdout is empty).
 pub fn run_git(repo_root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
-        .current_dir(repo_root)
+        .current_dir(vee_core::path::to_os_path(repo_root))
         .args(args)
         .output()
         .with_context(|| format!("running git {:?}", args))?;
@@ -89,7 +89,7 @@ pub fn run_git(repo_root: &Path, args: &[&str]) -> Result<String> {
 pub fn find_repo_root(path: &Path) -> Option<PathBuf> {
     let dir = if path.is_dir() { path } else { path.parent()? };
     let out = Command::new("git")
-        .current_dir(dir)
+        .current_dir(vee_core::path::to_os_path(dir))
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .ok()?;
@@ -100,23 +100,23 @@ pub fn find_repo_root(path: &Path) -> Option<PathBuf> {
     if s.is_empty() {
         None
     } else {
-        Some(PathBuf::from(s))
+        Some(vee_core::path::canonicalize_path(Path::new(&s)))
     }
 }
 
 /// Resolves the path of the git index file (`.git/index`) without spawning a subprocess.
 /// Supports worktrees/submodules where `.git` is a `gitdir: <path>` file.
 pub fn index_path(repo_root: &Path) -> PathBuf {
-    let dot_git = repo_root.join(".git");
+    let dot_git = vee_core::path::join_path(repo_root, ".git");
     if dot_git.is_file()
         && let Ok(s) = std::fs::read_to_string(&dot_git)
         && let Some(dir) = s.trim().strip_prefix("gitdir:")
     {
-        let dir = PathBuf::from(dir.trim());
+        let dir = vee_core::path::normalize_path(Path::new(dir.trim()));
         let dir = if dir.is_absolute() {
             dir
         } else {
-            repo_root.join(dir)
+            vee_core::path::join_path(repo_root, dir)
         };
         return dir.join("index");
     }
@@ -196,85 +196,16 @@ impl GitHunk {
 }
 
 /// Computes a git-compatible (forward-slash separated) path for `file_path` relative to
-/// `repo_root`. Handles Windows `\\?\` verbatim prefixes, drive-letter / path casing differences,
-/// and symlinked repository roots.
+/// `repo_root`, delegating Windows/Unix normalization to [`vee_core::path`].
 pub fn repo_rel_path(repo_root: &Path, file_path: &Path) -> Option<String> {
-    if let Ok(rel) = file_path.strip_prefix(repo_root) {
-        return Some(path_to_git_slashes(rel));
+    if let Some(rel) = vee_core::path::strip_prefix_normalized(file_path, repo_root) {
+        return Some(vee_core::path::display_path(&rel));
     }
 
-    #[cfg(windows)]
-    if let Some(rel) = strip_prefix_windows(file_path, repo_root) {
-        return Some(path_to_git_slashes(&rel));
-    }
-
-    let canon_root = std::fs::canonicalize(repo_root).ok()?;
-    let canon_file = canonicalize_maybe_missing(file_path)?;
-    let rel = canon_file.strip_prefix(&canon_root).ok()?;
-    Some(path_to_git_slashes(rel))
-}
-
-pub(crate) fn path_to_git_slashes(rel: &Path) -> String {
-    #[cfg(windows)]
-    {
-        rel.to_string_lossy().replace('\\', "/")
-    }
-    #[cfg(not(windows))]
-    {
-        rel.to_string_lossy().into_owned()
-    }
-}
-
-fn canonicalize_maybe_missing(path: &Path) -> Option<PathBuf> {
-    if let Ok(p) = std::fs::canonicalize(path) {
-        return Some(p);
-    }
-    let parent = path.parent()?;
-    let name = path.file_name()?;
-    Some(std::fs::canonicalize(parent).ok()?.join(name))
-}
-
-#[cfg(windows)]
-fn strip_verbatim_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
-    if let Some(s) = path.to_str() {
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return std::borrow::Cow::Owned(PathBuf::from(rest));
-        }
-    }
-    std::borrow::Cow::Borrowed(path)
-}
-
-#[cfg(windows)]
-fn strip_prefix_windows(file_path: &Path, repo_root: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-
-    let file = strip_verbatim_prefix(file_path);
-    let root = strip_verbatim_prefix(repo_root);
-    if let Ok(rel) = file.strip_prefix(root.as_ref()) {
-        return Some(rel.to_path_buf());
-    }
-    let mut file_comps = file.components();
-    for root_comp in root.components() {
-        let file_comp = file_comps.next()?;
-        let eq = match (root_comp, file_comp) {
-            (Component::Prefix(a), Component::Prefix(b)) => a
-                .as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
-            (Component::RootDir, Component::RootDir) => true,
-            (Component::Normal(a), Component::Normal(b)) => a
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&b.to_string_lossy()),
-            (a, b) => a == b,
-        };
-        if !eq {
-            return None;
-        }
-    }
-    Some(file_comps.as_path().to_path_buf())
+    let canon_root = vee_core::path::canonicalize_path(repo_root);
+    let canon_file = vee_core::path::canonicalize_existing_or_parent(file_path);
+    let rel = vee_core::path::strip_prefix_normalized(&canon_file, &canon_root)?;
+    Some(vee_core::path::display_path(&rel))
 }
 
 /// Resolves `path` to its canonical target if `path` itself is a symlink; otherwise returns
@@ -283,7 +214,7 @@ fn strip_prefix_windows(file_path: &Path, repo_root: &Path) -> Option<PathBuf> {
 /// symlink blob in the git index.
 pub fn resolve_symlink_path(path: &Path) -> std::borrow::Cow<'_, Path> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-        && let Ok(canon) = std::fs::canonicalize(path)
+        && let Ok(canon) = vee_core::path::try_canonicalize_path(path)
     {
         return std::borrow::Cow::Owned(canon);
     }
@@ -309,7 +240,7 @@ pub fn is_git_ignored(repo_root: &Path, file_path: &Path) -> bool {
         return true;
     }
     Command::new("git")
-        .current_dir(repo_root)
+        .current_dir(vee_core::path::to_os_path(repo_root))
         .args(["check-ignore", "-q", "--", &rel])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -460,7 +391,7 @@ pub fn stage_hunk(repo_root: &Path, file_path: &Path, hunk: &GitHunk) -> Result<
         .ok_or_else(|| anyhow!("path is outside git repository: {}", file_path.display()))?;
     let patch = hunk.to_patch(&rel);
     let mut child = Command::new("git")
-        .current_dir(repo_root)
+        .current_dir(vee_core::path::to_os_path(repo_root))
         .args(["apply", "--cached", "--unidiff-zero", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())

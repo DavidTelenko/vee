@@ -234,7 +234,7 @@ async fn e2e_neovim_keybindings_and_themes() {
     );
     send_keys(&mut ed, &[key('k'), key('l')]).await;
     if let BufferKind::Oil(p) = &ed.active().kind {
-        assert_eq!(*p, dir.path().canonicalize().unwrap());
+        assert_eq!(*p, vee_core::path::canonicalize_path(dir.path()));
         let cur_line = ed
             .active()
             .cursor_line_col(ed.active().cursors.primary().head)
@@ -1560,7 +1560,7 @@ async fn gx_resolves_urls_markdown_links_files_and_directories() {
     ed.active_mut().cursors = CursorSet::single(Cursor::point(p4));
     assert_eq!(
         ed.resolve_gx_target(None).as_deref(),
-        Some(doc_file.to_string_lossy().as_ref())
+        Some(vee_core::path::display_path(&doc_file).as_str())
     );
 
     // 5. Relative directory path resolves to existing directory
@@ -1568,7 +1568,7 @@ async fn gx_resolves_urls_markdown_links_files_and_directories() {
     ed.active_mut().cursors = CursorSet::single(Cursor::point(p5));
     assert_eq!(
         ed.resolve_gx_target(None).as_deref(),
-        Some(subdir.to_string_lossy().as_ref())
+        Some(vee_core::path::display_path(&subdir).as_str())
     );
 
     // 6. OS opener command produces a valid program and includes the target

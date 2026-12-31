@@ -369,7 +369,7 @@ fn parse_cli_args(args: &[String]) -> CliArgs {
     while i < args.len() {
         let arg = &args[i];
         if literal_only {
-            parsed.paths.push(PathBuf::from(arg));
+            parsed.paths.push(vee_core::path::normalize_path(arg));
             i += 1;
             continue;
         }
@@ -394,7 +394,7 @@ fn parse_cli_args(args: &[String]) -> CliArgs {
                 parsed.log_level = LogLevel::parse(val);
             }
             _ => {
-                parsed.paths.push(PathBuf::from(arg));
+                parsed.paths.push(vee_core::path::normalize_path(arg));
             }
         }
         i += 1;
@@ -459,15 +459,15 @@ async fn main() -> Result<()> {
     let cli = parse_cli_args(&args);
     let piped_stdin = read_piped_stdin(cli.read_stdin)?;
 
-    let cwd = std::env::current_dir()?;
+    let cwd = vee_core::path::canonicalize_path(vee_core::path::current_dir()?);
     let workspace_root = if cli.paths.len() == 1 {
         let candidate = if cli.paths[0].is_absolute() {
             cli.paths[0].clone()
         } else {
-            cwd.join(&cli.paths[0])
+            vee_core::path::join_path(&cwd, &cli.paths[0])
         };
         if candidate.is_dir() {
-            candidate.canonicalize().unwrap_or(candidate)
+            vee_core::path::canonicalize_path(&candidate)
         } else {
             cwd.clone()
         }
@@ -784,11 +784,11 @@ async fn main() -> Result<()> {
             let restart_args = if editor.restart_args.is_empty() {
                 args.iter()
                     .map(|a| {
-                        let p = PathBuf::from(a);
+                        let p = vee_core::path::normalize_path(a);
                         if p.is_relative() {
-                            cwd.join(p).to_string_lossy().into_owned()
+                            vee_core::path::display_path(vee_core::path::join_path(&cwd, &p))
                         } else {
-                            a.clone()
+                            vee_core::path::display_path(&p)
                         }
                     })
                     .collect()
@@ -823,7 +823,8 @@ async fn main() -> Result<()> {
             "restarting vee"
         );
         let mut cmd = std::process::Command::new(&exe);
-        cmd.args(&restart_args).current_dir(&restart_cwd);
+        cmd.args(&restart_args)
+            .current_dir(vee_core::path::to_os_path(&restart_cwd));
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

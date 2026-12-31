@@ -196,7 +196,7 @@ async fn e2e_restart_command_guards_dirty_buffers_and_resolves_target() {
     ed.execute_ex_command("restart!").await;
     assert!(ed.should_restart);
     assert!(ed.should_quit);
-    assert_eq!(ed.restart_args, vec![file.to_string_lossy().into_owned()]);
+    assert_eq!(ed.restart_args, vec![vee_core::path::display_path(&file)]);
 
     // Explicit argument overrides active buffer path on clean buffer
     ed.should_restart = false;
@@ -829,13 +829,13 @@ async fn search_unfolds_hidden_folded_lines_for_incsearch_confirm_and_next() {
 #[tokio::test]
 async fn e2e_cd_command_changes_cwd_handles_special_targets_and_errors() {
     let dir = tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
-    let sub = root.join("sub");
-    let deep = sub.join("deep");
-    let spaced = root.join("other dir");
+    let root = vee_core::path::canonicalize_path(dir.path());
+    let sub = vee_core::path::join_path(&root, "sub");
+    let deep = vee_core::path::join_path(&sub, "deep");
+    let spaced = vee_core::path::join_path(&root, "other dir");
     std::fs::create_dir_all(&deep).unwrap();
     std::fs::create_dir_all(&spaced).unwrap();
-    let file_in_deep = deep.join("file.txt");
+    let file_in_deep = vee_core::path::join_path(&deep, "file.txt");
     std::fs::write(&file_in_deep, "hello\n").unwrap();
 
     let mut ed = Editor::new(
@@ -854,35 +854,41 @@ async fn e2e_cd_command_changes_cwd_handles_special_targets_and_errors() {
 
     // 2. Relative `:cd sub` then `:cd deep`
     ed.execute_ex_command("cd sub").await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
+    assert_eq!(ed.workspace_root, vee_core::path::canonicalize_path(&sub));
     assert!(ed.status_message.contains("Directory changed to"));
 
     ed.execute_ex_command("cd deep").await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&deep).unwrap());
+    assert_eq!(ed.workspace_root, vee_core::path::canonicalize_path(&deep));
 
     // 3. `:cd -` toggles between previous and current directory
     ed.execute_ex_command("cd -").await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
+    assert_eq!(ed.workspace_root, vee_core::path::canonicalize_path(&sub));
     ed.execute_ex_command("cd -").await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&deep).unwrap());
+    assert_eq!(ed.workspace_root, vee_core::path::canonicalize_path(&deep));
 
     // 4. `:cd ..` traverses parent directories
     ed.execute_ex_command("cd ..").await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&sub).unwrap());
+    assert_eq!(ed.workspace_root, vee_core::path::canonicalize_path(&sub));
     ed.execute_ex_command("cd ..").await;
     assert_eq!(ed.workspace_root, root);
 
     // 5. Quoted and unquoted paths containing spaces
     ed.execute_ex_command("cd \"other dir\"").await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&spaced).unwrap());
+    assert_eq!(
+        ed.workspace_root,
+        vee_core::path::canonicalize_path(&spaced)
+    );
     ed.execute_ex_command("cd ..").await;
     assert_eq!(ed.workspace_root, root);
     ed.execute_ex_command("cd other dir").await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&spaced).unwrap());
+    assert_eq!(
+        ed.workspace_root,
+        vee_core::path::canonicalize_path(&spaced)
+    );
 
     // 6. `:cd %:h` jumps to the active buffer's parent directory
     ed.execute_ex_command("cd %:h").await;
-    assert_eq!(ed.workspace_root, std::fs::canonicalize(&deep).unwrap());
+    assert_eq!(ed.workspace_root, vee_core::path::canonicalize_path(&deep));
 
     // 7. Absolute path & `:chdir` alias
     ed.execute_ex_command(&format!("chdir {}", root.display()))
@@ -904,17 +910,14 @@ async fn e2e_cd_command_changes_cwd_handles_special_targets_and_errors() {
         && home.is_dir()
     {
         ed.execute_ex_command("cd").await;
-        assert_eq!(
-            ed.workspace_root,
-            std::fs::canonicalize(&home).unwrap_or(home)
-        );
+        assert_eq!(ed.workspace_root, vee_core::path::canonicalize_path(&home));
     }
 }
 
 #[tokio::test]
 async fn e2e_cd_cmdline_autocomplete_uses_cmp_path_source() {
     let dir = tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = vee_core::path::canonicalize_path(dir.path());
     std::fs::create_dir_all(root.join("crates/vee-core")).unwrap();
     std::fs::create_dir_all(root.join("crates/vee-editor")).unwrap();
     std::fs::create_dir_all(root.join("docs")).unwrap();
@@ -992,7 +995,10 @@ async fn e2e_cd_cmdline_autocomplete_uses_cmp_path_source() {
     send_keys(&mut ed, &[tab]).await;
     assert_eq!(ed.cmd_input, "cd My Folder/");
     send_keys(&mut ed, &[enter]).await;
-    assert_eq!(ed.workspace_root, root.join("My Folder"));
+    assert_eq!(
+        ed.workspace_root,
+        vee_core::path::join_path(&root, "My Folder")
+    );
 
     // 6. `:cd ..<Tab>` completes `../` and `<Enter>` returns to root
     send_keys(

@@ -147,12 +147,11 @@ fn is_fs_root(path: &Path) -> bool {
 
 /// Returns `true` when `path` matches the current user's home directory (`~`).
 fn is_home_dir(path: &Path) -> bool {
-    let home_os = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let Some(home) = home_os.map(PathBuf::from) else {
+    let Some(home) = vee_core::path::home_dir() else {
         return false;
     };
-    let canon_home = home.canonicalize().unwrap_or(home);
-    path == canon_home
+    let canon_home = vee_core::path::canonicalize_path(&home);
+    vee_core::path::paths_equal(path, &canon_home)
 }
 
 #[derive(Debug, Clone)]
@@ -412,7 +411,7 @@ impl BroadRootIndex {
     fn entry_to_picker_item(&self, e: &BroadEntry) -> PickerItem {
         PickerItem {
             display: e.rel.clone(),
-            path: Some(self.root.join(&e.rel)),
+            path: Some(vee_core::path::join_path(&self.root, &e.rel)),
             relative_path: Some(e.rel.clone()),
             line: None,
             col: None,
@@ -488,7 +487,7 @@ impl BroadRootIndex {
             if results.len() >= limit || Instant::now() >= deadline {
                 break;
             }
-            let full = self.root.join(&rel);
+            let full = vee_core::path::join_path(&self.root, &rel);
             let Ok(meta) = std::fs::metadata(&full) else {
                 continue;
             };
@@ -633,10 +632,7 @@ pub struct FffEngine {
 
 impl FffEngine {
     pub fn new(root: impl AsRef<Path>, db_dir: Option<&Path>) -> Result<Self> {
-        let root = root
-            .as_ref()
-            .canonicalize()
-            .unwrap_or_else(|_| root.as_ref().to_path_buf());
+        let root = vee_core::path::canonicalize_path(root.as_ref());
         if !root.exists() {
             tracing::warn!(
                 target: "vee_finder",
@@ -807,8 +803,8 @@ impl FffEngine {
             .items
             .iter()
             .map(|item| {
-                let rel = item.relative_path(picker);
-                let full = self.root.join(&rel);
+                let rel = vee_core::path::display_path(Path::new(&item.relative_path(picker)));
+                let full = vee_core::path::join_path(&self.root, &rel);
                 let git_status = fff_search::git::format_git_status_opt(item.git_status)
                     .filter(|s| !matches!(*s, "clean" | "ignored"))
                     .map(str::to_string);
@@ -868,8 +864,8 @@ impl FffEngine {
             .take(limit)
             .filter_map(|m| {
                 let file = res.files.get(m.file_index)?;
-                let rel = file.relative_path(picker);
-                let full = self.root.join(&rel);
+                let rel = vee_core::path::display_path(Path::new(&file.relative_path(picker)));
+                let full = vee_core::path::join_path(&self.root, &rel);
                 let line_0 = m.line_number.saturating_sub(1) as usize;
                 let snippet = m.line_content.trim();
                 let git_status = fff_search::git::format_git_status_opt(file.git_status)

@@ -432,7 +432,7 @@ pub fn normalize_root_dir(path: &Path) -> PathBuf {
     if path.as_os_str().is_empty() {
         PathBuf::new()
     } else {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        vee_core::path::canonicalize_path(path)
     }
 }
 
@@ -755,9 +755,9 @@ impl LspClient {
             root = %root_dir.display(),
             "spawning LSP server"
         );
-        let mut child = Command::new(command)
+        let mut child = Command::new(vee_core::path::to_os_path(command))
             .args(args)
-            .current_dir(root_dir)
+            .current_dir(vee_core::path::to_os_path(root_dir))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1916,9 +1916,9 @@ pub fn parse_code_actions(val: &Value) -> Vec<CodeActionItem> {
 
 fn path_to_uri(path: &Path) -> Result<String> {
     let abs = if path.is_absolute() {
-        path.to_path_buf()
+        vee_core::path::normalize_path(path)
     } else {
-        std::env::current_dir()?.join(path)
+        vee_core::path::join_path(vee_core::path::current_dir()?, path)
     };
     Url::from_file_path(&abs)
         .map(|u| u.to_string())
@@ -1926,7 +1926,11 @@ fn path_to_uri(path: &Path) -> Result<String> {
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    Url::parse(uri).ok()?.to_file_path().ok()
+    Url::parse(uri)
+        .ok()?
+        .to_file_path()
+        .ok()
+        .map(vee_core::path::normalize_path)
 }
 
 fn extract_locations(val: &Value) -> Vec<(PathBuf, usize, usize)> {

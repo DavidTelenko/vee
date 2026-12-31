@@ -588,7 +588,11 @@ impl Editor {
             c
         };
 
-        let output = match shell_cmd.current_dir(&cwd).output().await {
+        let output = match shell_cmd
+            .current_dir(vee_core::path::to_os_path(&cwd))
+            .output()
+            .await
+        {
             Ok(out) => out,
             Err(e) => {
                 self.set_status_error(format!("!{cmd_str} failed to spawn: {e}"));
@@ -2142,7 +2146,7 @@ fn unquote_cd_arg(raw: &str) -> String {
 }
 
 pub(crate) fn shell_quote_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
+    let s = vee_core::path::to_os_path_string(path);
     #[cfg(windows)]
     {
         format!("\"{}\"", s.replace('"', "\\\""))

@@ -15,10 +15,7 @@ impl Editor {
         show_hidden: bool,
         select_entry: Option<&str>,
     ) -> Result<BufferId> {
-        let canon_dir = dir
-            .as_ref()
-            .canonicalize()
-            .unwrap_or_else(|_| dir.as_ref().to_path_buf());
+        let canon_dir = vee_core::path::canonicalize_path(dir.as_ref());
 
         let existing_id = self
             .oil_views
@@ -197,9 +194,7 @@ impl Editor {
         } else {
             parent
         };
-        let canon_parent = parent
-            .canonicalize()
-            .unwrap_or_else(|_| parent.to_path_buf());
+        let canon_parent = vee_core::path::canonicalize_path(parent);
         let oil_ids: Vec<BufferId> = self
             .oil_views
             .iter()
@@ -223,60 +218,44 @@ impl Editor {
             let FsOp::Rename { from, to } = op else {
                 continue;
             };
-            let from_canon = from.canonicalize().unwrap_or_else(|_| from.clone());
+            let from_canon = vee_core::path::canonicalize_path(from);
             let from_norm = normalize_lexical_path(from);
-            let from_canon_norm = normalize_lexical_path(&from_canon);
-            let to_canon = to.canonicalize().unwrap_or_else(|_| to.clone());
+            let to_canon = vee_core::path::canonicalize_path(to);
             for (bid, buf) in self.buffers.iter_mut() {
                 match &mut buf.kind {
                     BufferKind::File(path) | BufferKind::Image(path) => {
                         let old_parent = path.parent().map(PathBuf::from);
-                        let path_norm = normalize_lexical_path(path);
-                        let updated = if *path == *from
-                            || *path == from_canon
-                            || path_norm == from_norm
-                            || path_norm == from_canon_norm
-                        {
-                            *path = to_canon.clone();
-                            true
-                        } else if let Ok(rel) = path.strip_prefix(from) {
-                            *path = to_canon.join(rel);
-                            true
-                        } else if let Ok(rel) = path.strip_prefix(&from_canon) {
-                            *path = to_canon.join(rel);
-                            true
-                        } else if let Ok(rel) = path_norm.strip_prefix(&from_norm) {
-                            *path = to_canon.join(rel);
-                            true
-                        } else if let Ok(rel) = path_norm.strip_prefix(&from_canon_norm) {
-                            *path = to_canon.join(rel);
-                            true
-                        } else {
-                            false
-                        };
+                        let cur = path.as_path();
+                        let updated =
+                            if paths_match(cur, &from_norm) || paths_match(cur, &from_canon) {
+                                *path = to_canon.clone();
+                                true
+                            } else if let Some(rel) = vee_core::path::strip_prefix_normalized(
+                                cur, &from_norm,
+                            )
+                            .or_else(|| vee_core::path::strip_prefix_normalized(cur, &from_canon))
+                            {
+                                *path = vee_core::path::join_path(&to_canon, &rel);
+                                true
+                            } else {
+                                false
+                            };
                         if updated && path.parent().map(PathBuf::from) != old_parent {
                             self.moved_file_buffers.insert(*bid);
                         }
                     }
                     BufferKind::Oil(dir) if !self.archive_views.contains_key(bid) => {
-                        let dir_norm = normalize_lexical_path(dir);
-                        let new_dir = if *dir == *from
-                            || *dir == from_canon
-                            || dir_norm == from_norm
-                            || dir_norm == from_canon_norm
-                        {
-                            Some(to_canon.clone())
-                        } else if let Ok(rel) = dir.strip_prefix(from) {
-                            Some(to_canon.join(rel))
-                        } else if let Ok(rel) = dir.strip_prefix(&from_canon) {
-                            Some(to_canon.join(rel))
-                        } else if let Ok(rel) = dir_norm.strip_prefix(&from_norm) {
-                            Some(to_canon.join(rel))
-                        } else if let Ok(rel) = dir_norm.strip_prefix(&from_canon_norm) {
-                            Some(to_canon.join(rel))
-                        } else {
-                            None
-                        };
+                        let cur = dir.as_path();
+                        let new_dir =
+                            if paths_match(cur, &from_norm) || paths_match(cur, &from_canon) {
+                                Some(to_canon.clone())
+                            } else {
+                                vee_core::path::strip_prefix_normalized(cur, &from_norm)
+                                    .or_else(|| {
+                                        vee_core::path::strip_prefix_normalized(cur, &from_canon)
+                                    })
+                                    .map(|rel| vee_core::path::join_path(&to_canon, &rel))
+                            };
                         if let Some(nd) = new_dir {
                             *dir = nd.clone();
                             if let Some(v) = self.oil_views.get_mut(bid) {
@@ -297,12 +276,10 @@ impl Editor {
         deleted_forms: &[PathBuf],
         include_descendants: bool,
     ) -> bool {
-        let cand_norm = normalize_lexical_path(candidate);
         deleted_forms.iter().any(|del| {
-            candidate == del
-                || cand_norm == *del
+            paths_match(candidate, del)
                 || (include_descendants
-                    && (candidate.strip_prefix(del).is_ok() || cand_norm.strip_prefix(del).is_ok()))
+                    && vee_core::path::strip_prefix_normalized(candidate, del).is_some())
         })
     }
 
@@ -314,13 +291,11 @@ impl Editor {
             let FsOp::Delete { path, is_dir } = op else {
                 continue;
             };
-            let mut deleted_forms = vec![path.clone(), normalize_lexical_path(path)];
+            let mut deleted_forms = vec![normalize_lexical_path(path)];
             if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-                && let Ok(canon_parent) = parent.canonicalize()
+                && let Ok(canon_parent) = vee_core::path::try_canonicalize_path(parent)
             {
-                let via_canon = canon_parent.join(name);
-                deleted_forms.push(normalize_lexical_path(&via_canon));
-                deleted_forms.push(via_canon);
+                deleted_forms.push(vee_core::path::join_path(&canon_parent, name));
             }
             for (&bid, buf) in &self.buffers {
                 if to_remove.contains(&bid) {
@@ -668,9 +643,9 @@ impl Editor {
         let (target_dir, select_entry) = match &self.active().kind {
             BufferKind::File(p) | BufferKind::Image(p) => {
                 let abs = if p.is_absolute() {
-                    p.clone()
+                    vee_core::path::normalize_path(p)
                 } else {
-                    normalize_lexical_path(&self.workspace_root.join(p))
+                    vee_core::path::join_path(&self.workspace_root, p)
                 };
                 if !abs.exists() {
                     // File was deleted: open workspace cwd (pwd).

@@ -84,7 +84,7 @@ pub fn parse_zoxide_list(output: &str) -> Vec<ZoxideEntry> {
             continue;
         }
         entries.push(ZoxideEntry {
-            path: PathBuf::from(path_str),
+            path: vee_core::path::normalize_path(path_str),
             score,
         });
     }
@@ -117,7 +117,7 @@ pub fn record_zoxide_visit(zoxide_bin: PathBuf, dir: PathBuf) {
             match Command::new(&zoxide_bin)
                 .arg("add")
                 .arg("--")
-                .arg(&dir)
+                .arg(vee_core::path::to_os_path(&dir))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -154,24 +154,21 @@ pub fn record_zoxide_visit(zoxide_bin: PathBuf, dir: PathBuf) {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    vee_core::path::home_dir()
 }
 
 fn format_zoxide_display(path: &Path, home: Option<&Path>) -> String {
-    if let Some(h) = home {
-        if path == h {
-            return "~".to_string();
-        }
-        if let Ok(rel) = path.strip_prefix(h) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if !rel_str.is_empty() {
-                return format!("~/{rel_str}");
-            }
-        }
+    if let Some(h) = home
+        && let Some(rel) = vee_core::path::strip_prefix_normalized(path, h)
+    {
+        let rel_str = vee_core::path::display_path(&rel);
+        return if rel_str.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{rel_str}")
+        };
     }
-    path.to_string_lossy().replace('\\', "/")
+    vee_core::path::display_path(path)
 }
 
 fn zoxide_frecency_badge(score: f64) -> Option<(char, i32)> {
@@ -261,7 +258,7 @@ pub fn filter_zoxide_items(items: &[PickerItem], query: &str) -> Vec<PickerItem>
             let full_lower = item
                 .path
                 .as_ref()
-                .map(|p| p.to_string_lossy().replace('\\', "/").to_lowercase());
+                .map(|p| vee_core::path::display_path(p).to_lowercase());
             let base_lower = item
                 .path
                 .as_ref()

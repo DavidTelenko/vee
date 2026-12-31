@@ -109,10 +109,7 @@ struct CspellLanguageSetting {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+    vee_core::path::home_dir()
 }
 
 /// Standard OS data directory for `vee` (`$XDG_DATA_HOME/vee`, `%LOCALAPPDATA%\vee`, or `~/.local/share/vee`).
@@ -122,24 +119,24 @@ pub fn vee_data_dir() -> Option<PathBuf> {
 
 /// Default directory where `:spell install` stores downloaded CSpell dictionaries.
 pub fn default_dict_install_dir() -> Option<PathBuf> {
-    vee_data_dir().map(|d| d.join("spell").join("dictionaries"))
+    vee_data_dir().map(|d| vee_core::path::join_path(d, "spell/dictionaries"))
 }
 
 /// Default path for the user's personal word list (`~/.local/share/vee/spell/user-words.txt`).
 pub fn default_user_dict_path() -> Option<PathBuf> {
-    vee_data_dir().map(|d| d.join("spell").join("user-words.txt"))
+    vee_data_dir().map(|d| vee_core::path::join_path(d, "spell/user-words.txt"))
 }
 
 /// Standard OS cache directory for the CSpell dictionary catalog.
 pub fn default_cache_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("vee").join("spell"));
+    if let Some(xdg) = vee_core::path::env_path("XDG_CACHE_HOME") {
+        return Some(vee_core::path::join_path(xdg, "vee/spell"));
     }
     #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(local).join("vee").join("cache").join("spell"));
+    if let Some(local) = vee_core::path::env_path("LOCALAPPDATA") {
+        return Some(vee_core::path::join_path(local, "vee/cache/spell"));
     }
-    home_dir().map(|h| h.join(".cache/vee/spell"))
+    home_dir().map(|h| vee_core::path::join_path(h, ".cache/vee/spell"))
 }
 
 /// Built-in curated fallback catalog used when offline or before the first remote catalog refresh.

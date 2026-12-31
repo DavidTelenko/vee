@@ -261,7 +261,8 @@ fn load_library_language(path: &Path, c_sym: &CString) -> Option<(Language, usiz
         fn FreeLibrary(hLibModule: *mut c_void) -> i32;
     }
 
-    let wide_path: Vec<u16> = path
+    let os_path = vee_core::path::to_os_path(path);
+    let wide_path: Vec<u16> = os_path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))

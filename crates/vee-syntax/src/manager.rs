@@ -65,10 +65,7 @@ pub fn parser_lib_extension() -> &'static str {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+    vee_core::path::home_dir()
 }
 
 /// Standard OS data directory for `vee` (`$XDG_DATA_HOME/vee`, `%LOCALAPPDATA%\vee`, or `~/.local/share/vee`).
@@ -78,41 +75,36 @@ pub fn vee_data_dir() -> Option<PathBuf> {
 
 /// Standard OS config directory for `vee` (`$XDG_CONFIG_HOME/vee`, `%APPDATA%\vee`, or `~/.config/vee`).
 pub fn vee_config_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("vee"));
+    if let Some(xdg) = vee_core::path::env_path("XDG_CONFIG_HOME") {
+        return Some(vee_core::path::join_path(xdg, "vee"));
     }
     #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(appdata).join("vee"));
+    if let Some(appdata) = vee_core::path::env_path("APPDATA") {
+        return Some(vee_core::path::join_path(appdata, "vee"));
     }
-    home_dir().map(|h| h.join(".config/vee"))
+    home_dir().map(|h| vee_core::path::join_path(h, ".config/vee"))
 }
 
 /// Standard OS cache directory for Tree-sitter catalog & build scratch files.
 pub fn default_cache_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("vee/treesitter"));
+    if let Some(xdg) = vee_core::path::env_path("XDG_CACHE_HOME") {
+        return Some(vee_core::path::join_path(xdg, "vee/treesitter"));
     }
     #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return Some(
-            PathBuf::from(local)
-                .join("vee")
-                .join("cache")
-                .join("treesitter"),
-        );
+    if let Some(local) = vee_core::path::env_path("LOCALAPPDATA") {
+        return Some(vee_core::path::join_path(local, "vee/cache/treesitter"));
     }
-    home_dir().map(|h| h.join(".cache/vee/treesitter"))
+    home_dir().map(|h| vee_core::path::join_path(h, ".cache/vee/treesitter"))
 }
 
 /// Default directory where `:treesitter` installs compiled parsers.
 pub fn default_parser_install_dir() -> Option<PathBuf> {
-    vee_data_dir().map(|d| d.join("parsers"))
+    vee_data_dir().map(|d| vee_core::path::join_path(d, "parsers"))
 }
 
 /// Default directory where `:treesitter` installs downloaded `.scm` queries.
 pub fn default_query_install_dir() -> Option<PathBuf> {
-    vee_data_dir().map(|d| d.join("queries"))
+    vee_data_dir().map(|d| vee_core::path::join_path(d, "queries"))
 }
 
 /// Loads the cached `parsers.lua` catalog if present.
