@@ -26,6 +26,8 @@
 
 ## Oil
 
+- [ ] feat(oil): when the symlink points to non existent file highlight it in red.
+
 ## Platform health
 
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.
