@@ -142,6 +142,8 @@ fn parse_file_diff_hunks(diff_output: &str) -> Vec<InlineDiffHunk> {
         } else if current_hunk_header.is_some() {
             current_hunk_lines.push(line.to_string());
         } else if line.starts_with("diff --git ")
+            || line.starts_with("diff --cc ")
+            || line.starts_with("diff --combined ")
             || line.starts_with("--- ")
             || line.starts_with("+++ ")
             || line.starts_with("new file mode ")
@@ -386,34 +388,26 @@ impl GitStatusView {
                     is_conflict: false,
                 });
             } else {
+                // Match vim-fugitive: unmerged conflicts (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`)
+                // appear in BOTH `Staged` (with `X` / ours code) and `Unstaged` (with `Y` / theirs code).
                 let is_conflict = matches!((x, y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D'));
-                if is_conflict {
+                if x != ' ' && x != '?' && x != '!' {
+                    staged.push(StatusEntry {
+                        path: path.clone(),
+                        orig_path: orig_path.clone(),
+                        code: x,
+                        section: StatusSection::Staged,
+                        is_conflict,
+                    });
+                }
+                if y != ' ' && y != '?' && y != '!' {
                     unstaged.push(StatusEntry {
                         path,
                         orig_path,
-                        code: 'U',
+                        code: y,
                         section: StatusSection::Unstaged,
-                        is_conflict: true,
+                        is_conflict,
                     });
-                } else {
-                    if x != ' ' && x != '?' {
-                        staged.push(StatusEntry {
-                            path: path.clone(),
-                            orig_path: orig_path.clone(),
-                            code: x,
-                            section: StatusSection::Staged,
-                            is_conflict: false,
-                        });
-                    }
-                    if y != ' ' && y != '?' {
-                        unstaged.push(StatusEntry {
-                            path,
-                            orig_path,
-                            code: y,
-                            section: StatusSection::Unstaged,
-                            is_conflict: false,
-                        });
-                    }
                 }
             }
         }
@@ -796,13 +790,53 @@ impl GitStatusView {
         }
     }
 
+    fn is_combined_conflict_patch(entry: &StatusEntry, patch: &str) -> bool {
+        entry.is_conflict
+            || patch.starts_with("diff --cc ")
+            || patch.starts_with("diff --combined ")
+            || patch.contains("\n@@@ ")
+            || patch.starts_with("@@@ ")
+    }
+
+    pub fn status_code_in_section(&self, section: StatusSection, path: &str) -> Option<char> {
+        let list = match section {
+            StatusSection::Untracked => &self.untracked,
+            StatusSection::Unstaged => &self.unstaged,
+            StatusSection::Staged => &self.staged,
+            _ => return None,
+        };
+        list.iter().find(|e| e.path == path).map(|e| e.code)
+    }
+
     pub fn stage_entry(&mut self, entry: &StatusEntry) -> Result<()> {
-        run_git(&self.repo_root, &["add", "--", &entry.path])?;
-        self.refresh()
+        match entry.section {
+            StatusSection::Unstaged => {
+                // `git add -A` stages modifications, deletions, and resolved conflict paths
+                // (including `DD`/`DU`/`UD` where the working-tree file was removed).
+                run_git(&self.repo_root, &["add", "-A", "--", &entry.path])?;
+                self.refresh()
+            }
+            StatusSection::Untracked => {
+                run_git(&self.repo_root, &["add", "--", &entry.path])?;
+                self.refresh()
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn unstage_entry(&mut self, entry: &StatusEntry) -> Result<()> {
-        if run_git(&self.repo_root, &["restore", "--staged", "--", &entry.path]).is_err() {
+        // Match vim-fugitive: `u` unstages any `Staged` entry (including conflicts) and
+        // `Unstaged` entries with status `A` (intent-to-add ` A` or `AA`/`UA` conflicts).
+        let can_unstage = entry.section == StatusSection::Staged
+            || (entry.section == StatusSection::Unstaged && entry.code == 'A');
+        if !can_unstage {
+            return Ok(());
+        }
+        let mut reset_args: Vec<&str> = vec!["reset", "-q", "--", &entry.path];
+        if let Some(orig) = entry.orig_path.as_deref() {
+            reset_args.push(orig);
+        }
+        if run_git(&self.repo_root, &reset_args).is_err() {
             run_git(&self.repo_root, &["rm", "--cached", "--", &entry.path])?;
         }
         self.refresh()
@@ -817,6 +851,11 @@ impl GitStatusView {
     }
 
     pub fn stage_hunk_patch(&mut self, entry: &StatusEntry, patch: &str) -> Result<()> {
+        if Self::is_combined_conflict_patch(entry, patch) {
+            return Err(anyhow::anyhow!(
+                "Cannot apply conflict hunk; stage the file with s or use 2X/3X"
+            ));
+        }
         if patch.is_empty() {
             return self.stage_entry(entry);
         }
@@ -825,6 +864,11 @@ impl GitStatusView {
     }
 
     pub fn unstage_hunk_patch(&mut self, entry: &StatusEntry, patch: &str) -> Result<()> {
+        if Self::is_combined_conflict_patch(entry, patch) {
+            return Err(anyhow::anyhow!(
+                "Cannot apply conflict hunk; unstage the file with u or use 2X/3X"
+            ));
+        }
         if patch.is_empty() {
             return self.unstage_entry(entry);
         }
@@ -833,6 +877,11 @@ impl GitStatusView {
     }
 
     pub fn discard_hunk_patch(&mut self, entry: &StatusEntry, patch: &str) -> Result<()> {
+        if Self::is_combined_conflict_patch(entry, patch) {
+            return Err(anyhow::anyhow!(
+                "Cannot apply conflict hunk; use 2X for --ours or 3X for --theirs"
+            ));
+        }
         if patch.is_empty() {
             return self.discard_entry(entry);
         }
@@ -851,15 +900,24 @@ impl GitStatusView {
 
     /// Stages all entries in a section (e.g., pressing `s` on `Untracked (N)` or `Unstaged (N)`).
     pub fn stage_section(&mut self, section: StatusSection) -> Result<()> {
-        let paths: Vec<String> = match section {
-            StatusSection::Untracked => self.untracked.iter().map(|e| e.path.clone()).collect(),
-            StatusSection::Unstaged => self.unstaged.iter().map(|e| e.path.clone()).collect(),
+        let (use_all, paths): (bool, Vec<String>) = match section {
+            StatusSection::Untracked => (
+                false,
+                self.untracked.iter().map(|e| e.path.clone()).collect(),
+            ),
+            StatusSection::Unstaged => {
+                (true, self.unstaged.iter().map(|e| e.path.clone()).collect())
+            }
             _ => return Ok(()),
         };
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args: Vec<&str> = vec!["add", "--"];
+        let mut args: Vec<&str> = if use_all {
+            vec!["add", "-A", "--"]
+        } else {
+            vec!["add", "--"]
+        };
         args.extend(paths.iter().map(String::as_str));
         run_git(&self.repo_root, &args)?;
         self.refresh()
@@ -921,26 +979,66 @@ impl GitStatusView {
         self.refresh()
     }
 
-    /// Discard change on a file (`X`). During merge conflict: `count == 2` -> `--ours`, `count == 3` -> `--theirs`.
+    fn remove_worktree_path(&self, rel_path: &str) -> Result<()> {
+        let p = self.repo_root.join(rel_path);
+        if p.is_dir() {
+            std::fs::remove_dir_all(p)?;
+        } else if p.exists() || p.symlink_metadata().is_ok() {
+            std::fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    /// Discard change on a file (`X`). During merge conflict (matching `vim-fugitive`):
+    /// - `count == 2` -> `--ours` (or remove worktree file when Staged side is `D`, e.g. `DU`)
+    /// - `count == 3` -> `--theirs` (or remove worktree file when Unstaged side is `D`, e.g. `UD`)
+    /// - bare `X` -> remove worktree file if `entry.code == 'U'` and counterpart is `D` (`DU`/`UD`),
+    ///   otherwise guide the user with `"Use 2X for --ours or 3X for --theirs"`.
     pub fn discard_entry_with_count(
         &mut self,
         entry: &StatusEntry,
         count: Option<usize>,
     ) -> Result<()> {
         if entry.is_conflict {
+            let staged_code = self.status_code_in_section(StatusSection::Staged, &entry.path);
+            let unstaged_code = self.status_code_in_section(StatusSection::Unstaged, &entry.path);
             match count {
                 Some(2) => {
-                    run_git(&self.repo_root, &["checkout", "--ours", "--", &entry.path])?;
+                    if staged_code == Some('D') {
+                        self.remove_worktree_path(&entry.path)?;
+                    } else {
+                        run_git(&self.repo_root, &["checkout", "--ours", "--", &entry.path])?;
+                    }
                     return self.refresh();
                 }
                 Some(3) => {
-                    run_git(
-                        &self.repo_root,
-                        &["checkout", "--theirs", "--", &entry.path],
-                    )?;
+                    if unstaged_code == Some('D') {
+                        self.remove_worktree_path(&entry.path)?;
+                    } else {
+                        run_git(
+                            &self.repo_root,
+                            &["checkout", "--theirs", "--", &entry.path],
+                        )?;
+                    }
                     return self.refresh();
                 }
-                _ => {}
+                _ => {
+                    let other_code = if entry.section == StatusSection::Staged {
+                        unstaged_code
+                    } else {
+                        staged_code
+                    };
+                    if matches!(other_code, Some('A' | 'U'))
+                        || (entry.code == 'D' && other_code == Some('D'))
+                    {
+                        return Err(anyhow::anyhow!("Use 2X for --ours or 3X for --theirs"));
+                    }
+                    if entry.code == 'U' {
+                        self.remove_worktree_path(&entry.path)?;
+                        return self.refresh();
+                    }
+                    return Err(anyhow::anyhow!("Use 2X for --ours or 3X for --theirs"));
+                }
             }
         }
         self.discard_entry(entry)
@@ -949,12 +1047,7 @@ impl GitStatusView {
     pub fn discard_entry(&mut self, entry: &StatusEntry) -> Result<()> {
         match entry.section {
             StatusSection::Untracked => {
-                let p = self.repo_root.join(&entry.path);
-                if p.is_dir() {
-                    std::fs::remove_dir_all(p)?;
-                } else if p.exists() {
-                    std::fs::remove_file(p)?;
-                }
+                self.remove_worktree_path(&entry.path)?;
             }
             StatusSection::Unstaged => {
                 run_git(&self.repo_root, &["checkout", "--", &entry.path])?;

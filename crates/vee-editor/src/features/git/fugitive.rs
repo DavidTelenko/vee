@@ -1843,7 +1843,12 @@ impl Editor {
                     let has_staged = git_diff_staged(&root, None)
                         .map(|d| !d.trim().is_empty())
                         .unwrap_or(false);
-                    if !has_staged {
+                    let in_merge_or_seq = git_dir(&root).is_some_and(|gdir| {
+                        gdir.join("MERGE_HEAD").is_file()
+                            || gdir.join("CHERRY_PICK_HEAD").is_file()
+                            || gdir.join("REVERT_HEAD").is_file()
+                    });
+                    if !has_staged && !in_merge_or_seq {
                         self.status_message = "Git commit: nothing staged to commit".into();
                     } else {
                         self.open_git_commit_buffer_with_opts(root, CommitOptions::default());
@@ -2324,26 +2329,33 @@ impl Editor {
                     && let Some(e) = li.file_entry()
                 {
                     let full_path = root.join(&e.path);
-                    let (title, diff) = match e.section {
-                        StatusSection::Staged => (
-                            format!("--cached -- {}", e.path),
-                            git_diff_staged(&root, Some(&full_path)).unwrap_or_default(),
-                        ),
-                        StatusSection::Untracked => (
-                            e.path.clone(),
-                            std::fs::read_to_string(&full_path)
-                                .map(|c| {
-                                    c.lines()
-                                        .map(|l| format!("+{l}"))
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default(),
-                        ),
-                        _ => (
+                    let (title, diff) = if e.is_conflict {
+                        (
                             e.path.clone(),
                             git_diff(&root, Some(&full_path)).unwrap_or_default(),
-                        ),
+                        )
+                    } else {
+                        match e.section {
+                            StatusSection::Staged => (
+                                format!("--cached -- {}", e.path),
+                                git_diff_staged(&root, Some(&full_path)).unwrap_or_default(),
+                            ),
+                            StatusSection::Untracked => (
+                                e.path.clone(),
+                                std::fs::read_to_string(&full_path)
+                                    .map(|c| {
+                                        c.lines()
+                                            .map(|l| format!("+{l}"))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                    .unwrap_or_default(),
+                            ),
+                            _ => (
+                                e.path.clone(),
+                                git_diff(&root, Some(&full_path)).unwrap_or_default(),
+                            ),
+                        }
                     };
                     self.open_git_diff_buffer(root, title, &diff);
                 }
@@ -2747,6 +2759,26 @@ impl Editor {
                 let mut last_err: Option<String> = None;
 
                 for e in &whole_files {
+                    let applicable = match action {
+                        F::VisualStage => matches!(
+                            e.section,
+                            StatusSection::Unstaged | StatusSection::Untracked
+                        ),
+                        F::VisualUnstage => {
+                            e.section == StatusSection::Staged
+                                || (e.section == StatusSection::Unstaged && e.code == 'A')
+                        }
+                        F::VisualToggleStage => matches!(
+                            e.section,
+                            StatusSection::Staged
+                                | StatusSection::Unstaged
+                                | StatusSection::Untracked
+                        ),
+                        _ => false,
+                    };
+                    if !applicable {
+                        continue;
+                    }
                     if let Some((view, _)) = self.git_status_views.get_mut(&id) {
                         let res = match action {
                             F::VisualStage => view.stage_entry(e),
@@ -2765,6 +2797,12 @@ impl Editor {
                     let Some(sel) = hunk_map.get(key) else {
                         continue;
                     };
+                    if sel.entry.is_conflict {
+                        last_err = Some(
+                            "Cannot apply conflict hunk; stage the file with s or use 2X/3X".into(),
+                        );
+                        continue;
+                    }
                     let do_unstage = match action {
                         F::VisualStage => {
                             if sel.entry.section == StatusSection::Staged {
@@ -2923,6 +2961,13 @@ impl Editor {
                     let Some(sel) = hunk_map.get(key) else {
                         continue;
                     };
+                    if sel.entry.is_conflict {
+                        last_err = Some(
+                            "Cannot apply conflict hunk; use 2X for --ours or 3X for --theirs"
+                                .into(),
+                        );
+                        continue;
+                    }
                     let specs: Vec<(&str, Option<std::collections::BTreeSet<usize>>)> = sel
                         .hunks
                         .values()
@@ -3386,11 +3431,17 @@ impl Editor {
         let Some(li) = line_info else { return };
         match li {
             StatusLineInfo::SectionHeading { section, .. } => {
-                if let Some((view, _)) = self.git_status_views.get_mut(&id)
-                    && let Ok(()) = view.stage_section(section)
+                if matches!(section, StatusSection::Untracked | StatusSection::Unstaged)
+                    && let Some((view, _)) = self.git_status_views.get_mut(&id)
                 {
-                    self.rerender_fugitive_status_buffer(id, None);
-                    self.status_message = format!("Staged section {section:?}");
+                    match view.stage_section(section) {
+                        Ok(()) => {
+                            self.rerender_fugitive_status_buffer(id, None);
+                            self.sync_open_buffers_after_git_change(id);
+                            self.status_message = format!("Staged section {section:?}");
+                        }
+                        Err(e) => self.set_status_error(format!("Stage section failed: {e}")),
+                    }
                 }
             }
             StatusLineInfo::DiffHunkHeader { entry, patch, .. }
@@ -3409,11 +3460,19 @@ impl Editor {
                 }
             }
             StatusLineInfo::File(e) => {
-                if let Some((view, _)) = self.git_status_views.get_mut(&id)
-                    && let Ok(()) = view.stage_entry(&e)
+                if matches!(
+                    e.section,
+                    StatusSection::Unstaged | StatusSection::Untracked
+                ) && let Some((view, _)) = self.git_status_views.get_mut(&id)
                 {
-                    self.rerender_fugitive_status_buffer(id, None);
-                    self.status_message = format!("Staged {}", e.path);
+                    match view.stage_entry(&e) {
+                        Ok(()) => {
+                            self.rerender_fugitive_status_buffer(id, None);
+                            self.sync_open_buffers_after_git_change(id);
+                            self.status_message = format!("Staged {}", e.path);
+                        }
+                        Err(err) => self.set_status_error(format!("Stage failed: {err}")),
+                    }
                 }
             }
             _ => {}
@@ -3424,11 +3483,17 @@ impl Editor {
         let Some(li) = line_info else { return };
         match li {
             StatusLineInfo::SectionHeading { section, .. } => {
-                if let Some((view, _)) = self.git_status_views.get_mut(&id)
-                    && let Ok(()) = view.unstage_section(section)
+                if section == StatusSection::Staged
+                    && let Some((view, _)) = self.git_status_views.get_mut(&id)
                 {
-                    self.rerender_fugitive_status_buffer(id, None);
-                    self.status_message = "Unstaged all staged files".into();
+                    match view.unstage_section(section) {
+                        Ok(()) => {
+                            self.rerender_fugitive_status_buffer(id, None);
+                            self.sync_open_buffers_after_git_change(id);
+                            self.status_message = "Unstaged all staged files".into();
+                        }
+                        Err(e) => self.set_status_error(format!("Unstage section failed: {e}")),
+                    }
                 }
             }
             StatusLineInfo::DiffHunkHeader { entry, patch, .. }
@@ -3447,11 +3512,17 @@ impl Editor {
                 }
             }
             StatusLineInfo::File(e) => {
-                if let Some((view, _)) = self.git_status_views.get_mut(&id)
-                    && let Ok(()) = view.unstage_entry(&e)
-                {
-                    self.rerender_fugitive_status_buffer(id, None);
-                    self.status_message = format!("Unstaged {}", e.path);
+                let can_unstage = e.section == StatusSection::Staged
+                    || (e.section == StatusSection::Unstaged && e.code == 'A');
+                if can_unstage && let Some((view, _)) = self.git_status_views.get_mut(&id) {
+                    match view.unstage_entry(&e) {
+                        Ok(()) => {
+                            self.rerender_fugitive_status_buffer(id, None);
+                            self.sync_open_buffers_after_git_change(id);
+                            self.status_message = format!("Unstaged {}", e.path);
+                        }
+                        Err(err) => self.set_status_error(format!("Unstage failed: {err}")),
+                    }
                 }
             }
             _ => {}
@@ -3477,10 +3548,14 @@ impl Editor {
                 }
             }
             StatusLineInfo::File(e) => {
-                if let Some((view, _)) = self.git_status_views.get_mut(&id)
-                    && let Ok(()) = view.toggle_stage(&e)
-                {
-                    self.rerender_fugitive_status_buffer(id, None);
+                if let Some((view, _)) = self.git_status_views.get_mut(&id) {
+                    match view.toggle_stage(&e) {
+                        Ok(()) => {
+                            self.rerender_fugitive_status_buffer(id, None);
+                            self.sync_open_buffers_after_git_change(id);
+                        }
+                        Err(err) => self.set_status_error(format!("Toggle stage failed: {err}")),
+                    }
                 }
             }
             _ => {}
@@ -3501,9 +3576,10 @@ impl Editor {
                     match view.discard_hunk_patch(&entry, &patch) {
                         Ok(()) => {
                             self.rerender_fugitive_status_buffer(id, None);
+                            self.sync_open_buffers_after_git_change(id);
                             self.status_message = format!("Discarded hunk in {}", entry.path);
                         }
-                        Err(e) => self.status_message = format!("Discard hunk failed: {e}"),
+                        Err(e) => self.set_status_error(format!("Discard hunk failed: {e}")),
                     }
                 }
             }
@@ -3512,9 +3588,10 @@ impl Editor {
                     match view.discard_entry_with_count(&e, raw_count) {
                         Ok(()) => {
                             self.rerender_fugitive_status_buffer(id, None);
+                            self.sync_open_buffers_after_git_change(id);
                             self.status_message = format!("Discarded {}", e.path);
                         }
-                        Err(err) => self.status_message = format!("Discard failed: {err}"),
+                        Err(err) => self.set_status_error(format!("Discard failed: {err}")),
                     }
                 }
             }

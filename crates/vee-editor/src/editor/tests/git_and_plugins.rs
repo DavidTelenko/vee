@@ -2304,3 +2304,226 @@ async fn e2e_github_style_diff_rendering_across_git_views_and_hunk_preview() {
         Some(&vee_core::DiffLineKind::Added)
     );
 }
+
+#[tokio::test]
+async fn e2e_fugitive_conflict_staged_unstaged_2x_3x_stage_unstage_and_dd() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    vee_git::run_git(root, &["init", "-b", "main"]).unwrap();
+    vee_git::run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+    vee_git::run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+    std::fs::write(root.join("uu.txt"), "base1\nbase2\n").unwrap();
+    std::fs::write(root.join("du.txt"), "base_du\n").unwrap();
+    std::fs::write(root.join("ud.txt"), "base_ud\n").unwrap();
+    vee_git::run_git(root, &["add", "-A"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "base"]).unwrap();
+
+    vee_git::run_git(root, &["checkout", "-b", "other"]).unwrap();
+    std::fs::write(root.join("uu.txt"), "theirs1\nbase2\n").unwrap();
+    std::fs::write(root.join("du.txt"), "theirs_du\n").unwrap();
+    vee_git::run_git(root, &["rm", "ud.txt"]).unwrap();
+    vee_git::run_git(root, &["add", "-A"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "other"]).unwrap();
+
+    vee_git::run_git(root, &["checkout", "main"]).unwrap();
+    std::fs::write(root.join("uu.txt"), "ours1\nbase2\n").unwrap();
+    vee_git::run_git(root, &["rm", "du.txt"]).unwrap();
+    std::fs::write(root.join("ud.txt"), "ours_ud\n").unwrap();
+    vee_git::run_git(root, &["add", "-A"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "ours"]).unwrap();
+
+    assert!(vee_git::run_git(root, &["merge", "other"]).is_err());
+
+    // Include custom `[keys.fugitive]` `X = "prompt:git reset <commit>^"` to verify
+    // `2X`/`3X` count prefix still works alongside user commit-reset binding.
+    let cfg: EditorConfig = toml::from_str(
+        r#"
+        [keys.fugitive]
+        X = "prompt:git reset <commit>^"
+        "#,
+    )
+    .unwrap();
+    let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+    ed.execute_ex_command("git").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+
+    let status_buf = ed.active_buffer;
+    let text = ed.active().text();
+    assert!(text.contains("Unstaged (3)"), "status:\n{text}");
+    assert!(text.contains("Staged (3)"), "status:\n{text}");
+    assert!(text.contains("U uu.txt"), "status:\n{text}");
+    assert!(text.contains("D du.txt"), "status:\n{text}");
+    assert!(text.contains("U du.txt"), "status:\n{text}");
+    assert!(text.contains("U ud.txt"), "status:\n{text}");
+    assert!(text.contains("D ud.txt"), "status:\n{text}");
+
+    let move_to = |ed: &mut Editor, section: vee_git::StatusSection, path: &str| {
+        let line = ed
+            .git_status_views
+            .get(&status_buf)
+            .unwrap()
+            .1
+            .iter()
+            .position(|li| {
+                matches!(
+                    li,
+                    vee_git::StatusLineInfo::File(e) if e.section == section && e.path == path
+                )
+            })
+            .unwrap_or_else(|| panic!("missing {section:?} entry for {path}"));
+        let ch = ed.buffers[&status_buf].rope.line_to_char(line);
+        ed.buffers.get_mut(&status_buf).unwrap().cursors = CursorSet::single(Cursor::point(ch));
+    };
+
+    // 1. Bare `X` on `Unstaged` `U uu.txt` prints 2X/3X guidance and keeps conflict markers
+    move_to(&mut ed, vee_git::StatusSection::Unstaged, "uu.txt");
+    ed.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT))
+        .await;
+    assert_eq!(ed.mode, Mode::Normal);
+    assert!(
+        ed.status_message.contains("2X") && ed.status_message.contains("3X"),
+        "expected 2X/3X guidance, got: {}",
+        ed.status_message
+    );
+    assert!(
+        std::fs::read_to_string(root.join("uu.txt"))
+            .unwrap()
+            .contains("<<<<<<<")
+    );
+
+    // 2. `2X` via real key events checks out `--ours`, `3X` checks out `--theirs`
+    move_to(&mut ed, vee_git::StatusSection::Unstaged, "uu.txt");
+    send_keys(
+        &mut ed,
+        &[
+            key('2'),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        ],
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("uu.txt")).unwrap(),
+        "ours1\nbase2\n"
+    );
+
+    move_to(&mut ed, vee_git::StatusSection::Staged, "uu.txt");
+    send_keys(
+        &mut ed,
+        &[
+            key('3'),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        ],
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("uu.txt")).unwrap(),
+        "theirs1\nbase2\n"
+    );
+
+    // 3. `dd` on `Staged` `U uu.txt` opens the combined diff (not `* Unmerged path`)
+    move_to(&mut ed, vee_git::StatusSection::Staged, "uu.txt");
+    send_keys(&mut ed, &[key('d'), key('d')]).await;
+    assert!(matches!(ed.active().kind, BufferKind::GitDiff { .. }));
+    let diff_buf_text = ed.active().text();
+    assert!(
+        diff_buf_text.contains("diff --cc uu.txt"),
+        "expected combined conflict diff, got:\n{diff_buf_text}"
+    );
+    // Switch back to status buffer
+    ed.switch_buffer(status_buf);
+
+    // 4. `s` on `Staged` `U uu.txt` is a no-op; `u` on `Staged` `U uu.txt` resets index cleanly
+    move_to(&mut ed, vee_git::StatusSection::Staged, "uu.txt");
+    send_keys(&mut ed, &[key('s')]).await;
+    assert!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Staged, "uu.txt")
+            == Some('U')
+    );
+
+    move_to(&mut ed, vee_git::StatusSection::Staged, "uu.txt");
+    send_keys(&mut ed, &[key('u')]).await;
+    assert_eq!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Staged, "uu.txt"),
+        None
+    );
+    assert_eq!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Unstaged, "uu.txt"),
+        Some('M')
+    );
+
+    // 5. `-` on `Unstaged` `M uu.txt` stages it into `Staged`
+    move_to(&mut ed, vee_git::StatusSection::Unstaged, "uu.txt");
+    send_keys(&mut ed, &[key('-')]).await;
+    assert_eq!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Staged, "uu.txt"),
+        Some('M')
+    );
+    assert_eq!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Unstaged, "uu.txt"),
+        None
+    );
+
+    // 6. `2X` + `s` on `DU` deletes worktree file and resolves conflict completely
+    move_to(&mut ed, vee_git::StatusSection::Unstaged, "du.txt");
+    send_keys(
+        &mut ed,
+        &[
+            key('2'),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        ],
+    )
+    .await;
+    assert!(!root.join("du.txt").exists());
+    move_to(&mut ed, vee_git::StatusSection::Unstaged, "du.txt");
+    send_keys(&mut ed, &[key('s')]).await;
+    assert_eq!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Unstaged, "du.txt"),
+        None
+    );
+    assert_eq!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Staged, "du.txt"),
+        None
+    );
+
+    // 7. `3X` + `s` on `UD` deletes worktree file and stages deletion (`D ud.txt`)
+    move_to(&mut ed, vee_git::StatusSection::Unstaged, "ud.txt");
+    send_keys(
+        &mut ed,
+        &[
+            key('3'),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        ],
+    )
+    .await;
+    assert!(!root.join("ud.txt").exists());
+    move_to(&mut ed, vee_git::StatusSection::Unstaged, "ud.txt");
+    send_keys(&mut ed, &[key('s')]).await;
+    assert_eq!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Unstaged, "ud.txt"),
+        None
+    );
+    assert_eq!(
+        ed.git_status_views[&status_buf]
+            .0
+            .status_code_in_section(vee_git::StatusSection::Staged, "ud.txt"),
+        Some('D')
+    );
+}

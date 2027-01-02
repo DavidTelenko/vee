@@ -428,20 +428,10 @@ impl FugitiveAction {
             | Self::PrevSection
             | Self::NextSection => CountPolicy::Repeat,
 
-            // Non-countable mutations, views, and help actions
-            Self::Stage
-            | Self::Unstage
-            | Self::ToggleStage
-            | Self::UnstageAll
-            | Self::Discard
-            | Self::InlineDiffToggle
-            | Self::InlineDiffExpand
-            | Self::InlineDiffCollapse
-            | Self::IntentToAddOrExpand
-            | Self::OpenItem
-            | Self::Refresh
-            | Self::CmdlinePrepopulate
-            | Self::Close
+            // Actions that natively interpret numeric count prefixes
+            // (e.g. `2X` = `--ours`, `3X` = `--theirs`, `2gs`, `1gi`, `1czz`, `2~`)
+            Self::Discard
+            | Self::VisualDiscard
             | Self::GotoUntracked
             | Self::GotoUnstaged
             | Self::GotoStaged
@@ -450,6 +440,28 @@ impl FugitiveAction {
             | Self::GotoRecent
             | Self::OpenGitignore
             | Self::AddToExclude
+            | Self::StashPush
+            | Self::StashPushWorktree
+            | Self::StashPop
+            | Self::StashApply
+            | Self::StashShow
+            | Self::StashDrop
+            | Self::BlameParentTilde
+            | Self::BlameParentCaret => CountPolicy::Native,
+
+            // Non-countable mutations, views, and help actions
+            Self::Stage
+            | Self::Unstage
+            | Self::ToggleStage
+            | Self::UnstageAll
+            | Self::InlineDiffToggle
+            | Self::InlineDiffExpand
+            | Self::InlineDiffCollapse
+            | Self::IntentToAddOrExpand
+            | Self::OpenItem
+            | Self::Refresh
+            | Self::CmdlinePrepopulate
+            | Self::Close
             | Self::Help
             | Self::HelpCommit
             | Self::HelpRevert
@@ -477,13 +489,7 @@ impl FugitiveAction {
             | Self::RevertCommit
             | Self::RevertCommitNoCommit
             | Self::CheckoutCommit
-            | Self::StashPush
-            | Self::StashPushWorktree
             | Self::StashPushAll
-            | Self::StashPop
-            | Self::StashApply
-            | Self::StashShow
-            | Self::StashDrop
             | Self::Push
             | Self::PushSetUpstream
             | Self::PushForceWithLease
@@ -503,14 +509,11 @@ impl FugitiveAction {
             | Self::VisualStage
             | Self::VisualUnstage
             | Self::VisualToggleStage
-            | Self::VisualDiscard
             | Self::VisualInlineDiffToggle
             | Self::VisualInlineDiffExpand
             | Self::VisualInlineDiffCollapse
             | Self::BlameOpenCommit
             | Self::BlameReblame
-            | Self::BlameParentTilde
-            | Self::BlameParentCaret
             | Self::BlameCmdlinePrepopulate
             | Self::BlameResetParent
             | Self::LogOpenCommit

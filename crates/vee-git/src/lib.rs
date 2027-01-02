@@ -755,4 +755,211 @@ mod tests {
         assert_eq!(signs.get(&0), None);
         assert_eq!(signs.get(&1), Some(&GitSignKind::Added));
     }
+
+    #[test]
+    fn fugitive_conflict_staged_unstaged_and_actions() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        run_git(root, &["init", "-b", "main"]).unwrap();
+        run_git(root, &["config", "user.email", "test@vee.dev"]).unwrap();
+        run_git(root, &["config", "user.name", "Vee Test"]).unwrap();
+
+        std::fs::write(root.join("uu.txt"), "base1\nbase2\n").unwrap();
+        std::fs::write(root.join("du.txt"), "base_du\n").unwrap();
+        std::fs::write(root.join("ud.txt"), "base_ud\n").unwrap();
+        run_git(root, &["add", "-A"]).unwrap();
+        run_git(root, &["commit", "-m", "base"]).unwrap();
+
+        run_git(root, &["checkout", "-b", "other"]).unwrap();
+        std::fs::write(root.join("uu.txt"), "theirs1\nbase2\n").unwrap();
+        std::fs::write(root.join("du.txt"), "theirs_du\n").unwrap();
+        run_git(root, &["rm", "ud.txt"]).unwrap();
+        std::fs::write(root.join("aa.txt"), "theirs_aa\n").unwrap();
+        run_git(root, &["add", "-A"]).unwrap();
+        run_git(root, &["commit", "-m", "other"]).unwrap();
+
+        run_git(root, &["checkout", "main"]).unwrap();
+        std::fs::write(root.join("uu.txt"), "ours1\nbase2\n").unwrap();
+        run_git(root, &["rm", "du.txt"]).unwrap();
+        std::fs::write(root.join("ud.txt"), "ours_ud\n").unwrap();
+        std::fs::write(root.join("aa.txt"), "ours_aa\n").unwrap();
+        run_git(root, &["add", "-A"]).unwrap();
+        run_git(root, &["commit", "-m", "ours"]).unwrap();
+
+        // Trigger merge conflicts (`UU`, `AA`, `DU`, `UD`)
+        assert!(run_git(root, &["merge", "other"]).is_err());
+
+        let mut status = GitStatusView::load(root).unwrap();
+        // Every conflict appears in BOTH Unstaged (Y) and Staged (X), matching vim-fugitive
+        assert_eq!(status.unstaged.len(), 4);
+        assert_eq!(status.staged.len(), 4);
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Unstaged, "uu.txt"),
+            Some('U')
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "uu.txt"),
+            Some('U')
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Unstaged, "aa.txt"),
+            Some('A')
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "aa.txt"),
+            Some('A')
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Unstaged, "du.txt"),
+            Some('U')
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "du.txt"),
+            Some('D')
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Unstaged, "ud.txt"),
+            Some('D')
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "ud.txt"),
+            Some('U')
+        );
+        assert!(status.unstaged.iter().all(|e| e.is_conflict));
+        assert!(status.staged.iter().all(|e| e.is_conflict));
+
+        // Inline diff on Unstaged `U uu.txt` expands combined `@@@` hunk, and hunk-level apply is rejected cleanly
+        let uu_unstaged = status
+            .unstaged
+            .iter()
+            .find(|e| e.path == "uu.txt")
+            .unwrap()
+            .clone();
+        let uu_staged = status
+            .staged
+            .iter()
+            .find(|e| e.path == "uu.txt")
+            .unwrap()
+            .clone();
+        status.toggle_inline_diff(&uu_unstaged);
+        let (rendered, line_info) = status.render();
+        assert!(rendered.contains("Unstaged (4)"));
+        assert!(rendered.contains("Staged (4)"));
+        assert!(rendered.contains("@@@ "));
+        let (_, patch) = line_info
+            .iter()
+            .find_map(|li| li.hunk_patch())
+            .expect("expected expanded combined conflict hunk");
+        assert!(status.stage_hunk_patch(&uu_unstaged, patch).is_err());
+        assert!(status.discard_hunk_patch(&uu_unstaged, patch).is_err());
+
+        // `s` on Staged conflict is a no-op; `u` on Unstaged `U` conflict is a no-op
+        status.stage_entry(&uu_staged).unwrap();
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "uu.txt"),
+            Some('U')
+        );
+        status.unstage_entry(&uu_unstaged).unwrap();
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "uu.txt"),
+            Some('U')
+        );
+
+        // Bare `X` on UU conflict guides user instead of failing with raw git checkout error
+        let err = status
+            .discard_entry_with_count(&uu_unstaged, None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("2X") && err.to_string().contains("3X"),
+            "unexpected error: {err}"
+        );
+
+        // `2X` checks out --ours, `3X` checks out --theirs
+        status
+            .discard_entry_with_count(&uu_unstaged, Some(2))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("uu.txt")).unwrap(),
+            "ours1\nbase2\n"
+        );
+        status
+            .discard_entry_with_count(&uu_staged, Some(3))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("uu.txt")).unwrap(),
+            "theirs1\nbase2\n"
+        );
+
+        // `u` on Staged `U uu.txt` runs `git reset -q -- uu.txt` (does NOT `rm --cached`!)
+        status.unstage_entry(&uu_staged).unwrap();
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "uu.txt"),
+            None
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Unstaged, "uu.txt"),
+            Some('M')
+        );
+        assert!(status.untracked.is_empty());
+
+        // `2X` on `DU` (Staged = D) removes worktree file, then `s` resolves it cleanly
+        let du_unstaged = status
+            .unstaged
+            .iter()
+            .find(|e| e.path == "du.txt")
+            .unwrap()
+            .clone();
+        status
+            .discard_entry_with_count(&du_unstaged, Some(2))
+            .unwrap();
+        assert!(!root.join("du.txt").exists());
+        status.stage_entry(&du_unstaged).unwrap();
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Unstaged, "du.txt"),
+            None
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "du.txt"),
+            None
+        );
+
+        // `3X` on `UD` (Unstaged = D) removes worktree file, then `s` stages deletion (`D ud.txt`)
+        let ud_unstaged = status
+            .unstaged
+            .iter()
+            .find(|e| e.path == "ud.txt")
+            .unwrap()
+            .clone();
+        status
+            .discard_entry_with_count(&ud_unstaged, Some(3))
+            .unwrap();
+        assert!(!root.join("ud.txt").exists());
+        status.stage_entry(&ud_unstaged).unwrap();
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Unstaged, "ud.txt"),
+            None
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "ud.txt"),
+            Some('D')
+        );
+
+        // `s` on `Unstaged` `A aa.txt` resolves `AA` into `Staged`
+        let aa_unstaged = status
+            .unstaged
+            .iter()
+            .find(|e| e.path == "aa.txt")
+            .unwrap()
+            .clone();
+        status.stage_entry(&aa_unstaged).unwrap();
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Unstaged, "aa.txt"),
+            None
+        );
+        assert_eq!(
+            status.status_code_in_section(StatusSection::Staged, "aa.txt"),
+            Some('M')
+        );
+    }
 }

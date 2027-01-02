@@ -186,6 +186,7 @@
 - [x] fix: don't show gitsigns in gitignored directories/files.
 - [x] feat(fugitive): when I peruse git diff (unstaged changes), I want to be able to visually select and stage the hunk.
 - [x] feat(git,ui): render git diffs in GitHub style with target-language Tree-sitter syntax highlighting, `+`/`-` sign markers, full-width alpha-tinted addition/deletion/hunk backgrounds (`ui.diff.*` with automatic alpha-blending fallback), and intraline word-diff emphasis across `:git diff`, `:git status` inline hunks, `:git show`, `:git log -p`, `COMMIT_EDITMSG -v`, floating Git Hunk Preview, and `.diff`/`.patch` files.
+- [x] feat(fugitive): align git conflict `Staged`/`Unstaged` handling with `vim-fugitive` — render unmerged conflict entries (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`) in both `Staged` (`X`) and `Unstaged` (`Y`) sections, fix `u`/`-` unstaging via `git reset -q -- <paths...>` (preventing `git rm --cached` index destruction on unmerged paths), use `git add -A --` for `Unstaged` staging and section guards matching `vim-fugitive`, fix `CountPolicy::Native` on count-consuming Fugitive actions so `2X` (`--ours`) and `3X` (`--theirs`) work including delete-side conflicts (`DU`/`UD`) and bare `X` guidance, guard combined `@@@` conflict hunks, open combined diffs on `dd` from `Staged`, and allow `cc` during `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD`.
 
 ## Oil
 
