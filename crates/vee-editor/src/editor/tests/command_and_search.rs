@@ -1142,7 +1142,8 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
 
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     let alt_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT);
-    let hl_bg = ed.theme.statusline_mode_visual.bg;
+    let hl_bg = ed.theme.search_match_bg;
+    assert_ne!(hl_bg, ed.theme.statusline_mode_visual.bg);
 
     let render_all = |ed: &mut Editor| -> (Surface, String) {
         let mut s = Surface::new(80, 10);
@@ -1197,8 +1198,9 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
     assert!(ed.search_active);
     let (s1, ll1) = render_all(&mut ed);
     assert!(ll1.contains(" 1/4 "), "expected ' 1/4 ' in {ll1:?}");
-    // All 4 `needle` matches on rows 1..=4 stay highlighted in the buffer
+    // All 4 `needle` matches on rows 1..=4 stay highlighted with subtle bg, preserving fg
     assert_eq!(s1.cell_at(6, 1).unwrap().style.bg, hl_bg); // "alpha needle"
+    assert_eq!(s1.cell_at(6, 1).unwrap().style.fg, ed.theme.normal.fg);
     assert_eq!(s1.cell_at(5, 2).unwrap().style.bg, hl_bg); // "beta needle"
     assert_eq!(s1.cell_at(6, 3).unwrap().style.bg, hl_bg); // "gamma needle"
     assert_eq!(s1.cell_at(6, 4).unwrap().style.bg, hl_bg); // "delta needle"

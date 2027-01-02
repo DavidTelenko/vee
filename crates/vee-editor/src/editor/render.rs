@@ -380,11 +380,14 @@ impl Editor {
                 CmdKind::SearchForward | CmdKind::SearchBackward | CmdKind::MulticursorMatch { .. }
             )
         );
+        let mut search_highlight_ranges = Vec::new();
         if !self.incsearch_matches.is_empty() {
-            highlight_ranges.extend_from_slice(slice_visible_ranges(
-                &self.incsearch_matches,
-                active_vis_chars,
-            ));
+            let slice = slice_visible_ranges(&self.incsearch_matches, active_vis_chars);
+            if in_search_prompt {
+                search_highlight_ranges.extend_from_slice(slice);
+            } else {
+                highlight_ranges.extend_from_slice(slice);
+            }
         } else if self.search_active
             && !in_search_prompt
             && let Some(cache) = self
@@ -392,7 +395,7 @@ impl Editor {
                 .as_ref()
                 .filter(|c| c.buffer_id == self.active_buffer)
         {
-            highlight_ranges
+            search_highlight_ranges
                 .extend_from_slice(slice_visible_ranges(&cache.matches, active_vis_chars));
         }
 
@@ -482,6 +485,7 @@ impl Editor {
             hop_hints,
             hop_dim_unmatched: self.config.hop.dim_unmatched,
             highlight_ranges,
+            search_highlight_ranges,
             substitute_previews: if self.mode == Mode::Command(CmdKind::Ex) {
                 self.substitute_previews.clone()
             } else {

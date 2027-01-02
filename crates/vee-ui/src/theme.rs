@@ -163,6 +163,9 @@ pub struct Theme {
     pub cursor_primary: Style,
     pub cursor_secondary: Style,
     pub selection: Style,
+    /// Subtle alpha-tinted background for search result matches (`ui.search` / `ui.search.match`),
+    /// preserving syntax foreground colors to avoid harsh solid-yellow eye strain.
+    pub search_match_bg: Color,
     pub statusline: Style,
     pub statusline_mode_normal: Style,
     pub statusline_mode_insert: Style,
@@ -677,6 +680,10 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         &["ui.diff.hunk", "diff.hunk.bg"],
         alpha_blend_bg(git_change.fg, normal.bg, 0.14),
     );
+    let search_match_bg = resolve_diff_bg(
+        &["ui.search", "ui.search.match"],
+        alpha_blend_bg(statusline_mode_visual.bg, normal.bg, 0.22),
+    );
     let directory = resolve_on_normal(&["directory", "ui.directory"], git_add.bold());
     let hidden = if entries.contains_key("ui.hidden") {
         resolve_on_normal(&["ui.hidden"], normal)
@@ -867,6 +874,7 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         cursor_primary,
         cursor_secondary,
         selection,
+        search_match_bg,
         statusline,
         statusline_mode_normal,
         statusline_mode_insert,
@@ -1058,5 +1066,46 @@ custom_pink = "#ff00ff"
         assert_ne!(custom.diff_delete_bg, custom.normal.bg);
         assert_ne!(custom.diff_add_emphasis_bg, custom.diff_add_bg);
         assert_ne!(custom.diff_delete_emphasis_bg, custom.diff_delete_bg);
+    }
+
+    #[test]
+    fn search_match_alpha_bg_resolved_inherited_and_blended() {
+        let gruv = Theme::gruvbox();
+        assert_ne!(gruv.search_match_bg, gruv.normal.bg);
+        assert_ne!(gruv.search_match_bg, gruv.statusline_mode_visual.bg);
+        assert_eq!(
+            gruv.search_match_bg,
+            Color::Rgb {
+                r: 0x37,
+                g: 0x2a,
+                b: 0x0a
+            }
+        );
+
+        let trans = Theme::gruvbox_transparent();
+        assert_eq!(trans.search_match_bg, gruv.search_match_bg);
+
+        let custom = Theme::from_toml(
+            "minimal-search",
+            r##"
+"ui.background" = { bg = "#000000" }
+"ui.text" = { fg = "#eeeeee" }
+"ui.statusline.select" = { fg = "#000000", bg = "#fabd2f" }
+"##,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.search_match_bg,
+            alpha_blend_bg(
+                Color::Rgb {
+                    r: 0xfa,
+                    g: 0xbd,
+                    b: 0x2f
+                },
+                Color::Rgb { r: 0, g: 0, b: 0 },
+                0.22
+            )
+        );
     }
 }

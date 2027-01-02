@@ -1740,7 +1740,7 @@ async fn e2e_visual_search_motion_forward_backward_next_prev_and_folds() {
     ed.open_path(&file).await.unwrap();
 
     let sel_bg = ed.theme.selection.bg;
-    let match_bg = ed.theme.statusline_mode_visual.bg;
+    let match_bg = ed.theme.search_match_bg;
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);

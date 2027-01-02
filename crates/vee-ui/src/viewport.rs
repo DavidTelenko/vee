@@ -637,8 +637,11 @@ pub struct ViewportOptions {
     pub cmdline: Option<String>,
     pub hop_hints: Vec<HopHint>,
     pub hop_dim_unmatched: bool,
-    /// Temporary char ranges `[start, end)` to highlight (e.g. highlight-on-yank, incremental search).
+    /// Temporary char ranges `[start, end)` to highlight strongly (yank flash, surround `cs`, `:s` preview).
     pub highlight_ranges: Vec<(usize, usize)>,
+    /// Search match char ranges `[start, end)` rendered with subtle alpha-tinted `theme.search_match_bg`,
+    /// preserving syntax foreground colors.
+    pub search_highlight_ranges: Vec<(usize, usize)>,
     /// Sorted, non-overlapping inline substitute previews rendered directly in-place on the focused pane.
     pub substitute_previews: Vec<SubstitutePreview>,
     /// Currently active numeric `<count>` prefix (e.g. `12`, `2d3`, `<C-w>5`) shown in lualine.
@@ -686,6 +689,7 @@ impl Default for ViewportOptions {
             hop_hints: Vec::new(),
             hop_dim_unmatched: true,
             highlight_ranges: Vec::new(),
+            search_highlight_ranges: Vec::new(),
             substitute_previews: Vec::new(),
             active_count: None,
             search_count: None,
@@ -1916,7 +1920,18 @@ pub fn render_buffer_in_rect(
                     }
                 }
 
-                // Temporary highlight ranges (yank flash / incremental search matches)
+                // Search match highlight (low-alpha tinted background preserving syntax fg)
+                if is_focused
+                    && !opts.search_highlight_ranges.is_empty()
+                    && opts
+                        .search_highlight_ranges
+                        .iter()
+                        .any(|&(s, e)| abs_char >= s && abs_char < e)
+                {
+                    style.bg = theme.search_match_bg;
+                }
+
+                // Temporary highlight ranges (yank flash / surround `cs` / `:s` preview)
                 if is_focused
                     && !opts.highlight_ranges.is_empty()
                     && opts
