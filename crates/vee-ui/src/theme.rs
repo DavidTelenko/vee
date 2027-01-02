@@ -680,10 +680,6 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
         &["ui.diff.hunk", "diff.hunk.bg"],
         alpha_blend_bg(git_change.fg, normal.bg, 0.14),
     );
-    let search_match_bg = resolve_diff_bg(
-        &["ui.search", "ui.search.match"],
-        alpha_blend_bg(statusline_mode_visual.bg, normal.bg, 0.22),
-    );
     let directory = resolve_on_normal(&["directory", "ui.directory"], git_add.bold());
     let hidden = if entries.contains_key("ui.hidden") {
         resolve_on_normal(&["ui.hidden"], normal)
@@ -706,6 +702,10 @@ fn build_theme(name: &str, entries: &HashMap<String, PartialStyle>) -> Theme {
     let diag_warn = resolve_on_normal(&["warning", "diagnostic.warning"], normal.bold());
     let diag_info = resolve_on_normal(&["info", "diagnostic.info"], normal);
     let diag_hint = resolve_on_normal(&["hint", "diagnostic.hint"], normal);
+    let search_match_bg = resolve_diff_bg(
+        &["ui.search", "ui.search.match"],
+        alpha_blend_bg(diag_info.fg, normal.bg, 0.28),
+    );
 
     // Hop.nvim styles (mirrors hop.lua: RedBold, OrangeBold, YellowBold, Comment)
     let hop_next_key = resolve_on_normal(
@@ -1076,21 +1076,31 @@ custom_pink = "#ff00ff"
         assert_eq!(
             gruv.search_match_bg,
             Color::Rgb {
-                r: 0x37,
-                g: 0x2a,
-                b: 0x0a
+                r: 0x26,
+                g: 0x3c,
+                b: 0x42
             }
         );
 
         let trans = Theme::gruvbox_transparent();
         assert_eq!(trans.search_match_bg, gruv.search_match_bg);
 
+        let def = Theme::tokyonight();
+        assert_eq!(
+            def.search_match_bg,
+            Color::Rgb {
+                r: 0x23,
+                g: 0x43,
+                b: 0x4e
+            }
+        );
+
         let custom = Theme::from_toml(
             "minimal-search",
             r##"
 "ui.background" = { bg = "#000000" }
 "ui.text" = { fg = "#eeeeee" }
-"ui.statusline.select" = { fg = "#000000", bg = "#fabd2f" }
+"diagnostic.info" = { fg = "#83a598" }
 "##,
             None,
         )
@@ -1099,12 +1109,12 @@ custom_pink = "#ff00ff"
             custom.search_match_bg,
             alpha_blend_bg(
                 Color::Rgb {
-                    r: 0xfa,
-                    g: 0xbd,
-                    b: 0x2f
+                    r: 0x83,
+                    g: 0xa5,
+                    b: 0x98
                 },
                 Color::Rgb { r: 0, g: 0, b: 0 },
-                0.22
+                0.28
             )
         );
     }

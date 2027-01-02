@@ -1103,6 +1103,9 @@ impl Editor {
                 "scs" | "smartcase" => self.config.smartcase = true,
                 "noscs" | "nosmartcase" => self.config.smartcase = false,
                 "scs!" | "smartcase!" => self.config.smartcase = !self.config.smartcase,
+                "hls" | "hlsearch" => self.config.hlsearch = true,
+                "nohls" | "nohlsearch" => self.config.hlsearch = false,
+                "hls!" | "hlsearch!" => self.config.hlsearch = !self.config.hlsearch,
                 "autotag" => {
                     self.config.autotag.enabled = true;
                     self.status_message = "autotag = on".into();
@@ -1169,7 +1172,7 @@ impl Editor {
             "setf" | "setfiletype" => {
                 self.set_active_filetype(arg);
             }
-            "nosh" | "nosearch" => {
+            "nohl" | "nohighlight" | "noh" | "nohlsearch" => {
                 self.clear_search_and_pop_jumps();
             }
             "trim" => {

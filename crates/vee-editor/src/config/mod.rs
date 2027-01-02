@@ -372,6 +372,7 @@ struct EditorOverrides {
     undodir: Option<PathBuf>,
     ignorecase: Option<bool>,
     smartcase: Option<bool>,
+    hlsearch: Option<bool>,
     center_on_half_page_scroll: Option<bool>,
     virtual_text: Option<VirtualTextConfig>,
 }
@@ -1847,6 +1848,9 @@ pub struct EditorConfig {
     pub ignorecase: bool,
     /// Override `ignorecase` when search pattern contains an uppercase letter (`vim.o.smartcase = true`).
     pub smartcase: bool,
+    /// Keep all search matches highlighted in the buffer after confirming a search (`vim.o.hlsearch`).
+    /// Defaults to `false` (no persistent search highlight; live incsearch while typing still highlights).
+    pub hlsearch: bool,
     /// Center cursor vertically (`zz`) after `half_page_up` / `half_page_down`.
     pub center_on_half_page_scroll: bool,
     /// Inline diagnostic virtual text settings (`virtual_text` / `[editor.virtual_text]` / `[virtual_text]`).
@@ -2242,6 +2246,7 @@ impl Default for EditorConfig {
             undodir: None,
             ignorecase: true,
             smartcase: true,
+            hlsearch: false,
             center_on_half_page_scroll: true,
             virtual_text: VirtualTextConfig::default(),
             editor: None,
@@ -2336,6 +2341,9 @@ impl EditorConfig {
             }
             if let Some(v) = ov.smartcase {
                 self.smartcase = v;
+            }
+            if let Some(v) = ov.hlsearch {
+                self.hlsearch = v;
             }
             if let Some(v) = ov.center_on_half_page_scroll {
                 self.center_on_half_page_scroll = v;

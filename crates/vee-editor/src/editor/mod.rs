@@ -498,7 +498,7 @@ pub struct Editor {
     pub(crate) cmd_suggestions_rendered: bool,
     pub last_search: String,
     pub last_search_forward: bool,
-    /// True once a search has been confirmed (`/<CR>`, `?<CR>`, `*`, `#`, `n`, `N`) until `:nosh`/`:nosearch`.
+    /// True once a search has been confirmed (`/<CR>`, `?<CR>`, `*`, `#`, `n`, `N`) until `:nohl`/`:nohighlight`.
     pub search_active: bool,
     pub(crate) active_search_cache: Option<ActiveSearchCache>,
     pub last_find_char: Option<(char, bool, bool)>,
@@ -522,7 +522,7 @@ pub struct Editor {
 
     // Navigation & UI state (cross-buffer jump stack + buffer stack + Zen mode + viewport height)
     pub jumplist: Vec<(BufferId, usize)>,
-    /// Parallel to `jumplist`: `true` for entries pushed by search jumps, removed on `:nosh`/`:nosearch`.
+    /// Parallel to `jumplist`: `true` for entries pushed by search jumps, removed on `:nohl`/`:nohighlight`.
     pub(crate) jumplist_is_search: Vec<bool>,
     pub jump_index: usize,
     pub buffer_history: Vec<BufferId>,

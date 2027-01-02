@@ -388,7 +388,8 @@ impl Editor {
             } else {
                 highlight_ranges.extend_from_slice(slice);
             }
-        } else if self.search_active
+        } else if self.config.hlsearch
+            && self.search_active
             && !in_search_prompt
             && let Some(cache) = self
                 .active_search_cache

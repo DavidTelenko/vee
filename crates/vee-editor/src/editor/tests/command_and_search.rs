@@ -1116,7 +1116,7 @@ async fn e2e_cd_bumps_zoxide_score_when_installed() {
 }
 
 #[tokio::test]
-async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
+async fn e2e_lualine_search_count_highlights_and_nohl_pop_jumplist() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("search_count.txt");
     std::fs::write(
@@ -1125,7 +1125,13 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
     )
     .unwrap();
 
+    // Default config disables persistent search highlighting (`hlsearch = false`),
+    // and `[editor] hlsearch = true` parses cleanly.
     let mut cfg = EditorConfig::default();
+    assert!(!cfg.hlsearch, "hlsearch must default to false");
+    let cfg_enabled = EditorConfig::from_toml_str("[editor]\nhlsearch = true\n").unwrap();
+    assert!(cfg_enabled.hlsearch);
+
     cfg.enable_lsp = false;
     cfg.zen.start_enabled = false;
     cfg.hide_cmdline = false;
@@ -1173,7 +1179,8 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
         Some(&(ed.active_buffer, line5_pos))
     );
 
-    // 3. While typing `/needle` (before Enter): lualine does NOT show `<curr>/<total>` yet
+    // 3. While typing `/needle` (before Enter): lualine does NOT show `<curr>/<total>` yet,
+    //    while live incsearch highlights matches with subtle `search_match_bg` (preserving fg)
     send_keys(
         &mut ed,
         &[
@@ -1187,24 +1194,45 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
         ],
     )
     .await;
-    let (_, ll_typing) = render_all(&mut ed);
+    let (s_typing, ll_typing) = render_all(&mut ed);
     assert!(
         !ll_typing.contains("1/4"),
         "lualine should wait until Enter before showing search count: {ll_typing:?}"
     );
+    assert_eq!(s_typing.cell_at(6, 1).unwrap().style.bg, hl_bg);
+    assert_eq!(s_typing.cell_at(6, 1).unwrap().style.fg, ed.theme.normal.fg);
 
-    // 4. Pressing `<Enter>` confirms search: lualine shows `1/4` AND matches stay highlighted
+    // 4. Pressing `<Enter>` confirms search: lualine shows `1/4`, AND with default `hlsearch = false`
+    //    persistent buffer highlights are OFF (like Neovim `vim.o.hlsearch = false`)
     send_keys(&mut ed, &[enter]).await;
     assert!(ed.search_active);
-    let (s1, ll1) = render_all(&mut ed);
+    let (s1_nohl, ll1) = render_all(&mut ed);
     assert!(ll1.contains(" 1/4 "), "expected ' 1/4 ' in {ll1:?}");
-    // All 4 `needle` matches on rows 1..=4 stay highlighted with subtle bg, preserving fg
+    assert_ne!(
+        s1_nohl.cell_at(6, 1).unwrap().style.bg,
+        hl_bg,
+        "persistent search highlight must be off by default (hlsearch = false)"
+    );
+    assert_ne!(s1_nohl.cell_at(5, 2).unwrap().style.bg, hl_bg);
+
+    // 4b. `:set hlsearch` enables persistent buffer highlights (preserving syntax fg),
+    //     `:set nohls` turns them off again, and `:set hls!` toggles them back on
+    ed.execute_ex_command("set hlsearch").await;
+    assert!(ed.config.hlsearch);
+    let (s1, _) = render_all(&mut ed);
     assert_eq!(s1.cell_at(6, 1).unwrap().style.bg, hl_bg); // "alpha needle"
     assert_eq!(s1.cell_at(6, 1).unwrap().style.fg, ed.theme.normal.fg);
     assert_eq!(s1.cell_at(5, 2).unwrap().style.bg, hl_bg); // "beta needle"
     assert_eq!(s1.cell_at(6, 3).unwrap().style.bg, hl_bg); // "gamma needle"
     assert_eq!(s1.cell_at(6, 4).unwrap().style.bg, hl_bg); // "delta needle"
     assert_ne!(s1.cell_at(0, 1).unwrap().style.bg, hl_bg);
+
+    ed.execute_ex_command("set nohls").await;
+    assert!(!ed.config.hlsearch);
+    assert_ne!(render_all(&mut ed).0.cell_at(6, 1).unwrap().style.bg, hl_bg);
+    ed.execute_ex_command("set hls!").await;
+    assert!(ed.config.hlsearch);
+    assert_eq!(render_all(&mut ed).0.cell_at(6, 1).unwrap().style.bg, hl_bg);
 
     // 5. `n` advances 2/4 -> 3/4 -> 4/4 -> wraps to 1/4, and `N` goes back to 4/4 -> 3/4
     send_keys(&mut ed, &[key('n')]).await;
@@ -1224,31 +1252,31 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
     // Search jumps were recorded on the jumplist
     assert!(ed.jumplist.len() > pre_search_jumplist.len());
 
-    // 6. `:nosh` clears highlights & lualine count, keeps cursor at match 3, and pops search jumps
-    ed.execute_ex_command("nosh").await;
+    // 6. `:nohl` clears highlights & lualine count, keeps cursor at match 3, and pops search jumps
+    ed.execute_ex_command("nohl").await;
     assert!(!ed.search_active);
     assert!(ed.last_search.is_empty());
     assert_eq!(
         ed.active().cursors.primary().head,
         match3_pos,
-        ":nosh must keep cursor in place"
+        ":nohl must keep cursor in place"
     );
     assert_eq!(
         ed.jumplist, pre_search_jumplist,
-        ":nosh must remove all search-pushed entries from jumplist"
+        ":nohl must remove all search-pushed entries from jumplist"
     );
     let (s_cleared, ll_cleared) = render_all(&mut ed);
     assert!(
         !ll_cleared.contains("3/4"),
-        "lualine searchcount must be cleared after :nosh: {ll_cleared:?}"
+        "lualine searchcount must be cleared after :nohl: {ll_cleared:?}"
     );
     assert_ne!(
         s_cleared.cell_at(6, 1).unwrap().style.bg,
         hl_bg,
-        "buffer highlights must be cleared after :nosh"
+        "buffer highlights must be cleared after :nohl"
     );
 
-    // Pressing `n` after `:nosh` is a no-op because search results were cleared
+    // Pressing `n` after `:nohl` is a no-op because search results were cleared
     send_keys(&mut ed, &[key('n')]).await;
     assert_eq!(ed.active().cursors.primary().head, match3_pos);
 
@@ -1256,7 +1284,7 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
     send_keys(&mut ed, &[alt_o]).await;
     assert_eq!(ed.active().cursors.primary().head, line5_pos);
 
-    // 7. `*` word search activates count & highlights; editing updates count; `:nosearch` clears all
+    // 7. `*` word search activates count & highlights; editing updates count; `:nohighlight` clears all
     ed.execute_ex_command("2").await; // line 1: "alpha needle one"
     send_keys(&mut ed, &[key('w'), key('*')]).await; // on "needle", jumps to match 2/4
     assert!(ed.search_active);
@@ -1268,11 +1296,50 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
         ll_after_edit.contains("/3 "),
         "expected updated total '/3 ' after deleting a match: {ll_after_edit:?}"
     );
-    let cursor_before_nosearch = ed.active().cursors.primary().head;
-    ed.execute_ex_command("nosearch").await;
+    let cursor_before_nohighlight = ed.active().cursors.primary().head;
+    ed.execute_ex_command("nohighlight").await;
     assert!(!ed.search_active);
-    assert_eq!(ed.active().cursors.primary().head, cursor_before_nosearch);
+    assert_eq!(
+        ed.active().cursors.primary().head,
+        cursor_before_nohighlight
+    );
     assert!(!render_all(&mut ed).1.contains("/3 "));
+
+    // 7b. Standard Neovim aliases `:noh` and `:nohlsearch` also clear active search
+    send_keys(
+        &mut ed,
+        &[
+            key('/'),
+            key('n'),
+            key('e'),
+            key('e'),
+            key('d'),
+            key('l'),
+            key('e'),
+            enter,
+        ],
+    )
+    .await;
+    assert!(ed.search_active);
+    ed.execute_ex_command("noh").await;
+    assert!(!ed.search_active);
+    send_keys(
+        &mut ed,
+        &[
+            key('/'),
+            key('n'),
+            key('e'),
+            key('e'),
+            key('d'),
+            key('l'),
+            key('e'),
+            enter,
+        ],
+    )
+    .await;
+    assert!(ed.search_active);
+    ed.execute_ex_command("nohlsearch").await;
+    assert!(!ed.search_active);
 
     // 8. Pattern not found does not activate search count or pollute jumplist
     let jl_before_miss = ed.jumplist.clone();
@@ -1282,8 +1349,30 @@ async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
     assert_eq!(ed.jumplist, jl_before_miss);
     assert!(!render_all(&mut ed).1.contains('/'));
 
-    // 9. Ex command completion suggests both `nosh` and `nosearch`
-    send_keys(&mut ed, &[key(':'), key('n'), key('o'), key('s')]).await;
-    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "nosh"));
-    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "nosearch"));
+    // 9. Ex command completion suggests `nohl` / `nohighlight` / `nohlsearch` (not `nosh` / `nosearch`)
+    //    and `:set` suggests `hlsearch` / `hls` / `nohlsearch`
+    send_keys(&mut ed, &[key(':'), key('n'), key('o'), key('h')]).await;
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "nohl"));
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "nohighlight"));
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "nohlsearch"));
+    assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "nosh"));
+    assert!(!ed.cmd_suggestions.iter().any(|s| s.label == "nosearch"));
+
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    send_keys(
+        &mut ed,
+        &[
+            esc,
+            key(':'),
+            key('s'),
+            key('e'),
+            key('t'),
+            key(' '),
+            key('h'),
+            key('l'),
+        ],
+    )
+    .await;
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "hls"));
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "hlsearch"));
 }

@@ -391,7 +391,7 @@ impl Editor {
     }
 
     /// Records the active buffer's primary cursor position as a search-pushed jump entry
-    /// so `:nosh` / `:nosearch` can strip search jumps without disturbing prior jumps.
+    /// so `:nohl` / `:nohighlight` can strip search jumps without disturbing prior jumps.
     pub(crate) fn record_current_search_jump(&mut self) {
         let bid = self.active_buffer;
         let pos = self.active().cursors.primary().head;
