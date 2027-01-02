@@ -466,6 +466,7 @@ impl Editor {
             quickfix: None,
             linked: None,
             oil_new_lines: None,
+            oil_broken_symlink_lines: None,
         };
 
         let cmdline_cursor = opts.cmdline.as_ref().map(|_| {
@@ -506,13 +507,22 @@ impl Editor {
             } else {
                 None
             };
-            opts.oil_new_lines = if matches!(buf.kind, BufferKind::Oil(_)) && buf.dirty {
-                self.oil_views
-                    .get(&buf_id)
-                    .map(|view| view.unsaved_line_indices(&buf.text()))
+            if matches!(buf.kind, BufferKind::Oil(_))
+                && let Some(view) = self.oil_views.get(&buf_id)
+            {
+                if buf.dirty {
+                    let buf_text = buf.text();
+                    opts.oil_new_lines = Some(view.unsaved_line_indices(&buf_text));
+                    let broken = view.broken_symlink_line_indices(&buf_text);
+                    opts.oil_broken_symlink_lines = (!broken.is_empty()).then_some(broken);
+                } else {
+                    opts.oil_new_lines = None;
+                    opts.oil_broken_symlink_lines = view.broken_symlink_line_indices_clean();
+                }
             } else {
-                None
-            };
+                opts.oil_new_lines = None;
+                opts.oil_broken_symlink_lines = None;
+            }
             if opts.indent_guides.enabled
                 && matches!(buf.kind, BufferKind::File(_) | BufferKind::Scratch(_))
             {

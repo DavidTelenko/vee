@@ -24,8 +24,6 @@
 
 ## Oil
 
-- [!] feat(oil): when the symlink points to non existent file highlight it in red.
-
 ## Platform health
 
 - [ ] chore: implement proper justfile for the project instead of maintaining several `scripts/`.
@@ -33,6 +31,7 @@
 ## Editor
 
 - [ ] feat(editor): show search result amount in lualine, after I press enter on a search results the <curr>/<total> should be shown. Implement `:nosh` or `:nosearch` to clear search results and pop jump stack.
+
 
 - [ ] feat(editor): markdown code blocks should be treated properly on the system level each code block is it's own context with folds, motions, lsp, formatter. This feature should be implemented with caution and not focus only on markdown there's a lot of situations where we can write language in language, so the recursion limit should be set to reasonable amount (for now 2 levels of nesting is definitely enough). Ensure something like `=` action or `vaf` works correctly within code blocks. Ensure folding `za` works in codeblocks as well.
 - [ ] fix(editor): ensure `x` action behaves similarly to `d` in terms of coping deleted character into the buffer.

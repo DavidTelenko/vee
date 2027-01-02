@@ -2728,3 +2728,100 @@ async fn e2e_oil_and_editor_paths_use_forward_slashes_and_display_cwd_as_oil_dot
     #[cfg(not(windows))]
     assert!(path_args.iter().any(|a| a == "C:/Users/dev/file.txt"));
 }
+
+#[tokio::test]
+async fn e2e_oil_broken_symlink_highlighted_in_red_and_live_target_check() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("real.rs"), "fn ok() {}\n").unwrap();
+
+    #[cfg(unix)]
+    let symlinks_created = std::os::unix::fs::symlink("real.rs", root.join("valid_link"))
+        .and_then(|_| std::os::unix::fs::symlink("missing.rs", root.join("dead_link")))
+        .is_ok();
+    #[cfg(windows)]
+    let symlinks_created = std::os::windows::fs::symlink_file("real.rs", root.join("valid_link"))
+        .and_then(|_| std::os::windows::fs::symlink_file("missing.rs", root.join("dead_link")))
+        .is_ok();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.hide_cmdline = false;
+    let mut ed = Editor::new(root.to_path_buf(), cfg, LanguagesConfig::default(), false);
+    ed.open_oil(root, true).unwrap();
+
+    let find_line = |ed: &Editor, needle: &str| -> usize {
+        ed.active()
+            .text()
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("expected line containing {needle:?}"))
+    };
+
+    let first_non_space_cell = |surface: &Surface, row: u16, expected: char| {
+        (5..80u16)
+            .find_map(|x| {
+                let c = surface.cell_at(x, row)?;
+                (c.ch == expected).then_some(c)
+            })
+            .unwrap_or_else(|| panic!("expected {expected:?} on row {row}"))
+    };
+
+    if symlinks_created {
+        // Keep cursor on row 0 (`../`) so symlink rows aren't masked by cursor inverse video
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(0));
+        let mut surface = Surface::new(100, 20);
+        ed.render(&mut surface);
+
+        let dead_row = find_line(&ed, "dead_link") as u16;
+        let valid_row = find_line(&ed, "valid_link") as u16;
+
+        let dead_cell = first_non_space_cell(&surface, dead_row, 'd');
+        assert_eq!(
+            dead_cell.style.fg, ed.theme.diag_error.fg,
+            "broken symlink must be highlighted in red (diag_error)"
+        );
+        let valid_cell = first_non_space_cell(&surface, valid_row, 'v');
+        assert_eq!(
+            valid_cell.style.fg, ed.theme.diag_info.fg,
+            "valid symlink must keep normal symlink highlight (diag_info)"
+        );
+
+        // Pressing <CR> on a broken symlink reports a clear non-existent target message
+        let dead_pos = ed.active().rope.line_to_char(dead_row as usize)
+            + Editor::oil_line_prefix_len(&ed.active().rope, dead_row as usize);
+        ed.active_mut().cursors = CursorSet::single(Cursor::point(dead_pos));
+        send_keys(
+            &mut ed,
+            &[KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
+        )
+        .await;
+        assert!(
+            ed.status_message.contains("non-existent target"),
+            "expected broken symlink message, got: {}",
+            ed.status_message
+        );
+    }
+
+    // Also verify unsaved/live symlink typing works on every platform (even without symlink privs):
+    // typing `draft_dead -> missing.rs` highlights red immediately, while `draft_ok -> real.rs` is green.
+    let end_char = ed.active().rope.len_chars();
+    ed.apply_tx(
+        Transaction::from_changes(vec![Change::insert(
+            end_char,
+            "\ndraft_dead -> missing.rs\ndraft_ok -> real.rs",
+        )]),
+        "draft symlinks",
+        Assoc::Before,
+    );
+    ed.active_mut().cursors = CursorSet::single(Cursor::point(0));
+    let mut surface = Surface::new(100, 20);
+    ed.render(&mut surface);
+
+    let draft_dead_row = find_line(&ed, "draft_dead") as u16;
+    let draft_ok_row = find_line(&ed, "draft_ok") as u16;
+    let draft_dead_cell = first_non_space_cell(&surface, draft_dead_row, 'd');
+    assert_eq!(draft_dead_cell.style.fg, ed.theme.diag_error.fg);
+    let draft_ok_cell = first_non_space_cell(&surface, draft_ok_row, 'd');
+    assert_eq!(draft_ok_cell.style.fg, ed.theme.git_add.fg);
+}

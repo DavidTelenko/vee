@@ -428,7 +428,16 @@ impl Editor {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            self.status_message = format!("oil: '{name}' does not exist yet (save with :w first)");
+            if path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                self.status_message =
+                    format!("oil: symlink '{name}' points to non-existent target");
+            } else {
+                self.status_message =
+                    format!("oil: '{name}' does not exist yet (save with :w first)");
+            }
             return;
         }
         // Opening an archive file in Oil enters virtual archive perusal mode.

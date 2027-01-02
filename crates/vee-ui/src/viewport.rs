@@ -655,6 +655,8 @@ pub struct ViewportOptions {
     pub linked: Option<LinkedViewportData>,
     /// Optional 0-based line indices of unsaved oil entries (brand-new, copied, moved, or renamed).
     pub oil_new_lines: Option<std::collections::HashSet<usize>>,
+    /// Optional 0-based line indices of broken/dangling symlinks in an oil buffer.
+    pub oil_broken_symlink_lines: Option<std::collections::HashSet<usize>>,
 }
 
 impl Default for ViewportOptions {
@@ -691,6 +693,7 @@ impl Default for ViewportOptions {
             quickfix: None,
             linked: None,
             oil_new_lines: None,
+            oil_broken_symlink_lines: None,
         }
     }
 }
@@ -701,6 +704,7 @@ struct OilLineInfo<'a> {
     is_dir: bool,
     is_hidden: bool,
     is_symlink: bool,
+    is_broken_symlink: bool,
     is_new: bool,
     link_arrow_byte: Option<usize>,
     is_empty: bool,
@@ -715,6 +719,7 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
             is_dir: false,
             is_hidden: false,
             is_symlink: false,
+            is_broken_symlink: false,
             is_new: false,
             link_arrow_byte: None,
             is_empty: true,
@@ -738,6 +743,7 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
             is_dir: false,
             is_hidden: false,
             is_symlink: false,
+            is_broken_symlink: false,
             is_new: false,
             link_arrow_byte: None,
             is_empty: true,
@@ -763,6 +769,7 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
             is_dir,
             is_hidden,
             is_symlink: true,
+            is_broken_symlink: false,
             is_new: id_prefix_bytes == 0 && !lhs.is_empty(),
             link_arrow_byte: Some(id_prefix_bytes + rel_arrow),
             is_empty: lhs.is_empty(),
@@ -777,6 +784,7 @@ fn parse_oil_display_line(line: &str) -> OilLineInfo<'_> {
         is_dir,
         is_hidden,
         is_symlink: false,
+        is_broken_symlink: false,
         is_new: id_prefix_bytes == 0 && !is_special,
         link_arrow_byte: None,
         is_empty: false,
@@ -1192,6 +1200,12 @@ pub fn render_buffer_in_rect(
                 {
                     info.is_new = true;
                 }
+                if info.is_symlink
+                    && let Some(broken_lines) = &opts.oil_broken_symlink_lines
+                    && broken_lines.contains(&line_idx)
+                {
+                    info.is_broken_symlink = true;
+                }
                 info
             })
         } else {
@@ -1325,7 +1339,9 @@ pub fn render_buffer_in_rect(
         {
             let dev_icon = icons::icon_for_entry(info.icon_name, info.is_dir);
             let icon_style = Style {
-                fg: if info.is_new {
+                fg: if info.is_broken_symlink {
+                    theme.diag_error.fg
+                } else if info.is_new {
                     theme.git_add.fg
                 } else if info.is_dir {
                     theme.directory.fg
@@ -1780,7 +1796,13 @@ pub fn render_buffer_in_rect(
                     {
                         theme.style_for_capture(&highlights[span_idx].capture)
                     } else if let Some(info) = &oil_info {
-                        if let Some(arrow_byte) = info.link_arrow_byte
+                        if info.is_broken_symlink {
+                            if info.is_new {
+                                theme.diag_error.bold().italic()
+                            } else {
+                                theme.diag_error
+                            }
+                        } else if let Some(arrow_byte) = info.link_arrow_byte
                             && byte_offset >= line_start_byte + arrow_byte
                         {
                             theme.hidden
@@ -5198,6 +5220,59 @@ mod tests {
         let file_arrow = surface.cell_at(17, 2).unwrap();
         assert_eq!(file_arrow.ch, '-');
         assert_eq!(file_arrow.style.fg, theme.hidden.fg);
+    }
+
+    #[test]
+    fn oil_buffer_highlights_broken_symlinks_in_red() {
+        use std::path::PathBuf;
+        use vee_core::BufferId;
+
+        let mut surface = Surface::new(80, 10);
+        let theme = Theme::gruvbox();
+        let text = "../\n/001 good_link -> target.rs\n/002 broken_link -> missing.rs\n/003 .hidden_broken -> nope.txt\nnew_broken -> ghost.txt";
+        let mut buf = Buffer::new(BufferId(1), BufferKind::Oil(PathBuf::from("/tmp")), text);
+        buf.cursors.primary_mut().head = 0;
+
+        let mut opts = ViewportOptions::default();
+        opts.oil_broken_symlink_lines = Some(std::collections::HashSet::from([2, 3, 4]));
+        render_buffer(&mut surface, &buf, &theme, &opts);
+
+        // Row 1: valid symlink keeps diag_info name and hidden arrow
+        let good_name = surface.cell_at(9, 1).unwrap();
+        assert_eq!(good_name.ch, 'g');
+        assert_eq!(good_name.style.fg, theme.diag_info.fg);
+
+        // Row 2: broken symlink has red icon, red name, and red `-> target`
+        let broken_icon = surface.cell_at(6, 2).unwrap();
+        assert_eq!(broken_icon.style.fg, theme.diag_error.fg);
+        let broken_name = surface.cell_at(9, 2).unwrap();
+        assert_eq!(broken_name.ch, 'b');
+        assert_eq!(broken_name.style.fg, theme.diag_error.fg);
+        // `broken_link` is 11 chars (x=9..20), ` -> missing.rs` starts at x=20
+        let broken_arrow = surface.cell_at(21, 2).unwrap();
+        assert_eq!(broken_arrow.ch, '-');
+        assert_eq!(broken_arrow.style.fg, theme.diag_error.fg);
+        let broken_target = surface.cell_at(24, 2).unwrap();
+        assert_eq!(broken_target.ch, 'm');
+        assert_eq!(broken_target.style.fg, theme.diag_error.fg);
+
+        // Row 3: hidden broken symlink is still red (broken takes priority over hidden grey)
+        let hidden_broken = surface.cell_at(9, 3).unwrap();
+        assert_eq!(hidden_broken.ch, '.');
+        assert_eq!(hidden_broken.style.fg, theme.diag_error.fg);
+
+        // Row 4: unsaved new broken symlink shows `+` signcolumn and bold italic red text + red icon
+        let sign = surface.cell_at(0, 4).unwrap();
+        assert_eq!(sign.ch, '+');
+        assert_eq!(sign.style.fg, theme.git_add.fg);
+        let new_broken_icon = surface.cell_at(6, 4).unwrap();
+        assert_eq!(new_broken_icon.style.fg, theme.diag_error.fg);
+        assert!(new_broken_icon.style.bold);
+        let new_broken_name = surface.cell_at(9, 4).unwrap();
+        assert_eq!(new_broken_name.ch, 'n');
+        assert_eq!(new_broken_name.style.fg, theme.diag_error.fg);
+        assert!(new_broken_name.style.bold);
+        assert!(new_broken_name.style.italic);
     }
 
     #[test]

@@ -204,6 +204,7 @@
 - [x] fix: ensure that buffers of removed oil entries are removed as well, I should not be able to `alt+o` into the buffer of a dead directory or file.
 - [x] fix: prevent oil going to the top from `/` (root). When I press `h` I don't want to land on the `.` after `/` is reached, I just want to stop at `/`.
 - [x] feat(oil): enable `gx` for files in oil buffer, to open them with default `start`.
+- [x] feat(oil): highlight broken/dangling symlinks (pointing to non-existent targets) in red (`theme.diag_error`) across icon, link name, and `-> target` in Oil buffers — reusing `fs::metadata` on directory load (`OilEntry::link_is_broken`), using a zero-allocation fast path for clean Oil buffers, checking unsaved/edited symlink targets live before `:w`, and reporting a clear non-existent target message on `<CR>`.
 
 ## Plugins & UI
 

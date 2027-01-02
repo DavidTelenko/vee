@@ -30,6 +30,7 @@ pub struct OilEntry {
     pub kind: EntryKind,
     pub link_target: Option<String>,
     pub link_is_dir: bool,
+    pub link_is_broken: bool,
 }
 
 /// Filesystem operations planned by diffing an edited `oil` buffer against its original snapshot.
@@ -152,6 +153,7 @@ impl OilCache {
             kind,
             link_target,
             link_is_dir,
+            link_is_broken: false,
         };
         self.dir_entries
             .entry(parent_dir.clone())
@@ -172,19 +174,21 @@ impl OilCache {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let meta = entry.file_type()?;
-            let (kind, link_target, link_is_dir) = if meta.is_symlink() {
+            let (kind, link_target, link_is_dir, link_is_broken) = if meta.is_symlink() {
                 let entry_path = entry.path();
                 let target = fs::read_link(&entry_path)
                     .ok()
                     .map(|p| vee_core::path::display_path(&p));
-                let target_is_dir = fs::metadata(&entry_path).is_ok_and(|m| m.is_dir());
-                (EntryKind::Symlink, target, target_is_dir)
+                let target_meta = fs::metadata(&entry_path);
+                let target_is_dir = target_meta.as_ref().is_ok_and(|m| m.is_dir());
+                let target_is_broken = target_meta.is_err();
+                (EntryKind::Symlink, target, target_is_dir, target_is_broken)
             } else if meta.is_dir() {
-                (EntryKind::Dir, None, false)
+                (EntryKind::Dir, None, false, false)
             } else {
-                (EntryKind::File, None, false)
+                (EntryKind::File, None, false, false)
             };
-            raw.push((name, kind, link_target, link_is_dir));
+            raw.push((name, kind, link_target, link_is_dir, link_is_broken));
         }
 
         // Directories (including symlinks to directories) first, then files, alphabetically (matching oil.nvim)
@@ -200,7 +204,7 @@ impl OilCache {
         let mut new_dir_map = HashMap::with_capacity(raw.len());
         let mut visible_entries = Vec::with_capacity(raw.len());
 
-        for (name, kind, link_target, link_is_dir) in raw {
+        for (name, kind, link_target, link_is_dir, link_is_broken) in raw {
             let id = if let Some(prev) = prev_dir_map.remove(&name) {
                 prev.id
             } else {
@@ -214,6 +218,7 @@ impl OilCache {
                 kind,
                 link_target,
                 link_is_dir,
+                link_is_broken,
             };
             self.entries_by_id.insert(id, entry.clone());
             self.parent_dir_by_id.insert(id, dir.clone());
@@ -412,6 +417,63 @@ impl OilView {
         }
 
         unsaved
+    }
+
+    /// Fast path for clean (unmodified) oil buffers: returns 0-based line indices of
+    /// broken/dangling symlinks without scanning buffer text or touching the filesystem.
+    /// Returns `None` when no entries are broken symlinks (zero allocations).
+    pub fn broken_symlink_line_indices_clean(&self) -> Option<HashSet<usize>> {
+        let offset = usize::from(self.dir.parent().is_some());
+        let mut broken: Option<HashSet<usize>> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.kind == EntryKind::Symlink && e.link_is_broken {
+                broken.get_or_insert_with(HashSet::new).insert(idx + offset);
+            }
+        }
+        broken
+    }
+
+    /// Returns the 0-based line indices of all symlinks in `buffer_text` that point to a
+    /// non-existent target (both existing broken symlinks from the directory snapshot and
+    /// newly typed or retargeted symlinks whose resolved target does not exist on disk).
+    pub fn broken_symlink_line_indices(&self, buffer_text: &str) -> HashSet<usize> {
+        let orig_by_id: HashMap<u32, &OilEntry> = self.entries.iter().map(|e| (e.id, e)).collect();
+        let mut broken = HashSet::new();
+
+        for (line_idx, raw_line) in buffer_text.lines().enumerate() {
+            let (id, name, _is_dir_syntax, link_target) = parse_oil_line(raw_line);
+            let Some(target) = link_target else {
+                continue;
+            };
+            if name.trim_end_matches('/').is_empty() {
+                continue;
+            }
+            if let Some(entry_id) = id
+                && let Some(orig) = orig_by_id.get(&entry_id)
+                && orig.kind == EntryKind::Symlink
+            {
+                let orig_target = orig.link_target.as_deref().map(|t| t.trim_end_matches('/'));
+                let cur_target = target.trim_end_matches('/');
+                if orig_target == Some(cur_target) {
+                    if orig.link_is_broken {
+                        broken.insert(line_idx);
+                    }
+                    continue;
+                }
+            }
+
+            let target_path = Path::new(target);
+            let resolved = if target_path.is_absolute() {
+                target_path.to_path_buf()
+            } else {
+                vee_core::path::join_path(&self.dir, target_path)
+            };
+            if fs::metadata(&resolved).is_err() {
+                broken.insert(line_idx);
+            }
+        }
+
+        broken
     }
 }
 
@@ -937,5 +999,88 @@ brand_new_link -> target.rs
             "cross-dir pasted /999 moved.rs must be unsaved"
         );
         assert!(unsaved.contains(&6), "brand-new fresh.rs must be unsaved");
+    }
+
+    #[test]
+    fn broken_symlink_detection_and_edited_targets() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("target.rs"), "fn main() {}\n").unwrap();
+
+        #[cfg(unix)]
+        let link_ok = std::os::unix::fs::symlink("target.rs", root.join("good_link"))
+            .and_then(|_| std::os::unix::fs::symlink("missing.txt", root.join("broken_link")));
+        #[cfg(windows)]
+        let link_ok = std::os::windows::fs::symlink_file("target.rs", root.join("good_link"))
+            .and_then(|_| {
+                std::os::windows::fs::symlink_file("missing.txt", root.join("broken_link"))
+            });
+
+        if let Err(e) = link_ok {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                // Unprivileged Windows without Developer Mode: still test edited buffer detection
+                let view = OilView::open(root, false).unwrap();
+                assert!(view.broken_symlink_line_indices_clean().is_none());
+                let edited = "../\nnew_good -> target.rs\nnew_broken -> nope.txt\n";
+                let broken = view.broken_symlink_line_indices(edited);
+                assert!(!broken.contains(&1));
+                assert!(broken.contains(&2));
+                return;
+            }
+            panic!("failed to create test symlinks: {e}");
+        }
+
+        let view = OilView::open(root, false).unwrap();
+        let broken_entry = view
+            .entries
+            .iter()
+            .find(|e| e.name == "broken_link")
+            .expect("broken_link entry");
+        let good_entry = view
+            .entries
+            .iter()
+            .find(|e| e.name == "good_link")
+            .expect("good_link entry");
+        assert!(broken_entry.link_is_broken);
+        assert!(!good_entry.link_is_broken);
+
+        let text = view.render_buffer_text();
+        let lines: Vec<&str> = text.lines().collect();
+        let broken_line = lines
+            .iter()
+            .position(|l| l.contains("broken_link"))
+            .unwrap();
+        let good_line = lines.iter().position(|l| l.contains("good_link")).unwrap();
+
+        let clean_broken = view
+            .broken_symlink_line_indices_clean()
+            .expect("should detect broken symlink");
+        assert_eq!(clean_broken, HashSet::from([broken_line]));
+
+        let dirty_broken = view.broken_symlink_line_indices(&text);
+        assert_eq!(dirty_broken, HashSet::from([broken_line]));
+        assert!(!dirty_broken.contains(&good_line));
+
+        // Retargeting broken_link -> target.rs clears it; retargeting good_link -> nope.rs marks it;
+        // brand-new broken symlink is also detected before saving.
+        let edited = format!(
+            "{}\nnew_broken -> nonexistent.rs\nnew_valid -> target.rs",
+            text.replace("broken_link -> missing.txt", "broken_link -> target.rs")
+                .replace("good_link -> target.rs", "good_link -> nope.rs")
+        );
+        let edited_lines: Vec<&str> = edited.lines().collect();
+        let edited_broken = view.broken_symlink_line_indices(&edited);
+        let new_broken_idx = edited_lines
+            .iter()
+            .position(|l| l.starts_with("new_broken"))
+            .unwrap();
+        let new_valid_idx = edited_lines
+            .iter()
+            .position(|l| l.starts_with("new_valid"))
+            .unwrap();
+        assert!(!edited_broken.contains(&broken_line));
+        assert!(edited_broken.contains(&good_line));
+        assert!(edited_broken.contains(&new_broken_idx));
+        assert!(!edited_broken.contains(&new_valid_idx));
     }
 }
