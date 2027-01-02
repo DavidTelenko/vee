@@ -266,6 +266,190 @@ async fn subdirectory_staging_and_detached_head_status_and_error_output() {
     );
 }
 
+#[tokio::test]
+async fn amend_no_edit_ce_and_reset_author_cre_run_async_and_refresh_status() {
+    let dir = init_test_repo();
+    let root = dir.path();
+    let file = root.join("hello.txt");
+    std::fs::write(&file, "v1\n").unwrap();
+    vee_git::run_git(root, &["add", "hello.txt"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "initial commit"]).unwrap();
+    let orig_head = vee_git::run_git(root, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Modify file, open Fugitive, stage with `s`, and amend without editing via `ce`
+    std::fs::write(&file, "v2\n").unwrap();
+    let mut ed = new_test_editor(root.to_path_buf());
+    ed.open_path(&file).await.unwrap();
+    ed.execute_ex_command("git").await;
+    assert!(matches!(ed.active().kind, BufferKind::GitStatus(_)));
+
+    send_keys(&mut ed, &[key('s'), key('c'), key('e')]).await;
+    assert!(
+        ed.has_active_git_jobs(),
+        "`ce` should run asynchronously via spawn_git_command"
+    );
+    ed.wait_for_git_jobs().await;
+
+    let out_win = ed.windows.find_window(|w| {
+        ed.buffers
+            .get(&w.buffer)
+            .is_some_and(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+    });
+    assert!(
+        out_win.is_none(),
+        "successful `ce` should auto-close GitOutput split"
+    );
+    assert!(
+        !ed.active().text().contains("Staged ("),
+        "GitStatus should refresh and clear Staged section after `ce`, got:\n{}",
+        ed.active().text()
+    );
+
+    let new_head = vee_git::run_git(root, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(new_head, orig_head, "HEAD hash must change after `ce`");
+    let msg = vee_git::run_git(root, &["log", "-1", "--pretty=%s"]).unwrap();
+    assert_eq!(msg.trim(), "initial commit");
+    let committed = vee_git::run_git(root, &["show", "HEAD:hello.txt"]).unwrap();
+    assert_eq!(committed, "v2\n");
+
+    // Also verify `cRe` (amend --no-edit --reset-author) runs asynchronously and updates author
+    vee_git::run_git(root, &["config", "user.name", "New Author"]).unwrap();
+    std::fs::write(&file, "v3\n").unwrap();
+    send_keys(&mut ed, &[key('R'), key('s'), key('c'), key('R'), key('e')]).await;
+    assert!(ed.has_active_git_jobs());
+    ed.wait_for_git_jobs().await;
+
+    let author = vee_git::run_git(root, &["log", "-1", "--pretty=%an"]).unwrap();
+    assert_eq!(author.trim(), "New Author");
+    let committed = vee_git::run_git(root, &["show", "HEAD:hello.txt"]).unwrap();
+    assert_eq!(committed, "v3\n");
+}
+
+#[tokio::test]
+async fn amend_no_edit_ce_keeps_git_output_open_on_pre_commit_hook_failure() {
+    let dir = init_test_repo();
+    let root = dir.path();
+    let file = root.join("hello.txt");
+    std::fs::write(&file, "v1\n").unwrap();
+    vee_git::run_git(root, &["add", "hello.txt"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "initial commit"]).unwrap();
+    let orig_head = vee_git::run_git(root, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Install a failing pre-commit hook (mimicking missing formatter on PATH)
+    let hooks_dir = root.join(".githooks");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("pre-commit");
+    std::fs::write(
+        &hook_path,
+        "#!/bin/sh\necho 'format.sh: error: missing tool on PATH' >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook_path, perms).unwrap();
+    }
+    vee_git::run_git(root, &["config", "core.hooksPath", ".githooks"]).unwrap();
+
+    std::fs::write(&file, "v2\n").unwrap();
+    let mut ed = new_test_editor(root.to_path_buf());
+    assert!(
+        ed.config.hide_cmdline,
+        "default config hides cmdline, so hook failures must surface via GitOutput split"
+    );
+    ed.open_path(&file).await.unwrap();
+    ed.execute_ex_command("git").await;
+
+    send_keys(&mut ed, &[key('s'), key('c'), key('e')]).await;
+    assert!(ed.has_active_git_jobs());
+    ed.wait_for_git_jobs().await;
+
+    let err_win = ed.windows.find_window(|w| {
+        ed.buffers
+            .get(&w.buffer)
+            .is_some_and(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+    });
+    let err_win = err_win.expect("failed `ce` must keep GitOutput split open");
+    let out_buf_id = ed.windows.windows.get(&err_win).unwrap().buffer;
+    let out_text = ed.buffers.get(&out_buf_id).unwrap().text();
+    assert!(
+        out_text.contains("format.sh: error: missing tool on PATH"),
+        "expected hook stderr in GitOutput split, got:\n{out_text}"
+    );
+
+    let head_after = vee_git::run_git(root, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        head_after, orig_head,
+        "failed hook must leave HEAD untouched"
+    );
+}
+
+#[tokio::test]
+async fn interactive_amend_ca_edits_message_and_commits_on_x() {
+    let dir = init_test_repo();
+    let root = dir.path();
+    let file = root.join("hello.txt");
+    std::fs::write(&file, "v1\n").unwrap();
+    vee_git::run_git(root, &["add", "hello.txt"]).unwrap();
+    vee_git::run_git(root, &["commit", "-m", "original subject"]).unwrap();
+
+    std::fs::write(&file, "v2\n").unwrap();
+    let mut ed = new_test_editor(root.to_path_buf());
+    ed.open_path(&file).await.unwrap();
+    ed.execute_ex_command("git").await;
+
+    send_keys(&mut ed, &[key('s'), key('c'), key('a')]).await;
+    assert!(ed.wait_for_git_editor_request().await);
+    let commit_buf_id = ed.active_buffer;
+    assert!(
+        matches!(&ed.active().kind, BufferKind::File(p) if p.file_name().and_then(|n| n.to_str()) == Some("COMMIT_EDITMSG"))
+    );
+    assert!(ed.active().text().starts_with("original subject"));
+
+    // Replace first line with new subject and save/close with `:x`
+    send_keys(&mut ed, &[key('c'), key('c')]).await;
+    for ch in "amended subject via ca".chars() {
+        send_keys(&mut ed, &[key(ch)]).await;
+    }
+    send_keys(&mut ed, &[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    ed.execute_ex_command("x").await;
+    assert!(!ed.should_quit);
+
+    ed.wait_for_git_jobs().await;
+    assert!(
+        !ed.buffers.contains_key(&commit_buf_id),
+        "COMMIT_EDITMSG buffer should be deleted after successful amend"
+    );
+    let out_win = ed.windows.find_window(|w| {
+        ed.buffers
+            .get(&w.buffer)
+            .is_some_and(|b| matches!(b.kind, BufferKind::GitOutput { .. }))
+    });
+    assert!(
+        out_win.is_none(),
+        "successful `ca` should auto-close GitOutput split"
+    );
+
+    let log = vee_git::run_git(root, &["log", "-1", "--pretty=%s"]).unwrap();
+    assert_eq!(log.trim(), "amended subject via ca");
+    let committed = vee_git::run_git(root, &["show", "HEAD:hello.txt"]).unwrap();
+    assert_eq!(committed, "v2\n");
+}
+
 fn init_repo_with_nested() -> tempfile::TempDir {
     let dir = init_test_repo();
     let root = dir.path();

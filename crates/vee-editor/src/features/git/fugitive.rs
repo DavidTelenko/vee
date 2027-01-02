@@ -10,9 +10,9 @@ use vee_git::{
     ResolvedFugitiveObject, STANDARD_GIT_SUBCOMMANDS, StatusLineInfo, StatusSection,
     append_to_exclude, apply_patch, build_browse_url, build_new_file_patch,
     combine_file_hunk_patches, extract_blame_hash, extract_diff_hunk_at_line,
-    extract_diff_patch_for_range, git_blame_at, git_checkout, git_commit_amend_no_edit,
-    git_commit_fixup, git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged,
-    git_dir, git_exclude_path, git_grep, git_log_args, git_move_force, git_read, git_rebase_abort,
+    extract_diff_patch_for_range, git_blame_at, git_checkout, git_commit_fixup,
+    git_commit_squash_no_edit, git_delete_opts, git_diff, git_diff_staged, git_dir,
+    git_exclude_path, git_grep, git_log_args, git_move_force, git_read, git_rebase_abort,
     git_rebase_autosquash, git_rebase_continue, git_rebase_drop_commit, git_rebase_skip,
     git_revert, git_show, git_stash_apply, git_stash_pop, git_stash_push, git_stash_show,
     git_unstage_all, git_write, highlight_fugitive_status_with_syntax, highlight_git_blame,
@@ -425,12 +425,19 @@ impl Editor {
         if let Some(ref target) = opts.reword_target {
             args.push(format!("--reedit-message={target}"));
         }
-        let title = if opts.amend {
+        let title = if opts.amend && opts.no_edit {
+            "git commit --amend --no-edit".to_string()
+        } else if opts.amend {
             "git commit --amend".to_string()
+        } else if opts.fixup.is_some() {
+            "git commit --fixup".to_string()
+        } else if opts.squash.is_some() {
+            "git commit --squash".to_string()
         } else {
             "git commit".to_string()
         };
-        self.spawn_git_command(repo_root, args, title, Some(true), true);
+        let use_editor_shim = !opts.no_edit && opts.fixup.is_none();
+        self.spawn_git_command(repo_root, args, title, Some(true), use_editor_shim);
     }
 
     pub(crate) fn open_git_diff_buffer(
@@ -1868,14 +1875,14 @@ impl Editor {
             }
             F::CommitAmendNoEdit => {
                 if let Ok(root) = self.resolve_git_root() {
-                    match git_commit_amend_no_edit(&root, false) {
-                        Ok(out) => {
-                            self.status_message =
-                                out.lines().next().unwrap_or("Amended (no edit)").into();
-                            self.refresh_fugitive_status_buffer(id);
-                        }
-                        Err(e) => self.status_message = format!("Amend failed: {e}"),
-                    }
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            amend: true,
+                            no_edit: true,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
             F::CommitReword => {
@@ -1905,14 +1912,13 @@ impl Editor {
             }
             F::CommitFixup => {
                 if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                    match git_commit_fixup(&root, &hash) {
-                        Ok(out) => {
-                            self.status_message =
-                                out.lines().next().unwrap_or("Created fixup commit").into();
-                            self.refresh_fugitive_status_buffer(id);
-                        }
-                        Err(e) => self.status_message = format!("Fixup failed: {e}"),
-                    }
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            fixup: Some(hash),
+                            ..Default::default()
+                        },
+                    );
                 } else {
                     self.status_message = "No commit under cursor for cf".into();
                 }
@@ -1939,14 +1945,14 @@ impl Editor {
             }
             F::CommitSquash => {
                 if let (Ok(root), Some(hash)) = (self.resolve_git_root(), commit_under_cursor) {
-                    match git_commit_squash_no_edit(&root, &hash) {
-                        Ok(out) => {
-                            self.status_message =
-                                out.lines().next().unwrap_or("Created squash commit").into();
-                            self.refresh_fugitive_status_buffer(id);
-                        }
-                        Err(e) => self.status_message = format!("Squash failed: {e}"),
-                    }
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            squash: Some(hash),
+                            no_edit: true,
+                            ..Default::default()
+                        },
+                    );
                 } else {
                     self.status_message = "No commit under cursor for cs".into();
                 }
@@ -2020,17 +2026,15 @@ impl Editor {
             }
             F::CommitResetAuthorNoEdit => {
                 if let Ok(root) = self.resolve_git_root() {
-                    match git_commit_amend_no_edit(&root, true) {
-                        Ok(out) => {
-                            self.status_message = out
-                                .lines()
-                                .next()
-                                .unwrap_or("Amended (reset author)")
-                                .into();
-                            self.refresh_fugitive_status_buffer(id);
-                        }
-                        Err(e) => self.status_message = format!("Amend failed: {e}"),
-                    }
+                    self.open_git_commit_buffer_with_opts(
+                        root,
+                        CommitOptions {
+                            amend: true,
+                            reset_author: true,
+                            no_edit: true,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
             F::CommitResetAuthorReword => {
