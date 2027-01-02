@@ -62,7 +62,7 @@ border = "rounded"
 # save_path = "~/.local/share/vee/grapple"
 
 # Section components: "mode", "diagnostics", "filename", "branch", "lsp_status",
-# "count", "diff", "location", "filetype", "progress", "multicursor"
+# "searchcount", "count", "diff", "location", "filetype", "progress", "multicursor"
 [lualine]
 enabled = true
 icons_enabled = true
@@ -83,7 +83,7 @@ diff_removed_symbol = " "
 section_a = ["mode"]
 section_b = ["diagnostics"]
 section_c = ["filename"]
-section_x = ["lsp_status", "count"]
+section_x = ["lsp_status", "searchcount", "count"]
 section_y = ["diff"]
 section_z = ["location"]
 

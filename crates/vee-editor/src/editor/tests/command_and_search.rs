@@ -1114,3 +1114,174 @@ async fn e2e_cd_bumps_zoxide_score_when_installed() {
     std::thread::sleep(std::time::Duration::from_millis(80));
     assert_eq!(wait_for_lines(3).len(), 3);
 }
+
+#[tokio::test]
+async fn e2e_lualine_search_count_highlights_and_nosearch_pop_jumplist() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("search_count.txt");
+    std::fs::write(
+        &file,
+        "header line\nalpha needle one\nbeta needle two\ngamma needle three\ndelta needle four\nfooter line\n",
+    )
+    .unwrap();
+
+    let mut cfg = EditorConfig::default();
+    cfg.enable_lsp = false;
+    cfg.zen.start_enabled = false;
+    cfg.hide_cmdline = false;
+    cfg.show_line_numbers = false;
+    cfg.show_signcolumn = false;
+    cfg.listchars.enabled = false;
+    let mut ed = Editor::new(
+        dir.path().to_path_buf(),
+        cfg,
+        LanguagesConfig::default(),
+        false,
+    );
+    ed.open_path(&file).await.unwrap();
+
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let alt_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT);
+    let hl_bg = ed.theme.statusline_mode_visual.bg;
+
+    let render_all = |ed: &mut Editor| -> (Surface, String) {
+        let mut s = Surface::new(80, 10);
+        ed.render(&mut s);
+        // hide_cmdline = false => lualine sits on row h - 2
+        let y = s.height - 2;
+        let lualine: String = (0..s.width)
+            .map(|x| s.cell_at(x, y).map_or(' ', |c| c.ch))
+            .collect();
+        (s, lualine)
+    };
+
+    // 1. Before searching: no `<curr>/<total>` in lualine and no buffer match highlights
+    let (s0, ll0) = render_all(&mut ed);
+    assert!(!ll0.contains('/'), "unexpected searchcount in {ll0:?}");
+    assert_ne!(s0.cell_at(6, 1).unwrap().style.bg, hl_bg);
+
+    // 2. Establish a real pre-search jump: start on line 0, jump to line 6 (`:6`),
+    //    then back to line 1 (`:1`). `jumplist` holds [(scratch, 0), (file, 0), (file, line5)].
+    ed.execute_ex_command("6").await;
+    let line5_pos = ed.active().cursors.primary().head;
+    ed.execute_ex_command("1").await;
+    assert_eq!(ed.active().cursors.primary().head, 0);
+    let pre_search_jumplist = ed.jumplist.clone();
+    assert_eq!(
+        pre_search_jumplist.last(),
+        Some(&(ed.active_buffer, line5_pos))
+    );
+
+    // 3. While typing `/needle` (before Enter): lualine does NOT show `<curr>/<total>` yet
+    send_keys(
+        &mut ed,
+        &[
+            key('/'),
+            key('n'),
+            key('e'),
+            key('e'),
+            key('d'),
+            key('l'),
+            key('e'),
+        ],
+    )
+    .await;
+    let (_, ll_typing) = render_all(&mut ed);
+    assert!(
+        !ll_typing.contains("1/4"),
+        "lualine should wait until Enter before showing search count: {ll_typing:?}"
+    );
+
+    // 4. Pressing `<Enter>` confirms search: lualine shows `1/4` AND matches stay highlighted
+    send_keys(&mut ed, &[enter]).await;
+    assert!(ed.search_active);
+    let (s1, ll1) = render_all(&mut ed);
+    assert!(ll1.contains(" 1/4 "), "expected ' 1/4 ' in {ll1:?}");
+    // All 4 `needle` matches on rows 1..=4 stay highlighted in the buffer
+    assert_eq!(s1.cell_at(6, 1).unwrap().style.bg, hl_bg); // "alpha needle"
+    assert_eq!(s1.cell_at(5, 2).unwrap().style.bg, hl_bg); // "beta needle"
+    assert_eq!(s1.cell_at(6, 3).unwrap().style.bg, hl_bg); // "gamma needle"
+    assert_eq!(s1.cell_at(6, 4).unwrap().style.bg, hl_bg); // "delta needle"
+    assert_ne!(s1.cell_at(0, 1).unwrap().style.bg, hl_bg);
+
+    // 5. `n` advances 2/4 -> 3/4 -> 4/4 -> wraps to 1/4, and `N` goes back to 4/4 -> 3/4
+    send_keys(&mut ed, &[key('n')]).await;
+    assert!(render_all(&mut ed).1.contains(" 2/4 "));
+    send_keys(&mut ed, &[key('n')]).await;
+    assert!(render_all(&mut ed).1.contains(" 3/4 "));
+    let match3_pos = ed.active().cursors.primary().head;
+    send_keys(&mut ed, &[key('n')]).await;
+    assert!(render_all(&mut ed).1.contains(" 4/4 "));
+    send_keys(&mut ed, &[key('n')]).await;
+    assert!(render_all(&mut ed).1.contains(" 1/4 "));
+    send_keys(&mut ed, &[key('N')]).await;
+    assert!(render_all(&mut ed).1.contains(" 4/4 "));
+    send_keys(&mut ed, &[key('N')]).await;
+    assert!(render_all(&mut ed).1.contains(" 3/4 "));
+    assert_eq!(ed.active().cursors.primary().head, match3_pos);
+    // Search jumps were recorded on the jumplist
+    assert!(ed.jumplist.len() > pre_search_jumplist.len());
+
+    // 6. `:nosh` clears highlights & lualine count, keeps cursor at match 3, and pops search jumps
+    ed.execute_ex_command("nosh").await;
+    assert!(!ed.search_active);
+    assert!(ed.last_search.is_empty());
+    assert_eq!(
+        ed.active().cursors.primary().head,
+        match3_pos,
+        ":nosh must keep cursor in place"
+    );
+    assert_eq!(
+        ed.jumplist, pre_search_jumplist,
+        ":nosh must remove all search-pushed entries from jumplist"
+    );
+    let (s_cleared, ll_cleared) = render_all(&mut ed);
+    assert!(
+        !ll_cleared.contains("3/4"),
+        "lualine searchcount must be cleared after :nosh: {ll_cleared:?}"
+    );
+    assert_ne!(
+        s_cleared.cell_at(6, 1).unwrap().style.bg,
+        hl_bg,
+        "buffer highlights must be cleared after :nosh"
+    );
+
+    // Pressing `n` after `:nosh` is a no-op because search results were cleared
+    send_keys(&mut ed, &[key('n')]).await;
+    assert_eq!(ed.active().cursors.primary().head, match3_pos);
+
+    // Pressing `Alt+o` jumps straight back to pre-search jump (line 5), skipping all popped search jumps
+    send_keys(&mut ed, &[alt_o]).await;
+    assert_eq!(ed.active().cursors.primary().head, line5_pos);
+
+    // 7. `*` word search activates count & highlights; editing updates count; `:nosearch` clears all
+    ed.execute_ex_command("2").await; // line 1: "alpha needle one"
+    send_keys(&mut ed, &[key('w'), key('*')]).await; // on "needle", jumps to match 2/4
+    assert!(ed.search_active);
+    assert!(render_all(&mut ed).1.contains(" 2/4 "));
+    // Delete line 2 (`dd`) -> removes one `needle`, count immediately updates to 3 total
+    send_keys(&mut ed, &[key('d'), key('d')]).await;
+    let (_, ll_after_edit) = render_all(&mut ed);
+    assert!(
+        ll_after_edit.contains("/3 "),
+        "expected updated total '/3 ' after deleting a match: {ll_after_edit:?}"
+    );
+    let cursor_before_nosearch = ed.active().cursors.primary().head;
+    ed.execute_ex_command("nosearch").await;
+    assert!(!ed.search_active);
+    assert_eq!(ed.active().cursors.primary().head, cursor_before_nosearch);
+    assert!(!render_all(&mut ed).1.contains("/3 "));
+
+    // 8. Pattern not found does not activate search count or pollute jumplist
+    let jl_before_miss = ed.jumplist.clone();
+    send_keys(&mut ed, &[key('/'), key('z'), key('z'), key('z'), enter]).await;
+    assert!(!ed.search_active);
+    assert!(ed.status_message.contains("Pattern not found"));
+    assert_eq!(ed.jumplist, jl_before_miss);
+    assert!(!render_all(&mut ed).1.contains('/'));
+
+    // 9. Ex command completion suggests both `nosh` and `nosearch`
+    send_keys(&mut ed, &[key(':'), key('n'), key('o'), key('s')]).await;
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "nosh"));
+    assert!(ed.cmd_suggestions.iter().any(|s| s.label == "nosearch"));
+}

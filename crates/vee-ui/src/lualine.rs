@@ -61,7 +61,11 @@ impl Default for LualineOptions {
             section_a: vec!["mode".to_string()],
             section_b: vec!["diagnostics".to_string()],
             section_c: vec!["filename".to_string()],
-            section_x: vec!["lsp_status".to_string(), "count".to_string()],
+            section_x: vec![
+                "lsp_status".to_string(),
+                "searchcount".to_string(),
+                "count".to_string(),
+            ],
             section_y: vec!["diff".to_string()],
             section_z: vec!["location".to_string()],
         }
@@ -138,6 +142,24 @@ fn gruvbox_mode_styles(mode: &str) -> ModeSectionStyles {
             b,
             c: style(light3, black),
         },
+    }
+}
+
+fn accent_fg(base: Style, theme: &Theme) -> Color {
+    let is_dark_bg = matches!(
+        base.bg,
+        Color::Reset
+            | Color::Black
+            | Color::Rgb {
+                r: 0..=64,
+                g: 0..=64,
+                b: 0..=64
+            }
+    );
+    if is_dark_bg {
+        theme.line_nr_active.fg
+    } else {
+        base.fg
     }
 }
 
@@ -536,29 +558,31 @@ fn build_component(
                 style: base,
             }]
         }
+        "searchcount" => {
+            let Some((curr, total)) = opts.search_count.filter(|&(_, t)| t > 0) else {
+                return Vec::new();
+            };
+            vec![Span {
+                text: format!(" {curr}/{total} "),
+                style: Style {
+                    fg: accent_fg(base, theme),
+                    bg: base.bg,
+                    bold: true,
+                    italic: false,
+                    underline: false,
+                    reverse: false,
+                    undercurl_color: None,
+                },
+            }]
+        }
         "count" => {
             let Some(n) = opts.active_count else {
                 return Vec::new();
             };
-            let is_dark_bg = matches!(
-                base.bg,
-                Color::Reset
-                    | Color::Black
-                    | Color::Rgb {
-                        r: 0..=64,
-                        g: 0..=64,
-                        b: 0..=64
-                    }
-            );
-            let fg = if is_dark_bg {
-                theme.line_nr_active.fg
-            } else {
-                base.fg
-            };
             vec![Span {
                 text: format!(" {n}× "),
                 style: Style {
-                    fg,
+                    fg: accent_fg(base, theme),
                     bg: base.bg,
                     bold: true,
                     italic: false,
@@ -1090,6 +1114,49 @@ mod tests {
             "expected ' 12× ' count badge in {row_some:?}"
         );
         let idx = row_some.find("12×").unwrap() as u16;
+        let cell = s_some.cell_at(idx, 1).unwrap();
+        assert!(cell.style.bold);
+        assert_eq!(cell.style.fg, theme.line_nr_active.fg);
+    }
+
+    #[test]
+    fn lualine_renders_searchcount_indicator_only_when_active() {
+        let buf = Buffer::new(BufferId(6), BufferKind::File("main.rs".into()), "hello\n");
+        let theme = Theme::gruvbox();
+        let mut opts = ViewportOptions::default();
+        opts.nerd_font = false;
+        opts.relative_path = Some("main.rs".into());
+
+        let render_row = |opts: &ViewportOptions| -> (Surface, String) {
+            let mut s = Surface::new(80, 3);
+            render_lualine(&mut s, &buf, &theme, opts, 0, 0, 1);
+            let row: String = (0..80)
+                .filter_map(|x| s.cell_at(x, 1).map(|c| c.ch))
+                .collect();
+            (s, row)
+        };
+
+        // Hidden when search_count is None or total == 0
+        let (_, row_none) = render_row(&opts);
+        assert!(
+            !row_none.contains('/'),
+            "unexpected searchcount in {row_none:?}"
+        );
+        opts.search_count = Some((0, 0));
+        let (_, row_zero) = render_row(&opts);
+        assert!(
+            !row_zero.contains('/'),
+            "unexpected 0/0 searchcount in {row_zero:?}"
+        );
+
+        // Visible and highlighted in bold accent color when active
+        opts.search_count = Some((2, 5));
+        let (s_some, row_some) = render_row(&opts);
+        assert!(
+            row_some.contains(" 2/5 "),
+            "expected ' 2/5 ' searchcount badge in {row_some:?}"
+        );
+        let idx = row_some.find("2/5").unwrap() as u16;
         let cell = s_some.cell_at(idx, 1).unwrap();
         assert!(cell.style.bold);
         assert_eq!(cell.style.fg, theme.line_nr_active.fg);

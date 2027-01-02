@@ -239,6 +239,16 @@ impl Editor {
                 .or_insert((start_line, end_line, start_byte, end_byte));
         }
 
+        let active_vis_chars =
+            visible_ranges
+                .get(&self.active_buffer)
+                .and_then(|&(_, _, sb, eb)| {
+                    let buf = self.buffers.get(&self.active_buffer)?;
+                    let sc = buf.rope.byte_to_char(sb.min(buf.rope.len_bytes()));
+                    let ec = buf.rope.byte_to_char(eb.min(buf.rope.len_bytes()));
+                    Some((sc, ec))
+                });
+
         // Lazily highlight the union visible viewport byte range per buffer when version/range changed.
         for (buf_id, (start_line, end_line, start_byte, end_byte)) in visible_ranges {
             let Some(buf) = self.buffers.get_mut(&buf_id) else {
@@ -363,8 +373,27 @@ impl Editor {
             }
         }
 
+        let search_count = self.active_search_count();
+        let in_search_prompt = matches!(
+            self.mode,
+            Mode::Command(
+                CmdKind::SearchForward | CmdKind::SearchBackward | CmdKind::MulticursorMatch { .. }
+            )
+        );
         if !self.incsearch_matches.is_empty() {
-            highlight_ranges.extend(self.incsearch_matches.iter().copied());
+            highlight_ranges.extend_from_slice(slice_visible_ranges(
+                &self.incsearch_matches,
+                active_vis_chars,
+            ));
+        } else if self.search_active
+            && !in_search_prompt
+            && let Some(cache) = self
+                .active_search_cache
+                .as_ref()
+                .filter(|c| c.buffer_id == self.active_buffer)
+        {
+            highlight_ranges
+                .extend_from_slice(slice_visible_ranges(&cache.matches, active_vis_chars));
         }
 
         if let Pending::SurroundChangeRepl { spans, .. } = &self.pending {
@@ -459,6 +488,7 @@ impl Editor {
                 Vec::new()
             },
             active_count: self.active_count(),
+            search_count,
             relative_path,
             lsp_clients,
             hide_cmdline: self.config.hide_cmdline,
@@ -744,6 +774,22 @@ impl Editor {
 /// Computes the byte range `(start_byte, end_byte)` visible in a window displaying `buf`
 /// with text area `text_w x text_h` (wrapped or unwrapped).
 ///
+/// Slices a sorted non-overlapping list of `[start, end)` char ranges to those intersecting
+/// `vis` (`[vis_start, vis_end)`) in O(log N), preventing O(matches * cells) viewport scans.
+fn slice_visible_ranges(
+    ranges: &[(usize, usize)],
+    vis: Option<(usize, usize)>,
+) -> &[(usize, usize)] {
+    match vis {
+        Some((vc_s, vc_e)) => {
+            let lo = ranges.partition_point(|&(_, e)| e <= vc_s);
+            let hi = ranges.partition_point(|&(s, _)| s < vc_e);
+            &ranges[lo.min(hi)..hi]
+        }
+        None => ranges,
+    }
+}
+
 /// For giant lines (`> motion::VIRTUAL_WRAP_LINE_THRESHOLD`), slices strictly to the visible
 /// virtual wrapped rows or visible horizontal columns (+ 512B context pad) so Tree-sitter
 /// highlights only the visible screen window instead of megabytes of a single line.

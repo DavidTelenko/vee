@@ -1169,6 +1169,9 @@ impl Editor {
             "setf" | "setfiletype" => {
                 self.set_active_filetype(arg);
             }
+            "nosh" | "nosearch" => {
+                self.clear_search_and_pop_jumps();
+            }
             "trim" => {
                 let removed = self.trim_trailing_whitespace_in_active_buffer();
                 self.status_message = format!("Trimmed trailing whitespace on {removed} line(s)");
@@ -1726,6 +1729,86 @@ impl Editor {
         }
     }
 
+    pub(crate) fn clear_search_and_pop_jumps(&mut self) {
+        self.search_active = false;
+        self.last_search.clear();
+        self.active_search_cache = None;
+        self.clear_search_preview();
+        self.pop_search_jumps();
+    }
+
+    pub(crate) fn search_matches_for_pattern(
+        &self,
+        buf_id: BufferId,
+        pattern: &str,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        let Some(buf) = self.buffers.get(&buf_id) else {
+            return Ok(Vec::new());
+        };
+        let mut matches = motion::search_rope(&buf.rope, pattern, self.search_options())?;
+        if matches!(buf.kind, BufferKind::Linked) {
+            let len = buf.rope.len_chars();
+            matches.retain(|&(s, _)| {
+                let l = buf.rope.char_to_line(s.min(len));
+                !self.is_linked_header_line(buf_id, l)
+            });
+        }
+        Ok(matches)
+    }
+
+    pub(crate) fn ensure_active_search_matches(&mut self) -> Result<&[(usize, usize)], String> {
+        let buf_id = self.active_buffer;
+        let buf_version = self.active().version;
+        let ignorecase = self.config.ignorecase;
+        let smartcase = self.config.smartcase;
+        let hit = self.active_search_cache.as_ref().is_some_and(|c| {
+            c.buffer_id == buf_id
+                && c.buffer_version == buf_version
+                && c.pattern == self.last_search
+                && c.ignorecase == ignorecase
+                && c.smartcase == smartcase
+        });
+        if !hit {
+            let matches = self.search_matches_for_pattern(buf_id, &self.last_search)?;
+            self.active_search_cache = Some(ActiveSearchCache {
+                buffer_id: buf_id,
+                buffer_version: buf_version,
+                pattern: self.last_search.clone(),
+                ignorecase,
+                smartcase,
+                matches,
+            });
+        }
+        Ok(self
+            .active_search_cache
+            .as_ref()
+            .map_or(&[], |c| c.matches.as_slice()))
+    }
+
+    pub(crate) fn active_search_count(&mut self) -> Option<(usize, usize)> {
+        if !self.search_active
+            || self.last_search.is_empty()
+            || matches!(
+                self.mode,
+                Mode::Command(
+                    CmdKind::SearchForward
+                        | CmdKind::SearchBackward
+                        | CmdKind::MulticursorMatch { .. }
+                )
+            )
+        {
+            return None;
+        }
+        let cur_pos = self.active().cursors.primary().head;
+        let matches = self.ensure_active_search_matches().ok()?;
+        let total = matches.len();
+        if total == 0 {
+            return None;
+        }
+        let curr = matches.partition_point(|&(s, _)| s <= cur_pos);
+        Some((curr, total))
+    }
+
     pub(crate) fn update_incsearch(&mut self, forward: bool) {
         self.incsearch_matches.clear();
         if self.cmd_input.is_empty() {
@@ -1735,11 +1818,7 @@ impl Editor {
             return;
         }
 
-        let mut matches = match motion::search_rope(
-            &self.active().rope,
-            &self.cmd_input,
-            self.search_options(),
-        ) {
+        let matches = match self.search_matches_for_pattern(self.active_buffer, &self.cmd_input) {
             Ok(m) => m,
             Err(_) => {
                 if let Some(origin) = self.search_origin.clone() {
@@ -1748,16 +1827,6 @@ impl Editor {
                 return;
             }
         };
-        if matches!(self.active().kind, BufferKind::Linked) {
-            let active_id = self.active_buffer;
-            matches.retain(|&(s, _)| {
-                let l = self
-                    .active()
-                    .rope
-                    .char_to_line(s.min(self.active().rope.len_chars()));
-                !self.is_linked_header_line(active_id, l)
-            });
-        }
 
         let origin = self
             .search_origin
@@ -1831,6 +1900,7 @@ impl Editor {
         }
         self.last_search = input;
         self.last_search_forward = forward;
+        self.active_search_cache = None;
         for _ in 0..count {
             self.search_next(forward);
         }
@@ -1840,37 +1910,40 @@ impl Editor {
         if self.last_search.is_empty() {
             return;
         }
-        self.record_current_jump();
-        let mut matches = match motion::search_rope(
-            &self.active().rope,
-            &self.last_search,
-            self.search_options(),
-        ) {
-            Ok(m) => m,
+        let matches_len = match self.ensure_active_search_matches() {
+            Ok(m) => m.len(),
             Err(err) => {
+                self.search_active = false;
+                self.active_search_cache = None;
                 self.status_message = format!("Invalid regex: {err}");
                 return;
             }
         };
-        if matches!(self.active().kind, BufferKind::Linked) {
-            let active_id = self.active_buffer;
-            matches.retain(|&(s, _)| {
-                let l = self
-                    .active()
-                    .rope
-                    .char_to_line(s.min(self.active().rope.len_chars()));
-                !self.is_linked_header_line(active_id, l)
-            });
-        }
-        if matches.is_empty() {
+        if matches_len == 0 {
+            self.search_active = false;
+            self.active_search_cache = None;
             self.status_message = format!("Pattern not found: {}", self.last_search);
             return;
         }
+        self.search_active = true;
+        self.record_current_search_jump();
         if VisualKind::from_mode(self.mode).is_some() {
+            let targets: Vec<Option<usize>> = {
+                let matches = self
+                    .active_search_cache
+                    .as_ref()
+                    .map_or(&[][..], |c| c.matches.as_slice());
+                self.active()
+                    .cursors
+                    .cursors()
+                    .iter()
+                    .map(|c| pick_search_match(matches, c.head, forward, false))
+                    .collect()
+            };
             let buf = self.active_mut();
-            let mut unfold_positions = Vec::with_capacity(buf.cursors.len());
-            for c in buf.cursors.cursors_mut() {
-                if let Some(s) = pick_search_match(&matches, c.head, forward, false) {
+            let mut unfold_positions = Vec::with_capacity(targets.len());
+            for (c, target) in buf.cursors.cursors_mut().iter_mut().zip(targets) {
+                if let Some(s) = target {
                     c.head = s;
                     c.sticky_col = None;
                     unfold_positions.push(s);
@@ -1885,7 +1958,11 @@ impl Editor {
             }
         } else {
             let cur = self.active().cursors.primary().head;
-            if let Some(s) = pick_search_match(&matches, cur, forward, false) {
+            let target = self
+                .active_search_cache
+                .as_ref()
+                .and_then(|c| pick_search_match(&c.matches, cur, forward, false));
+            if let Some(s) = target {
                 let buf = self.active_mut();
                 buf.cursors = CursorSet::single(Cursor::point(s));
                 let line = buf.rope.char_to_line(s.min(buf.rope.len_chars()));
@@ -1902,6 +1979,7 @@ impl Editor {
             let word = buf.rope.slice(s..e).to_string();
             self.last_search = format!(r"\<{}\>", motion::escape_regex(&word));
             self.last_search_forward = forward;
+            self.active_search_cache = None;
             for _ in 0..count.max(1) {
                 self.search_next(forward);
             }

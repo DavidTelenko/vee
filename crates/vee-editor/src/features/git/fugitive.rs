@@ -4275,6 +4275,8 @@ pub(crate) const EX_COMMANDS: &[(&str, &str)] = &[
     ),
     ("qf", "Quickfix list commands (shorthand)"),
     ("linked", "Open quickfix files in a linked multibuffer"),
+    ("nosh", "Clear search results and pop search jumps"),
+    ("nosearch", "Clear search results and pop search jumps"),
     ("trim", "Trim trailing whitespace"),
     ("sort", "Sort lines (:sort[!] [i][n][u])"),
     ("git", "Open Fugitive status or run git command"),

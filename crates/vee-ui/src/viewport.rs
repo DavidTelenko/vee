@@ -643,6 +643,8 @@ pub struct ViewportOptions {
     pub substitute_previews: Vec<SubstitutePreview>,
     /// Currently active numeric `<count>` prefix (e.g. `12`, `2d3`, `<C-w>5`) shown in lualine.
     pub active_count: Option<usize>,
+    /// Active search match position `(current_1based, total)` shown in lualine after confirming a search.
+    pub search_count: Option<(usize, usize)>,
     pub relative_path: Option<String>,
     pub lsp_clients: Vec<String>,
     /// When `true`, hide the dedicated bottom command-line row (`cmdheight = 0`) and
@@ -686,6 +688,7 @@ impl Default for ViewportOptions {
             highlight_ranges: Vec::new(),
             substitute_previews: Vec::new(),
             active_count: None,
+            search_count: None,
             relative_path: None,
             lsp_clients: Vec::new(),
             hide_cmdline: false,
@@ -2467,6 +2470,11 @@ fn render_statusline(
         String::new()
     };
 
+    let search_str = opts
+        .search_count
+        .filter(|&(_, total)| total > 0)
+        .map(|(curr, total)| format!("{curr}/{total}  "))
+        .unwrap_or_default();
     let count_str = opts
         .active_count
         .map(|n| format!("{n}×  "))
@@ -2476,7 +2484,7 @@ fn render_statusline(
         Some(ld) => ld.format_location(line, col),
         None => format!("{}:{}", line + 1, col + 1),
     };
-    let right = format!("{count_str}{diag_str}{lang}  {loc} ");
+    let right = format!("{search_str}{count_str}{diag_str}{lang}  {loc} ");
     let right_len = right.chars().count() as u16;
     if right_len < w {
         surface.put_str(w - right_len, y, &right, theme.statusline, w);

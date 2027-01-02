@@ -23,17 +23,28 @@ impl Editor {
         let mut write = 0usize;
         for read in 0..self.jumplist.len() {
             let entry = self.jumplist[read];
-            let drop_entry = entry.0 == id || (write > 0 && self.jumplist[write - 1] == entry);
+            let is_search = self.jumplist_is_search.get(read).copied().unwrap_or(false);
+            let is_dup = write > 0 && self.jumplist[write - 1] == entry;
+            let drop_entry = entry.0 == id || is_dup;
             if drop_entry {
-                if read < new_jump_idx {
+                if is_dup && !is_search && write - 1 < self.jumplist_is_search.len() {
+                    self.jumplist_is_search[write - 1] = false;
+                }
+                if read < self.jump_index {
                     new_jump_idx = new_jump_idx.saturating_sub(1);
                 }
             } else {
                 self.jumplist[write] = entry;
+                if write < self.jumplist_is_search.len() {
+                    self.jumplist_is_search[write] = is_search;
+                } else {
+                    self.jumplist_is_search.push(is_search);
+                }
                 write += 1;
             }
         }
         self.jumplist.truncate(write);
+        self.jumplist_is_search.truncate(write);
         self.jump_index = new_jump_idx.min(self.jumplist.len());
 
         let mut new_hist_idx = self.buffer_history_idx;
@@ -77,6 +88,13 @@ impl Editor {
         }
         if self.search_origin.as_ref().is_some_and(|o| o.buffer == id) {
             self.search_origin = None;
+        }
+        if self
+            .active_search_cache
+            .as_ref()
+            .is_some_and(|c| c.buffer_id == id)
+        {
+            self.active_search_cache = None;
         }
         self.oil_views.remove(&id);
         self.archive_views.remove(&id);
@@ -339,20 +357,30 @@ impl Editor {
         }
     }
 
-    /// Records a jump point in the cross-buffer jump stack (`Alt+o` / `Alt+i`).
-    pub(crate) fn record_jump(&mut self, buf_id: BufferId, pos: usize) {
+    fn record_jump_inner(&mut self, buf_id: BufferId, pos: usize, is_search: bool) {
         const MAX_JUMPLIST_ENTRIES: usize = 200;
+        if self.jumplist_is_search.len() != self.jumplist.len() {
+            self.jumplist_is_search.resize(self.jumplist.len(), false);
+        }
         if self.jump_index < self.jumplist.len() {
             self.jumplist.truncate(self.jump_index);
+            self.jumplist_is_search.truncate(self.jump_index);
         }
         if self.jumplist.last() != Some(&(buf_id, pos)) {
             self.jumplist.push((buf_id, pos));
+            self.jumplist_is_search.push(is_search);
             if self.jumplist.len() > MAX_JUMPLIST_ENTRIES {
                 let excess = self.jumplist.len() - MAX_JUMPLIST_ENTRIES;
                 self.jumplist.drain(0..excess);
+                self.jumplist_is_search.drain(0..excess);
             }
         }
         self.jump_index = self.jumplist.len();
+    }
+
+    /// Records a jump point in the cross-buffer jump stack (`Alt+o` / `Alt+i`).
+    pub(crate) fn record_jump(&mut self, buf_id: BufferId, pos: usize) {
+        self.record_jump_inner(buf_id, pos, false);
     }
 
     /// Records the active buffer's primary cursor position in the cross-buffer jump stack.
@@ -360,6 +388,42 @@ impl Editor {
         let bid = self.active_buffer;
         let pos = self.active().cursors.primary().head;
         self.record_jump(bid, pos);
+    }
+
+    /// Records the active buffer's primary cursor position as a search-pushed jump entry
+    /// so `:nosh` / `:nosearch` can strip search jumps without disturbing prior jumps.
+    pub(crate) fn record_current_search_jump(&mut self) {
+        let bid = self.active_buffer;
+        let pos = self.active().cursors.primary().head;
+        self.record_jump_inner(bid, pos, true);
+    }
+
+    /// Removes all search-pushed entries from `jumplist` while preserving non-search jumps,
+    /// `jump_index`, and the current cursor position.
+    pub(crate) fn pop_search_jumps(&mut self) {
+        let mut new_jump_idx = self.jump_index;
+        let mut write = 0usize;
+        for read in 0..self.jumplist.len() {
+            let entry = self.jumplist[read];
+            let is_search = self.jumplist_is_search.get(read).copied().unwrap_or(false);
+            let drop_entry = is_search || (write > 0 && self.jumplist[write - 1] == entry);
+            if drop_entry {
+                if read < self.jump_index {
+                    new_jump_idx = new_jump_idx.saturating_sub(1);
+                }
+            } else {
+                self.jumplist[write] = entry;
+                if write < self.jumplist_is_search.len() {
+                    self.jumplist_is_search[write] = false;
+                } else {
+                    self.jumplist_is_search.push(false);
+                }
+                write += 1;
+            }
+        }
+        self.jumplist.truncate(write);
+        self.jumplist_is_search.truncate(write);
+        self.jump_index = new_jump_idx.min(self.jumplist.len());
     }
 
     /// Jump backward through the cross-buffer jump stack (`Alt+o`).
@@ -397,15 +461,20 @@ impl Editor {
             return;
         }
         let cur = (self.active_buffer, self.active().cursors.primary().head);
+        if self.jumplist_is_search.len() != self.jumplist.len() {
+            self.jumplist_is_search.resize(self.jumplist.len(), false);
+        }
         if self.jump_index >= self.jumplist.len() {
             if self.jumplist.last() != Some(&cur) {
                 self.jumplist.push(cur);
+                self.jumplist_is_search.push(false);
             }
             self.jump_index = self.jumplist.len() - 1;
         } else if self.jump_index + 1 == self.jumplist.len()
             && self.jumplist[self.jump_index] != cur
         {
             self.jumplist[self.jump_index] = cur;
+            self.jumplist_is_search[self.jump_index] = false;
         }
 
         let mut idx = self.jump_index;
@@ -2164,7 +2233,9 @@ impl Editor {
         self.windows.only();
         self.windows.active_window_mut().buffer = scratch;
         self.jumplist.clear();
+        self.jumplist_is_search.clear();
         self.jump_index = 0;
+        self.active_search_cache = None;
         self.buffer_history = vec![scratch];
         self.buffer_history_idx = 0;
         self.previous_buffer = None;

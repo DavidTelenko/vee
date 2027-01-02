@@ -405,6 +405,17 @@ pub(crate) fn read_git_index_stamp(repo_root: &Path) -> Option<GitIndexStamp> {
     })
 }
 
+/// Cached match ranges for the currently active confirmed search pattern.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveSearchCache {
+    pub(crate) buffer_id: BufferId,
+    pub(crate) buffer_version: u64,
+    pub(crate) pattern: String,
+    pub(crate) ignorecase: bool,
+    pub(crate) smartcase: bool,
+    pub(crate) matches: Vec<(usize, usize)>,
+}
+
 /// Active floating toast notification tracked by the editor.
 #[derive(Debug, Clone)]
 pub struct EditorNotification {
@@ -487,6 +498,9 @@ pub struct Editor {
     pub(crate) cmd_suggestions_rendered: bool,
     pub last_search: String,
     pub last_search_forward: bool,
+    /// True once a search has been confirmed (`/<CR>`, `?<CR>`, `*`, `#`, `n`, `N`) until `:nosh`/`:nosearch`.
+    pub search_active: bool,
+    pub(crate) active_search_cache: Option<ActiveSearchCache>,
     pub last_find_char: Option<(char, bool, bool)>,
 
     pub status_message: String,
@@ -508,6 +522,8 @@ pub struct Editor {
 
     // Navigation & UI state (cross-buffer jump stack + buffer stack + Zen mode + viewport height)
     pub jumplist: Vec<(BufferId, usize)>,
+    /// Parallel to `jumplist`: `true` for entries pushed by search jumps, removed on `:nosh`/`:nosearch`.
+    pub(crate) jumplist_is_search: Vec<bool>,
     pub jump_index: usize,
     pub buffer_history: Vec<BufferId>,
     pub buffer_history_idx: usize,
@@ -740,6 +756,8 @@ impl Editor {
             cmd_suggestions_rendered: false,
             last_search: String::new(),
             last_search_forward: true,
+            search_active: false,
+            active_search_cache: None,
             last_find_char: None,
             status_message: String::new(),
             should_quit: false,
@@ -758,6 +776,7 @@ impl Editor {
             cursor_popup: None,
             code_action_menu: None,
             jumplist: Vec::new(),
+            jumplist_is_search: Vec::new(),
             jump_index: 0,
             buffer_history: Vec::new(),
             buffer_history_idx: 0,
