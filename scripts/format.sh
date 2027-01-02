@@ -11,6 +11,20 @@ set -eu
 NL='
 '
 
+is_windows() {
+    case "${OS:-}" in
+        Windows_NT|windows_nt)
+            return 0
+            ;;
+    esac
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*|Windows*|windows*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 resolve_tool() {
     tool="$1"
 
@@ -18,6 +32,47 @@ resolve_tool() {
         printf '%s\n' "$found"
         return 0
     fi
+
+    if ! is_windows; then
+        return 1
+    fi
+
+    case "${PATH:-}" in
+        *";"*|[A-Za-z]:[\\/]*)
+            path_sep=';'
+            ;;
+        *)
+            path_sep=':'
+            ;;
+    esac
+
+    resolve_old_ifs="$IFS"
+    set -f
+    IFS="$path_sep"
+    # shellcheck disable=SC2086
+    for dir in ${PATH:-}; do
+        [ -n "$dir" ] || dir="."
+        for ext in exe cmd bat; do
+            case "$dir" in
+                /)
+                    candidate="/${tool}.${ext}"
+                    ;;
+                *)
+                    trimmed_dir="${dir%/}"
+                    trimmed_dir="${trimmed_dir%\\}"
+                    candidate="${trimmed_dir}/${tool}.${ext}"
+                    ;;
+            esac
+            if [ -f "$candidate" ]; then
+                IFS="$resolve_old_ifs"
+                set +f
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    done
+    IFS="$resolve_old_ifs"
+    set +f
 
     return 1
 }
